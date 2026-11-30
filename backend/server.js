@@ -97,6 +97,7 @@ const {
   suggestSellingRate,
 } = require("./saleRateUpdate");
 const discountRules = require("./discounts");
+const purchaseRebate = require("./purchaseRebate");
 const saleReturnRules = require("./saleReturns");
 const {
   REFERENCE_BOOTSTRAP_PROTOCOL,
@@ -2910,6 +2911,15 @@ const initializeDatabase = async () => {
     ALTER TABLE supplier_payments ADD COLUMN IF NOT EXISTS edited_at TIMESTAMP;
     ALTER TABLE supplier_payments ADD COLUMN IF NOT EXISTS edit_reason TEXT;
     ALTER TABLE supplier_payments ADD COLUMN IF NOT EXISTS counter_id INTEGER REFERENCES counters(id);
+    -- A payment made against one completed bill (30 Nov 2026, migration 028). NULL is a general
+    -- payment, as every payment was before. The rebate a bill earns by being cleared quickly is
+    -- decided by the server when the clearing payment is recorded, and the decision is kept on the
+    -- payment: how many days after the arrival it was paid, the rule's percent and its name.
+    ALTER TABLE supplier_payments ADD COLUMN IF NOT EXISTS purchase_id INTEGER REFERENCES purchases(id);
+    ALTER TABLE supplier_payments ADD COLUMN IF NOT EXISTS rebate_days INTEGER;
+    ALTER TABLE supplier_payments ADD COLUMN IF NOT EXISTS rebate_percent NUMERIC(6, 3);
+    ALTER TABLE supplier_payments ADD COLUMN IF NOT EXISTS rebate_rule_name VARCHAR(120);
+    CREATE INDEX IF NOT EXISTS supplier_payments_purchase_idx ON supplier_payments (purchase_id);
 
     CREATE TABLE IF NOT EXISTS supplier_payment_audit (
       id SERIAL PRIMARY KEY,
@@ -4312,6 +4322,26 @@ const initializeDatabase = async () => {
       created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
     );
     CREATE INDEX IF NOT EXISTS sale_charges_sale_idx ON sale_charges (sale_id);
+
+    -- Crate and other typed charges on a purchase bill (30 Nov 2026, migration 028), a mirror of
+    -- sale_charges: each line keeps the name and the rate it was billed at. The lines' total is
+    -- folded into purchases.other_charges, so every reader of a bill's charges already counts it;
+    -- this table is what the bill was made of.
+    CREATE TABLE IF NOT EXISTS purchase_charges (
+      id SERIAL PRIMARY KEY,
+      purchase_id INTEGER NOT NULL REFERENCES purchases(id) ON DELETE CASCADE,
+      charge_type_id INTEGER REFERENCES charge_types(id) ON DELETE SET NULL,
+      charge_name VARCHAR(120) NOT NULL,
+      measure_unit VARCHAR(40),
+      measurement NUMERIC(14, 3),
+      quantity NUMERIC(14, 3) NOT NULL DEFAULT 1 CHECK (quantity > 0),
+      rate NUMERIC(14, 2) NOT NULL CHECK (rate >= 0),
+      amount NUMERIC(14, 2) NOT NULL CHECK (amount >= 0),
+      manual BOOLEAN NOT NULL DEFAULT FALSE,
+      slab_upto NUMERIC(14, 3),
+      created_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP
+    );
+    CREATE INDEX IF NOT EXISTS purchase_charges_purchase_idx ON purchase_charges (purchase_id);
 
     CREATE TABLE IF NOT EXISTS customer_ledger (
       id SERIAL PRIMARY KEY,
@@ -19051,6 +19081,264 @@ const loadUnifiedAccounts = async ({ companyId } = {}) => {
  * and a balance whose backing payment list is filtered more narrowly than the balance itself will
  * never reconcile. That is the summary/detail rule in CLAUDE.md, applied to the scope axis.
  */
+/**
+ * A supplier's completed bills that still have money open on them, in one company (30 Nov 2026).
+ *
+ * The open amount is derived, never stored: `purchases.paid_amount` is what was paid with the bill
+ * ("Paid now"), and supplier payments never write it -- the supplier's outstanding already subtracts
+ * every payment, so writing it would count each one twice. A bill's own payments are the active
+ * supplier payments linked to it by `purchase_id`.
+ *
+ *   open = gross - bill rebate - paid with the bill - linked payments - linked rebates
+ *
+ * Only `BILL_COMPLETED`, not cancelled, and only what is more than half a paisa open. Company-scoped
+ * like every supplier balance (see `moneyScope.test.js`): stock is bought once into a warehouse and
+ * sold at the shops.
+ */
+const getSupplierOpenBills = async (db, { supplierId, companyId }) => {
+  if (!parsePositiveInteger(companyId)) throw new Error("getSupplierOpenBills requires a companyId");
+  const result = await db.query(
+    `
+    SELECT *
+    FROM (
+      SELECT
+        p.id,
+        p.bill_number,
+        TO_CHAR(p.purchase_date, 'YYYY-MM-DD') AS purchase_date,
+        COALESCE(p.gross_amount, 0) AS gross_amount,
+        COALESCE(p.rebate_amount, 0) AS rebate_amount,
+        COALESCE(p.paid_amount, 0) AS paid_amount,
+        COALESCE(p.net_payable, 0) AS net_payable,
+        COALESCE(linked.linked_paid, 0) AS linked_paid,
+        COALESCE(linked.linked_rebate, 0) AS linked_rebate,
+        ROUND((
+          COALESCE(p.gross_amount, 0) - COALESCE(p.rebate_amount, 0) - COALESCE(p.paid_amount, 0)
+          - COALESCE(linked.linked_paid, 0) - COALESCE(linked.linked_rebate, 0)
+        )::NUMERIC, 2) AS open_amount
+      FROM purchases p
+      LEFT JOIN LATERAL (
+        SELECT SUM(sp.payment_amount) AS linked_paid, SUM(sp.rebate_amount) AS linked_rebate
+        FROM supplier_payments sp
+        WHERE sp.purchase_id = p.id AND sp.cancelled IS NOT TRUE
+      ) linked ON TRUE
+      WHERE p.branch_id IN (SELECT id FROM branches WHERE company_id = $1)
+        AND p.supplier_id = $2
+        AND p.purchase_bill_status = 'BILL_COMPLETED'
+        AND COALESCE(p.purchase_status, 'ACTIVE') <> 'CANCELLED'
+    ) bills
+    WHERE bills.open_amount > 0.005
+    ORDER BY bills.purchase_date, bills.id
+    `,
+    [companyId, supplierId]
+  );
+  // General payments are shared over these bills oldest first (`coverBillsWithGeneralPayments`), so a
+  // bill already paid without choosing it does not read as open, and cannot be paid twice.
+  const summaryRows = await getSupplierSummaryRows({ supplierId, companyId });
+  const outstanding = summaryRows[0] ? roundCurrency(Number(summaryRows[0].outstanding_balance || 0)) : null;
+  return purchaseRebate.coverBillsWithGeneralPayments(result.rows, outstanding)
+    .filter((bill) => Number(bill.open_amount) > 0.005);
+};
+
+/** A blank body field: missing, null or an empty string. */
+const isBlankField = (value) => value === undefined || value === null || String(value).trim() === "";
+
+/**
+ * Record one supplier payment. The only place a `supplier_payments` row is created, so the two
+ * routes that record one (`POST /accounts/payments` and the older `POST /supplier-payments`) take a
+ * payment against a bill the same way.
+ *
+ * Without `purchaseId` it is a general payment, exactly as before: the amount and the rebate as
+ * sent. With one it is a payment against that bill, and the server decides the rebate
+ * (`purchaseRebate.settleBillRebate`), ignoring any `rebateAmount` sent:
+ *
+ *   - the bill is locked FOR UPDATE inside a transaction, so two clearing payments cannot both take
+ *     the rebate; it must be this company's, this supplier's, completed and not cancelled;
+ *   - days from the bill's arrival (`purchase_date`) to this payment pick the active rule;
+ *   - the payment that clears the bill earns the rebate on the bill's whole gross, less any rebate
+ *     already taken; a part payment earns nothing; more than the bill needs, or any payment against
+ *     a settled bill, is refused with the amount it needs.
+ *
+ * The decision is written on the payment (`rebate_days`, `rebate_percent`, `rebate_rule_name`). The
+ * bill's own paid/balance columns are never written from here (see `getSupplierOpenBills`).
+ *
+ * @returns {Promise<{status: number, body: object}>}
+ */
+const recordSupplierPayment = async ({
+  supplierId,
+  companyId,
+  branchId,
+  actorId,
+  paymentDate,
+  paymentAmount,
+  rebateAmount,
+  paymentMode,
+  referenceNumber,
+  remarks,
+  purchaseId,
+}) => {
+  if (!purchaseId) {
+    const result = await pool.query(
+      `
+      INSERT INTO supplier_payments (
+        supplier_id, payment_date, payment_amount, rebate_amount, payment_mode,
+        reference_number, remarks, branch_id, created_by
+      )
+      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+      RETURNING *
+      `,
+      [
+        supplierId, paymentDate || toDateKey(new Date()), paymentAmount, rebateAmount, paymentMode,
+        referenceNumber, remarks, branchId, actorId,
+      ]
+    );
+    return { status: 201, body: result.rows[0] };
+  }
+
+  const scopedCompanyId = parsePositiveInteger(companyId);
+  if (!scopedCompanyId) {
+    return { status: 403, body: { code: "COMPANY_SCOPE_REQUIRED", message: "This session has no company, so it cannot pay against a bill." } };
+  }
+  if (!isDateInput(paymentDate)) {
+    return { status: 400, body: { code: "INVALID_PAYMENT_DATE", message: "Enter the payment date." } };
+  }
+  if (!(Number(paymentAmount) > 0)) {
+    return { status: 400, body: { code: "INVALID_PAYMENT_AMOUNT", message: "Enter the amount paid against the bill." } };
+  }
+
+  const client = await pool.connect();
+  try {
+    await client.query("BEGIN");
+    const billResult = await client.query(
+      `
+      SELECT id, supplier_id, bill_number, gross_amount, rebate_amount, paid_amount,
+             purchase_bill_status, purchase_status, TO_CHAR(purchase_date, 'YYYY-MM-DD') AS purchase_date_key
+      FROM purchases
+      WHERE id = $1
+        AND supplier_id = $2
+        AND branch_id IN (SELECT id FROM branches WHERE company_id = $3)
+      FOR UPDATE
+      `,
+      [purchaseId, supplierId, scopedCompanyId]
+    );
+    const bill = billResult.rows[0];
+    const refuse = async (status, body) => {
+      await client.query("ROLLBACK");
+      return { status, body };
+    };
+    if (!bill) {
+      return await refuse(404, { code: "BILL_NOT_FOUND", message: "That bill was not found for this supplier. Reload and choose the bill again." });
+    }
+    if (bill.purchase_status === "CANCELLED") {
+      return await refuse(409, { code: "BILL_CANCELLED", message: "That bill has been cancelled, so nothing can be paid against it." });
+    }
+    if (bill.purchase_bill_status !== "BILL_COMPLETED") {
+      return await refuse(409, { code: "BILL_NOT_COMPLETED", message: "That bill is still pending. Complete it in Pending Bills before paying against it." });
+    }
+    const linkedResult = await client.query(
+      `
+      SELECT COALESCE(SUM(payment_amount), 0) AS linked_paid, COALESCE(SUM(rebate_amount), 0) AS linked_rebate
+      FROM supplier_payments
+      WHERE purchase_id = $1 AND cancelled IS NOT TRUE
+      `,
+      [bill.id]
+    );
+    // What the supplier's general payments already covered on this bill (oldest bills first). A bill
+    // they cleared entirely is not in the list, and reads as settled.
+    const openBills = await getSupplierOpenBills(client, { supplierId, companyId: scopedCompanyId });
+    const listed = openBills.find((row) => Number(row.id) === Number(bill.id));
+    if (!listed) {
+      return await refuse(409, {
+        code: "BILL_ALREADY_SETTLED",
+        message: "This bill is already settled. Record the payment without choosing a bill, or choose another bill.",
+      });
+    }
+    const generalPaid = Number(listed.general_paid || 0);
+    const rules = await getActiveRebateRules(client);
+    const decision = purchaseRebate.settleBillRebate({
+      rules,
+      bill: {
+        purchaseDate: bill.purchase_date_key,
+        grossAmount: bill.gross_amount,
+        rebateAmount: bill.rebate_amount,
+        paidAmount: bill.paid_amount,
+        linkedPaid: linkedResult.rows[0]?.linked_paid,
+        linkedRebate: linkedResult.rows[0]?.linked_rebate,
+        generalPaid: generalPaid,
+      },
+      paymentDate,
+      paymentAmount,
+    });
+    if (decision.refusal) {
+      return await refuse(decision.refusal.code === "BILL_ALREADY_SETTLED" ? 409 : 400, {
+        code: decision.refusal.code,
+        message: decision.refusal.message,
+        open_amount: decision.open,
+        amount_to_settle: decision.amountToSettle,
+        rebate_amount: decision.potential,
+        rebate_days: Number.isFinite(decision.days) ? decision.days : null,
+      });
+    }
+    const earned = decision.settles && decision.rule;
+    const result = await client.query(
+      `
+      INSERT INTO supplier_payments (
+        supplier_id, payment_date, payment_amount, rebate_amount, payment_mode,
+        reference_number, remarks, branch_id, created_by,
+        purchase_id, rebate_days, rebate_percent, rebate_rule_name
+      )
+      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
+      RETURNING *
+      `,
+      [
+        supplierId, paymentDate, roundCurrency(paymentAmount), decision.rebateAmount, paymentMode,
+        referenceNumber, remarks, branchId, actorId,
+        bill.id, decision.days, earned ? decision.percent : 0,
+        earned ? String(decision.rule.rule_name || "").slice(0, 120) || null : null,
+      ]
+    );
+    await client.query("COMMIT");
+    return {
+      status: 201,
+      body: {
+        ...result.rows[0],
+        bill_number: bill.bill_number,
+        settles_bill: decision.settles,
+        open_amount_after: roundCurrency(decision.open - roundCurrency(paymentAmount) - decision.rebateAmount),
+      },
+    };
+  } catch (error) {
+    await client.query("ROLLBACK").catch(() => {});
+    throw error;
+  } finally {
+    client.release();
+  }
+};
+
+/**
+ * A payment made against a bill earned (or did not earn) its rebate from its supplier, date and
+ * amount. Changing any of them, or the rebate itself, would leave a rebate the bill no longer
+ * justifies, so an edit may change only the mode, the reference and the remarks.
+ *
+ * @returns {null | {status: number, body: object}}
+ */
+const billPaymentEditRefusal = (oldPayment, { supplierId, paymentDate, paymentAmount, body }) => {
+  if (!oldPayment?.purchase_id) return null;
+  const moneyDiffers = (left, right) => Math.abs(roundCurrency(Number(left || 0)) - roundCurrency(Number(right || 0))) > 0.005;
+  const rawRebate = body?.rebate_received !== undefined ? body.rebate_received : body?.rebate_amount;
+  const changed = Number(supplierId) !== Number(oldPayment.supplier_id)
+    || (!isBlankField(body?.payment_date) && String(paymentDate) !== String(oldPayment.payment_date_key))
+    || moneyDiffers(paymentAmount, oldPayment.payment_amount)
+    || (!isBlankField(rawRebate) && moneyDiffers(rawRebate, oldPayment.rebate_amount));
+  if (!changed) return null;
+  return {
+    status: 409,
+    body: {
+      code: "BILL_PAYMENT_LOCKED",
+      message: "This payment was made against a bill and its rebate was worked out from it, so its supplier, date, amount and rebate cannot be changed. Cancel it and record it again.",
+    },
+  };
+};
+
 const getUnifiedPaymentRows = async ({ accountKey, companyId } = {}) => {
   if (!parsePositiveInteger(companyId)) {
     throw new Error("getUnifiedPaymentRows requires a companyId");
@@ -19090,6 +19378,11 @@ const getUnifiedPaymentRows = async ({ accountKey, companyId } = {}) => {
         cp.payment_date,
         cp.payment_amount,
         0::NUMERIC AS rebate_amount,
+        NULL::INTEGER AS purchase_id,
+        NULL::TEXT AS purchase_bill_number,
+        NULL::INTEGER AS rebate_days,
+        NULL::NUMERIC AS rebate_percent,
+        NULL::TEXT AS rebate_rule_name,
         cp.payment_mode,
         cp.reference_number,
         cp.remarks,
@@ -19119,6 +19412,11 @@ const getUnifiedPaymentRows = async ({ accountKey, companyId } = {}) => {
         sp.payment_date,
         sp.payment_amount,
         sp.rebate_amount,
+        sp.purchase_id,
+        bill.bill_number AS purchase_bill_number,
+        sp.rebate_days,
+        sp.rebate_percent,
+        sp.rebate_rule_name,
         sp.payment_mode,
         sp.reference_number,
         sp.remarks,
@@ -19130,6 +19428,7 @@ const getUnifiedPaymentRows = async ({ accountKey, companyId } = {}) => {
         sp.created_at
       FROM supplier_payments sp
       JOIN suppliers s ON s.id = sp.supplier_id
+      LEFT JOIN purchases bill ON bill.id = sp.purchase_id
       ${supplierWhere}
       ORDER BY sp.payment_date DESC, sp.created_at DESC, sp.id DESC
       LIMIT 250
@@ -19651,6 +19950,50 @@ app.get("/accounts/payments", async (req, res) => {
   }
 });
 
+/**
+ * A supplier's completed bills with money still open on them, for "Pay against bill" in Accounts
+ * (30 Nov 2026). `account_key` is `SUPPLIER-<id>`. Answers `{ bills: [...] }`, each with `id`,
+ * `bill_number`, `purchase_date` (YYYY-MM-DD, the arrival the rebate counts from), `gross_amount`,
+ * `rebate_amount` (taken on the bill), `paid_amount` (paid with the bill), `linked_paid` and
+ * `linked_rebate` (payments made against it), `net_payable` and `open_amount`. See
+ * `getSupplierOpenBills`.
+ */
+app.get("/accounts/supplier-open-bills", async (req, res) => {
+  try {
+    // Reading what a supplier is owed bill by bill is part of paying them: the same key.
+    const manager = await getPermissionUser(req.auth.userId, "supplier_payments", ["Owner", "Admin"]);
+    if (!manager) {
+      return res.status(403).json({
+        code: "ACCOUNT_PAYMENT_PERMISSION_REQUIRED",
+        message: "You do not have permission to pay suppliers.",
+      });
+    }
+    const [source, idValue] = String(req.query.account_key || "").split("-");
+    const supplierId = parsePositiveInteger(Number(idValue));
+    if (source !== "SUPPLIER" || !supplierId) {
+      return res.status(400).json({ code: "SUPPLIER_ACCOUNT_REQUIRED", message: "Choose a supplier account." });
+    }
+    const companyId = parsePositiveInteger(req.auth.companyId);
+    if (!companyId) {
+      return res.status(403).json({ code: "COMPANY_SCOPE_REQUIRED", message: "This session has no company, so its bills cannot be listed." });
+    }
+    const [bills, summaryRows] = await Promise.all([
+      getSupplierOpenBills(pool, { supplierId, companyId }),
+      getSupplierSummaryRows({ supplierId, companyId }),
+    ]);
+    // General payments (no bill) are never shared out over bills, so a bill paid that way still
+    // reads as open here. The supplier's real balance rides along so the screen can say so rather
+    // than invite paying a bill twice: open bills adding up to more than is owed means some of them
+    // were already paid in general payments.
+    const outstanding = summaryRows[0] ? roundCurrency(Number(summaryRows[0].outstanding_balance || 0)) : null;
+    const openTotal = roundCurrency(bills.reduce((sum, bill) => sum + Number(bill.open_amount || 0), 0));
+    return res.json({ bills, open_total: openTotal, supplier_outstanding: outstanding });
+  } catch (error) {
+    console.error(error);
+    return res.status(500).json({ message: "Error Loading Supplier Bills" });
+  }
+});
+
 app.post("/accounts/payments", async (req, res) => {
   try {
     const accountKey = String(req.body.account_key || "");
@@ -19704,29 +20047,40 @@ app.post("/accounts/payments", async (req, res) => {
       return res.status(201).json(result.rows[0]);
     }
     if (["PAY_SUPPLIER", "SUPPLIER_REBATE"].includes(action) && source === "SUPPLIER") {
+      // Against one bill (30 Nov 2026): the server decides the rebate from the bill, and a rebate
+      // sent with it is ignored. Without a bill, exactly as before.
+      const againstBill = !isBlankField(req.body.purchase_id);
+      const purchaseId = againstBill ? parsePositiveInteger(Number(req.body.purchase_id)) : null;
+      if (againstBill && !purchaseId) {
+        return res.status(400).json({ code: "BILL_NOT_FOUND", message: "Choose the bill again." });
+      }
+      if (purchaseId && action !== "PAY_SUPPLIER") {
+        return res.status(400).json({
+          code: "BILL_REBATE_IS_AUTOMATIC",
+          message: "The rebate on a bill is worked out from its payment. Record a payment against the bill instead.",
+        });
+      }
       const supplierPaymentAmount = action === "SUPPLIER_REBATE" ? 0 : amount;
       const supplierRebateAmount = action === "SUPPLIER_REBATE" ? amount : Number(rebateAmount || 0);
-      if (supplierPaymentAmount + supplierRebateAmount <= 0) {
+      if (!purchaseId && supplierPaymentAmount + supplierRebateAmount <= 0) {
         return res.status(400).json({ message: "Enter payment amount or rebate amount" });
       }
-      const result = await pool.query(
-        `
-        INSERT INTO supplier_payments (
-          supplier_id, payment_date, payment_amount, rebate_amount, payment_mode,
-          reference_number, remarks, branch_id, created_by
-        )
-        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
-        RETURNING *
-        `,
-        [
-          sourceId, req.body.payment_date || toDateKey(new Date()),
-          supplierPaymentAmount,
-          supplierRebateAmount,
-          paymentMode, nullableText(req.body.reference_number), nullableText(req.body.remarks),
-          req.auth.branchId, req.auth.userId,
-        ]
-      );
-      return res.status(201).json(result.rows[0]);
+      const recorded = await recordSupplierPayment({
+        supplierId: sourceId,
+        companyId: req.auth.companyId,
+        branchId: req.auth.branchId,
+        actorId: req.auth.userId,
+        paymentDate: purchaseId
+          ? (isBlankField(req.body.payment_date) ? saleReturnRules.indiaBusinessDateKey() : String(req.body.payment_date).trim())
+          : req.body.payment_date || toDateKey(new Date()),
+        paymentAmount: supplierPaymentAmount,
+        rebateAmount: purchaseId ? 0 : supplierRebateAmount,
+        paymentMode,
+        referenceNumber: nullableText(req.body.reference_number),
+        remarks: nullableText(req.body.remarks),
+        purchaseId,
+      });
+      return res.status(recorded.status).json(recorded.body);
     }
     return res.status(400).json({ message: "Selected account type does not match payment action" });
   } catch (error) {
@@ -19806,11 +20160,10 @@ app.put("/accounts/payments/:paymentKey", async (req, res) => {
       return res.json(result.rows[0]);
     }
     if (source === "SUPPLIER" && accountSource === "SUPPLIER") {
-      if (rebateAmount === null || paymentAmount + rebateAmount <= 0) {
-        await client.query("ROLLBACK");
-        return res.status(400).json({ message: "Supplier payment or rebate must be greater than zero" });
-      }
-      const oldResult = await client.query("SELECT * FROM supplier_payments WHERE id = $1 FOR UPDATE", [paymentId]);
+      const oldResult = await client.query(
+        "SELECT *, TO_CHAR(payment_date, 'YYYY-MM-DD') AS payment_date_key FROM supplier_payments WHERE id = $1 FOR UPDATE",
+        [paymentId]
+      );
       const oldPayment = oldResult.rows[0];
       if (!oldPayment) {
         await client.query("ROLLBACK");
@@ -19819,6 +20172,36 @@ app.put("/accounts/payments/:paymentKey", async (req, res) => {
       if (oldPayment.cancelled) {
         await client.query("ROLLBACK");
         return res.status(400).json({ message: "Cancelled supplier payments cannot be edited" });
+      }
+      if (oldPayment.purchase_id) {
+        const locked = billPaymentEditRefusal(oldPayment, { supplierId: accountId, paymentDate, paymentAmount, body: req.body });
+        if (locked) {
+          await client.query("ROLLBACK");
+          return res.status(locked.status).json(locked.body);
+        }
+        const billPaymentResult = await client.query(
+          `
+          UPDATE supplier_payments
+          SET payment_mode = $1, reference_number = $2, remarks = $3,
+              edited_by = $4, edited_at = CURRENT_TIMESTAMP, edit_reason = $5
+          WHERE id = $6
+          RETURNING *
+          `,
+          [paymentMode, nullableText(req.body.reference_number), nullableText(req.body.remarks), editedBy, reason, paymentId]
+        );
+        await client.query(
+          `
+          INSERT INTO supplier_payment_audit (supplier_payment_id, action, old_value, new_value, reason, edited_by)
+          VALUES ($1, 'EDIT', $2::jsonb, $3::jsonb, $4, $5)
+          `,
+          [paymentId, JSON.stringify(oldPayment), JSON.stringify(billPaymentResult.rows[0]), reason, editedBy]
+        );
+        await client.query("COMMIT");
+        return res.json(billPaymentResult.rows[0]);
+      }
+      if (rebateAmount === null || paymentAmount + rebateAmount <= 0) {
+        await client.query("ROLLBACK");
+        return res.status(400).json({ message: "Supplier payment or rebate must be greater than zero" });
       }
       const result = await client.query(
         `
@@ -22908,21 +23291,27 @@ app.post("/supplier-payments", async (req, res) => {
       return res.status(400).json({ message: "Select an active supplier account" });
     }
 
-    const result = await pool.query(
-      `
-      INSERT INTO supplier_payments (
-        supplier_id, payment_date, payment_amount, rebate_amount, payment_mode,
-        reference_number, remarks, branch_id, created_by
-      )
-      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
-      RETURNING *
-      `,
-      [
-        supplierId, paymentDate, paymentAmount, rebateAmount, paymentMode,
-        nullableText(req.body.reference_number), nullableText(req.body.remarks), branchId, createdBy,
-      ]
-    );
-    return res.status(201).json(result.rows[0]);
+    // The same recording as POST /accounts/payments, so a payment against a bill earns its rebate
+    // the same way whichever route it came by.
+    const againstBill = !isBlankField(req.body.purchase_id);
+    const purchaseId = againstBill ? parsePositiveInteger(Number(req.body.purchase_id)) : null;
+    if (againstBill && !purchaseId) {
+      return res.status(400).json({ code: "BILL_NOT_FOUND", message: "Choose the bill again." });
+    }
+    const recorded = await recordSupplierPayment({
+      supplierId,
+      companyId: req.auth.companyId,
+      branchId,
+      actorId: createdBy,
+      paymentDate: purchaseId && isBlankField(req.body.payment_date) ? saleReturnRules.indiaBusinessDateKey() : paymentDate,
+      paymentAmount,
+      rebateAmount: purchaseId ? 0 : rebateAmount,
+      paymentMode,
+      referenceNumber: nullableText(req.body.reference_number),
+      remarks: nullableText(req.body.remarks),
+      purchaseId,
+    });
+    return res.status(recorded.status).json(recorded.body);
   } catch (error) {
     console.error(error);
     return res.status(500).json({ message: "Error Saving Supplier Payment" });
@@ -22951,7 +23340,10 @@ app.put("/supplier-payments/:id", async (req, res) => {
       });
     }
     await client.query("BEGIN");
-    const oldResult = await client.query("SELECT * FROM supplier_payments WHERE id = $1 FOR UPDATE", [paymentId]);
+    const oldResult = await client.query(
+      "SELECT *, TO_CHAR(payment_date, 'YYYY-MM-DD') AS payment_date_key FROM supplier_payments WHERE id = $1 FOR UPDATE",
+      [paymentId]
+    );
     const oldPayment = oldResult.rows[0];
     if (!oldPayment) {
       await client.query("ROLLBACK");
@@ -22960,6 +23352,14 @@ app.put("/supplier-payments/:id", async (req, res) => {
     if (oldPayment.cancelled) {
       await client.query("ROLLBACK");
       return res.status(400).json({ message: "Cancelled supplier payments cannot be edited" });
+    }
+    // A payment against a bill keeps its supplier, date, amount and rebate (see
+    // billPaymentEditRefusal); this older route then rewrites the same values, so only the mode,
+    // reference and remarks actually change.
+    const locked = billPaymentEditRefusal(oldPayment, { supplierId, paymentDate, paymentAmount, body: req.body });
+    if (locked) {
+      await client.query("ROLLBACK");
+      return res.status(locked.status).json(locked.body);
     }
     const supplierResult = await client.query("SELECT id FROM suppliers WHERE id = $1 AND active = TRUE", [supplierId]);
     if (supplierResult.rows.length === 0) {
@@ -22976,7 +23376,12 @@ app.put("/supplier-payments/:id", async (req, res) => {
       RETURNING *
       `,
       [
-        supplierId, paymentDate, paymentAmount, rebateAmount, paymentMode,
+        // A bill payment's money fields are the stored ones (checked unchanged above).
+        oldPayment.purchase_id ? oldPayment.supplier_id : supplierId,
+        oldPayment.purchase_id ? oldPayment.payment_date_key : paymentDate,
+        oldPayment.purchase_id ? oldPayment.payment_amount : paymentAmount,
+        oldPayment.purchase_id ? oldPayment.rebate_amount : rebateAmount,
+        paymentMode,
         nullableText(req.body.reference_number), nullableText(req.body.remarks),
         oldPayment.branch_id, editedBy, reason, paymentId,
       ]
@@ -23236,6 +23641,7 @@ app.get("/supplier-ledger", async (req, res) => {
 const readPurchaseEntryPayload = (body, actorUserId) => {
   const purchaseType = String(body.purchase_type || "CREDIT").trim().toUpperCase();
   const purchaseBillStatus = String(body.purchase_bill_status || "BILL_COMPLETED").trim().toUpperCase();
+  const paymentDateText = body.payment_date === null || body.payment_date === undefined ? "" : String(body.payment_date).trim();
   return {
     supplierId: parsePositiveInteger(body.supplier_id),
     productId: parsePositiveInteger(body.product_id),
@@ -23251,8 +23657,19 @@ const readPurchaseEntryPayload = (body, actorUserId) => {
     labourCharges: parseNonNegativeNumber(body.labour_charges),
     otherCharges: parseNonNegativeNumber(body.other_charges),
     paidAmountInput: parseNonNegativeNumber(body.paid_amount),
+    // Still read, and never used (30 Nov 2026): the rebate is now picked by the server from the
+    // days between arrival and payment. Older apps, and purchases queued offline before the
+    // update, still send the rule they chose; it is ignored rather than refused.
     rebateRuleId: parsePositiveInteger(body.rebate_rule_id),
-    paymentDate: isDateInput(body.payment_date) ? body.payment_date : null,
+    // NULL when the box was left empty: the rebate then counts the bill as paid on its arrival
+    // date, which is what every reader's COALESCE(payment_date, purchase_date) already says.
+    paymentDate: isDateInput(paymentDateText) ? paymentDateText : null,
+    paymentDateInvalid: paymentDateText !== "" && !isDateInput(paymentDateText),
+    // Crate and other typed charges, priced by the server from the charge types (never trusted as
+    // sent). `hasPurchaseCharges` tells an edit from an older app, which never sends the key, from
+    // one that removed every line.
+    purchaseCharges: Array.isArray(body.purchase_charges) ? body.purchase_charges : [],
+    hasPurchaseCharges: Array.isArray(body.purchase_charges),
     purchaseType,
     purchaseBillStatus,
     paymentMode: normalizePaymentMode(body.payment_mode),
@@ -23348,16 +23765,159 @@ const validatePurchaseEntry = (entry) => {
   if (entry.labourCharges === null) return "Please enter labour charges";
   if (entry.otherCharges === null) return "Please enter other charges";
   if (entry.paidAmountInput === null) return "Please enter paid amount";
-  if (!entry.rebateRuleId) return "Please select rebate rule";
   if (!entry.branchId) return "Please select branch";
   if (!["CASH", "CREDIT"].includes(entry.purchaseType)) return "Please select Cash or Credit purchase";
   if (entry.purchaseType === "CASH" && (!SUPPLIER_PAYMENT_MODES.has(entry.paymentMode) || entry.paidAmountInput <= 0)) {
     return "Cash purchase requires payment mode and paid amount";
   }
+  // The payment date decides the rebate, so a date that cannot be read is refused rather than
+  // quietly treated as the arrival day.
+  if (entry.purchaseType === "CASH" && entry.paymentDateInvalid) return "Enter the payment date";
   return "";
 };
 
-const buildPurchaseFinancials = async (client, entry) => {
+/** The active rebate rules, smallest window first. Global: rebate_rules has no company column. */
+const getActiveRebateRules = async (client) =>
+  (await client.query("SELECT * FROM rebate_rules WHERE active = TRUE ORDER BY pay_within_days, id")).rows;
+
+/**
+ * The bill-level rebate decision for "Paid now" or "Credit (pay later)" (30 Nov 2026).
+ *
+ * Picked automatically from the days between the arrival (`arrivalDate`, which is
+ * `purchases.purchase_date`) and the payment date, and earned only when what was paid now covers the
+ * bill after the rebate. A credit bill earns nothing here; its rebate is decided when the payment
+ * that clears it is recorded in Accounts (`recordSupplierPayment`). The rule the client chose, if
+ * it sent one, plays no part. See `purchaseRebate.js`.
+ */
+const decidePurchaseBillRebate = async (client, { entry, arrivalDate, grossAmount, paidAmount }) => {
+  const isCash = entry.purchaseType === "CASH";
+  // A credit line never needs the rules: no round trip for the per-fruit lines of a cart.
+  const rules = isCash ? await getActiveRebateRules(client) : [];
+  return purchaseRebate.decidePaidNowRebate({
+    rules,
+    purchaseType: entry.purchaseType,
+    arrivalDate: arrivalDate || entry.purchaseDate,
+    paymentDate: entry.paymentDate,
+    grossAmount,
+    paidAmount,
+  });
+};
+
+/**
+ * What a decision writes into the bill's and the lots' rule columns, in the shape the write sites
+ * already read (`rebateRule.id`, `.rule_name`, `.pay_within_days`). With no rebate there is no
+ * rule: NULL id and due days. A credit bill, or a "Paid now" bill paid short, can still earn its
+ * rebate when it is cleared from Accounts, and says so in `payment_timing`.
+ */
+const rebateRuleColumns = (decision) => {
+  if (decision?.applies && decision.rule) {
+    return {
+      id: decision.rule.id,
+      rule_name: String(decision.rule.rule_name || "").slice(0, 30) || null,
+      pay_within_days: Number.isFinite(Number(decision.rule.pay_within_days)) ? Number(decision.rule.pay_within_days) : null,
+    };
+  }
+  const later = decision?.reason === "CREDIT" || decision?.reason === "NOT_PAID_IN_FULL";
+  return { id: null, rule_name: later ? "Rebate when paid" : null, pay_within_days: null };
+};
+
+/**
+ * Re-price a bill's lines at the bill-level decision: the rebate is worked out once on the whole
+ * gross and shared across the lines to the paisa (`applyRebateToLines`). Each line was first priced
+ * at 0% as a credit line; this sets its rebate, net, landed unit cost and balance, and the rule
+ * its lot records.
+ */
+const applyBillRebateToLines = (lines, decision) => {
+  const shares = purchaseRebate.applyRebateToLines(
+    lines.map((line) => ({ grossAmount: line.financials.grossAmount, quantity: line.entry.quantity })),
+    decision.percent
+  );
+  const rule = rebateRuleColumns(decision);
+  lines.forEach((line, index) => {
+    const share = shares[index];
+    line.rebateRule = rule;
+    line.financials = {
+      ...line.financials,
+      rebatePercent: decision.percent,
+      rebateAmount: share.rebateAmount,
+      netPayable: share.netPayable,
+      balanceAmount: share.netPayable,
+      effectiveCostPerUnit: share.effectiveCostPerUnit,
+    };
+  });
+  return rule;
+};
+
+/**
+ * Price the crate and other typed charges sent with a purchase bill, as the POS prices a sale's:
+ * from the stored charge types, refusing unknown, inactive or unpriceable lines. A typed amount is
+ * allowed (the supplier's crate rate is not always the shop's), so a bill can carry its own rate.
+ *
+ * The array is passed as `requests` directly. `chargeRequestsFrom(body)` must not be used here: on a
+ * purchase body `other_charges` is the typed Other charges number, so it would price nothing.
+ */
+const pricePurchaseCharges = async (client, { requests, companyId }) => {
+  const priced = await resolveSaleCharges(client, {
+    requests: Array.isArray(requests) ? requests : [],
+    companyId: parsePositiveInteger(companyId) || null,
+    allowManualAmount: true,
+  });
+  if (priced.error) return { error: priced.error };
+  return { lines: priced.lines, amount: roundCurrency(priced.otherChargesAmount || 0) };
+};
+
+/** The bill's charge lines, replacing whatever it had. Returns the rows written. */
+const replacePurchaseCharges = async (client, purchaseId, lines) => {
+  await client.query("DELETE FROM purchase_charges WHERE purchase_id = $1", [purchaseId]);
+  const written = [];
+  for (const line of Array.isArray(lines) ? lines : []) {
+    const result = await client.query(
+      `
+      INSERT INTO purchase_charges (
+        purchase_id, charge_type_id, charge_name, measure_unit, measurement,
+        quantity, rate, amount, manual, slab_upto
+      )
+      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+      RETURNING *
+      `,
+      [
+        purchaseId,
+        line.charge_type_id || null,
+        line.charge_name,
+        line.measure_unit || null,
+        line.measurement,
+        line.quantity,
+        line.rate,
+        line.amount,
+        line.manual === true,
+        line.slab_upto,
+      ]
+    );
+    if (result.rows[0]) written.push(result.rows[0]);
+  }
+  return written;
+};
+
+/** A refusal for a bill that has supplier payments recorded against it in Accounts. */
+const purchaseBillPaymentsRefusal = async (client, purchaseId, action) => {
+  const result = await client.query(
+    "SELECT COUNT(*)::INTEGER AS payments FROM supplier_payments WHERE purchase_id = $1 AND cancelled IS NOT TRUE",
+    [purchaseId]
+  );
+  const payments = Number(result.rows[0]?.payments || 0);
+  if (payments === 0) return null;
+  return {
+    status: 409,
+    body: {
+      code: "PURCHASE_HAS_BILL_PAYMENTS",
+      payments,
+      // An edit could move the arrival date or the gross under a rebate already taken.
+      message: `This bill has ${payments === 1 ? "a payment" : `${payments} payments`} recorded against it in Accounts, so it cannot be ${action === "cancel" ? "cancelled" : "changed"}. Cancel ${payments === 1 ? "that payment" : "those payments"} in Accounts first.`,
+    },
+  };
+};
+
+const buildPurchaseFinancials = async (client, entry, { arrivalDate = null } = {}) => {
   const supplierResult = await client.query(
     "SELECT id, supplier_name FROM suppliers WHERE id = $1 AND active IS DISTINCT FROM FALSE FOR SHARE",
     [entry.supplierId]
@@ -23374,23 +23934,24 @@ const buildPurchaseFinancials = async (client, entry) => {
   const product = productResult.rows[0];
   const originType = entry.originType || product.origin_type || "LOCAL";
   const unit = entry.unit || product.unit || "";
-  const [mandiResult, rebateResult] = await Promise.all([
-    client.query("SELECT * FROM mandi_tax_rules WHERE origin_type = $1 AND active = TRUE", [originType]),
-    client.query("SELECT * FROM rebate_rules WHERE id = $1 AND active = TRUE", [entry.rebateRuleId]),
-  ]);
-  if (mandiResult.rows.length === 0 || rebateResult.rows.length === 0) {
-    return { error: "Select active mandi tax and rebate rules" };
+  const mandiResult = await client.query("SELECT * FROM mandi_tax_rules WHERE origin_type = $1 AND active = TRUE", [originType]);
+  if (mandiResult.rows.length === 0) {
+    return { error: `Set up an active mandi tax rule for ${originType} purchases` };
   }
 
   const mandiTaxPercent = Number(mandiResult.rows[0].tax_percent);
-  const rebateRule = rebateResult.rows[0];
-  const rebatePercent = Number(rebateRule.rebate_percent);
   const basicAmount = roundCurrency(entry.quantity * entry.purchaseRate);
   const mandiTaxAmount = roundCurrency(basicAmount * mandiTaxPercent / 100);
   const grossAmount = roundCurrency(basicAmount + mandiTaxAmount + entry.freightCharges + entry.labourCharges + entry.otherCharges);
-  const rebateAmount = roundCurrency(grossAmount * rebatePercent / 100);
-  const netPayable = roundCurrency(grossAmount - rebateAmount);
   const paidAmount = entry.purchaseType === "CREDIT" ? 0 : entry.paidAmountInput;
+  // One line is the whole bill here; the cart and Complete Bill price each fruit as a credit line
+  // (0%) and decide the bill's rebate once on the whole gross afterwards.
+  const rebateDecision = await decidePurchaseBillRebate(client, { entry, arrivalDate, grossAmount, paidAmount });
+  const rebateRule = rebateRuleColumns(rebateDecision);
+  const rebatePercent = rebateDecision.percent;
+  const [priced] = purchaseRebate.applyRebateToLines([{ grossAmount, quantity: entry.quantity }], rebatePercent);
+  const rebateAmount = priced.rebateAmount;
+  const netPayable = priced.netPayable;
   if (paidAmount > netPayable) return { error: "Paid amount cannot exceed net payable amount" };
   const balanceAmount = roundCurrency(netPayable - paidAmount);
   const effectiveCostPerUnit = roundUnitCost(netPayable / entry.quantity);
@@ -23402,6 +23963,7 @@ const buildPurchaseFinancials = async (client, entry) => {
     originType,
     unit,
     rebateRule,
+    rebateDecision,
     financials: {
       mandiTaxPercent,
       rebatePercent,
@@ -23679,7 +24241,9 @@ app.get("/purchases", async (req, res) => {
         ib.purchase_qty AS batch_purchase_qty,
         ib.remaining_qty AS batch_remaining_qty,
         ib.batch_status,
-        COALESCE(NULLIF(entered.full_name, ''), entered.username) AS created_by_name
+        COALESCE(NULLIF(entered.full_name, ''), entered.username) AS created_by_name,
+        charges.purchase_charges,
+        charges.purchase_charges_amount
       FROM purchases p
       -- Who saved it, shown in Pending Bills beside each arrival.
       LEFT JOIN users entered ON entered.id = p.created_by
@@ -23703,6 +24267,26 @@ app.get("/purchases", async (req, res) => {
         ) lot
         WHERE lot.product_id = pi.product_id AND lot.product_line = pi.product_line
       ) ib ON TRUE
+      -- The bill's crate and other typed charge lines, so an edit can show them again. Their total
+      -- is inside p.other_charges; the typed part is other_charges - purchase_charges_amount.
+      LEFT JOIN LATERAL (
+        SELECT
+          COALESCE(JSON_AGG(JSON_BUILD_OBJECT(
+            'id', pc.id,
+            'charge_type_id', pc.charge_type_id,
+            'charge_name', pc.charge_name,
+            'measure_unit', pc.measure_unit,
+            'measurement', pc.measurement,
+            'quantity', pc.quantity,
+            'rate', pc.rate,
+            'amount', pc.amount,
+            'manual', pc.manual,
+            'slab_upto', pc.slab_upto
+          ) ORDER BY pc.id), '[]'::JSON) AS purchase_charges,
+          COALESCE(SUM(pc.amount), 0) AS purchase_charges_amount
+        FROM purchase_charges pc
+        WHERE pc.purchase_id = p.id
+      ) charges ON TRUE
       WHERE p.branch_id = $1
       ORDER BY p.purchase_date DESC, p.created_at DESC, p.id DESC, pi.id
       LIMIT 250
@@ -23822,9 +24406,10 @@ app.post("/purchase", async (req, res) => {
         rebate_percent, rebate_amount, net_payable, paid_amount, balance_amount,
         payment_timing, effective_cost_per_unit, freight_charges, labour_charges,
         rebate_rule_id, payment_due_days, payment_status, payment_date,
-        purchase_type, payment_mode, payment_reference_number, remarks, purchase_bill_status, bill_number, bill_date
+        purchase_type, payment_mode, payment_reference_number, remarks, purchase_bill_status, bill_number, bill_date,
+        purchase_date
       )
-      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, 'BILL_COMPLETED', $28, $29)
+      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, 'BILL_COMPLETED', $28, $29, $30)
       RETURNING *
       `,
       [
@@ -23837,6 +24422,9 @@ app.post("/purchase", async (req, res) => {
         entry.remarks,
         entry.billNumber,
         entry.billDate,
+        // The arrival date the rebate was counted from, stored as entered (it defaulted to the
+        // database's CURRENT_DATE, so a backdated bill was dated the day it was typed in).
+        entry.purchaseDate,
       ]
     );
     const purchase = purchaseResult.rows[0];
@@ -23955,15 +24543,23 @@ const createPurchaseBillHandler = async (req, res) => {
     if (baseEntry.purchaseBillStatus === "BILL_COMPLETED" && !["CASH", "CREDIT"].includes(baseEntry.purchaseType)) {
       return res.status(400).json({ message: "Select Cash or Credit purchase" });
     }
-    if (baseEntry.purchaseBillStatus === "BILL_COMPLETED" && !baseEntry.rebateRuleId) {
-      return res.status(400).json({ message: "Select active mandi tax and rebate rules" });
-    }
     if (
       baseEntry.purchaseType === "CASH" &&
       baseEntry.purchaseBillStatus === "BILL_COMPLETED" &&
       (!SUPPLIER_PAYMENT_MODES.has(baseEntry.paymentMode) || !baseEntry.paidAmountInput)
     ) {
       return res.status(400).json({ message: "Cash purchase requires payment mode and paid amount" });
+    }
+    if (baseEntry.purchaseType === "CASH" && baseEntry.purchaseBillStatus === "BILL_COMPLETED" && baseEntry.paymentDateInvalid) {
+      return res.status(400).json({ message: "Enter the payment date" });
+    }
+    // Crates are billed with the bill. An arrival has no bill yet, and a charge sent with one would
+    // be on no bill at all, so it is refused rather than dropped.
+    if (baseEntry.purchaseBillStatus === "BILL_PENDING" && baseEntry.purchaseCharges.length > 0) {
+      return res.status(400).json({
+        code: "PURCHASE_CHARGES_NEED_BILL",
+        message: "Crate and other charges are entered when the bill is completed. Remove them from this arrival.",
+      });
     }
 
     await client.query("BEGIN");
@@ -24095,6 +24691,7 @@ const createPurchaseBillHandler = async (req, res) => {
 
     const createdItems = [];
     const createdLots = [];
+    let createdCharges = [];
     let purchase;
 
     if (baseEntry.purchaseBillStatus === "BILL_PENDING") {
@@ -24257,6 +24854,22 @@ const createPurchaseBillHandler = async (req, res) => {
         await client.query("ROLLBACK");
         return res.status(400).json({ message: "Completed purchase items require valid purchase rates" });
       }
+      // Crate and other typed charges: priced from the charge types and folded into the bill's
+      // other charges before they are shared across the fruits by value, so the gross, the rebate
+      // base, each lot's landed cost and every report already count them.
+      const pricedCharges = await pricePurchaseCharges(client, {
+        requests: baseEntry.purchaseCharges,
+        companyId: context?.company_id || req.auth?.companyId,
+      });
+      if (pricedCharges.error) {
+        await client.query("ROLLBACK");
+        return res.status(pricedCharges.error.status || 400).json({
+          code: pricedCharges.error.code,
+          charge_type_id: pricedCharges.error.charge_type_id,
+          message: pricedCharges.error.message,
+        });
+      }
+      baseEntry.otherCharges = roundCurrency(Number(baseEntry.otherCharges || 0) + pricedCharges.amount);
       const completedEntries = [];
       let usedFreight = 0;
       let usedLabour = 0;
@@ -24283,10 +24896,19 @@ const createPurchaseBillHandler = async (req, res) => {
       const basicTotal = roundCurrency(completedEntries.reduce((sum, item) => sum + Number(item.financials.basicAmount || 0), 0));
       const mandiTaxTotal = roundCurrency(completedEntries.reduce((sum, item) => sum + Number(item.financials.mandiTaxAmount || 0), 0));
       const grossTotal = roundCurrency(completedEntries.reduce((sum, item) => sum + Number(item.financials.grossAmount || 0), 0));
+      const paidAmount = baseEntry.purchaseType === "CASH" ? Number(baseEntry.paidAmountInput || 0) : 0;
+      // The rebate is the bill's, decided once on the whole gross: "Paid now" in full earns the
+      // rule its payment date picks; a credit bill earns it later, from Accounts.
+      const billRebate = await decidePurchaseBillRebate(client, {
+        entry: baseEntry,
+        arrivalDate: baseEntry.purchaseDate,
+        grossAmount: grossTotal,
+        paidAmount,
+      });
+      const billRule = applyBillRebateToLines(completedEntries, billRebate);
       const rebateTotal = roundCurrency(completedEntries.reduce((sum, item) => sum + Number(item.financials.rebateAmount || 0), 0));
       const netTotal = roundCurrency(completedEntries.reduce((sum, item) => sum + Number(item.financials.netPayable || 0), 0));
       const totalQuantity = entries.reduce((sum, entry) => sum + Number(entry.quantity || 0), 0);
-      const paidAmount = baseEntry.purchaseType === "CASH" ? Number(baseEntry.paidAmountInput || 0) : 0;
       if (paidAmount > netTotal) {
         await client.query("ROLLBACK");
         return res.status(400).json({ message: "Paid amount cannot exceed net payable amount" });
@@ -24294,7 +24916,7 @@ const createPurchaseBillHandler = async (req, res) => {
       const balanceAmount = roundCurrency(netTotal - paidAmount);
       const paymentStatus = balanceAmount === 0 ? "PAID" : paidAmount > 0 ? "PARTIAL" : "PENDING";
       const mandiTaxPercent = basicTotal > 0 ? roundUnitCost(mandiTaxTotal * 100 / basicTotal) : 0;
-      const rebatePercent = grossTotal > 0 ? roundUnitCost(rebateTotal * 100 / grossTotal) : 0;
+      const rebatePercent = billRebate.percent;
       const effectiveCostPerUnit = totalQuantity > 0 ? roundUnitCost(netTotal / totalQuantity) : 0;
       const first = completedEntries[0];
       const purchaseResult = await client.query(
@@ -24305,17 +24927,18 @@ const createPurchaseBillHandler = async (req, res) => {
            payment_timing, effective_cost_per_unit, freight_charges, labour_charges,
            rebate_rule_id, payment_due_days, payment_status, payment_date,
            purchase_type, payment_mode, payment_reference_number, remarks, purchase_bill_status,
-           bill_number, bill_date, lot_name, lot_size, stock_source, company_id, operational_location_id
+           bill_number, bill_date, lot_name, lot_size, stock_source, company_id, operational_location_id,
+           purchase_date
          ) VALUES (
            $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,
-           $24,$25,$26,$27,'BILL_COMPLETED',$28,$29,$30,$31,'PURCHASE',$32,$33
+           $24,$25,$26,$27,'BILL_COMPLETED',$28,$29,$30,$31,'PURCHASE',$32,$33,$34
          ) RETURNING *`,
         [
           first.supplier.id, first.supplier.supplier_name, netTotal, baseEntry.branchId, baseEntry.actorId,
           basicTotal, mandiTaxPercent, mandiTaxTotal, baseEntry.otherCharges, grossTotal,
           rebatePercent, rebateTotal, netTotal, paidAmount, balanceAmount,
-          first.rebateRule.rule_name, effectiveCostPerUnit, baseEntry.freightCharges, baseEntry.labourCharges,
-          first.rebateRule.id, first.rebateRule.pay_within_days, paymentStatus,
+          billRule.rule_name, effectiveCostPerUnit, baseEntry.freightCharges, baseEntry.labourCharges,
+          billRule.id, billRule.pay_within_days, paymentStatus,
           baseEntry.purchaseType === "CREDIT" ? null : baseEntry.paymentDate,
           baseEntry.purchaseType, baseEntry.purchaseType === "CASH" ? baseEntry.paymentMode : null,
           baseEntry.purchaseType === "CASH" ? baseEntry.paymentReferenceNumber : null,
@@ -24323,9 +24946,14 @@ const createPurchaseBillHandler = async (req, res) => {
           entries.length === 1 ? entries[0].lotName : null,
           entries.length === 1 ? entries[0].lotSize : null,
           context?.company_id || null, context?.operational_location_id || null,
+          // The arrival date, as entered: the date a later payment's rebate days are counted
+          // from. It was left to the column default (the database's CURRENT_DATE), so a bill
+          // queued offline and replayed days later was dated the day it reached the cloud.
+          baseEntry.purchaseDate,
         ]
       );
       purchase = purchaseResult.rows[0];
+      createdCharges = await replacePurchaseCharges(client, purchase.id, pricedCharges.lines);
 
       for (const item of completedEntries) {
         const { entry, product, originType, unit, rebateRule, financials } = item;
@@ -24387,6 +25015,7 @@ const createPurchaseBillHandler = async (req, res) => {
       purchase: canonicalPurchase,
       items: createdItems,
       lots: createdLots,
+      charges: createdCharges,
     };
     await client.query(
       "INSERT INTO purchase_audit_trail (purchase_id, action, old_value, new_value, reason, edited_by) VALUES ($1,'ADDED_ITEMS',NULL,$2::jsonb,$3,$4)",
@@ -24411,6 +25040,7 @@ const createPurchaseBillHandler = async (req, res) => {
       purchases: [canonicalPurchase],
       items: createdItems,
       lots: createdLots,
+      charges: createdCharges,
       aggregate_change_id: purchaseChange.change_id,
       ...serverTimePayload(),
     };
@@ -24474,6 +25104,11 @@ const updatePurchaseHandler = async (req, res) => {
     if (oldPurchase.purchase_status === "CANCELLED") {
       await client.query("ROLLBACK");
       return res.status(400).json({ message: "Cancelled purchase cannot be edited" });
+    }
+    const billPaymentsRefusal = await purchaseBillPaymentsRefusal(client, purchaseId, "edit");
+    if (billPaymentsRefusal) {
+      await client.query("ROLLBACK");
+      return res.status(billPaymentsRefusal.status).json(billPaymentsRefusal.body);
     }
     const multiItemRefusal = await refuseMultiItemPurchaseChange(client, purchaseId, "edit");
     if (multiItemRefusal) {
@@ -24617,7 +25252,35 @@ const updatePurchaseHandler = async (req, res) => {
       return res.status(409).json({ message: "Inventory would become negative. Reduce sold stock first." });
     }
 
-    const calculation = await buildPurchaseFinancials(client, entry);
+    // Crate and other typed charges. Sent: priced and they replace the bill's lines. Not sent at all
+    // (an app from before the lines existed): the stored lines stay, and their total stays in the
+    // bill's other charges on top of the typed amount.
+    let editCharges = null;
+    if (entry.hasPurchaseCharges) {
+      const pricedCharges = await pricePurchaseCharges(client, {
+        requests: entry.purchaseCharges,
+        companyId: context?.company_id || req.auth?.companyId,
+      });
+      if (pricedCharges.error) {
+        await client.query("ROLLBACK");
+        return res.status(pricedCharges.error.status || 400).json({
+          code: pricedCharges.error.code,
+          charge_type_id: pricedCharges.error.charge_type_id,
+          message: pricedCharges.error.message,
+        });
+      }
+      editCharges = pricedCharges.lines;
+      entry.otherCharges = roundCurrency(Number(entry.otherCharges || 0) + pricedCharges.amount);
+    } else {
+      const stored = await client.query(
+        "SELECT COALESCE(SUM(amount), 0) AS amount FROM purchase_charges WHERE purchase_id = $1",
+        [purchaseId]
+      );
+      entry.otherCharges = roundCurrency(Number(entry.otherCharges || 0) + Number(stored.rows[0]?.amount || 0));
+    }
+
+    // The rebate counts from the stored arrival date, which an edit does not change.
+    const calculation = await buildPurchaseFinancials(client, entry, { arrivalDate: toDateKey(oldPurchase.purchase_date) });
     if (calculation.error) {
       await client.query("ROLLBACK");
       return res.status(calculation.status || 400).json({ message: calculation.error });
@@ -24699,6 +25362,7 @@ const updatePurchaseHandler = async (req, res) => {
         entry.lotName, entry.lotSize, entry.remarks, entry.purchaseDate,
       ]
     );
+    const editedCharges = editCharges ? await replacePurchaseCharges(client, purchaseId, editCharges) : null;
 
     if (productChanged) {
       await client.query(
@@ -24719,6 +25383,7 @@ const updatePurchaseHandler = async (req, res) => {
       batch: batchUpdateResult.rows[0],
       product_name: product.product_name,
       origin_type: originType,
+      ...(editedCharges ? { charges: editedCharges } : {}),
     };
     await client.query(
       `
@@ -24843,6 +25508,22 @@ const completePendingBillLines = async (client, { req, purchaseId, oldPurchase, 
 
   const itemBasicTotal = entries.reduce((sum, { entry }) => sum + entry.quantity * entry.purchaseRate, 0);
   if (itemBasicTotal <= 0) return refuse(400, "Completed purchase items require valid purchase rates");
+  if (baseEntry.purchaseType === "CASH" && baseEntry.paymentDateInvalid) return refuse(400, "Enter the payment date");
+  // Crates are billed when the bill is completed: priced, and folded into the other charges before
+  // those are shared across the fruits.
+  const pricedCharges = await pricePurchaseCharges(client, {
+    requests: baseEntry.purchaseCharges,
+    companyId: context?.company_id || oldPurchase.company_id || req.auth?.companyId,
+  });
+  if (pricedCharges.error) {
+    return {
+      error: {
+        status: pricedCharges.error.status || 400,
+        body: { code: pricedCharges.error.code, charge_type_id: pricedCharges.error.charge_type_id, message: pricedCharges.error.message },
+      },
+    };
+  }
+  baseEntry.otherCharges = roundCurrency(Number(baseEntry.otherCharges || 0) + pricedCharges.amount);
   const completed = [];
   let usedFreight = 0;
   let usedLabour = 0;
@@ -24878,17 +25559,26 @@ const completePendingBillLines = async (client, { req, purchaseId, oldPurchase, 
   const basicTotal = roundCurrency(completed.reduce((sum, line) => sum + Number(line.financials.basicAmount || 0), 0));
   const mandiTaxTotal = roundCurrency(completed.reduce((sum, line) => sum + Number(line.financials.mandiTaxAmount || 0), 0));
   const grossTotal = roundCurrency(completed.reduce((sum, line) => sum + Number(line.financials.grossAmount || 0), 0));
+  const paidAmount = baseEntry.purchaseType === "CASH" ? Number(baseEntry.paidAmountInput || 0) : 0;
+  // The bill's rebate, decided once on the whole gross from the stored arrival date (the day the
+  // goods came, not the day the bill was completed).
+  const billRebate = await decidePurchaseBillRebate(client, {
+    entry: baseEntry,
+    arrivalDate: toDateKey(oldPurchase.purchase_date),
+    grossAmount: grossTotal,
+    paidAmount,
+  });
+  const rebateRule = applyBillRebateToLines(completed, billRebate);
   const rebateTotal = roundCurrency(completed.reduce((sum, line) => sum + Number(line.financials.rebateAmount || 0), 0));
   const netTotal = roundCurrency(completed.reduce((sum, line) => sum + Number(line.financials.netPayable || 0), 0));
   const totalQuantity = completed.reduce((sum, line) => sum + Number(line.entry.quantity || 0), 0);
-  const paidAmount = baseEntry.purchaseType === "CASH" ? Number(baseEntry.paidAmountInput || 0) : 0;
   if (paidAmount > netTotal) return refuse(400, "Paid amount cannot exceed net payable amount");
   const balanceAmount = roundCurrency(netTotal - paidAmount);
   const paymentStatus = balanceAmount === 0 ? "PAID" : paidAmount > 0 ? "PARTIAL" : "PENDING";
   const mandiTaxPercent = basicTotal > 0 ? roundUnitCost(mandiTaxTotal * 100 / basicTotal) : 0;
-  const rebatePercent = grossTotal > 0 ? roundUnitCost(rebateTotal * 100 / grossTotal) : 0;
+  const rebatePercent = billRebate.percent;
   const effectiveCostPerUnit = totalQuantity > 0 ? roundUnitCost(netTotal / totalQuantity) : 0;
-  const { supplier, rebateRule } = completed[0];
+  const { supplier } = completed[0];
   const singleLine = completed.length === 1 ? completed[0].entry : null;
 
   const purchaseResult = await client.query(
@@ -24925,6 +25615,7 @@ const completePendingBillLines = async (client, { req, purchaseId, oldPurchase, 
       singleLine ? singleLine.lotName : null, singleLine ? singleLine.lotSize : null,
     ]
   );
+  const charges = await replacePurchaseCharges(client, purchaseId, pricedCharges.lines);
 
   const updatedItems = [];
   const updatedLots = [];
@@ -25006,12 +25697,12 @@ const completePendingBillLines = async (client, { req, purchaseId, oldPurchase, 
     [
       purchaseId,
       JSON.stringify({ purchase: oldPurchase, items, batches: lots }),
-      JSON.stringify({ purchase: purchaseResult.rows[0], items: updatedItems, batches: updatedLots }),
+      JSON.stringify({ purchase: purchaseResult.rows[0], items: updatedItems, batches: updatedLots, charges }),
       cleanText(req.body.reason) || "Pending purchase bill completed",
       manager.id,
     ]
   );
-  return { purchase: purchaseResult.rows[0], items: updatedItems, lots: updatedLots };
+  return { purchase: purchaseResult.rows[0], items: updatedItems, lots: updatedLots, charges };
 };
 
 const completePurchaseBillHandler = async (req, res) => {
@@ -25068,7 +25759,7 @@ const completePurchaseBillHandler = async (req, res) => {
         await client.query("ROLLBACK");
         return res.status(completion.error.status).json(completion.error.body);
       }
-      const linesPayload = { success: true, purchase: completion.purchase, items: completion.items, lots: completion.lots };
+      const linesPayload = { success: true, purchase: completion.purchase, items: completion.items, lots: completion.lots, charges: completion.charges };
       await completeV3BusinessOperation(client, req, "purchase", purchaseId, linesPayload);
       await client.query("COMMIT");
       return res.json(linesPayload);
@@ -25098,7 +25789,21 @@ const completePurchaseBillHandler = async (req, res) => {
       return res.status(409).json({ message: `Quantity cannot be less than already sold quantity (${soldQuantity}).` });
     }
     const nextRemaining = roundUnitCost(oldRemaining + (entry.quantity - oldQuantity));
-    const calculation = await buildPurchaseFinancials(client, entry);
+    const pricedCharges = await pricePurchaseCharges(client, {
+      requests: entry.purchaseCharges,
+      companyId: context?.company_id || oldPurchase.company_id || req.auth?.companyId,
+    });
+    if (pricedCharges.error) {
+      await client.query("ROLLBACK");
+      return res.status(pricedCharges.error.status || 400).json({
+        code: pricedCharges.error.code,
+        charge_type_id: pricedCharges.error.charge_type_id,
+        message: pricedCharges.error.message,
+      });
+    }
+    entry.otherCharges = roundCurrency(Number(entry.otherCharges || 0) + pricedCharges.amount);
+    // From the stored arrival date: the day the goods came, not the day the bill was completed.
+    const calculation = await buildPurchaseFinancials(client, entry, { arrivalDate: toDateKey(oldPurchase.purchase_date) });
     if (calculation.error) {
       await client.query("ROLLBACK");
       return res.status(calculation.status || 400).json({ message: calculation.error });
@@ -25180,6 +25885,7 @@ const completePurchaseBillHandler = async (req, res) => {
         entry.lotName, entry.lotSize, entry.remarks, entry.purchaseDate,
       ]
     );
+    const completedCharges = await replacePurchaseCharges(client, purchaseId, pricedCharges.lines);
     // At the basic purchase rate, as in completePendingBillLines: the P&L adds the charges itself.
     await client.query(
       "UPDATE sale_batch_allocations SET purchase_rate = $1, cost_amount = ROUND((quantity * $1)::NUMERIC, 2) WHERE inventory_batch_id = $2",
@@ -25205,12 +25911,12 @@ const completePurchaseBillHandler = async (req, res) => {
         ]
       );
     }
-    const newSnapshot = { purchase: purchaseResult.rows[0], batch: batchUpdateResult.rows[0] };
+    const newSnapshot = { purchase: purchaseResult.rows[0], batch: batchUpdateResult.rows[0], charges: completedCharges };
     await client.query(
       "INSERT INTO purchase_audit_trail (purchase_id, action, old_value, new_value, reason, edited_by) VALUES ($1, 'COMPLETE_BILL', $2::jsonb, $3::jsonb, $4, $5)",
       [purchaseId, JSON.stringify(oldSnapshot), JSON.stringify(newSnapshot), cleanText(req.body.reason) || "Pending purchase bill completed", manager.id]
     );
-    const responsePayload = { success: true, purchase: purchaseResult.rows[0] };
+    const responsePayload = { success: true, purchase: purchaseResult.rows[0], charges: completedCharges };
     await completeV3BusinessOperation(client, req, "purchase", purchaseId, responsePayload);
     await client.query("COMMIT");
     return res.json(responsePayload);
@@ -25263,6 +25969,11 @@ const cancelPurchaseHandler = async (req, res) => {
     if (purchase.purchase_status === "CANCELLED") {
       await client.query("ROLLBACK");
       return res.status(400).json({ message: "Purchase is already cancelled" });
+    }
+    const billPaymentsRefusal = await purchaseBillPaymentsRefusal(client, purchaseId, "cancel");
+    if (billPaymentsRefusal) {
+      await client.query("ROLLBACK");
+      return res.status(billPaymentsRefusal.status).json(billPaymentsRefusal.body);
     }
     // Every item and every lot of the bill (4 Oct 2026). This used to load only the first of each,
     // so cancelling a bill with several fruits zeroed the first fruit's lot and the whole bill's
@@ -28119,4 +28830,13 @@ module.exports = {
   // Exported so `saleReturns.test.js` can pin the one profit rule the P&L and balance sheet share.
   profitAndLossFromTotals,
   DASHBOARD_LOW_STOCK_SQL,
+  // Exported so `purchaseBillRebate.test.js` can run the purchase writes and the bill payments
+  // against PGlite: the day-based rebate, and crate charges folded into the bill's other charges.
+  createPurchaseBillHandler,
+  updatePurchaseHandler,
+  completePurchaseBillHandler,
+  cancelPurchaseHandler,
+  pricePurchaseCharges,
+  getSupplierOpenBills,
+  recordSupplierPayment,
 };

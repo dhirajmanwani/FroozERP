@@ -1,0 +1,452 @@
+"use strict";
+
+/**
+ * The day-based supplier rebate and crate charges on purchase bills (30 Nov 2026), run against the
+ * real schema: `initializeDatabase()`'s own SQL and then every registered cloud migration, applied
+ * to PGlite.
+ *
+ * What is pinned:
+ *   - a credit bill earns no rebate at completion; its lots cost gross / quantity;
+ *   - a payment against the bill earns the rebate only when it clears the bill within a rule's
+ *     window, on the whole gross, and the supplier's outstanding goes to 0; a part payment earns
+ *     nothing; paying more than the bill needs, or against a settled bill, is refused;
+ *   - "Paid now" in full earns the rule its payment date picks; short of the net, nothing;
+ *   - the rule a client sends is ignored;
+ *   - crate charges are priced from the charge types (a typed rate allowed), folded into the bill's
+ *     other charges before they are shared across the fruits, and kept as lines;
+ *   - a bill with payments against it cannot be edited or cancelled, and such a payment cannot be
+ *     re-dated, re-priced or moved.
+ */
+
+const test = require("node:test");
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const path = require("node:path");
+
+const {
+  loadServerApp,
+  probe,
+  setQueryResponder,
+  clearQueryResponder,
+  setConnectionResponder,
+  clearConnectionResponder,
+} = require("./routeAuthCoverage");
+const { issueDeviceSession } = require("./deviceSession");
+
+const app = loadServerApp();
+const server = require("./server");
+
+const TEST_SIGNING_KEY = "route-auth-coverage-isolated-signing-key-000000";
+const OWNER_ID = 1; // the bootstrap's seeded Owner
+const token = issueDeviceSession({ userId: OWNER_ID, deviceId: "FZDEV-PURCHASE-REBATE", companyId: 1, branchId: 1, role: "Owner", secret: TEST_SIGNING_KEY });
+const headers = { authorization: `Bearer ${token}`, "content-type": "application/json" };
+const AUTH = { userId: OWNER_ID, branchId: 1, companyId: 1 };
+
+/** The SQL `initializeDatabase()` runs, as written, with its two interpolations filled in. */
+const bootstrapStatements = () => {
+  const source = fs.readFileSync(path.join(__dirname, "server.js"), "utf8");
+  const opener = "await pool.query(`";
+  const start = source.indexOf(opener, source.indexOf("const initializeDatabase = async")) + opener.length;
+  const end = source.indexOf("`);", start);
+  const sql = source.slice(start, end)
+    .replace(/\$\{backupDirectory[^}]*\}/, "/tmp/froozerp-test-backups")
+    .replace(/\$\{hashPasswordSync\("owner123"\)\}/, "scrypt$not-a-real-hash");
+  assert.ok(!sql.includes("${"), "the bootstrap gained an interpolation this rig does not fill");
+  // Then every cloud migration, as the runner applies them: the multi-branch columns (company_id
+  // and the rest) come from those, and 028 must replay cleanly over a bootstrapped database.
+  const { migrationFiles } = require("../scripts/run-cloud-migrations.js");
+  const migrations = migrationFiles.map((file) => fs.readFileSync(path.join(__dirname, "..", file), "utf8"));
+  return [sql, ...migrations];
+};
+const BOOTSTRAP = bootstrapStatements();
+
+const SEED = `
+  UPDATE branches SET company_id = 1;
+  INSERT INTO suppliers (id, supplier_name, company_id, opening_balance) VALUES (40, 'Mandi Traders', 1, 0);
+  INSERT INTO products (id, product_name, unit, origin_type, company_id, active) VALUES
+    (10, 'Apple', 'KG', 'LOCAL', 1, TRUE), (11, 'Mango', 'KG', 'LOCAL', 1, TRUE);
+  INSERT INTO charge_types (id, company_id, charge_name, basis, measure_unit, flat_rate, active) VALUES
+    (1, 1, 'Crate', 'FLAT', 'crate', 10, TRUE),
+    (2, 1, 'Old crate', 'FLAT', 'crate', 5, FALSE);
+`;
+
+const withDatabase = async (run) => {
+  const { PGlite } = require("@electric-sql/pglite");
+  const db = new PGlite();
+  for (const statement of BOOTSTRAP) await db.exec(statement);
+  await db.exec(SEED);
+  const query = async (text, values) => {
+    const sql = String(typeof text === "object" && text ? text.text : text || "");
+    const result = await db.query(sql, values || []);
+    return { ...result, rowCount: result.affectedRows ?? result.rows.length };
+  };
+  setQueryResponder((sql, values) => query(sql, values));
+  setConnectionResponder(() => ({ query, release: () => {} }));
+  try {
+    return await run({ db });
+  } finally {
+    clearQueryResponder();
+    clearConnectionResponder();
+    await db.close();
+  }
+};
+
+let operationCounter = 0;
+
+/** Call a purchase handler directly, as the v3 adapter would after scoping (no device context). */
+const callHandler = async (handler, { body = {}, params = {} } = {}) => {
+  let statusCode = 200;
+  let payload;
+  const res = {
+    status(code) { statusCode = code; return this; },
+    json(value) { payload = value; return this; },
+  };
+  // A key per call, as each device operation carries one: the purchase and lot global ids are built
+  // from it, so two purchases without one would collide.
+  operationCounter += 1;
+  const keyed = { idempotency_key: `purchase-rebate-test-${operationCounter}`, ...body };
+  await handler({ auth: AUTH, body: keyed, params, headers: {}, v3OperationalContext: undefined }, res);
+  return { status: statusCode, body: payload };
+};
+
+const one = async (db, sql, values = []) => (await db.query(sql, values)).rows[0];
+const money = (value) => Number(value);
+
+/** 10 kg Apple at 100 = 1000, mandi 2% = 20, typed other 30, crates 5 x 10 + 2 x 12 typed = 74. */
+const creditBill = (extra = {}) => ({
+  supplier_id: 40,
+  branch_id: 1,
+  purchase_bill_status: "BILL_COMPLETED",
+  purchase_type: "CREDIT",
+  purchase_date: "2026-11-01",
+  bill_number: "MT-1",
+  freight_charges: 0,
+  labour_charges: 0,
+  other_charges: 30,
+  paid_amount: 0,
+  // An older app's choice of rule: ignored.
+  rebate_rule_id: 1,
+  payment_date: null,
+  purchase_charges: [
+    { charge_type_id: 1, quantity: 5 },
+    { charge_type_id: 1, quantity: 2, manual_amount: 12 },
+  ],
+  items: [{ product_id: 10, quantity: 10, purchase_rate: 100, unit: "KG", origin_type: "LOCAL" }],
+  ...extra,
+});
+
+const pay = (body) => probe(app, "POST", "/accounts/payments", headers, {
+  account_key: "SUPPLIER-40", payment_action: "PAY_SUPPLIER", payment_mode: "CASH", ...body,
+});
+
+test("a credit bill earns no rebate at completion, and its crates are folded into its other charges", async () => {
+  await withDatabase(async ({ db }) => {
+    const saved = await callHandler(server.createPurchaseBillHandler, { body: creditBill() });
+    assert.equal(saved.status, 201, JSON.stringify(saved.body));
+    const bill = await one(db, "SELECT *, TO_CHAR(purchase_date, 'YYYY-MM-DD') AS arrival FROM purchases WHERE id = $1", [saved.body.purchase_id]);
+    assert.equal(money(bill.other_charges), 104, "30 typed + 50 priced crates + 24 at the typed rate");
+    assert.equal(money(bill.gross_amount), 1124);
+    assert.equal(money(bill.rebate_amount), 0, "no rebate until it is paid");
+    assert.equal(money(bill.net_payable), 1124);
+    assert.equal(bill.rebate_rule_id, null, "the rule the client sent is ignored");
+    assert.equal(bill.payment_timing, "Rebate when paid");
+    assert.equal(bill.payment_due_days, null);
+    assert.equal(bill.arrival, "2026-11-01", "the arrival date is stored as entered, not the day it was saved");
+
+    const lot = await one(db, "SELECT * FROM inventory_batches WHERE purchase_id = $1", [bill.id]);
+    assert.equal(money(lot.effective_cost_per_unit), 112.4, "gross / quantity");
+    assert.equal(money(lot.other_charges), 104);
+
+    const lines = (await db.query("SELECT * FROM purchase_charges WHERE purchase_id = $1 ORDER BY id", [bill.id])).rows;
+    assert.deepEqual(lines.map((line) => [line.charge_name, money(line.quantity), money(line.rate), money(line.amount), line.manual]), [
+      ["Crate", 5, 10, 50, false],
+      ["Crate", 2, 12, 24, true],
+    ]);
+    assert.equal(saved.body.charges.length, 2, "the lines travel in the purchase's sync aggregate");
+
+    const listed = await probe(app, "GET", "/purchases", headers);
+    assert.equal(listed.status, 200, JSON.stringify(listed.body));
+    const row = listed.body.find((entry) => entry.id === bill.id);
+    assert.equal(row.purchase_charges.length, 2, "GET /purchases carries the lines for an edit");
+    assert.deepEqual(Object.keys(row.purchase_charges[0]).sort(), [
+      "amount", "charge_name", "charge_type_id", "id", "manual", "measure_unit", "measurement", "quantity", "rate", "slab_upto",
+    ]);
+    assert.equal(money(row.purchase_charges_amount), 74);
+  });
+});
+
+test("paying a credit bill: a part payment earns nothing, the clearing payment earns 2%, overpaying is refused", async () => {
+  await withDatabase(async ({ db }) => {
+    const saved = await callHandler(server.createPurchaseBillHandler, { body: creditBill() });
+    const billId = saved.body.purchase_id;
+
+    const open = await probe(app, "GET", "/accounts/supplier-open-bills?account_key=SUPPLIER-40", headers);
+    assert.equal(open.status, 200, JSON.stringify(open.body));
+    assert.deepEqual(open.body.bills.map((bill) => [bill.id, money(bill.open_amount), bill.purchase_date]), [[billId, 1124, "2026-11-01"]]);
+    assert.equal(open.body.open_total, 1124);
+    assert.equal(open.body.supplier_outstanding, 1124, "the supplier's balance rides along");
+
+    const part = await pay({ purchase_id: billId, amount: 500, payment_date: "2026-11-02", rebate_amount: 99 });
+    assert.equal(part.status, 201, JSON.stringify(part.body));
+    assert.equal(money(part.body.rebate_amount), 0, "a part payment earns nothing, and the rebate sent is ignored");
+    assert.equal(part.body.purchase_id, billId);
+    assert.equal(part.body.rebate_days, 1);
+
+    // 624 left; 2% of 1124 = 22.48; 601.52 clears it.
+    const over = await pay({ purchase_id: billId, amount: 700, payment_date: "2026-11-03" });
+    assert.equal(over.status, 400);
+    assert.equal(over.body.code, "PAYMENT_EXCEEDS_BILL");
+    assert.equal(over.body.message, "This bill needs only ₹601.52 to clear after the ₹22.48 rebate. Pay that much against the bill, and record the rest without choosing a bill.");
+
+    const clearing = await pay({ purchase_id: billId, amount: 601.52, payment_date: "2026-11-03" });
+    assert.equal(clearing.status, 201, JSON.stringify(clearing.body));
+    assert.equal(money(clearing.body.rebate_amount), 22.48);
+    assert.equal(clearing.body.rebate_days, 2);
+    assert.equal(money(clearing.body.rebate_percent), 2);
+    assert.equal(clearing.body.rebate_rule_name, "Within 3 Days");
+    assert.equal(clearing.body.settles_bill, true);
+
+    const bill = await one(db, "SELECT * FROM purchases WHERE id = $1", [billId]);
+    assert.equal(money(bill.paid_amount), 0, "payments never write the bill's paid amount (it would count twice)");
+    assert.equal(money(bill.rebate_amount), 0);
+
+    const summary = await probe(app, "GET", "/supplier-summary?supplier_id=40", headers);
+    assert.equal(summary.status, 200, JSON.stringify(summary.body));
+    assert.equal(money(summary.body.suppliers[0].outstanding_balance), 0, "1124 - 500 - 601.52 - 22.48 rebate");
+
+    const after = await probe(app, "GET", "/accounts/supplier-open-bills?account_key=SUPPLIER-40", headers);
+    assert.deepEqual(after.body.bills, []);
+    const again = await pay({ purchase_id: billId, amount: 1, payment_date: "2026-11-03" });
+    assert.equal(again.status, 409);
+    assert.equal(again.body.code, "BILL_ALREADY_SETTLED");
+
+    const payments = await probe(app, "GET", "/accounts/payments?account_key=SUPPLIER-40", headers);
+    assert.equal(payments.status, 200, JSON.stringify(payments.body));
+    assert.ok(payments.body.every((row) => row.purchase_id === billId));
+    assert.ok(payments.body.every((row) => row.purchase_bill_number === "MT-1"));
+  });
+});
+
+test("paid late, the clearing payment earns nothing; a general payment is unchanged", async () => {
+  await withDatabase(async ({ db }) => {
+    const saved = await callHandler(server.createPurchaseBillHandler, { body: creditBill() });
+    const late = await pay({ purchase_id: saved.body.purchase_id, amount: 1124, payment_date: "2026-11-20" });
+    assert.equal(late.status, 201, JSON.stringify(late.body));
+    assert.equal(money(late.body.rebate_amount), 0);
+    assert.equal(late.body.rebate_rule_name, null);
+    assert.equal(late.body.settles_bill, true);
+
+    // No bill: the manual rebate field, as before.
+    const general = await pay({ amount: 100, rebate_amount: 5, payment_date: "2026-11-20" });
+    assert.equal(general.status, 201, JSON.stringify(general.body));
+    assert.equal(general.body.purchase_id, null);
+    assert.equal(money(general.body.rebate_amount), 5);
+    const rebateOnBill = await pay({ purchase_id: saved.body.purchase_id, payment_action: "SUPPLIER_REBATE", amount: 5 });
+    assert.equal(rebateOnBill.status, 400);
+    assert.equal(rebateOnBill.body.code, "BILL_REBATE_IS_AUTOMATIC");
+    const stray = await pay({ purchase_id: 999, amount: 5, payment_date: "2026-11-20" });
+    assert.equal(stray.status, 404);
+    assert.equal(stray.body.code, "BILL_NOT_FOUND");
+    assert.equal(money((await one(db, "SELECT COUNT(*) AS n FROM supplier_payments")).n), 2);
+  });
+});
+
+test("a bill with a payment against it cannot be edited or cancelled, and the payment keeps its money", async () => {
+  await withDatabase(async ({ db }) => {
+    const saved = await callHandler(server.createPurchaseBillHandler, { body: creditBill() });
+    const billId = saved.body.purchase_id;
+    const part = await pay({ purchase_id: billId, amount: 100, payment_date: "2026-11-02" });
+
+    const edit = await callHandler(server.updatePurchaseHandler, {
+      params: { id: String(billId) },
+      body: { ...creditBill(), product_id: 10, quantity: 10, purchase_rate: 90, reason: "Rate" },
+    });
+    assert.equal(edit.status, 409);
+    assert.equal(edit.body.code, "PURCHASE_HAS_BILL_PAYMENTS");
+    const cancel = await callHandler(server.cancelPurchaseHandler, { params: { id: String(billId) }, body: { reason: "Wrong" } });
+    assert.equal(cancel.status, 409);
+    assert.equal(cancel.body.code, "PURCHASE_HAS_BILL_PAYMENTS");
+
+    const key = `SUPPLIER-${part.body.id}`;
+    const moved = await probe(app, "PUT", `/accounts/payments/${key}`, headers, {
+      account_key: "SUPPLIER-40", amount: 150, payment_mode: "CASH", payment_date: "2026-11-02", reason: "Typo",
+    });
+    assert.equal(moved.status, 409);
+    assert.equal(moved.body.code, "BILL_PAYMENT_LOCKED");
+    const redated = await probe(app, "PUT", `/accounts/payments/${key}`, headers, {
+      account_key: "SUPPLIER-40", amount: 100, payment_mode: "CASH", payment_date: "2026-11-01", reason: "Typo",
+    });
+    assert.equal(redated.status, 409);
+    const remarked = await probe(app, "PUT", `/accounts/payments/${key}`, headers, {
+      account_key: "SUPPLIER-40", amount: 100, payment_mode: "UPI", payment_date: "2026-11-02", remarks: "via UPI", reason: "Mode",
+    });
+    assert.equal(remarked.status, 200, JSON.stringify(remarked.body));
+    assert.equal(remarked.body.payment_mode, "UPI");
+    assert.equal(money(remarked.body.payment_amount), 100);
+
+    // Once the payment is cancelled, the bill can be corrected again.
+    const cancelled = await probe(app, "POST", `/accounts/payments/${key}/cancel`, headers, { reason: "Re-enter" });
+    assert.equal(cancelled.status, 200, JSON.stringify(cancelled.body));
+    const editAfter = await callHandler(server.updatePurchaseHandler, {
+      params: { id: String(billId) },
+      body: { ...creditBill(), purchase_charges: undefined, product_id: 10, quantity: 10, purchase_rate: 90, reason: "Rate" },
+    });
+    assert.equal(editAfter.status, 200, JSON.stringify(editAfter.body));
+    // An edit from an app that does not send the lines keeps them and their total: 30 + 74.
+    assert.equal(money(editAfter.body.purchase.other_charges), 104);
+    assert.equal(money((await one(db, "SELECT COUNT(*) AS n FROM purchase_charges WHERE purchase_id = $1", [billId])).n), 2);
+  });
+});
+
+test("paid now in full within 3 days earns 2%; paid short earns nothing until the rest clears it", async () => {
+  await withDatabase(async ({ db }) => {
+    // Gross 1020 (no other charges). 2% = 20.40, so 999.60 pays it in full.
+    const base = creditBill({ purchase_type: "CASH", payment_mode: "CASH", other_charges: 0, purchase_charges: [], payment_date: "2026-11-03" });
+    const full = await callHandler(server.createPurchaseBillHandler, { body: { ...base, paid_amount: 999.6 } });
+    assert.equal(full.status, 201, JSON.stringify(full.body));
+    const paid = await one(db, "SELECT * FROM purchases WHERE id = $1", [full.body.purchase_id]);
+    assert.equal(money(paid.rebate_amount), 20.4);
+    assert.equal(money(paid.balance_amount), 0);
+    assert.equal(paid.payment_status, "PAID");
+    assert.equal(paid.payment_timing, "Within 3 Days");
+    assert.equal(paid.payment_due_days, 3);
+    const paidLot = await one(db, "SELECT * FROM inventory_batches WHERE purchase_id = $1", [paid.id]);
+    assert.equal(money(paidLot.effective_cost_per_unit), 99.96, "a rebate decided now is in the lot's cost");
+
+    const short = await callHandler(server.createPurchaseBillHandler, { body: { ...base, bill_number: "MT-2", paid_amount: 990 } });
+    assert.equal(short.status, 201, JSON.stringify(short.body));
+    const owed = await one(db, "SELECT * FROM purchases WHERE id = $1", [short.body.purchase_id]);
+    assert.equal(money(owed.rebate_amount), 0);
+    assert.equal(money(owed.balance_amount), 30);
+    assert.equal(owed.payment_timing, "Rebate when paid");
+    // 30 open, 20.40 still to earn on 2 Nov: 9.60 clears it.
+    const rest = await pay({ purchase_id: owed.id, amount: 9.6, payment_date: "2026-11-02" });
+    assert.equal(rest.status, 201, JSON.stringify(rest.body));
+    assert.equal(money(rest.body.rebate_amount), 20.4);
+
+    const over = await callHandler(server.createPurchaseBillHandler, { body: { ...base, bill_number: "MT-3", paid_amount: 1000 } });
+    assert.equal(over.status, 400, "more than the net after the rebate");
+    assert.equal(over.body.message, "Paid amount cannot exceed net payable amount");
+    const badDate = await callHandler(server.createPurchaseBillHandler, { body: { ...base, bill_number: "MT-4", paid_amount: 999.6, payment_date: "03-11-2026" } });
+    assert.equal(badDate.status, 400);
+    assert.equal(badDate.body.message, "Enter the payment date");
+  });
+});
+
+test("crates on a two-fruit bill are shared by value, and the rebate is the bill's to the paisa", async () => {
+  await withDatabase(async ({ db }) => {
+    // 1000 + 500 basic, mandi 30, crates 6 x 10 = 60 folded in: gross 1590. Paid the same day:
+    // 3% = 47.70, so 1542.30 pays it.
+    const body = creditBill({
+      purchase_type: "CASH", payment_mode: "CASH", payment_date: "2026-11-01", paid_amount: 1542.3,
+      other_charges: 0, purchase_charges: [{ charge_type_id: 1, quantity: 6 }],
+      items: [
+        { product_id: 10, quantity: 10, purchase_rate: 100 },
+        { product_id: 11, quantity: 5, purchase_rate: 100 },
+      ],
+    });
+    const saved = await callHandler(server.createPurchaseBillHandler, { body });
+    assert.equal(saved.status, 201, JSON.stringify(saved.body));
+    const bill = await one(db, "SELECT * FROM purchases WHERE id = $1", [saved.body.purchase_id]);
+    assert.equal(money(bill.other_charges), 60);
+    assert.equal(money(bill.gross_amount), 1590);
+    assert.equal(money(bill.rebate_amount), 47.7);
+    assert.equal(money(bill.rebate_percent), 3);
+    const items = (await db.query("SELECT * FROM purchase_items WHERE purchase_id = $1 ORDER BY id", [bill.id])).rows;
+    assert.deepEqual(items.map((item) => money(item.other_charges)), [40, 20], "shared by each fruit's value");
+    const rebates = items.reduce((sum, item) => sum + money(item.rebate_amount), 0);
+    assert.equal(Math.round(rebates * 100) / 100, 47.7, "the lines add up to the bill");
+
+    const inactive = await callHandler(server.createPurchaseBillHandler, {
+      body: { ...body, bill_number: "MT-9", purchase_charges: [{ charge_type_id: 2, quantity: 1 }] },
+    });
+    assert.equal(inactive.status, 400);
+    assert.equal(inactive.body.code, "CHARGE_INACTIVE");
+
+    const arrival = await callHandler(server.createPurchaseBillHandler, {
+      body: { ...body, purchase_bill_status: "BILL_PENDING", items: [{ product_id: 10, quantity: 1, expected_purchase_rate: 90, temporary_sale_rate: 120 }] },
+    });
+    assert.equal(arrival.status, 400, "an arrival has no bill to put crates on");
+    assert.equal(arrival.body.code, "PURCHASE_CHARGES_NEED_BILL");
+  });
+});
+
+test("completing an arrival: crates are billed and the rebate counts from the arrival, not the completion", async () => {
+  await withDatabase(async ({ db }) => {
+    const arrival = await callHandler(server.createPurchaseBillHandler, {
+      body: {
+        supplier_id: 40, branch_id: 1, purchase_bill_status: "BILL_PENDING", purchase_date: "2026-11-01",
+        purchase_charges: [],
+        items: [{ product_id: 10, quantity: 10, expected_purchase_rate: 90, temporary_sale_rate: 120 }],
+      },
+    });
+    assert.equal(arrival.status, 201, JSON.stringify(arrival.body));
+    const purchaseId = arrival.body.purchase_id;
+    const item = await one(db, "SELECT id FROM purchase_items WHERE purchase_id = $1", [purchaseId]);
+
+    // Completed and paid on the 8th: 7 days after arrival, 1%. Gross 1000 + 20 mandi + 4 crates = 1060.
+    const completed = await callHandler(server.completePurchaseBillHandler, {
+      params: { id: String(purchaseId) },
+      body: {
+        supplier_id: 40, branch_id: 1, purchase_type: "CASH", payment_mode: "CASH", purchase_date: "2026-11-08",
+        payment_date: "2026-11-08", paid_amount: 1049.4, freight_charges: 0, labour_charges: 0, other_charges: 0,
+        purchase_charges: [{ charge_type_id: 1, quantity: 4 }],
+        items: [{ purchase_item_id: item.id, purchase_rate: 100 }],
+      },
+    });
+    assert.equal(completed.status, 200, JSON.stringify(completed.body));
+    const bill = await one(db, "SELECT * FROM purchases WHERE id = $1", [purchaseId]);
+    assert.equal(money(bill.other_charges), 40);
+    assert.equal(money(bill.gross_amount), 1060);
+    assert.equal(money(bill.rebate_amount), 10.6, "1% for 7 days from the arrival");
+    assert.equal(bill.payment_timing, "Within 7 Days");
+    assert.equal(money(bill.balance_amount), 0);
+    assert.equal(completed.body.charges.length, 1);
+    assert.equal(money((await one(db, "SELECT SUM(amount) AS total FROM purchase_charges WHERE purchase_id = $1", [purchaseId])).total), 40);
+  });
+});
+
+test("crate pricing: the purchase's typed Other charges number is never read as charge lines", async () => {
+  await withDatabase(async ({ db }) => {
+    const client = { query: (sql, values) => db.query(sql, values) };
+    const none = await server.pricePurchaseCharges(client, { requests: [], companyId: 1 });
+    assert.deepEqual(none, { lines: [], amount: 0 });
+    const typed = await server.pricePurchaseCharges(client, { requests: [{ charge_type_id: 1, quantity: 3, manual_amount: 7.5 }], companyId: 1 });
+    assert.equal(typed.amount, 22.5, "a typed rate is per crate, times the quantity");
+    assert.equal(typed.lines[0].manual, true);
+  });
+});
+
+test("general payments cover the oldest bills first, so a bill already paid that way cannot be paid again", async () => {
+  await withDatabase(async () => {
+    const first = await callHandler(server.createPurchaseBillHandler, { body: creditBill() });
+    const second = await callHandler(server.createPurchaseBillHandler, {
+      body: creditBill({ bill_number: "MT-2", purchase_date: "2026-11-05", purchase_charges: [], other_charges: 0 }),
+    });
+    assert.equal(second.status, 201, JSON.stringify(second.body));
+
+    // The first bill (1124) paid in full and 100 more, without choosing a bill.
+    const general = await pay({ amount: 1224, payment_date: "2026-11-06" });
+    assert.equal(general.status, 201, JSON.stringify(general.body));
+
+    const open = await probe(app, "GET", "/accounts/supplier-open-bills?account_key=SUPPLIER-40", headers);
+    assert.equal(open.status, 200, JSON.stringify(open.body));
+    // Second bill: 1000 + 2% mandi = 1020, 100 of it covered by the general payment.
+    assert.deepEqual(open.body.bills.map((bill) => [bill.id, money(bill.open_amount), money(bill.general_paid)]), [
+      [second.body.purchase_id, 920, 100],
+    ]);
+    assert.equal(open.body.open_total, 920);
+    assert.equal(open.body.supplier_outstanding, 920);
+
+    const twice = await pay({ purchase_id: first.body.purchase_id, amount: 100, payment_date: "2026-11-06" });
+    assert.equal(twice.status, 409);
+    assert.equal(twice.body.code, "BILL_ALREADY_SETTLED");
+
+    // Same day as its arrival: 3% of 1020 = 30.60 off the 920 still open.
+    const clearing = await pay({ purchase_id: second.body.purchase_id, amount: 889.4, payment_date: "2026-11-05" });
+    assert.equal(clearing.status, 201, JSON.stringify(clearing.body));
+    assert.equal(money(clearing.body.rebate_amount), 30.6);
+    const summary = await probe(app, "GET", "/supplier-summary?supplier_id=40", headers);
+    assert.equal(money(summary.body.suppliers[0].outstanding_balance), 0);
+  });
+});

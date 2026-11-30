@@ -184,6 +184,8 @@ import { resolveApiMode } from "./local/apiModeResolution";
 import { CLOUD_CALL_REFUSAL_CODES, createCloudCallGuard, createCloudCallRefusalError, evaluateCloudCall } from "./local/cloudCallGuard";
 import { UNKNOWN_COUNTER_SCOPE, counterMaySell, resolveCounterScope } from "./local/locationScope";
 import { applyChargesToTotals, buildChargesForBill } from "./local/otherCharges";
+import { decidePaidNowRebate, paidNowAmountDue, rebateExplanation, settleBillRebate } from "./local/purchaseRebate";
+import { purchaseChargeSelections, purchaseChargesPayload, purchaseChargesProblem, typedOtherCharges } from "./local/purchaseCharges";
 import { buildInvoiceLayout, buildInvoiceText } from "./local/invoiceLayout";
 import {
   DISTRIBUTION_BOARD_STATUS,
@@ -2983,8 +2985,12 @@ function App() {
   const [purchaseType, setPurchaseType] = useState("CREDIT");
   const [purchasePaymentMode, setPurchasePaymentMode] = useState("CASH");
   const [purchasePaymentReference, setPurchasePaymentReference] = useState("");
-  const [purchaseRebateRuleId, setPurchaseRebateRuleId] = useState("");
-  const [purchasePaymentDate, setPurchasePaymentDate] = useState("");
+  // "Paid now": the day the supplier was paid. The rebate is picked from the days between the
+  // arrival (purchaseDate) and this date (local/purchaseRebate.js); there is no rebate dropdown.
+  const [purchasePaymentDate, setPurchasePaymentDate] = useState(() => toDateKey(new Date()));
+  // Crate and other charges on the supplier's bill, as OtherChargesPanel selections
+  // (local/purchaseCharges.js). Priced with the shop's charge types, rate editable per bill.
+  const [purchaseChargeRows, setPurchaseChargeRows] = useState([]);
   const [purchaseRemarks, setPurchaseRemarks] = useState("");
   const [purchaseItemRemarks, setPurchaseItemRemarks] = useState("");
   const [purchaseLotName, setPurchaseLotName] = useState("");
@@ -4755,6 +4761,12 @@ function App() {
   ), [amendmentDate, amendmentSupplierId, purchases]);
   const amendmentItemCounts = useMemo(() => purchaseItemCounts(amendmentPurchases), [amendmentPurchases]);
 
+  // Crate and other charges on the bill, priced once for both summaries and the save.
+  const purchaseChargesPriced = useMemo(
+    () => buildChargesForBill(chargeTypes, purchaseChargeRows),
+    [chargeTypes, purchaseChargeRows]
+  );
+
   const purchaseSummary = useMemo(() => {
     const quantity = Number(purchaseQuantity || 0);
     const rate = Number(purchaseRateInput || 0);
@@ -4767,9 +4779,12 @@ function App() {
         freightCharges: 0,
         labourCharges: 0,
         otherCharges: 0,
+        typedOtherCharges: 0,
+        chargeLinesTotal: 0,
         grossAmount: quantity * expectedRate,
         rebatePercent: 0,
         rebateAmount: 0,
+        rebateDecision: null,
         netPayable: 0,
         balanceAmount: 0,
         effectiveCostPerUnit: expectedRate,
@@ -4777,17 +4792,29 @@ function App() {
         paymentStatus: "Bill Pending",
       };
     }
-    const otherCharges = Number(purchaseOtherCharges || 0);
+    // Typed "Other charges" plus the priced crate and other charge lines: both go to the server's
+    // other_charges, shared across the items by value like freight.
+    const typedOther = Number(purchaseOtherCharges || 0);
+    const chargeLinesTotal = Number(purchaseChargesPriced.otherChargesAmount || 0);
+    const otherCharges = typedOther + chargeLinesTotal;
     const paidAmount = purchaseType === "CASH" ? Number(purchasePaidAmount || 0) : 0;
     const freightCharges = Number(purchaseFreightCharges || 0);
     const labourCharges = Number(purchaseLabourCharges || 0);
     const mandiTaxPercent = Number(purchaseRules.mandiTaxRules.find((rule) => rule.origin_type === (selectedPurchaseProduct?.origin_type || "LOCAL"))?.tax_percent || 0);
-    const rebateRule = purchaseRules.rebateRules.find((rule) => String(rule.id) === purchaseRebateRuleId);
-    const rebatePercent = Number(rebateRule?.rebate_percent || 0);
     const basicAmount = quantity * rate;
     const mandiTaxAmount = basicAmount * mandiTaxPercent / 100;
     const grossAmount = basicAmount + mandiTaxAmount + freightCharges + labourCharges + otherCharges;
-    const rebateAmount = grossAmount * rebatePercent / 100;
+    // Picked by days from arrival to payment, never chosen (local/purchaseRebate.js).
+    const rebateDecision = decidePaidNowRebate({
+      rules: purchaseRules.rebateRules,
+      purchaseType,
+      arrivalDate: purchaseDate,
+      paymentDate: purchasePaymentDate,
+      grossAmount,
+      paidAmount: purchasePaidAmount,
+    });
+    const rebatePercent = rebateDecision.percent;
+    const rebateAmount = rebateDecision.rebateAmount;
     const netPayable = grossAmount - rebateAmount;
     return {
       basicAmount,
@@ -4796,16 +4823,19 @@ function App() {
       freightCharges,
       labourCharges,
       otherCharges,
+      typedOtherCharges: typedOther,
+      chargeLinesTotal,
       grossAmount,
       rebatePercent,
       rebateAmount,
+      rebateDecision,
       netPayable,
       balanceAmount: Math.max(netPayable - paidAmount, 0),
       effectiveCostPerUnit: quantity > 0 ? netPayable / quantity : 0,
       costPerUnit: costPerUnitSummary([{ quantity, unit: selectedPurchaseProduct?.unit }], netPayable),
       paymentStatus: netPayable > 0 && paidAmount >= netPayable ? "Paid" : paidAmount > 0 ? "Partial" : "Pending",
     };
-  }, [expectedPurchaseRate, purchaseBillStatus, purchaseFreightCharges, purchaseLabourCharges, purchaseOtherCharges, purchasePaidAmount, purchaseQuantity, purchaseRateInput, purchaseRebateRuleId, purchaseRules, purchaseType, selectedPurchaseProduct]);
+  }, [expectedPurchaseRate, purchaseBillStatus, purchaseChargesPriced, purchaseDate, purchaseFreightCharges, purchaseLabourCharges, purchaseOtherCharges, purchasePaidAmount, purchasePaymentDate, purchaseQuantity, purchaseRateInput, purchaseRules, purchaseType, selectedPurchaseProduct]);
 
   const purchaseCartSummary = useMemo(() => {
     const items = completionLines ? completionLines.map((line) => ({
@@ -4837,9 +4867,12 @@ function App() {
         freightCharges: 0,
         labourCharges: 0,
         otherCharges: 0,
+        typedOtherCharges: 0,
+        chargeLinesTotal: 0,
         grossAmount: provisionalCost,
         rebatePercent: 0,
         rebateAmount: 0,
+        rebateDecision: null,
         netPayable: 0,
         balanceAmount: 0,
         effectiveCostPerUnit: receivedQuantity > 0 ? provisionalCost / receivedQuantity : 0,
@@ -4859,11 +4892,20 @@ function App() {
     }, 0);
     const freightCharges = Number(purchaseFreightCharges || 0);
     const labourCharges = Number(purchaseLabourCharges || 0);
-    const otherCharges = Number(purchaseOtherCharges || 0);
+    const typedOther = Number(purchaseOtherCharges || 0);
+    const chargeLinesTotal = Number(purchaseChargesPriced.otherChargesAmount || 0);
+    const otherCharges = typedOther + chargeLinesTotal;
     const grossAmount = basicAmount + mandiTaxAmount + freightCharges + labourCharges + otherCharges;
-    const rebateRule = purchaseRules.rebateRules.find((rule) => String(rule.id) === purchaseRebateRuleId);
-    const rebatePercent = Number(rebateRule?.rebate_percent || 0);
-    const rebateAmount = grossAmount * rebatePercent / 100;
+    const rebateDecision = decidePaidNowRebate({
+      rules: purchaseRules.rebateRules,
+      purchaseType,
+      arrivalDate: purchaseDate,
+      paymentDate: purchasePaymentDate,
+      grossAmount,
+      paidAmount: purchasePaidAmount,
+    });
+    const rebatePercent = rebateDecision.percent;
+    const rebateAmount = rebateDecision.rebateAmount;
     const netPayable = grossAmount - rebateAmount;
     const paidAmount = purchaseType === "CASH" ? Number(purchasePaidAmount || 0) : 0;
     return {
@@ -4875,16 +4917,25 @@ function App() {
       freightCharges,
       labourCharges,
       otherCharges,
+      typedOtherCharges: typedOther,
+      chargeLinesTotal,
       grossAmount,
       rebatePercent,
       rebateAmount,
+      rebateDecision,
       netPayable,
       balanceAmount: Math.max(netPayable - paidAmount, 0),
       effectiveCostPerUnit: receivedQuantity > 0 ? netPayable / receivedQuantity : 0,
       costPerUnit: costPerUnitSummary(items, netPayable),
       paymentStatus: netPayable > 0 && paidAmount >= netPayable ? "Paid" : paidAmount > 0 ? "Partial" : "Pending",
     };
-  }, [completionLines, editingPurchaseId, expectedPurchaseRate, purchaseBillStatus, purchaseCart, purchaseFreightCharges, purchaseLabourCharges, purchaseOtherCharges, purchasePaidAmount, purchaseQuantity, purchaseRateInput, purchaseRebateRuleId, purchaseRules, purchaseType, selectedPurchaseProduct]);
+  }, [completionLines, editingPurchaseId, expectedPurchaseRate, purchaseBillStatus, purchaseCart, purchaseChargesPriced, purchaseDate, purchaseFreightCharges, purchaseLabourCharges, purchaseOtherCharges, purchasePaidAmount, purchasePaymentDate, purchaseQuantity, purchaseRateInput, purchaseRules, purchaseType, selectedPurchaseProduct]);
+
+  // The rebate line under the payment fields (local/purchaseRebate.js).
+  const purchaseRebateDecision = (editingPurchaseId && !completionLines ? purchaseSummary : purchaseCartSummary).rebateDecision;
+  const purchaseRebateNote = purchaseRebateDecision
+    ? rebateExplanation(purchaseRebateDecision, { money: (value) => currency.format(value) })
+    : null;
 
   // Purchase Entry opened with "Complete Bill": a pending bill being finished, not amended.
   const purchaseCompleting = isPendingBillCompletion({
@@ -9079,8 +9130,8 @@ function App() {
     setPurchaseType("CREDIT");
     setPurchasePaymentMode("CASH");
     setPurchasePaymentReference("");
-    setPurchaseRebateRuleId("");
-    setPurchasePaymentDate("");
+    setPurchasePaymentDate(toDateKey(new Date()));
+    setPurchaseChargeRows([]);
     setPurchaseRemarks("");
     setPurchaseItemRemarks("");
     setPurchaseLotName("");
@@ -9234,13 +9285,22 @@ function App() {
   // there), or null. The same checks, in the same order, as before; only the words changed.
   const validatePurchaseBeforeSave = () => {
     const problem = (message, field = "") => ({ message, field });
+    // A completed bill's charges and payment. A charge with no rate stops the save with its own
+    // words: it is never saved as ₹0. The rebate needs no choice; it needs a payment date.
+    const billMoneyProblem = () => {
+      const chargesProblem = purchaseChargesProblem(purchaseChargesPriced);
+      if (chargesProblem) return problem(chargesProblem);
+      if (purchaseType === "CASH" && Number(purchasePaidAmount || 0) <= 0) return problem("Enter the amount paid.", "purchase-paid");
+      if (purchaseType === "CASH" && !/^\d{4}-\d{2}-\d{2}$/.test(String(purchasePaymentDate || ""))) {
+        return problem("Choose the payment date.", "purchase-payment-date");
+      }
+      return null;
+    };
     if (!purchaseSupplierId) return problem("Choose the supplier.", "purchase-supplier");
     if (editingPurchaseId && completionLines) {
       const linesProblem = completionLinesProblem(completionLines);
       if (linesProblem) return problem(linesProblem);
-      if (!purchaseRebateRuleId) return problem("Choose the payment timing and rebate.", "purchase-rebate");
-      if (purchaseType === "CASH" && Number(purchasePaidAmount || 0) <= 0) return problem("Enter the amount paid.", "purchase-paid");
-      return null;
+      return billMoneyProblem();
     }
     if (editingPurchaseId) {
       const productName = selectedPurchaseProduct?.product_name || "the item";
@@ -9248,8 +9308,8 @@ function App() {
       if (Number(purchaseQuantity || 0) <= 0) return problem(`Enter the quantity of ${productName}.`, "purchase-quantity");
       if (purchaseBillStatus === "BILL_COMPLETED") {
         if (Number(purchaseRateInput || 0) <= 0) return problem(`Enter the purchase rate of ${productName}.`, "purchase-rate");
-        if (!purchaseRebateRuleId) return problem("Choose the payment timing and rebate.", "purchase-rebate");
-        if (purchaseType === "CASH" && Number(purchasePaidAmount || 0) <= 0) return problem("Enter the amount paid.", "purchase-paid");
+        const moneyProblem = billMoneyProblem();
+        if (moneyProblem) return moneyProblem;
       }
       if (purchaseBillStatus === "BILL_PENDING" && Number(temporarySaleRate || 0) <= 0) {
         return purchasePlan.saleRateFromProduct
@@ -9262,8 +9322,8 @@ function App() {
     if (purchaseBillStatus === "BILL_COMPLETED") {
       const missingRate = purchaseCart.find((item) => Number(item.purchase_rate || 0) <= 0);
       if (missingRate) return problem(`Enter the purchase rate of ${missingRate.product_name} (Edit its line).`);
-      if (!purchaseRebateRuleId) return problem("Choose the payment timing and rebate.", "purchase-rebate");
-      if (purchaseType === "CASH" && Number(purchasePaidAmount || 0) <= 0) return problem("Enter the amount paid.", "purchase-paid");
+      const moneyProblem = billMoneyProblem();
+      if (moneyProblem) return moneyProblem;
     }
     if (purchaseBillStatus === "BILL_PENDING") {
       const missingTempRate = purchaseCart.find((item) => Number(item.temporary_sale_rate || 0) <= 0);
@@ -9325,10 +9385,15 @@ function App() {
         expected_purchase_rate: expectedPurchaseRate,
         freight_charges: purchaseFreightCharges,
         labour_charges: purchaseLabourCharges,
+        // The typed box only; the server adds the priced purchase_charges to it.
         other_charges: purchaseOtherCharges,
+        // Crate and other charges: which charge, how many, and a typed rate per unit. The server
+        // re-prices every line. Always sent (an empty list says "none now"); a pending arrival
+        // carries none.
+        purchase_charges: purchaseBillStatus === "BILL_COMPLETED" ? purchaseChargesPayload(purchaseChargesPriced.lines) : [],
         paid_amount: purchaseType === "CASH" ? purchasePaidAmount : 0,
-        rebate_rule_id: purchaseRebateRuleId,
-        payment_date: purchasePaymentDate || null,
+        // No rebate rule is sent: the server picks the rule from purchase_date and payment_date.
+        payment_date: purchaseType === "CASH" ? purchasePaymentDate : null,
         purchase_type: purchaseType,
         payment_mode: purchaseType === "CASH" ? purchasePaymentMode : null,
         payment_reference_number: purchaseType === "CASH" ? purchasePaymentReference : null,
@@ -9812,13 +9877,23 @@ function App() {
     setExpectedPurchaseRate(String(purchase.expected_purchase_rate || purchase.purchase_rate || ""));
     setPurchaseFreightCharges(String(purchase.freight_charges || 0));
     setPurchaseLabourCharges(String(purchase.labour_charges || 0));
-    setPurchaseOtherCharges(String(purchase.other_charges || 0));
+    // The typed box gets only what is not a crate or other charge line; the lines come back as
+    // selections in the charges panel (local/purchaseCharges.js).
+    setPurchaseOtherCharges(String(typedOtherCharges(purchase)));
+    setPurchaseChargeRows(purchaseChargeSelections(purchase.purchase_charges));
     setPurchasePaidAmount(String(purchase.paid_amount || ""));
     setPurchaseType(purchase.purchase_type || "CREDIT");
     setPurchasePaymentMode(purchase.payment_mode || "CASH");
     setPurchasePaymentReference(purchase.payment_reference_number || "");
-    setPurchaseRebateRuleId(String(purchase.rebate_rule_id || ""));
-    setPurchasePaymentDate(purchase.payment_date ? toDateKey(purchase.payment_date) : "");
+    // A saved "Paid now" bill keeps its payment day; an old one saved without it was read as paid
+    // on its purchase date (the readers' COALESCE(payment_date, purchase_date)). Otherwise today.
+    setPurchasePaymentDate(
+      purchase.payment_date
+        ? toDateKey(purchase.payment_date)
+        : purchase.purchase_type === "CASH" && purchase.purchase_date
+          ? toDateKey(purchase.purchase_date)
+          : toDateKey(new Date())
+    );
     setPurchaseBillNumber(purchase.bill_number || "");
     setPurchaseBillDate(purchase.bill_date ? toDateKey(purchase.bill_date) : "");
     setPurchaseRemarks(purchase.remarks || "");
@@ -9851,8 +9926,9 @@ function App() {
     setPurchaseFreightCharges("");
     setPurchaseLabourCharges("");
     setPurchaseOtherCharges("");
+    setPurchaseChargeRows([]);
     setPurchasePaidAmount("");
-    setPurchaseRebateRuleId(String(purchase.rebate_rule_id || ""));
+    setPurchasePaymentDate(toDateKey(new Date()));
     setPurchaseRemarks(purchase.remarks || "");
     setPurchaseCart([]);
     resetPurchaseItemFields();
@@ -9876,8 +9952,9 @@ function App() {
     setPurchaseFreightCharges("");
     setPurchaseLabourCharges("");
     setPurchaseOtherCharges("");
+    setPurchaseChargeRows([]);
     setPurchasePaidAmount("");
-    setPurchaseRebateRuleId("");
+    setPurchasePaymentDate(toDateKey(new Date()));
     setPurchaseRemarks("");
     setPurchaseCart([]);
     resetPurchaseItemFields();
@@ -9929,6 +10006,9 @@ function App() {
     setPurchasePaidAmount("");
     setPurchasePaymentMode("CASH");
     setPurchasePaymentReference("");
+    // Paid today unless changed; the rebate counts days from the arrival (purchase_date), never
+    // from this bill date.
+    setPurchasePaymentDate(toDateKey(new Date()));
     setPurchaseBillDate(toDateKey(new Date()));
   };
 
@@ -11850,19 +11930,21 @@ function App() {
                     <Field label="Freight charges (₹)"><input type="number" min="0" step="0.01" value={purchaseFreightCharges} onChange={(event) => setPurchaseFreightCharges(event.target.value)} /></Field>
                     <Field label="Labour charges (₹)"><input type="number" min="0" step="0.01" value={purchaseLabourCharges} onChange={(event) => setPurchaseLabourCharges(event.target.value)} /></Field>
                     <Field label="Other charges (₹)"><input type="number" min="0" step="0.01" value={purchaseOtherCharges} onChange={(event) => setPurchaseOtherCharges(event.target.value)} /></Field>
-                    <Field label={<RequiredLabel>Payment timing and rebate</RequiredLabel>}>
-                      <select id="purchase-rebate" value={purchaseRebateRuleId} onChange={(event) => setPurchaseRebateRuleId(event.target.value)}>
-                        <option value="">Choose when it is paid</option>
-                        {purchaseRules.rebateRules.map((rule) => <option key={rule.id} value={rule.id}>{rule.rule_name} — pay within {rule.pay_within_days} days, {rule.rebate_percent}% rebate</option>)}
-                      </select>
-                    </Field>
                     <Field label="Payment type">
                       <select value={purchaseType} onChange={(event) => {
                         setPurchaseType(event.target.value);
-                        // "Paid now" starts at the whole bill, mandi tax and charges included, so a
-                        // hand-typed rate × quantity no longer leaves the difference owed by accident.
+                        // "Paid now" starts at the whole bill, mandi tax and charges included, less
+                        // the rebate the payment date earns. Worked out from the gross here: the
+                        // summary's own net is still the Credit one (no rebate) until this renders.
                         if (event.target.value === "CASH" && !String(purchasePaidAmount || "").trim()) {
-                          setPurchasePaidAmount(paidNowDefault((editingPurchaseId && !completionLines ? purchaseSummary : purchaseCartSummary).netPayable));
+                          const paymentDay = purchasePaymentDate || toDateKey(new Date());
+                          if (!purchasePaymentDate) setPurchasePaymentDate(paymentDay);
+                          setPurchasePaidAmount(paidNowDefault(paidNowAmountDue({
+                            rules: purchaseRules.rebateRules,
+                            arrivalDate: purchaseDate,
+                            paymentDate: paymentDay,
+                            grossAmount: (editingPurchaseId && !completionLines ? purchaseSummary : purchaseCartSummary).grossAmount,
+                          })));
                         }
                       }}>
                         <option value="CREDIT">Credit (pay later)</option>
@@ -11878,10 +11960,27 @@ function App() {
                         </Field>
                         <Field label={<RequiredLabel>Amount paid (₹)</RequiredLabel>}><input id="purchase-paid" type="number" min="0" step="0.01" value={purchasePaidAmount} onChange={(event) => setPurchasePaidAmount(event.target.value)} /></Field>
                         <Field label="Payment reference"><input value={purchasePaymentReference} onChange={(event) => setPurchasePaymentReference(event.target.value)} /></Field>
-                        <Field label="Payment date"><input type="date" value={purchasePaymentDate} onChange={(event) => setPurchasePaymentDate(event.target.value)} /></Field>
+                        <Field label={<RequiredLabel>Payment date</RequiredLabel>}><input id="purchase-payment-date" type="date" value={purchasePaymentDate} onChange={(event) => setPurchasePaymentDate(event.target.value)} /></Field>
                       </>
                     )}
                   </div>
+                )}
+                {purchaseBillStatus === "BILL_COMPLETED" && (
+                  <OtherChargesPanel
+                    amountLabel="Rate each (₹)"
+                    canTypeAmount
+                    chargeTypes={chargeTypes}
+                    lines={purchaseChargesPriced.lines}
+                    onChange={setPurchaseChargeRows}
+                    refusals={purchaseChargesPriced.refusals}
+                    selections={purchaseChargeRows}
+                    title="Crate and other charges"
+                  />
+                )}
+                {/* The rebate is picked by days from arrival to payment, not chosen. Said in one
+                    line; a date that cannot be read is an error, never "0%". */}
+                {purchaseBillStatus === "BILL_COMPLETED" && !purchasePlan.arrivalOnly && purchaseRebateNote && (
+                  <p className={purchaseRebateNote.isError ? "form-note stock-low" : "form-note"} role="status">{purchaseRebateNote.text}</p>
                 )}
                 <Field label="Bill notes"><textarea value={purchaseRemarks} onChange={(event) => setPurchaseRemarks(event.target.value)} /></Field>
                 {activeSuppliers.length === 0 && <p className="form-note">No suppliers yet. Add one with Add supplier before saving a purchase.</p>}
@@ -11953,6 +12052,8 @@ function App() {
               ledgerFocusKey={accountLedgerFocusKey}
               onLedgerLoad={loadAccountLedger}
               onPaymentsLoad={loadAccountPayments}
+              // The supplier rebate slabs: a payment against a bill previews its rebate from them.
+              rebateRules={purchaseRules.rebateRules}
               onReload={async () => {
                 await Promise.all([
                   loadAccounts(),
@@ -24443,7 +24544,7 @@ function ExpensesModule({ canCancel = false, expenses, loadState = { status: "id
   );
 }
 
-function AccountsModule({ accounts, accountLedger, accountOutstanding = null, accountOutstandingError = "", accountPayments, canCancel = false, canWhatsappSend = false, accountPermissions = {}, ledgerFocusKey, onLedgerLoad, onPaymentsLoad, onReload, user }) {
+function AccountsModule({ accounts, accountLedger, accountOutstanding = null, accountOutstandingError = "", accountPayments, canCancel = false, canWhatsappSend = false, accountPermissions = {}, ledgerFocusKey, onLedgerLoad, onPaymentsLoad, onReload, rebateRules = [], user }) {
   // A role without Customer Accounts starts on a supplier, is offered only the types it may save,
   // and cannot open a customer row for editing (local/rolePermissions.js; the server refuses anyway).
   const masterTypeOptions = accountMasterTypeOptions(accountTypes, accountPermissions);
@@ -24484,8 +24585,18 @@ function AccountsModule({ accounts, accountLedger, accountOutstanding = null, ac
     payment_mode: "CASH",
     reference_number: "",
     remarks: "",
+    // A supplier payment may be made against one completed bill; its rebate is then worked out
+    // from the days since the bill's arrival (local/purchaseRebate.js). "" = a general payment.
+    purchase_id: "",
   });
   const [editingPaymentKey, setEditingPaymentKey] = useState("");
+  // The saved payment being edited, when it was made against a bill: its amount, date, supplier
+  // and rebate are fixed (the server refuses to change them).
+  const [linkedPaymentEdit, setLinkedPaymentEdit] = useState(null);
+  // The chosen supplier's completed bills with money still open. "error" is its own state: a
+  // failed load is never shown as "No open bills".
+  const [openBills, setOpenBills] = useState({ accountKey: "", status: "idle", rows: [], error: "" });
+  const [openBillsReload, setOpenBillsReload] = useState(0);
   const [paymentAudit, setPaymentAudit] = useState(null);
   const [receiptPayment, setReceiptPayment] = useState(null);
   const [ledgerExporting, setLedgerExporting] = useState(false);
@@ -24514,7 +24625,7 @@ function AccountsModule({ accounts, accountLedger, accountOutstanding = null, ac
   useEffect(() => {
     const next = allowedPaymentAction(payment.payment_action, { customerPayments: canUseCustomerPayments, supplierPayments: canUseSupplierPayments });
     if (next && next !== payment.payment_action) {
-      setPayment((current) => ({ ...current, payment_action: next, account_key: "", rebate_amount: "" }));
+      setPayment((current) => ({ ...current, payment_action: next, account_key: "", rebate_amount: "", purchase_id: "" }));
     }
   }, [canUseCustomerPayments, canUseSupplierPayments, payment.payment_action]);
   const filteredAccounts = accounts.filter((account) =>
@@ -24535,7 +24646,78 @@ function AccountsModule({ accounts, accountLedger, accountOutstanding = null, ac
   const outstandingView = resolveOutstandingPresentation(accountOutstanding, accountOutstandingError);
   const isSupplierPayment = payment.payment_action !== "RECEIVE_CUSTOMER";
   const paymentAmount = Number(payment.amount || 0);
-  const rebateAmount = isSupplierPayment ? Number(payment.rebate_amount || 0) : 0;
+  // Bills are offered for a supplier (not a transport vendor or agent) on a new payment.
+  const supplierBillsKey = payment.payment_action === "PAY_SUPPLIER" && String(payment.account_key || "").startsWith("SUPPLIER-")
+    ? payment.account_key
+    : "";
+  useEffect(() => {
+    if (!supplierBillsKey) {
+      setOpenBills({ accountKey: "", status: "idle", rows: [], error: "" });
+      return undefined;
+    }
+    // Accounts is a cloud screen; under Local Only nothing is asked for, and the list says why.
+    if (readConnectivityMode() === CONNECTIVITY_MODES.LOCAL_ONLY) {
+      setOpenBills({ accountKey: supplierBillsKey, status: "error", rows: [], error: "Bills can be chosen only when Local Only is off." });
+      return undefined;
+    }
+    let current = true;
+    setOpenBills({ accountKey: supplierBillsKey, status: "loading", rows: [], error: "" });
+    axios.get(`${API_URL}/accounts/supplier-open-bills`, { params: { account_key: supplierBillsKey } })
+      .then((response) => {
+        if (!current) return;
+        const rows = Array.isArray(response.data) ? response.data : Array.isArray(response.data?.bills) ? response.data.bills : null;
+        setOpenBills(rows
+          ? { accountKey: supplierBillsKey, status: "ready", rows, error: "" }
+          : { accountKey: supplierBillsKey, status: "error", rows: [], error: "The supplier's open bills could not be read." });
+      })
+      .catch((error) => {
+        if (!current) return;
+        setOpenBills({ accountKey: supplierBillsKey, status: "error", rows: [], error: getErrorMessage(error, "The supplier's open bills could not be loaded.") });
+      });
+    return () => { current = false; };
+  }, [supplierBillsKey, openBillsReload]);
+  const offerBills = Boolean(supplierBillsKey) && !editingPaymentKey;
+  const selectedBill = offerBills && payment.purchase_id && openBills.status === "ready" && openBills.accountKey === supplierBillsKey
+    ? openBills.rows.find((bill) => inventoryIdsEqual(bill.id, payment.purchase_id)) || null
+    : null;
+  const paymentMoney = (value) => currency.format(value);
+  // The automatic rebate on a payment against a bill: earned only by the payment that clears it.
+  const billPreview = selectedBill
+    ? settleBillRebate({ rules: rebateRules, bill: selectedBill, paymentDate: payment.payment_date, paymentAmount: payment.amount, money: paymentMoney })
+    : null;
+  const billRebateNote = billPreview ? rebateExplanation(billPreview, { money: paymentMoney }) : null;
+  const rebateAmount = !isSupplierPayment
+    ? 0
+    : billPreview
+      ? billPreview.rebateAmount
+      : linkedPaymentEdit
+        ? Number(linkedPaymentEdit.rebate_amount || 0)
+        : Number(payment.rebate_amount || 0);
+  const billLabel = (bill) => [
+    bill.bill_number ? `Bill ${bill.bill_number}` : `Bill #${bill.id}`,
+    formatDisplayDate(bill.purchase_date),
+    `open ${currency.format(Number(bill.open_amount || 0))}`,
+  ].join(" · ");
+  const chooseBill = (purchaseId) => {
+    const bill = openBills.rows.find((row) => inventoryIdsEqual(row.id, purchaseId));
+    if (!bill) {
+      setPayment((current) => ({ ...current, purchase_id: "" }));
+      return;
+    }
+    // The amount starts at what clears the bill after its rebate.
+    const preview = settleBillRebate({ rules: rebateRules, bill, paymentDate: payment.payment_date, paymentAmount: 0 });
+    setPayment((current) => ({ ...current, purchase_id: String(bill.id), amount: preview.amountToSettle.toFixed(2), rebate_amount: "" }));
+  };
+  const changePaymentDate = (nextDate) => {
+    setPayment((current) => {
+      const next = { ...current, payment_date: nextDate };
+      // An amount still at "what clears the bill" follows the date, since the rebate does.
+      if (selectedBill && billPreview && Math.abs(Number(current.amount) - billPreview.amountToSettle) < 0.005) {
+        next.amount = settleBillRebate({ rules: rebateRules, bill: selectedBill, paymentDate: nextDate, paymentAmount: 0 }).amountToSettle.toFixed(2);
+      }
+      return next;
+    });
+  };
   const outstandingBefore = selectedPaymentAccount
     ? Number(isSupplierPayment ? selectedPaymentAccount.payable_balance : selectedPaymentAccount.receivable_balance)
     : 0;
@@ -24745,14 +24927,29 @@ function AccountsModule({ accounts, accountLedger, accountOutstanding = null, ac
       focusField("payment-amount", { scroll: false });
       return;
     }
+    if (offerBills && payment.purchase_id && !selectedBill) {
+      showPaymentNotice(errorNotice("The chosen bill is not in the open bills any more. Choose it again, or pay without a bill.", "payment-bill"));
+      focusField("payment-bill", { scroll: false });
+      return;
+    }
+    if (billPreview?.refusal) {
+      const field = billPreview.status === "BAD_DATE" ? "payment-date" : billPreview.status === "SETTLED" ? "payment-bill" : "payment-amount";
+      showPaymentNotice(errorNotice(billPreview.refusal, field));
+      focusField(field, { scroll: false });
+      return;
+    }
     const wasEditing = Boolean(editingPaymentKey);
     const savedWords = `${currency.format(Number(payment.amount || 0))} ${isSupplierPayment ? "to" : "from"} ${selectedPaymentAccount?.account_name || "the account"}`;
     try {
+      const { purchase_id: _chosenBill, ...paymentFields } = payment;
       const payload = {
-        ...payment,
+        ...paymentFields,
         amount: Number(payment.amount || 0),
         payment_amount: Number(payment.amount || 0),
-        rebate_amount: isSupplierPayment ? Number(payment.rebate_amount || 0) : 0,
+        // Against a bill the server works out the rebate itself; a saved bill payment keeps its own.
+        rebate_amount: !isSupplierPayment ? 0 : selectedBill ? 0 : linkedPaymentEdit ? Number(linkedPaymentEdit.rebate_amount || 0) : Number(payment.rebate_amount || 0),
+        // Only sent with a bill: a general payment's body is exactly as before.
+        ...(selectedBill ? { purchase_id: selectedBill.id } : linkedPaymentEdit ? { purchase_id: linkedPaymentEdit.purchase_id } : {}),
         branch_id: user.branch_id,
         created_by: user.id,
         edited_by: user.id,
@@ -24785,7 +24982,10 @@ function AccountsModule({ accounts, accountLedger, accountOutstanding = null, ac
         whatsapp_opt_in: selectedPaymentAccount?.whatsapp_opt_in,
       });
       setEditingPaymentKey("");
-      setPayment((current) => ({ ...current, amount: "", rebate_amount: "", reference_number: "", remarks: "" }));
+      setLinkedPaymentEdit(null);
+      setPayment((current) => ({ ...current, amount: "", rebate_amount: "", reference_number: "", remarks: "", purchase_id: "" }));
+      // The bill just paid has less open, or none.
+      setOpenBillsReload((count) => count + 1);
       const refresh = await onReload().then(() => "", (error) => getErrorMessage(error, "the list did not refresh"));
       const saved = `Payment of ${savedWords} ${wasEditing ? "updated" : "saved"}.`;
       showPaymentNotice(refresh ? warningNotice(`${saved} But ${refresh}; press Refresh Payment History.`) : successNotice(saved));
@@ -24797,6 +24997,8 @@ function AccountsModule({ accounts, accountLedger, accountOutstanding = null, ac
     clearPaymentNotice();
     clearPaymentListNotice();
     setEditingPaymentKey(row.payment_key);
+    const againstBill = row.payment_source !== "CUSTOMER" && row.purchase_id !== null && row.purchase_id !== undefined && row.purchase_id !== "";
+    setLinkedPaymentEdit(againstBill ? { purchase_id: row.purchase_id, rebate_amount: row.rebate_amount, bill_number: row.bill_number || "" } : null);
     setPayment({
       payment_action: row.payment_source === "CUSTOMER" ? "RECEIVE_CUSTOMER" : "PAY_SUPPLIER",
       account_key: row.account_key,
@@ -24806,6 +25008,7 @@ function AccountsModule({ accounts, accountLedger, accountOutstanding = null, ac
       payment_mode: row.payment_mode || "CASH",
       reference_number: row.reference_number || "",
       remarks: row.remarks || "",
+      purchase_id: againstBill ? String(row.purchase_id) : "",
     });
     setTab("payments");
   };
@@ -24839,7 +25042,7 @@ function AccountsModule({ accounts, accountLedger, accountOutstanding = null, ac
     }
   };
   const refreshPaymentsForSelection = async (accountKey) => {
-    setPayment({ ...payment, account_key: accountKey });
+    setPayment({ ...payment, account_key: accountKey, purchase_id: "" });
     await onPaymentsLoad(accountKey);
   };
   // "Pay" / "Receive" on an account's row: the Payments form, opened on that account with its whole
@@ -24847,6 +25050,7 @@ function AccountsModule({ accounts, accountLedger, accountOutstanding = null, ac
   const startAccountPayment = async (account, shortcut) => {
     clearPaymentNotice();
     setEditingPaymentKey("");
+    setLinkedPaymentEdit(null);
     setPayment((current) => ({
       ...current,
       payment_action: shortcut.action,
@@ -24854,6 +25058,7 @@ function AccountsModule({ accounts, accountLedger, accountOutstanding = null, ac
       payment_date: toDateKey(new Date()),
       amount: shortcut.amount,
       rebate_amount: "",
+      purchase_id: "",
       reference_number: "",
       remarks: "",
     }));
@@ -25041,12 +25246,12 @@ function AccountsModule({ accounts, accountLedger, accountOutstanding = null, ac
         <ModuleCard eyebrow="Payments" onChange={clearPaymentNotice} title={editingPaymentKey ? "Edit payment" : "Record a payment"} subtitle="Receive customer payments, pay suppliers, or record supplier rebates.">
           <div className="form-grid">
             <Field label="Payment Action">
-              <select value={payment.payment_action} onChange={(event) => setPayment({ ...payment, payment_action: event.target.value, account_key: "", rebate_amount: "" })}>
+              <select disabled={Boolean(linkedPaymentEdit)} value={payment.payment_action} onChange={(event) => setPayment({ ...payment, payment_action: event.target.value, account_key: "", rebate_amount: "", purchase_id: "" })}>
                 {paymentActionOptions.map(([value, label]) => <option key={value} value={value}>{label}</option>)}
               </select>
             </Field>
             <Field label="Account">
-              <select aria-invalid={paymentNotice?.field === "payment-account" ? "true" : undefined} id="payment-account" value={payment.account_key} onChange={(event) => refreshPaymentsForSelection(event.target.value)}>
+              <select aria-invalid={paymentNotice?.field === "payment-account" ? "true" : undefined} disabled={Boolean(linkedPaymentEdit)} id="payment-account" value={payment.account_key} onChange={(event) => refreshPaymentsForSelection(event.target.value)}>
                 <option value="">Select account</option>
                 {paymentAccounts.map((account) => <option key={account.account_key} value={account.account_key}>{account.account_name} - {labelFor("accountType", account.account_type)}</option>)}
               </select>
@@ -25054,9 +25259,27 @@ function AccountsModule({ accounts, accountLedger, accountOutstanding = null, ac
               {selectedSupplierSummary && <small className="cell-note">{`Purchases ${currency.format(selectedSupplierSummary.totalPurchases)} · Paid ${currency.format(selectedSupplierSummary.totalPaid)} · Rebate ${currency.format(selectedSupplierSummary.totalRebate)}`}</small>}
               {selectedCustomerSummary && <small className="cell-note">{`Sales ${currency.format(selectedCustomerSummary.totalSales)} · Received ${currency.format(selectedCustomerSummary.totalPaid)}`}</small>}
             </Field>
-            <Field label="Payment Date"><input type="date" value={payment.payment_date} onChange={(event) => setPayment({ ...payment, payment_date: event.target.value })} /></Field>
-            <Field label={<RequiredLabel>{isSupplierPayment ? "Amount paid" : "Amount received"}</RequiredLabel>}><input aria-invalid={paymentNotice?.field === "payment-amount" ? "true" : undefined} id="payment-amount" min="0" step="0.01" type="number" value={payment.amount} onChange={(event) => setPayment({ ...payment, amount: event.target.value })} /></Field>
-            {isSupplierPayment && <Field label="Rebate Received"><input min="0" step="0.01" type="number" value={payment.rebate_amount} onChange={(event) => setPayment({ ...payment, rebate_amount: event.target.value })} /></Field>}
+            {offerBills && (
+              <Field label="Against bill">
+                {openBills.status === "error"
+                  ? (
+                    <p className="form-note stock-low" role="alert">
+                      {openBills.error}{" "}
+                      <button className="table-action" type="button" onClick={() => setOpenBillsReload((count) => count + 1)}>Try again</button>
+                    </p>
+                  )
+                  : (
+                    <select disabled={openBills.status !== "ready"} id="payment-bill" value={payment.purchase_id} onChange={(event) => chooseBill(event.target.value)}>
+                      <option value="">{openBills.status === "loading" ? "Loading bills…" : openBills.rows.length ? "No bill (general payment)" : "No open bills"}</option>
+                      {openBills.rows.map((bill) => <option key={bill.id} value={String(bill.id)}>{billLabel(bill)}</option>)}
+                    </select>
+                  )}
+              </Field>
+            )}
+            <Field label="Payment Date"><input disabled={Boolean(linkedPaymentEdit)} id="payment-date" type="date" value={payment.payment_date} onChange={(event) => changePaymentDate(event.target.value)} /></Field>
+            <Field label={<RequiredLabel>{isSupplierPayment ? "Amount paid" : "Amount received"}</RequiredLabel>}><input aria-invalid={paymentNotice?.field === "payment-amount" ? "true" : undefined} disabled={Boolean(linkedPaymentEdit)} id="payment-amount" min="0" step="0.01" type="number" value={payment.amount} onChange={(event) => setPayment({ ...payment, amount: event.target.value })} /></Field>
+            {/* Typed by hand only for a general payment; against a bill it is worked out below. */}
+            {isSupplierPayment && !selectedBill && !linkedPaymentEdit && <Field label="Rebate Received"><input min="0" step="0.01" type="number" value={payment.rebate_amount} onChange={(event) => setPayment({ ...payment, rebate_amount: event.target.value })} /></Field>}
             <Field label="Payment Mode">
               <select value={payment.payment_mode} onChange={(event) => setPayment({ ...payment, payment_mode: event.target.value })}>
                 {supplierPaymentModes.map(([value, label]) => <option key={value} value={value}>{label}</option>)}
@@ -25065,16 +25288,22 @@ function AccountsModule({ accounts, accountLedger, accountOutstanding = null, ac
             <Field label="Reference Number"><input value={payment.reference_number} onChange={(event) => setPayment({ ...payment, reference_number: event.target.value })} /></Field>
             <Field label="Remarks"><textarea value={payment.remarks} onChange={(event) => setPayment({ ...payment, remarks: event.target.value })} /></Field>
           </div>
+          {billRebateNote && <p className={billRebateNote.isError ? "form-note stock-low" : "form-note"} role="status">{billRebateNote.text}</p>}
+          {linkedPaymentEdit && (
+            <p className="form-note">
+              {`This payment was made against ${linkedPaymentEdit.bill_number ? `bill ${linkedPaymentEdit.bill_number}` : "a bill"}, so its supplier, date, amount and rebate stay as saved. To change them, cancel it and record it again.`}
+            </p>
+          )}
           <div className="purchase-summary-grid supplier-payment-preview">
             <SummaryMetric label={isSupplierPayment ? "Outstanding Payable Before" : "Outstanding Receivable Before"} value={payment.account_key ? currency.format(outstandingBefore) : MISSING_VALUE} />
             <SummaryMetric label={isSupplierPayment ? "This payment" : "This receipt"} value={currency.format(paymentAmount)} />
-            {isSupplierPayment && <SummaryMetric label="Rebate Received" value={currency.format(rebateAmount)} positive />}
+            {isSupplierPayment && <SummaryMetric label={selectedBill ? "Rebate (automatic)" : "Rebate Received"} value={billPreview?.status === "BAD_DATE" ? MISSING_VALUE : currency.format(rebateAmount)} positive />}
             <SummaryMetric label={balancePreview.overpaid ? "Balance After Payment (advance)" : "Balance After Payment"} value={payment.account_key ? currency.format(outstandingAfter) : MISSING_VALUE} featured />
           </div>
           {overpaymentNote && <div className="warning-note" role="status">{overpaymentNote}</div>}
           <div className="button-row">
             <button className="primary-button" disabled={paymentSaving} onClick={savePayment}>{paymentSaving ? "Saving…" : editingPaymentKey ? "Save changes" : "Save payment"}</button>
-            {editingPaymentKey && <button className="secondary-button" onClick={() => { clearPaymentNotice(); setEditingPaymentKey(""); setPayment({ payment_action: canUseCustomerPayments ? "RECEIVE_CUSTOMER" : "PAY_SUPPLIER", account_key: "", payment_date: toDateKey(new Date()), amount: "", rebate_amount: "", payment_mode: "CASH", reference_number: "", remarks: "" }); }}>Cancel Edit</button>}
+            {editingPaymentKey && <button className="secondary-button" onClick={() => { clearPaymentNotice(); setEditingPaymentKey(""); setLinkedPaymentEdit(null); setPayment({ payment_action: canUseCustomerPayments ? "RECEIVE_CUSTOMER" : "PAY_SUPPLIER", account_key: "", payment_date: toDateKey(new Date()), amount: "", rebate_amount: "", payment_mode: "CASH", reference_number: "", remarks: "", purchase_id: "" }); }}>Cancel Edit</button>}
           </div>
           <SaveNotice notice={paymentNotice} />
           <h3 className="section-subheading">Payment history</h3>
@@ -26308,7 +26537,7 @@ function RebateSettings({ canManage, onReload, rules, user }) {
     return successNotice(added);
   }, "The rebate rule could not be added. Nothing was changed; try again.");
   return (
-    <ModuleCard eyebrow="Supplier Rebate Settings" title="Payment-Speed Rebate Slabs" onChange={rebateSave.clearNotice} subtitle="The rebate a supplier gives when paid within so many days.">
+    <ModuleCard eyebrow="Supplier Rebate Settings" title="Payment-Speed Rebate Slabs" onChange={rebateSave.clearNotice} subtitle="Picked automatically: days are counted from the goods' arrival to the payment date.">
       <div className="form-grid settings-add-grid">
         <Field label="Rule Name"><input disabled={!canManage} value={newRule.rule_name} onChange={(event) => setNewRule({ ...newRule, rule_name: event.target.value })} /></Field>
         <Field label="Pay Within Days"><input disabled={!canManage} min="0" type="number" value={newRule.pay_within_days} onChange={(event) => setNewRule({ ...newRule, pay_within_days: event.target.value })} /></Field>
@@ -29515,7 +29744,7 @@ const currentDateTimeLocal = () => {
  * cashier enters is the measurement and the count. Typing an amount is a separate, deliberate act
  * behind the same permission as typing a sale rate, and it is marked on the bill afterwards.
  */
-function OtherChargesPanel({ canTypeAmount = false, chargeTypes = [], lines = [], onChange, refusals = [], selections = [] }) {
+function OtherChargesPanel({ amountLabel = "Amount", canTypeAmount = false, chargeTypes = [], lines = [], onChange, refusals = [], selections = [], title = "Other Charges" }) {
   const available = chargeTypes.filter((type) => type && type.active !== false);
   if (!available.length && !selections.length) return null;
 
@@ -29534,7 +29763,7 @@ function OtherChargesPanel({ canTypeAmount = false, chargeTypes = [], lines = []
   return (
     <div className="totals other-charges-panel">
       <div className="other-charges-head">
-        <strong>Other Charges</strong>
+        <strong>{title}</strong>
         <select
           aria-label="Add a charge"
           value=""
@@ -29581,7 +29810,7 @@ function OtherChargesPanel({ canTypeAmount = false, chargeTypes = [], lines = []
               </label>
               {canTypeAmount && (
                 <label className="other-charge-field">
-                  <span>Amount</span>
+                  <span>{amountLabel}</span>
                   <input
                     min="0"
                     placeholder="from rates"
@@ -31102,7 +31331,7 @@ function PosBilling({ onOpenOrders = null, productPhotoIndex = null, canManualRa
           charge_type_id: line.charge_type_id,
           measurement: line.measurement,
           quantity: line.quantity,
-          manual_amount: line.manual ? line.amount : null,
+          manual_amount: line.manual ? line.rate : null,
         })),
         payments,
         branch_id: user.branch_id,
@@ -32797,7 +33026,7 @@ function SaleEditModal({ canSaleDateEdit = false, chargeTypes = [], connectivity
           charge_type_id: line.charge_type_id,
           measurement: line.measurement,
           quantity: line.quantity,
-          manual_amount: line.manual ? line.amount : null,
+          manual_amount: line.manual ? line.rate : null,
         })),
         other_charges_amount: editCharges.otherChargesAmount,
         net_total: netPayable,
@@ -33601,6 +33830,16 @@ function PurchaseSummary({ summary }) {
   const mixedTax = summary.mandiTaxPercent === "Mixed";
   const taxWords = mixedTax ? "by origin" : `${summary.mandiTaxPercent}%`;
   const costPerUnit = summary.costPerUnit || { known: false, label: "Cost per unit" };
+  // Credit: decided when paid. A date that cannot be read: a dash, never "0%" (local/purchaseRebate.js).
+  const rebateStatus = summary.rebateDecision?.status;
+  const rebate = rebateStatus === "CREDIT"
+    ? { label: "Supplier rebate", value: "When paid" }
+    : rebateStatus === "BAD_DATE"
+      ? { label: "Supplier rebate", value: MISSING_VALUE }
+      : {
+        label: `Supplier rebate (${summary.rebatePercent}%)`,
+        value: Number(summary.rebateAmount) > 0 ? `-${currency.format(summary.rebateAmount)}` : currency.format(0),
+      };
   return (
     <section className="purchase-summary">
       <div className="purchase-summary-heading">
@@ -33615,9 +33854,11 @@ function PurchaseSummary({ summary }) {
         <SummaryMetric label={`Mandi tax (${taxWords})`} value={currency.format(summary.mandiTaxAmount)} />
         <SummaryMetric label="Freight charges" value={currency.format(summary.freightCharges)} />
         <SummaryMetric label="Labour charges" value={currency.format(summary.labourCharges)} />
-        <SummaryMetric label="Other charges" value={currency.format(summary.otherCharges)} />
+        {/* Typed "Other charges" and the priced crate lines are shown apart; both are in the gross. */}
+        <SummaryMetric label="Other charges" value={currency.format(Number.isFinite(Number(summary.typedOtherCharges)) ? Number(summary.typedOtherCharges) : summary.otherCharges)} />
+        <SummaryMetric label="Crate and other charges" value={currency.format(Number(summary.chargeLinesTotal) || 0)} />
         <SummaryMetric label="Gross amount" value={currency.format(summary.grossAmount)} />
-        <SummaryMetric label={`Supplier rebate (${summary.rebatePercent}%)`} value={Number(summary.rebateAmount) > 0 ? `-${currency.format(summary.rebateAmount)}` : currency.format(0)} />
+        <SummaryMetric label={rebate.label} value={rebate.value} />
         <SummaryMetric label="Net payable" value={currency.format(summary.netPayable)} featured />
         <SummaryMetric label="Pending balance" value={currency.format(summary.balanceAmount)} />
         <SummaryMetric label="Payment status" value={summary.paymentStatus} />

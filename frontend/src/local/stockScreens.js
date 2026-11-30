@@ -68,7 +68,7 @@ export const purchaseEntryHeadings = ({ completing = false, editing = false, pen
     return {
       eyebrow: "Complete a pending bill",
       title: supplier ? `Complete the bill from ${supplier}` : "Complete the pending bill",
-      subtitle: "Enter the supplier's bill: the final rate, charges and rebate. The stock is already in the shop.",
+      subtitle: "Enter the supplier's bill: the final rate and charges. The rebate is worked out from the payment date. The stock is already in the shop.",
       itemsEyebrow: "Final rates",
       itemsTitle: multiFruit > 1 ? "Final rate for each fruit" : "Final rate",
       itemsSubtitle: multiFruit > 1
