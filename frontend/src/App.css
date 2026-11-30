@@ -13648,3 +13648,399 @@ td.wrap-cell {
     font-size: var(--font-size-xl) !important;
   }
 }
+
+/* Purchase Entry -> Bill details (30 Nov 2026). Charges and payment on the left, the bill summary
+   on the right, read top to bottom like the bill. Stacks under 1100px. */
+.bill-details-layout {
+  display: grid;
+  grid-template-columns: minmax(0, 1.55fr) minmax(300px, 1fr);
+  gap: var(--space-5, 20px);
+  align-items: start;
+}
+
+.bill-details-layout.bill-details-single {
+  grid-template-columns: minmax(0, 1fr);
+}
+
+.bill-details-main {
+  display: grid;
+  gap: var(--space-4, 16px);
+  min-width: 0;
+}
+
+.bill-details-aside {
+  position: sticky;
+  top: calc(var(--topbar-height, 64px) + 12px);
+}
+
+.bill-section {
+  display: grid;
+  gap: var(--space-3, 12px);
+  padding: var(--space-4, 16px);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-md, 10px);
+  background: var(--card-veil);
+}
+
+.bill-section-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.bill-section-head h4 {
+  margin: 0;
+  color: var(--ink-strong);
+  font-size: 13px;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+}
+
+.bill-field-row {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: var(--space-3, 12px);
+}
+
+.bill-field-row.bill-field-row-4 {
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+}
+
+.bill-field-row label,
+.bill-details-main > label {
+  display: grid;
+  gap: 6px;
+  min-width: 0;
+}
+
+.bill-field-row input,
+.bill-field-row select {
+  width: 100%;
+  min-width: 0;
+}
+
+/* The listed charges sit inside the Charges box: a hairline, not a second card. */
+.bill-listed-charges.other-charges-panel {
+  margin: 0;
+  padding: var(--space-3, 12px) 0 0;
+  border: 0;
+  border-top: 1px solid var(--line-soft);
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
+}
+
+.bill-listed-charges .other-charges-head strong {
+  font-size: 13px;
+  color: var(--ink-body);
+}
+
+.bill-listed-charges .other-charges-head strong {
+  white-space: nowrap;
+}
+
+.bill-listed-charges .other-charges-head select {
+  width: auto;
+  min-width: 200px;
+  max-width: 260px;
+}
+
+/* One line per charge: name, its boxes, then its amount at the right edge. */
+.bill-listed-charges .other-charge-row {
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: end;
+  column-gap: 12px;
+}
+
+.bill-listed-charges .other-charge-fields {
+  flex-wrap: nowrap;
+}
+
+.bill-listed-charges .other-charge-name {
+  flex: 1 1 auto;
+  align-self: center;
+  color: var(--ink-strong);
+}
+
+.bill-listed-charges .other-charge-field input {
+  width: 110px;
+}
+
+.bill-listed-charges .other-charge-amount {
+  min-width: 96px;
+  margin: 0 0 10px;
+  color: var(--ink-strong);
+  font-weight: 600;
+  text-align: right;
+}
+
+.bill-details-layout + .button-row {
+  margin-top: var(--space-4, 16px);
+}
+
+.other-charges-empty.bill-listed-charges {
+  margin: 0;
+  padding-top: var(--space-3, 12px);
+  border-top: 1px solid var(--line-soft);
+  color: var(--ink-muted);
+}
+
+.bill-payment-choice {
+  justify-self: start;
+}
+
+.bill-rebate-note {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  padding: 10px 12px;
+  border: 1px solid var(--success-line);
+  border-radius: var(--radius-sm, 8px);
+  background: var(--success-soft);
+  color: var(--success-ink);
+  font-size: 13px;
+}
+
+.bill-rebate-note.is-error {
+  border-color: var(--danger-line);
+  background: var(--danger-soft);
+  color: var(--danger-ink);
+}
+
+.bill-rebate-label {
+  flex: none;
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+}
+
+/* The bill summary: one column of money lines, a rule over the gross, the net in bold. */
+.purchase-summary.bill-summary {
+  margin: 0;
+  padding: var(--space-4, 16px);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-md, 10px);
+  background: var(--card);
+  box-shadow: var(--shadow-card);
+}
+
+.bill-summary-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-bottom: 10px;
+}
+
+.bill-lines {
+  display: grid;
+  margin: 0;
+}
+
+.bill-line {
+  display: flex;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 6px 0;
+  font-size: 14px;
+}
+
+.bill-line dt {
+  color: var(--ink-muted);
+}
+
+.bill-line dd {
+  margin: 0;
+  color: var(--ink-body);
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+  white-space: nowrap;
+}
+
+.bill-line.bill-line-subtotal {
+  margin-top: 4px;
+  padding-top: 10px;
+  border-top: 1px solid var(--line);
+}
+
+.bill-line.bill-line-subtotal dt,
+.bill-line.bill-line-subtotal dd {
+  color: var(--ink-strong);
+  font-weight: 600;
+}
+
+.bill-line.bill-line-total {
+  margin: 6px 0 2px;
+  padding: 10px 0;
+  border-top: 2px solid var(--ink-strong);
+  border-bottom: 1px solid var(--line);
+}
+
+.bill-line.bill-line-total dt,
+.bill-line.bill-line-total dd {
+  color: var(--ink-strong);
+  font-size: 18px;
+  font-weight: 700;
+}
+
+.bill-summary-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-top: 10px;
+  color: var(--ink-muted);
+  font-size: 13px;
+}
+
+.bill-summary-foot strong {
+  color: var(--ink-strong);
+}
+
+/* Bills -> View bill: a purchase bill on paper. */
+.purchase-bill-modal {
+  width: min(760px, 100%);
+}
+
+.purchase-bill-sheet {
+  display: grid;
+  gap: var(--space-4, 16px);
+  margin: 0 var(--space-4, 16px);
+  padding: var(--space-5, 20px);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-md, 10px);
+  background: var(--card);
+}
+
+.purchase-bill-top {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  padding-bottom: var(--space-3, 12px);
+  border-bottom: 2px solid var(--ink-strong);
+}
+
+.purchase-bill-top h3 {
+  margin: 2px 0;
+  color: var(--ink-strong);
+  font-size: 20px;
+}
+
+.purchase-bill-shop {
+  color: var(--ink-muted);
+  font-size: 12px;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+}
+
+.purchase-bill-facts {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 12px;
+  margin: 0;
+}
+
+.purchase-bill-facts dt {
+  color: var(--ink-muted);
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+}
+
+.purchase-bill-facts dd {
+  margin: 2px 0 0;
+  color: var(--ink-strong);
+  font-weight: 600;
+}
+
+.purchase-bill-items {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 14px;
+}
+
+.purchase-bill-items th {
+  padding: 8px 6px;
+  border-bottom: 1px solid var(--line-strong, var(--line));
+  color: var(--ink-muted);
+  font-size: 11px;
+  letter-spacing: 0.06em;
+  text-align: left;
+  text-transform: uppercase;
+}
+
+.purchase-bill-items td {
+  padding: 9px 6px;
+  border-bottom: 1px solid var(--line-soft);
+  vertical-align: top;
+}
+
+.purchase-bill-items .numeric {
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+  white-space: nowrap;
+}
+
+.purchase-bill-items td small {
+  display: block;
+}
+
+.purchase-bill-bottom {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(260px, 1fr);
+  gap: var(--space-5, 20px);
+  align-items: start;
+}
+
+.purchase-bill-payment {
+  display: grid;
+  gap: 4px;
+  color: var(--ink-body);
+  font-size: 13px;
+}
+
+.purchase-bill-payment strong {
+  color: var(--ink-strong);
+  font-size: 15px;
+}
+
+.purchase-bill-notes {
+  margin: 8px 0 0;
+  padding: 8px 10px;
+  border-left: 3px solid var(--line);
+  color: var(--ink-body);
+}
+
+.purchase-bill-actions {
+  justify-content: flex-end;
+  padding: var(--space-4, 16px);
+}
+
+@media (max-width: 1100px) {
+  .bill-details-layout {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .bill-details-aside {
+    position: static;
+  }
+}
+
+@media (max-width: 720px) {
+  .bill-field-row,
+  .bill-field-row.bill-field-row-4,
+  .purchase-bill-facts,
+  .purchase-bill-bottom {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .purchase-bill-bottom {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
