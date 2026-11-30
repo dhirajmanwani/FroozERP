@@ -250,6 +250,7 @@ const ACTOR_ROUTES = [
   "DELETE /settings/mandi-tax-rules/:id",
   "DELETE /settings/rebate-rules/:id",
   "DELETE /users/:id",
+  "GET /accounts/supplier-open-bills",
   "GET /api/integrations/email/status",
   "GET /api/integrations/sms/status",
   "GET /auth/recovery/readiness-report",

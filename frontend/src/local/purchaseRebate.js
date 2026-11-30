@@ -1,0 +1,317 @@
+/**
+ * The supplier rebate, picked automatically by how quickly the supplier was paid.
+ *
+ * The owner's rules (Nov 2026), pinned by `purchaseRebate.test.mjs` and mirrored line for line in
+ * `backend/purchaseRebate.js`, which decides the money that is actually saved:
+ *
+ *   1. Days are counted from the goods' **arrival** (`purchases.purchase_date`) to the payment date,
+ *      in whole days on the calendar date. A payment dated before the arrival counts as 0 days.
+ *      `bill_date` is never the anchor: Complete Bill sets it to the completion day, which would
+ *      quietly give every late-completed bill extra days.
+ *   2. The rule is the active one with the **smallest** `pay_within_days` that is still >= the days.
+ *      None left means no rebate (0%).
+ *   3. The rebate is a percentage of the whole bill's gross: fruit, mandi tax, freight, labour,
+ *      other charges and crate charges.
+ *   4. "Paid now": the rebate applies only when the amount paid covers the bill after the rebate.
+ *      A short payment gets no rebate, and the shortfall is owed on the full gross.
+ *   5. "Credit (pay later)": no rebate when the bill is saved. It is decided by the payment in
+ *      Accounts that clears the bill (`settleBillRebate`).
+ *
+ * A date that is missing or not a real date is its own state (`BAD_DATE`). It is never shown as
+ * "0%": a rebate that could not be worked out is not a rebate of nothing.
+ */
+
+/** Paisa tolerance when comparing two rupee amounts. */
+export const MONEY_TOLERANCE = 0.005;
+
+const DAY_MS = 24 * 60 * 60 * 1000;
+
+/** A finite number, or NaN. Unlike `Number()`, an empty box or a null is not a zero. */
+const finiteOrNaN = (value) => {
+  if (value === null || value === undefined) return Number.NaN;
+  if (typeof value === "string" && value.trim() === "") return Number.NaN;
+  const parsed = Number(value);
+  return Number.isFinite(parsed) ? parsed : Number.NaN;
+};
+
+/** A finite number, or 0 for an amount that is absent. Only for money fields where absent means none. */
+const amountOrZero = (value) => {
+  const parsed = finiteOrNaN(value);
+  return Number.isFinite(parsed) ? parsed : 0;
+};
+
+/** Money rounds to 2 decimals; the EPSILON nudge keeps 1.005 from rounding down. */
+export const roundMoney = (value) => {
+  const number = amountOrZero(value);
+  const sign = number < 0 ? -1 : 1;
+  return (sign * Math.round((Math.abs(number) + Number.EPSILON) * 100)) / 100;
+};
+
+const text = (value) => (value === null || value === undefined ? "" : String(value).trim());
+
+const defaultMoney = (value) => `₹${roundMoney(value).toFixed(2)}`;
+
+/**
+ * The calendar day of a date key ("2026-11-30") or an ISO text ("2026-11-30T00:00:00"), as a UTC
+ * day number, or NaN. Only the first ten characters are read: Postgres DATE columns arrive as text.
+ * "2026-02-30" is NaN, not 2 March.
+ */
+const utcDay = (value) => {
+  const key = text(value).slice(0, 10);
+  const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(key);
+  if (!match) return Number.NaN;
+  const [year, month, day] = [Number(match[1]), Number(match[2]), Number(match[3])];
+  const time = Date.UTC(year, month - 1, day);
+  const check = new Date(time);
+  if (check.getUTCFullYear() !== year || check.getUTCMonth() !== month - 1 || check.getUTCDate() !== day) {
+    return Number.NaN;
+  }
+  return time / DAY_MS;
+};
+
+/** True for a real calendar date ("YYYY-MM-DD", optionally followed by a time). */
+export const isRebateDate = (value) => Number.isFinite(utcDay(value));
+
+/**
+ * Whole days from `fromDateKey` (arrival) to `toDateKey` (payment). NaN when either date is missing
+ * or not a real date. Negative clamps to 0.
+ */
+export const rebateDays = (fromDateKey, toDateKey) => {
+  const from = utcDay(fromDateKey);
+  const to = utcDay(toDateKey);
+  if (!Number.isFinite(from) || !Number.isFinite(to)) return Number.NaN;
+  return Math.max(0, Math.round(to - from));
+};
+
+/**
+ * The rule for a payment made `days` after arrival.
+ *
+ * Active rules only (`active !== false`). Among those with `pay_within_days >= days`, the smallest
+ * `pay_within_days` wins; a tie goes to the higher percentage. A rule whose days or percentage is
+ * missing is skipped, never read as 0 days or 0% (`pay_within_days` 0 is a real "same day" rule).
+ *
+ * @returns {{ rule: object|null, percent: number }}
+ */
+export const pickRebateRule = (rules, days) => {
+  const elapsed = finiteOrNaN(days);
+  if (!Number.isFinite(elapsed)) return { rule: null, percent: 0 };
+  let best = null;
+  for (const rule of Array.isArray(rules) ? rules : []) {
+    if (!rule || rule.active === false) continue;
+    const within = finiteOrNaN(rule.pay_within_days);
+    const percent = finiteOrNaN(rule.rebate_percent);
+    if (!Number.isFinite(within) || !Number.isFinite(percent) || percent < 0) continue;
+    if (within < elapsed) continue;
+    if (!best || within < best.within || (within === best.within && percent > best.percent)) {
+      best = { rule, within, percent };
+    }
+  }
+  return best ? { rule: best.rule, percent: best.percent } : { rule: null, percent: 0 };
+};
+
+/** Which date stops a rebate from being worked out: "ARRIVAL", "PAYMENT", or "" when both are fine. */
+const dateProblem = (arrivalDate, paymentDate) => {
+  if (!isRebateDate(arrivalDate)) return "ARRIVAL";
+  if (!isRebateDate(paymentDate)) return "PAYMENT";
+  return "";
+};
+
+/**
+ * The rebate on a bill being saved in Purchase Entry.
+ *
+ * @returns {{
+ *   status: "CREDIT"|"BAD_DATE"|"APPLIED"|"NO_RULE"|"ZERO_RULE"|"NOT_PAID_IN_FULL",
+ *   applies: boolean, days: number|null, rule: object|null, percent: number,
+ *   candidateRebate: number, amountDue: number, rebateAmount: number, netPayable: number,
+ *   paidAmount: number, dateProblem: string
+ * }}
+ * `percent` is the rule's percentage only when the rebate applies, so a summary never shows a
+ * percentage next to a rebate of ₹0. `candidateRebate` and `amountDue` say what full payment
+ * would have earned.
+ */
+export const decidePaidNowRebate = ({ rules, purchaseType, arrivalDate, paymentDate, grossAmount, paidAmount } = {}) => {
+  const gross = roundMoney(grossAmount);
+  const paid = roundMoney(paidAmount);
+  const none = {
+    applies: false,
+    days: null,
+    rule: null,
+    percent: 0,
+    candidateRebate: 0,
+    amountDue: gross,
+    rebateAmount: 0,
+    netPayable: gross,
+    paidAmount: paid,
+    dateProblem: "",
+  };
+  if (purchaseType !== "CASH") return { ...none, status: "CREDIT", paidAmount: 0 };
+
+  const problem = dateProblem(arrivalDate, paymentDate);
+  if (problem) return { ...none, status: "BAD_DATE", dateProblem: problem };
+
+  const days = rebateDays(arrivalDate, paymentDate);
+  const { rule, percent } = pickRebateRule(rules, days);
+  const candidateRebate = roundMoney(gross * percent / 100);
+  const amountDue = roundMoney(gross - candidateRebate);
+  const base = { ...none, days, rule, candidateRebate, amountDue };
+  if (!rule) return { ...base, status: "NO_RULE" };
+  if (candidateRebate <= 0) return { ...base, status: "ZERO_RULE" };
+  if (paid + MONEY_TOLERANCE >= amountDue) {
+    return { ...base, status: "APPLIED", applies: true, percent, rebateAmount: candidateRebate, netPayable: amountDue };
+  }
+  return { ...base, status: "NOT_PAID_IN_FULL" };
+};
+
+/**
+ * What "Paid now" fills in by itself: the bill after the automatic rebate for that payment date.
+ * The whole gross when the dates cannot be read (the rebate line then shows the date problem).
+ */
+export const paidNowAmountDue = ({ rules, arrivalDate, paymentDate, grossAmount } = {}) => (
+  decidePaidNowRebate({ rules, purchaseType: "CASH", arrivalDate, paymentDate, grossAmount, paidAmount: 0 }).amountDue
+);
+
+/**
+ * A payment made in Accounts against one completed bill.
+ *
+ * `bill` is a row of GET /accounts/supplier-open-bills:
+ * `{ purchase_date, gross_amount, rebate_amount, paid_amount, linked_paid, linked_rebate, general_paid }`.
+ * `general_paid` is the part the supplier's general payments (no bill chosen) already covered.
+ *
+ * - open = gross − bill rebate − paid with the bill − paid against it since − rebate given against it
+ * - potential = the rule's rebate on the whole gross, less any rebate the bill already carries
+ *   (an old credit bill completed with a rebate keeps it; nothing is counted twice). Never more than
+ *   what is open, so a rebate can never leave the supplier owing the shop.
+ * - amountToSettle = open − potential: the payment that clears the bill.
+ * - Only a payment that clears the bill earns the rebate. A smaller one counts towards clearing it
+ *   and earns nothing; a larger one is refused (the rest is a payment without a bill).
+ *
+ * @returns {{ status: string, open: number, days: number|null, rule: object|null, percent: number,
+ *   potential: number, amountToSettle: number, settles: boolean, rebateAmount: number,
+ *   paymentAmount: number, refusal: string, dateProblem: string }}
+ */
+export const settleBillRebate = ({ rules, bill, paymentDate, paymentAmount, money = defaultMoney } = {}) => {
+  const gross = roundMoney(bill?.gross_amount);
+  const open = roundMoney(
+    gross
+      - amountOrZero(bill?.rebate_amount)
+      - amountOrZero(bill?.paid_amount)
+      - amountOrZero(bill?.linked_paid)
+      - amountOrZero(bill?.linked_rebate)
+      - amountOrZero(bill?.general_paid)
+  );
+  const amount = finiteOrNaN(paymentAmount);
+  const base = {
+    open,
+    days: null,
+    rule: null,
+    percent: 0,
+    potential: 0,
+    amountToSettle: Math.max(0, open),
+    settles: false,
+    rebateAmount: 0,
+    paymentAmount: Number.isFinite(amount) ? roundMoney(amount) : Number.NaN,
+    refusal: "",
+    dateProblem: "",
+  };
+  if (open <= MONEY_TOLERANCE) {
+    return { ...base, status: "SETTLED", amountToSettle: 0, refusal: "This bill is already paid. Choose another bill, or pay without a bill." };
+  }
+  const problem = dateProblem(bill?.purchase_date, paymentDate);
+  if (problem) {
+    return {
+      ...base,
+      status: "BAD_DATE",
+      dateProblem: problem,
+      refusal: problem === "PAYMENT" ? "Choose the payment date." : "This bill has no arrival date, so its rebate cannot be worked out.",
+    };
+  }
+  const days = rebateDays(bill.purchase_date, paymentDate);
+  const { rule, percent } = pickRebateRule(rules, days);
+  const ruleRebate = roundMoney(gross * percent / 100);
+  const potential = Math.min(
+    open,
+    Math.max(0, roundMoney(ruleRebate - amountOrZero(bill?.rebate_amount) - amountOrZero(bill?.linked_rebate))),
+  );
+  const amountToSettle = roundMoney(open - potential);
+  const decided = { ...base, days, rule, percent: potential > 0 ? percent : 0, potential, amountToSettle };
+  if (!Number.isFinite(amount) || amount < 0) {
+    return { ...decided, status: "NO_AMOUNT", refusal: "Enter the amount paid." };
+  }
+  if (amount > amountToSettle + MONEY_TOLERANCE) {
+    return {
+      ...decided,
+      status: "OVERPAY",
+      refusal: potential > 0
+        ? `This bill needs only ${money(amountToSettle)} to clear after the ${money(potential)} rebate. Record the rest as a payment without a bill.`
+        : `This bill needs only ${money(amountToSettle)} to clear. Record the rest as a payment without a bill.`,
+    };
+  }
+  if (amount + MONEY_TOLERANCE >= amountToSettle) {
+    return {
+      ...decided,
+      status: potential > 0 ? "APPLIED" : rule ? "ZERO_RULE" : "NO_RULE",
+      settles: true,
+      rebateAmount: potential,
+    };
+  }
+  return { ...decided, status: "PART_PAYMENT" };
+};
+
+/** "2", "2.5" -- a NUMERIC(6,3) "2.000" read as a person writes it. */
+const percentWords = (percent) => `${Number(amountOrZero(percent).toFixed(3))}%`;
+
+const dayWords = (days) => (days === 0 ? "on the arrival day" : `${days} day${days === 1 ? "" : "s"} after arrival`);
+
+const ruleName = (rule) => text(rule?.rule_name) || "Rebate";
+
+/**
+ * One plain sentence for the screen, from `decidePaidNowRebate` or `settleBillRebate`.
+ *
+ * @returns {{ text: string, isError: boolean }} `isError` for a state that must not be read as a
+ * rebate of nothing: a date that cannot be read, an amount the bill cannot take, a bill already paid.
+ */
+export const rebateExplanation = (decision, { money = defaultMoney } = {}) => {
+  const status = decision?.status;
+  const days = decision?.days;
+  switch (status) {
+    case "CREDIT":
+      return {
+        text: "No rebate now. It is worked out when you pay this supplier in Accounts, counting days from the arrival date.",
+        isError: false,
+      };
+    case "BAD_DATE":
+      return {
+        text: decision.dateProblem === "PAYMENT"
+          ? "Rebate not worked out: enter the payment date."
+          : "Rebate not worked out: enter the arrival date.",
+        isError: true,
+      };
+    case "APPLIED":
+      return {
+        text: `Paid ${dayWords(days)}: ${ruleName(decision.rule)}, ${percentWords(decision.percent)} rebate ${money(decision.rebateAmount)}`,
+        isError: false,
+      };
+    case "NO_RULE":
+      return { text: `No rebate: paid ${dayWords(days)}`, isError: false };
+    case "ZERO_RULE":
+      return { text: `No rebate: paid ${dayWords(days)} (${ruleName(decision.rule)}, 0%)`, isError: false };
+    case "NOT_PAID_IN_FULL":
+      return {
+        text: `No rebate: ${ruleName(decision.rule)} gives ${money(decision.candidateRebate)} only if ${money(decision.amountDue)} is paid in full.`,
+        isError: false,
+      };
+    case "PART_PAYMENT":
+      return {
+        text: decision.potential > 0
+          ? `No rebate: this payment does not clear the bill. Pay ${money(decision.amountToSettle)} to clear it and get ${money(decision.potential)} rebate.`
+          : `No rebate: this payment does not clear the bill (paid ${dayWords(days)}).`,
+        isError: false,
+      };
+    case "OVERPAY":
+    case "SETTLED":
+    case "NO_AMOUNT":
+      return { text: decision.refusal, isError: true };
+    default:
+      return { text: "Rebate not worked out.", isError: true };
+  }
+};

@@ -126,6 +126,7 @@ export const CLEAR = Object.freeze({
   // Purchases and stock
   purchases: "purchase entries",
   purchase_items: "purchase lines",
+  purchase_charges: "crate and other charges on purchase bills",
   purchase_audit_trail: "purchase edit/cancel history",
   inventory_batches: "inventory lots (all stock lives here; products have no stock column)",
   stock_transactions: "stock movements",

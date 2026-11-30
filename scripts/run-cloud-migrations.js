@@ -121,6 +121,14 @@ const migrationFiles = [
   // file `verifyDeclaredSchema` refuses to start the backend, and once it did every customer order
   // push would 500 on the missing column. Must run after 015 (customer_orders).
   "backend/migrations/cloud/027_deliveries.sql",
+  // 028 (30 Nov 2026) adds `supplier_payments.purchase_id` (a payment against one completed bill)
+  // with `rebate_days`, `rebate_percent` and `rebate_rule_name` (the rebate the server decided when
+  // that payment cleared the bill), and creates `purchase_charges` (crate and other typed charges on
+  // a purchase bill, a mirror of sale_charges). All of it is declared in `initializeDatabase()`,
+  // which never runs on a hosted deployment, so without this file `verifyDeclaredSchema` refuses to
+  // start the backend, and once it did every payment list and purchase list would 500. Must run
+  // after 015 (charge_types).
+  "backend/migrations/cloud/028_purchase_rebate_and_charges.sql",
 ];
 
 module.exports = { migrationFiles, deliberatelyNotRun };

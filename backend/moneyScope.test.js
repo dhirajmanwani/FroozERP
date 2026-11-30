@@ -86,6 +86,8 @@ const COMPANY_ROUTES = [
   "/customer-summary",
   "/supplier-payments",
   "/pending-bills/customer",
+  // A supplier's open bills, for "Pay against bill" (30 Nov 2026): a balance, bill by bill.
+  "/accounts/supplier-open-bills?account_key=SUPPLIER-1",
 ];
 
 /**
