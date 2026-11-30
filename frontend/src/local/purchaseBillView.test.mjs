@@ -96,3 +96,20 @@ test("an online sign-in keeps the crate and other charge list, and the screens d
   assert.match(bills, /onClick=\{\(\) => setViewingBill\(bill\)\}[^>]*>View bill</, "completed bills have View bill");
   assert.match(bills, /<PurchaseBillDialog bill=\{viewingBill\}/);
 });
+
+test("the bill and its charges fit a narrow or zoomed window", async () => {
+  const { readFileSync } = await import("node:fs");
+  const css = readFileSync(new URL("../App.css", import.meta.url), "utf8");
+  // Under 820px every table gets min-width 760px to scroll inside its wrapper. The bill's table has
+  // no wrapper, so it pushed the figures off the window (30 Nov 2026, the owner's laptop).
+  assert.match(css, /\.purchase-bill-items \{[^}]*min-width: 0;/);
+  assert.match(css, /\.purchase-bill-sheet > \* \{\s*min-width: 0;/);
+  // The two columns follow the card's width, not the window's.
+  assert.match(css, /\.bill-details-wrap \{\s*container-type: inline-size;/);
+  assert.match(css, /@container \(max-width: 820px\) \{\s*\.bill-details-layout \{\s*grid-template-columns: minmax\(0, 1fr\);/);
+  // A charge's boxes wrap under its name instead of squeezing the name to one letter a line.
+  assert.match(css, /\.bill-listed-charges \.other-charge-fields \{\s*flex-wrap: wrap;/);
+  assert.match(css, /\.bill-listed-charges \.other-charge-name \{\s*flex: 1 1 100%;/);
+  const app = readFileSync(new URL("../App.jsx", import.meta.url), "utf8");
+  assert.match(app, /<div className="bill-details-wrap">/);
+});
