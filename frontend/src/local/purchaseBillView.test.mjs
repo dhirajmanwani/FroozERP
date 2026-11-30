@@ -1,0 +1,98 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { purchaseBillView, purchaseChargeLines, purchaseEntrySummary } from "./purchaseBillView.js";
+
+test("charge lines leave out zeros but keep an unreadable figure as a dash", () => {
+  const rows = purchaseChargeLines({
+    mandiTaxAmount: 160,
+    mandiTaxLabel: "Mandi tax (2%)",
+    freight: "250",
+    labour: 0,
+    typedOther: "",
+    lines: [{ id: 4, charge_name: "Crate", quantity: 10, amount: 200 }, { charge_name: "Hamali", quantity: 1, amount: 0 }],
+  });
+  assert.deepEqual(rows.map((row) => [row.label, row.amount]), [
+    ["Mandi tax (2%)", 160],
+    ["Freight", 250],
+    ["Other charges", null],
+    ["Crate × 10", 200],
+  ]);
+});
+
+test("Purchase Entry's summary reads like a bill: charges added, rebate, net and what was paid", () => {
+  const summary = {
+    basicAmount: 8000, mandiTaxPercent: "Mixed", mandiTaxAmount: 160, freightCharges: 250, labourCharges: 0,
+    typedOtherCharges: 0, otherCharges: 200, chargeLinesTotal: 200, grossAmount: 8610, rebatePercent: 3,
+    rebateAmount: 258.3, rebateDecision: { status: "APPLIED" }, netPayable: 8351.7, paidAmount: 8351.7,
+    balanceAmount: 0, paymentStatus: "Paid",
+  };
+  const paid = purchaseEntrySummary(summary, { chargeLines: [{ charge_name: "Crate", quantity: 10, amount: 200 }], purchaseType: "CASH" });
+  assert.deepEqual(paid.charges.map((row) => row.label), ["Mandi tax (by origin)", "Freight", "Crate × 10"]);
+  assert.equal(paid.rebate.label, "Rebate (3%)");
+  assert.equal(paid.rebate.amount, 258.3);
+  assert.equal(paid.net, 8351.7);
+  assert.equal(paid.paid, 8351.7);
+  assert.equal(paid.balance, 0);
+  assert.equal(paid.mandiTaxBadge, "Mandi tax by origin");
+
+  const credit = purchaseEntrySummary({ ...summary, rebateDecision: { status: "CREDIT" }, rebatePercent: 0, rebateAmount: 0 }, { purchaseType: "CREDIT" });
+  assert.equal(credit.rebate.amount, null, "credit: no rebate figure, never 0");
+  assert.equal(credit.rebate.note, "Worked out when paid");
+  assert.equal(credit.paid, null, "nothing paid with a credit bill is drawn");
+
+  const pending = purchaseEntrySummary({ basicAmount: 500, paymentStatus: "Bill Pending" });
+  assert.equal(pending.pending, true);
+  assert.equal(pending.itemsAmount, 500);
+  assert.equal(pending.net, null);
+});
+
+test("a saved bill reads back as a bill", () => {
+  const row = {
+    id: 42, supplier_name: "Rig Mandi", bill_number: "RM-77", purchase_date: "2026-11-28T00:00:00.000Z", bill_date: "2026-11-29",
+    created_by_name: "owner", purchase_status: "ACTIVE", purchase_bill_status: "BILL_COMPLETED",
+    basic_amount: "8000.00", mandi_tax_percent: "2.000", mandi_tax_amount: "160.00", freight_charges: "250.00", labour_charges: "0.00",
+    other_charges: "230.00", gross_amount: "8640.00", rebate_percent: "3.000", rebate_amount: "259.20", net_payable: "8380.80",
+    paid_amount: "8380.80", purchase_type: "CASH", payment_mode: "BANK_TRANSFER", payment_date: "2026-11-29", payment_reference_number: "UTR1",
+    purchase_charges: [{ id: 9, charge_name: "Crate", quantity: "10", rate: "20", amount: "200.00" }],
+    remarks: "Good lot",
+  };
+  const view = purchaseBillView({
+    ...row,
+    items: [
+      { ...row, purchase_item_id: 1, product_name: "Apple", quantity: "60", unit: "KG", purchase_rate: "80", lot_name: "A", lot_size: "Big" },
+      { ...row, purchase_item_id: 2, product_name: "Kiwi", quantity: "40", unit: "KG", purchase_rate: "80" },
+    ],
+  });
+  assert.equal(view.billNo, "42");
+  assert.equal(view.supplierBillNo, "RM-77");
+  assert.equal(view.purchaseDate, "2026-11-28");
+  assert.equal(view.status.label, "Bill complete");
+  assert.deepEqual(view.items.map((item) => [item.name, item.lot, item.amount]), [["Apple", "A / Big", 4800], ["Kiwi", "", 3200]]);
+  // other_charges 230 = 200 crate line + 30 typed.
+  assert.deepEqual(view.charges.map((row) => [row.label, row.amount]), [["Mandi tax (2%)", 160], ["Freight", 250], ["Other charges", 30], ["Crate × 10", 200]]);
+  assert.equal(view.rebate.label, "Rebate (3%)");
+  assert.equal(view.net, 8380.8);
+  assert.deepEqual([view.payment.label, view.payment.amount, view.payment.mode, view.payment.date, view.payment.reference], ["Paid with the bill", 8380.8, "Bank transfer", "2026-11-29", "UTR1"]);
+  assert.equal(view.notes, "Good lot");
+
+  const credit = purchaseBillView({ ...row, purchase_type: "CREDIT", paid_amount: "0", gross_amount: null, items: [row] });
+  assert.equal(credit.payment.label, "Credit");
+  assert.equal(credit.payment.amount, null);
+  assert.equal(credit.gross, null, "an unreadable gross is a dash, not ₹0");
+  assert.equal(purchaseBillView({ ...row, purchase_status: "CANCELLED" }).status.label, "Cancelled");
+});
+
+test("an online sign-in keeps the crate and other charge list, and the screens draw the bill", async () => {
+  const { readFileSync } = await import("node:fs");
+  const app = readFileSync(new URL("../App.jsx", import.meta.url), "utf8");
+  const start = app.indexOf("const fetchOnlineReferenceSnapshot = async");
+  const body = app.slice(start, app.indexOf("const hydrateOnlineSession", start));
+  // Without it applySettingsBundle emptied the list on every online sign-in, and Purchase Entry
+  // showed no crate charge until Settings had been opened.
+  assert.match(body, /offlineChargeTypes: /);
+  assert.match(app, /emptyNote="No crate or other listed charges are set up\./, "Purchase Entry says where the list is kept");
+  assert.match(app, /<PurchaseSummary chargeLines=\{purchaseChargesPriced\.lines\}/);
+  const bills = app.slice(app.indexOf("function PendingPurchaseBillsModule("), app.indexOf("const CUSTOMER_PAYMENT_MODES"));
+  assert.match(bills, /onClick=\{\(\) => setViewingBill\(bill\)\}[^>]*>View bill</, "completed bills have View bill");
+  assert.match(bills, /<PurchaseBillDialog bill=\{viewingBill\}/);
+});

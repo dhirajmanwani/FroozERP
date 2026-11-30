@@ -185,6 +185,7 @@ import { CLOUD_CALL_REFUSAL_CODES, createCloudCallGuard, createCloudCallRefusalE
 import { UNKNOWN_COUNTER_SCOPE, counterMaySell, resolveCounterScope } from "./local/locationScope";
 import { applyChargesToTotals, buildChargesForBill } from "./local/otherCharges";
 import { decidePaidNowRebate, paidNowAmountDue, rebateExplanation, settleBillRebate } from "./local/purchaseRebate";
+import { purchaseBillView, purchaseEntrySummary } from "./local/purchaseBillView";
 import { purchaseChargeSelections, purchaseChargesPayload, purchaseChargesProblem, typedOtherCharges } from "./local/purchaseCharges";
 import { buildInvoiceLayout, buildInvoiceText } from "./local/invoiceLayout";
 import {
@@ -4830,6 +4831,7 @@ function App() {
       rebateAmount,
       rebateDecision,
       netPayable,
+      paidAmount,
       balanceAmount: Math.max(netPayable - paidAmount, 0),
       effectiveCostPerUnit: quantity > 0 ? netPayable / quantity : 0,
       costPerUnit: costPerUnitSummary([{ quantity, unit: selectedPurchaseProduct?.unit }], netPayable),
@@ -4924,6 +4926,7 @@ function App() {
       rebateAmount,
       rebateDecision,
       netPayable,
+      paidAmount,
       balanceAmount: Math.max(netPayable - paidAmount, 0),
       effectiveCostPerUnit: receivedQuantity > 0 ? netPayable / receivedQuantity : 0,
       costPerUnit: costPerUnitSummary(items, netPayable),
@@ -4936,6 +4939,23 @@ function App() {
   const purchaseRebateNote = purchaseRebateDecision
     ? rebateExplanation(purchaseRebateDecision, { money: (value) => currency.format(value) })
     : null;
+
+  // Credit or Paid now. "Paid now" starts at the whole bill, mandi tax and charges included, less the
+  // rebate the payment date earns. Worked out from the gross here: the summary's own net is still the
+  // Credit one (no rebate) until this renders.
+  const choosePurchaseType = (value) => {
+    setPurchaseType(value);
+    if (value === "CASH" && !String(purchasePaidAmount || "").trim()) {
+      const paymentDay = purchasePaymentDate || toDateKey(new Date());
+      if (!purchasePaymentDate) setPurchasePaymentDate(paymentDay);
+      setPurchasePaidAmount(paidNowDefault(paidNowAmountDue({
+        rules: purchaseRules.rebateRules,
+        arrivalDate: purchaseDate,
+        paymentDate: paymentDay,
+        grossAmount: (editingPurchaseId && !completionLines ? purchaseSummary : purchaseCartSummary).grossAmount,
+      })));
+    }
+  };
 
   // Purchase Entry opened with "Complete Bill": a pending bill being finished, not amended.
   const purchaseCompleting = isPendingBillCompletion({
@@ -5308,6 +5328,9 @@ function App() {
         offlineSaleReturns: values.saleReturns || [],
         offlineWasteEntries: values.wasteEntries || [],
         productDuplicateWarning: values.duplicateLog?.message || "",
+        // The crate and other charge list. Left out, an online sign-in emptied it (applySettingsBundle
+        // reads it from here), so Purchase Entry and POS offered no charges until Settings was opened.
+        offlineChargeTypes: readChargeTypes(settingsPayload).length ? readChargeTypes(settingsPayload) : readChargeTypes(localBundle),
       },
     };
   };
@@ -11924,69 +11947,81 @@ function App() {
                 {!editingPurchaseId && purchaseCart.length === 0 && <div className="cart-empty">No items on this bill yet. Choose a product above and press Add item.</div>}
               </ModuleCard>
 
-              <ModuleCard eyebrow="Bill details" title="Charges, rebate and payment" onChange={clearPurchaseNotice} subtitle="Charges are shared across the items by value when the bill is saved.">
-                {purchaseBillStatus === "BILL_COMPLETED" && (
-                  <div className="form-grid supplier-form-grid">
-                    <Field label="Freight charges (₹)"><input type="number" min="0" step="0.01" value={purchaseFreightCharges} onChange={(event) => setPurchaseFreightCharges(event.target.value)} /></Field>
-                    <Field label="Labour charges (₹)"><input type="number" min="0" step="0.01" value={purchaseLabourCharges} onChange={(event) => setPurchaseLabourCharges(event.target.value)} /></Field>
-                    <Field label="Other charges (₹)"><input type="number" min="0" step="0.01" value={purchaseOtherCharges} onChange={(event) => setPurchaseOtherCharges(event.target.value)} /></Field>
-                    <Field label="Payment type">
-                      <select value={purchaseType} onChange={(event) => {
-                        setPurchaseType(event.target.value);
-                        // "Paid now" starts at the whole bill, mandi tax and charges included, less
-                        // the rebate the payment date earns. Worked out from the gross here: the
-                        // summary's own net is still the Credit one (no rebate) until this renders.
-                        if (event.target.value === "CASH" && !String(purchasePaidAmount || "").trim()) {
-                          const paymentDay = purchasePaymentDate || toDateKey(new Date());
-                          if (!purchasePaymentDate) setPurchasePaymentDate(paymentDay);
-                          setPurchasePaidAmount(paidNowDefault(paidNowAmountDue({
-                            rules: purchaseRules.rebateRules,
-                            arrivalDate: purchaseDate,
-                            paymentDate: paymentDay,
-                            grossAmount: (editingPurchaseId && !completionLines ? purchaseSummary : purchaseCartSummary).grossAmount,
-                          })));
-                        }
-                      }}>
-                        <option value="CREDIT">Credit (pay later)</option>
-                        <option value="CASH">Paid now</option>
-                      </select>
-                    </Field>
-                    {purchaseType === "CASH" && (
+              <ModuleCard
+                eyebrow="Bill details"
+                title={purchaseBillStatus === "BILL_COMPLETED" ? "Charges, payment and rebate" : "Notes and save"}
+                onChange={clearPurchaseNotice}
+                subtitle={purchaseBillStatus === "BILL_COMPLETED" ? "Charges are added to the bill and shared across the items by value." : "Charges, payment and rebate are entered when the bill is completed."}
+              >
+                <div className={purchasePlan.arrivalOnly ? "bill-details-layout bill-details-single" : "bill-details-layout"}>
+                  <div className="bill-details-main">
+                    {purchaseBillStatus === "BILL_COMPLETED" && (
                       <>
-                        <Field label="Payment mode">
-                          <select value={purchasePaymentMode} onChange={(event) => setPurchasePaymentMode(event.target.value)}>
-                            {supplierPaymentModes.map(([value, label]) => <option key={value} value={value}>{label}</option>)}
-                          </select>
-                        </Field>
-                        <Field label={<RequiredLabel>Amount paid (₹)</RequiredLabel>}><input id="purchase-paid" type="number" min="0" step="0.01" value={purchasePaidAmount} onChange={(event) => setPurchasePaidAmount(event.target.value)} /></Field>
-                        <Field label="Payment reference"><input value={purchasePaymentReference} onChange={(event) => setPurchasePaymentReference(event.target.value)} /></Field>
-                        <Field label={<RequiredLabel>Payment date</RequiredLabel>}><input id="purchase-payment-date" type="date" value={purchasePaymentDate} onChange={(event) => setPurchasePaymentDate(event.target.value)} /></Field>
+                        <section aria-labelledby="bill-charges-heading" className="bill-section">
+                          <div className="bill-section-head">
+                            <h4 id="bill-charges-heading">Charges</h4>
+                          </div>
+                          <div className="bill-field-row">
+                            <Field label="Freight (₹)"><input min="0" step="0.01" type="number" value={purchaseFreightCharges} onChange={(event) => setPurchaseFreightCharges(event.target.value)} /></Field>
+                            <Field label="Labour (₹)"><input min="0" step="0.01" type="number" value={purchaseLabourCharges} onChange={(event) => setPurchaseLabourCharges(event.target.value)} /></Field>
+                            <Field label="Other (₹)"><input min="0" step="0.01" type="number" value={purchaseOtherCharges} onChange={(event) => setPurchaseOtherCharges(event.target.value)} /></Field>
+                          </div>
+                          <OtherChargesPanel
+                            amountLabel="Rate each (₹)"
+                            canTypeAmount
+                            chargeTypes={chargeTypes}
+                            className="bill-listed-charges"
+                            emptyNote="No crate or other listed charges are set up. Add them in Settings → Other Charges, and they appear here."
+                            lines={purchaseChargesPriced.lines}
+                            onChange={setPurchaseChargeRows}
+                            refusals={purchaseChargesPriced.refusals}
+                            selections={purchaseChargeRows}
+                            title="Crate and listed charges"
+                          />
+                        </section>
+                        <section aria-labelledby="bill-payment-heading" className="bill-section">
+                          <div className="bill-section-head">
+                            <h4 id="bill-payment-heading">Payment</h4>
+                          </div>
+                          <div aria-labelledby="bill-payment-heading" className="settings-tabs bill-payment-choice" role="radiogroup">
+                            {[["CREDIT", "Credit (pay later)"], ["CASH", "Paid now"]].map(([value, label]) => (
+                              <button aria-checked={purchaseType === value} className={purchaseType === value ? "tab-active" : ""} key={value} onClick={() => choosePurchaseType(value)} role="radio" type="button">{label}</button>
+                            ))}
+                          </div>
+                          {purchaseType === "CASH" && (
+                            <div className="bill-field-row bill-field-row-4">
+                              <Field label={<RequiredLabel>Payment date</RequiredLabel>}><input id="purchase-payment-date" type="date" value={purchasePaymentDate} onChange={(event) => setPurchasePaymentDate(event.target.value)} /></Field>
+                              <Field label="Mode">
+                                <select value={purchasePaymentMode} onChange={(event) => setPurchasePaymentMode(event.target.value)}>
+                                  {supplierPaymentModes.map(([value, label]) => <option key={value} value={value}>{label}</option>)}
+                                </select>
+                              </Field>
+                              <Field label={<RequiredLabel>Amount paid (₹)</RequiredLabel>}><input id="purchase-paid" min="0" step="0.01" type="number" value={purchasePaidAmount} onChange={(event) => setPurchasePaidAmount(event.target.value)} /></Field>
+                              <Field label="Reference"><input placeholder="UPI or cheque no." value={purchasePaymentReference} onChange={(event) => setPurchasePaymentReference(event.target.value)} /></Field>
+                            </div>
+                          )}
+                          {/* The rebate is picked by days from arrival to payment, not chosen. Said in one
+                              line; a date that cannot be read is an error, never "0%". */}
+                          {!purchasePlan.arrivalOnly && purchaseRebateNote && (
+                            <div className={purchaseRebateNote.isError ? "bill-rebate-note is-error" : "bill-rebate-note"} role="status">
+                              <span className="bill-rebate-label">Rebate</span>
+                              <span>{purchaseRebateNote.text}</span>
+                            </div>
+                          )}
+                        </section>
                       </>
                     )}
+                    <Field label="Bill notes"><textarea rows={2} value={purchaseRemarks} onChange={(event) => setPurchaseRemarks(event.target.value)} /></Field>
+                    {activeSuppliers.length === 0 && <p className="form-note">No suppliers yet. Add one with Add supplier before saving a purchase.</p>}
+                    {purchaseBillStatus === "BILL_PENDING" && <p className="form-note">The stock goes into the shop now. Profit on it stays provisional until the bill is completed in Bills.</p>}
                   </div>
-                )}
-                {purchaseBillStatus === "BILL_COMPLETED" && (
-                  <OtherChargesPanel
-                    amountLabel="Rate each (₹)"
-                    canTypeAmount
-                    chargeTypes={chargeTypes}
-                    lines={purchaseChargesPriced.lines}
-                    onChange={setPurchaseChargeRows}
-                    refusals={purchaseChargesPriced.refusals}
-                    selections={purchaseChargeRows}
-                    title="Crate and other charges"
-                  />
-                )}
-                {/* The rebate is picked by days from arrival to payment, not chosen. Said in one
-                    line; a date that cannot be read is an error, never "0%". */}
-                {purchaseBillStatus === "BILL_COMPLETED" && !purchasePlan.arrivalOnly && purchaseRebateNote && (
-                  <p className={purchaseRebateNote.isError ? "form-note stock-low" : "form-note"} role="status">{purchaseRebateNote.text}</p>
-                )}
-                <Field label="Bill notes"><textarea value={purchaseRemarks} onChange={(event) => setPurchaseRemarks(event.target.value)} /></Field>
-                {activeSuppliers.length === 0 && <p className="form-note">No suppliers yet. Add one with Add supplier before saving a purchase.</p>}
-                {purchaseBillStatus === "BILL_PENDING" && <p className="form-note">The stock goes into the shop now. Profit on it stays provisional until the bill is completed in Bills.</p>}
-                {/* Totals are the purchase's money; a role recording arrivals only does not see them. */}
-                {!purchasePlan.arrivalOnly && <PurchaseSummary summary={editingPurchaseId && !completionLines ? purchaseSummary : purchaseCartSummary} />}
+                  {/* Totals are the purchase's money; a role recording arrivals only does not see them. */}
+                  {!purchasePlan.arrivalOnly && (
+                    <aside className="bill-details-aside">
+                      <PurchaseSummary chargeLines={purchaseChargesPriced.lines} purchaseType={purchaseType} summary={editingPurchaseId && !completionLines ? purchaseSummary : purchaseCartSummary} />
+                    </aside>
+                  )}
+                </div>
                 <div className="button-row">
                   <button className="primary-button" disabled={purchaseSaveBusy} onClick={savePurchase}>
                     {purchaseSaveBusy
@@ -12017,6 +12052,7 @@ function App() {
 
           {activeView === "pending-bills" && (
             <PendingBillsModule
+              businessName={(brandIdentityStore.getSnapshot() || DEFAULT_BRAND_IDENTITY).title || settingsData.businessSettings?.business_name || ""}
               canManagePending={canManagePendingPurchaseBills(user.role)}
               canSeeCompleted={canSeeCompletedBills({ role: user.role, permissions: rolePermissionMap.get(user.role) })}
               // Customer Payments from the role's permission map (Owner always), not a list of names.
@@ -16260,11 +16296,13 @@ const matchesPendingBillSearch = (values, search) => {
   return values.some((value) => String(value ?? "").toLowerCase().includes(text));
 };
 
-function PendingPurchaseBillsModule({ actionNotice = null, canManagePending = false, canSeeCompleted = false, loadState = { status: "ready", message: "" }, onCancelPurchase, onCompletePurchase, onEditPurchase, onOpenPurchaseAmendment, onReload, purchases, search = "" }) {
+function PendingPurchaseBillsModule({ actionNotice = null, businessName = "", canManagePending = false, canSeeCompleted = false, loadState = { status: "ready", message: "" }, onCancelPurchase, onCompletePurchase, onEditPurchase, onOpenPurchaseAmendment, onReload, purchases, search = "" }) {
   const [selectedSupplierKey, setSelectedSupplierKey] = useState("");
   // Pending (arrived, bill to follow) or Completed (final rate entered). Completed only for a role
   // that may see it (Settings -> Role Permissions -> Completed Bills; local/rolePermissions.js).
   const [billView, setBillView] = useState("pending");
+  // The completed bill open in "View bill", shown as a bill.
+  const [viewingBill, setViewingBill] = useState(null);
   const showingCompleted = canSeeCompleted && billView === "completed";
   // A failed or unfinished read of the purchases is said, never shown as "nothing pending" (logic E).
   const presentation = pendingPurchasesPresentation(loadState);
@@ -16394,8 +16432,12 @@ function PendingPurchaseBillsModule({ actionNotice = null, canManagePending = fa
                 <td>
                   {/* The server lets only Owner and Admin complete, edit or cancel a purchase bill
                       (requireRateManager). Anyone else got buttons that could only fail. */}
+                  {showingCompleted && !canManagePending && (
+                    <button className="table-action" onClick={() => setViewingBill(bill)} type="button">View bill</button>
+                  )}
                   {canManagePending ? (
                     <div className="button-row table-actions-row">
+                      {showingCompleted && <button className="table-action" onClick={() => setViewingBill(bill)} type="button">View bill</button>}
                       {!showingCompleted && <button className="primary-button compact-button" onClick={() => onCompletePurchase(purchase)} type="button">Complete bill</button>}
                       <button className="table-action" disabled={Boolean(changeBlock)} onClick={() => onEditPurchase(bill.items[0])} title={changeBlock || undefined} type="button">Edit</button>
                       <button className="danger-text-button" onClick={() => onCancelPurchase(purchase)} type="button">Cancel</button>
@@ -16412,13 +16454,14 @@ function PendingPurchaseBillsModule({ actionNotice = null, canManagePending = fa
           </div>
         </ModuleCard>
       )}
+      {viewingBill && <PurchaseBillDialog bill={viewingBill} businessName={businessName} onClose={() => setViewingBill(null)} />}
     </section>
   );
 }
 
 const CUSTOMER_PAYMENT_MODES = Object.freeze([["CASH", "Cash"], ["UPI", "UPI"], ["CARD", "Card"], ["BANK_TRANSFER", "Bank transfer"]]);
 
-function PendingBillsModule({ canManagePending = false, canReceivePayment = false, canSeeCompleted = false, customerPendingBills = { summary: [], invoices: [] }, customerPendingBillsError = "", customers = [], onCancelPurchase, onCompletePurchase, onEditPurchase, onOpenPurchaseAmendment, onReload, onViewInvoice, purchaseActionNotice = null, purchases, purchasesLoad = { status: "ready", message: "" }, user }) {
+function PendingBillsModule({ businessName = "", canManagePending = false, canReceivePayment = false, canSeeCompleted = false, customerPendingBills = { summary: [], invoices: [] }, customerPendingBillsError = "", customers = [], onCancelPurchase, onCompletePurchase, onEditPurchase, onOpenPurchaseAmendment, onReload, onViewInvoice, purchaseActionNotice = null, purchases, purchasesLoad = { status: "ready", message: "" }, user }) {
   const [activeTab, setActiveTab] = useState("purchase");
   const [selectedCustomerKey, setSelectedCustomerKey] = useState("");
   const [pendingSearch, setPendingSearch] = useState("");
@@ -16553,6 +16596,7 @@ function PendingBillsModule({ canManagePending = false, canReceivePayment = fals
       {activeTab === "purchase" && (
         <PendingPurchaseBillsModule
           actionNotice={purchaseActionNotice}
+          businessName={businessName}
           canManagePending={canManagePending}
           canSeeCompleted={canSeeCompleted}
           loadState={purchasesLoad}
@@ -29767,9 +29811,13 @@ const currentDateTimeLocal = () => {
  * cashier enters is the measurement and the count. Typing an amount is a separate, deliberate act
  * behind the same permission as typing a sale rate, and it is marked on the bill afterwards.
  */
-function OtherChargesPanel({ amountLabel = "Amount", canTypeAmount = false, chargeTypes = [], lines = [], onChange, refusals = [], selections = [], title = "Other Charges" }) {
+function OtherChargesPanel({ amountLabel = "Amount", canTypeAmount = false, chargeTypes = [], className = "", emptyNote = "", lines = [], onChange, refusals = [], selections = [], title = "Other Charges" }) {
   const available = chargeTypes.filter((type) => type && type.active !== false);
-  if (!available.length && !selections.length) return null;
+  // With nothing to offer the panel used to vanish, so a crate charge set up nowhere looked like a
+  // missing feature. Where `emptyNote` is given it says where the list is kept instead.
+  if (!available.length && !selections.length) {
+    return emptyNote ? <p className={`form-note other-charges-empty ${className}`.trim()}>{emptyNote}</p> : null;
+  }
 
   // Matched by the selection each line came from, never by position: a refused charge makes the two
   // lists different lengths, and position-matching would show one row's money under another's name.
@@ -29784,7 +29832,7 @@ function OtherChargesPanel({ amountLabel = "Amount", canTypeAmount = false, char
   };
 
   return (
-    <div className="totals other-charges-panel">
+    <div className={`totals other-charges-panel ${className}`.trim()}>
       <div className="other-charges-head">
         <strong>{title}</strong>
         <select
@@ -33848,47 +33896,120 @@ function InvoiceModal({ autoPrintMode = null, canCancel = false, canEdit = false
   );
 }
 
-function PurchaseSummary({ summary }) {
-  // A bill whose items come from different origins is taxed per item ("Mixed"), not at one rate.
-  const mixedTax = summary.mandiTaxPercent === "Mixed";
-  const taxWords = mixedTax ? "by origin" : `${summary.mandiTaxPercent}%`;
-  const costPerUnit = summary.costPerUnit || { known: false, label: "Cost per unit" };
-  // Credit: decided when paid. A date that cannot be read: a dash, never "0%" (local/purchaseRebate.js).
-  const rebateStatus = summary.rebateDecision?.status;
-  const rebate = rebateStatus === "CREDIT"
-    ? { label: "Supplier rebate", value: "When paid" }
-    : rebateStatus === "BAD_DATE"
-      ? { label: "Supplier rebate", value: MISSING_VALUE }
-      : {
-        label: `Supplier rebate (${summary.rebatePercent}%)`,
-        value: Number(summary.rebateAmount) > 0 ? `-${currency.format(summary.rebateAmount)}` : currency.format(0),
-      };
+// One money line of a bill: label left, figure right. `null` is a dash, never ₹0.
+function BillMoneyLine({ amount, className = "", label, negative = false, note = "" }) {
+  const figure = amount === null || amount === undefined
+    ? (note || MISSING_VALUE)
+    : `${negative && amount > 0 ? "−" : ""}${currency.format(amount)}`;
   return (
-    <section className="purchase-summary">
-      <div className="purchase-summary-heading">
-        <div>
-          <span className="eyebrow">Landed cost preview</span>
-          <h3>Purchase calculation</h3>
-        </div>
-        <span className="origin-rate">{mixedTax ? "Mandi tax by origin" : `Mandi tax ${summary.mandiTaxPercent}%`}</span>
+    <div className={`bill-line ${className}`.trim()}>
+      <dt>{label}</dt>
+      <dd>{figure}</dd>
+    </div>
+  );
+}
+
+// Purchase Entry's bill summary, read top to bottom like the bill (local/purchaseBillView.js).
+function PurchaseSummary({ chargeLines = [], purchaseType = "CREDIT", summary }) {
+  const view = purchaseEntrySummary(summary, { chargeLines, purchaseType });
+  const costPerUnit = summary?.costPerUnit || { known: false, label: "Cost per unit" };
+  return (
+    <section aria-label="Bill summary" className="purchase-summary bill-summary">
+      <div className="bill-summary-head">
+        <span className="eyebrow">{view.pending ? "Estimate" : "Bill summary"}</span>
+        {!view.pending && <span className="origin-rate">{view.mandiTaxBadge}</span>}
       </div>
-      <div className="purchase-summary-grid">
-        <SummaryMetric label="Basic amount" value={currency.format(summary.basicAmount)} />
-        <SummaryMetric label={`Mandi tax (${taxWords})`} value={currency.format(summary.mandiTaxAmount)} />
-        <SummaryMetric label="Freight charges" value={currency.format(summary.freightCharges)} />
-        <SummaryMetric label="Labour charges" value={currency.format(summary.labourCharges)} />
-        {/* Typed "Other charges" and the priced crate lines are shown apart; both are in the gross. */}
-        <SummaryMetric label="Other charges" value={currency.format(Number.isFinite(Number(summary.typedOtherCharges)) ? Number(summary.typedOtherCharges) : summary.otherCharges)} />
-        <SummaryMetric label="Crate and other charges" value={currency.format(Number(summary.chargeLinesTotal) || 0)} />
-        <SummaryMetric label="Gross amount" value={currency.format(summary.grossAmount)} />
-        <SummaryMetric label={rebate.label} value={rebate.value} />
-        <SummaryMetric label="Net payable" value={currency.format(summary.netPayable)} featured />
-        <SummaryMetric label="Pending balance" value={currency.format(summary.balanceAmount)} />
-        <SummaryMetric label="Payment status" value={summary.paymentStatus} />
-        {/* Only for items in one unit: 10 kg and 4 boxes are not "14 units" (local/stockScreens.js). */}
-        <SummaryMetric label={costPerUnit.label} value={costPerUnit.known ? currency.format(costPerUnit.value) : MISSING_VALUE} featured />
+      <dl className="bill-lines">
+        <BillMoneyLine amount={view.itemsAmount} label={view.pending ? "Items at expected rate" : "Items"} />
+        {view.charges.map((row) => <BillMoneyLine amount={row.amount} key={row.key} label={row.label} />)}
+        {!view.pending && (
+          <>
+            <BillMoneyLine amount={view.gross} className="bill-line-subtotal" label="Gross amount" />
+            <BillMoneyLine amount={view.rebate.amount} label={view.rebate.label} negative note={view.rebate.note} />
+            <BillMoneyLine amount={view.net} className="bill-line-total" label="Net payable" />
+            {view.paid !== null && <BillMoneyLine amount={view.paid} label="Paid now" />}
+            {view.balance !== null && <BillMoneyLine amount={view.balance} label="Balance" />}
+          </>
+        )}
+      </dl>
+      <div className="bill-summary-foot">
+        <span>{costPerUnit.label}: <strong>{costPerUnit.known ? currency.format(costPerUnit.value) : MISSING_VALUE}</strong></span>
+        <span className={view.pending ? "origin-rate" : view.status === "Paid" ? "stock-ok" : "origin-rate"}>{view.pending ? "Bill pending" : view.status === "Pending" ? "Not paid" : view.status}</span>
       </div>
     </section>
+  );
+}
+
+// A saved purchase bill, shown as a bill (Bills -> Completed -> View bill).
+function PurchaseBillDialog({ bill, businessName = "", onClose }) {
+  const view = purchaseBillView(bill);
+  useEffect(() => {
+    const onKey = (event) => { if (event.key === "Escape") onClose(); };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [onClose]);
+  return (
+    <div className="modal-backdrop" role="presentation" onClick={(event) => { if (event.target === event.currentTarget) onClose(); }}>
+      <section aria-labelledby="purchase-bill-title" aria-modal="true" className="invoice-modal purchase-bill-modal" role="dialog">
+        <div className="invoice-toolbar">
+          <div>
+            <span className="eyebrow">Purchase bill</span>
+            <strong id="purchase-bill-title">{`Bill #${view.billNo} · ${view.supplier}`}</strong>
+          </div>
+          <button aria-label="Close the bill" className="remove-button" onClick={onClose} type="button"><Icon name="close" /></button>
+        </div>
+        <article className="purchase-bill-sheet">
+          <header className="purchase-bill-top">
+            <div>
+              {businessName && <span className="purchase-bill-shop">{businessName}</span>}
+              <h3>{view.supplier}</h3>
+              {view.supplierBillNo && <span className="cell-note">{`Supplier bill ${view.supplierBillNo}`}</span>}
+            </div>
+            <span className={view.status.tone === "positive" ? "stock-ok" : view.status.tone === "negative" ? "stock-low" : "origin-rate"}>{view.status.label}</span>
+          </header>
+          <dl className="purchase-bill-facts">
+            <div><dt>Bill no.</dt><dd>{`#${view.billNo}`}</dd></div>
+            <div><dt>Arrived</dt><dd>{view.purchaseDate ? formatDisplayDate(view.purchaseDate) : MISSING_VALUE}</dd></div>
+            <div><dt>Bill date</dt><dd>{view.billDate ? formatDisplayDate(view.billDate) : MISSING_VALUE}</dd></div>
+            <div><dt>Entered by</dt><dd>{view.enteredBy || MISSING_VALUE}</dd></div>
+          </dl>
+          <table className="purchase-bill-items">
+            <thead>
+              <tr><th>Item</th><th className="numeric">Quantity</th><th className="numeric">Rate</th><th className="numeric">Amount</th></tr>
+            </thead>
+            <tbody>
+              {view.items.map((item) => (
+                <tr key={item.key}>
+                  <td><strong>{item.name}</strong>{item.lot && <small className="cell-note">{item.lot}</small>}</td>
+                  <td className="numeric">{item.quantity ?? MISSING_VALUE}</td>
+                  <td className="numeric">{item.rate === null ? MISSING_VALUE : currency.format(item.rate)}</td>
+                  <td className="numeric">{item.amount === null ? MISSING_VALUE : currency.format(item.amount)}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+          <div className="purchase-bill-bottom">
+            <div className="purchase-bill-payment">
+              <span className="eyebrow">Payment</span>
+              <strong>{view.payment.label}{view.payment.amount !== null ? ` ${currency.format(view.payment.amount)}` : ""}</strong>
+              {view.payment.mode && <span>{[view.payment.mode, view.payment.date ? formatDisplayDate(view.payment.date) : "", view.payment.reference].filter(Boolean).join(" · ")}</span>}
+              <small className="cell-note">{view.laterPaymentsNote}</small>
+              {view.notes && <p className="purchase-bill-notes">{view.notes}</p>}
+            </div>
+            <dl className="bill-lines purchase-bill-totals">
+              <BillMoneyLine amount={view.itemsAmount} label="Items" />
+              {view.charges.map((row) => <BillMoneyLine amount={row.amount} key={row.key} label={row.label} />)}
+              <BillMoneyLine amount={view.gross} className="bill-line-subtotal" label="Gross amount" />
+              <BillMoneyLine amount={view.rebate.amount} label={view.rebate.label} negative />
+              <BillMoneyLine amount={view.net} className="bill-line-total" label="Net payable" />
+            </dl>
+          </div>
+        </article>
+        <div className="button-row purchase-bill-actions">
+          <button className="secondary-button" onClick={onClose} type="button">Close</button>
+        </div>
+      </section>
+    </div>
   );
 }
 
