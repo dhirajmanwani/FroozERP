@@ -11953,6 +11953,7 @@ function App() {
                 onChange={clearPurchaseNotice}
                 subtitle={purchaseBillStatus === "BILL_COMPLETED" ? "Charges are added to the bill and shared across the items by value." : "Charges, payment and rebate are entered when the bill is completed."}
               >
+                <div className="bill-details-wrap">
                 <div className={purchasePlan.arrivalOnly ? "bill-details-layout bill-details-single" : "bill-details-layout"}>
                   <div className="bill-details-main">
                     {purchaseBillStatus === "BILL_COMPLETED" && (
@@ -12021,6 +12022,7 @@ function App() {
                       <PurchaseSummary chargeLines={purchaseChargesPriced.lines} purchaseType={purchaseType} summary={editingPurchaseId && !completionLines ? purchaseSummary : purchaseCartSummary} />
                     </aside>
                   )}
+                </div>
                 </div>
                 <div className="button-row">
                   <button className="primary-button" disabled={purchaseSaveBusy} onClick={savePurchase}>

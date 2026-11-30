@@ -13651,9 +13651,15 @@ td.wrap-cell {
 
 /* Purchase Entry -> Bill details (30 Nov 2026). Charges and payment on the left, the bill summary
    on the right, read top to bottom like the bill. Stacks under 1100px. */
+/* Sized by the card, not the window: with the sidebar open, or the app zoomed, a wide window still
+   leaves a narrow card, and the two columns then pushed the summary off the edge. */
+.bill-details-wrap {
+  container-type: inline-size;
+}
+
 .bill-details-layout {
   display: grid;
-  grid-template-columns: minmax(0, 1.55fr) minmax(300px, 1fr);
+  grid-template-columns: minmax(0, 1.55fr) minmax(280px, 1fr);
   gap: var(--space-5, 20px);
   align-items: start;
 }
@@ -13747,36 +13753,48 @@ td.wrap-cell {
   max-width: 260px;
 }
 
-/* One line per charge: name, its boxes, then its amount at the right edge. */
+/* One charge: its name on top, its boxes under it (they wrap when the card is narrow), and its
+   amount at the right edge. The boxes never squeeze the name to one letter per line. */
 .bill-listed-charges .other-charge-row {
-  grid-template-columns: minmax(0, 1fr) auto;
+  grid-template-columns: minmax(0, 1fr) minmax(90px, auto);
   align-items: end;
   column-gap: 12px;
 }
 
 .bill-listed-charges .other-charge-fields {
-  flex-wrap: nowrap;
+  flex-wrap: wrap;
+  min-width: 0;
 }
 
 .bill-listed-charges .other-charge-name {
-  flex: 1 1 auto;
-  align-self: center;
+  flex: 1 1 100%;
   color: var(--ink-strong);
+  overflow-wrap: break-word;
+}
+
+.bill-listed-charges .other-charge-field {
+  flex: 1 1 100px;
+  max-width: 140px;
 }
 
 .bill-listed-charges .other-charge-field input {
-  width: 110px;
+  width: 100%;
+  min-width: 0;
+}
+
+.bill-listed-charges .other-charge-row > .form-note {
+  max-width: 150px;
+  margin: 0 0 10px;
+  white-space: normal;
 }
 
 .bill-listed-charges .other-charge-amount {
-  min-width: 96px;
-  margin: 0 0 10px;
   color: var(--ink-strong);
   font-weight: 600;
   text-align: right;
 }
 
-.bill-details-layout + .button-row {
+.bill-details-wrap + .button-row {
   margin-top: var(--space-4, 16px);
 }
 
@@ -13906,6 +13924,7 @@ td.wrap-cell {
 }
 
 .purchase-bill-sheet {
+  container-type: inline-size;
   display: grid;
   gap: var(--space-4, 16px);
   margin: 0 var(--space-4, 16px);
@@ -13913,6 +13932,11 @@ td.wrap-cell {
   border: 1px solid var(--line);
   border-radius: var(--radius-md, 10px);
   background: var(--card);
+}
+
+/* Grid children shrink with the sheet instead of holding it open. */
+.purchase-bill-sheet > * {
+  min-width: 0;
 }
 
 .purchase-bill-top {
@@ -13959,10 +13983,23 @@ td.wrap-cell {
   font-weight: 600;
 }
 
+/* min-width 0 beats the narrow-window rule that gives every table 760px to scroll inside its own
+   wrapper; this one has no wrapper, so it pushed the bill's figures out of the window. */
 .purchase-bill-items {
   width: 100%;
+  min-width: 0;
   border-collapse: collapse;
   font-size: 14px;
+}
+
+.purchase-bill-items th,
+.purchase-bill-items td {
+  border-right: 0;
+}
+
+.purchase-bill-items td:first-child {
+  white-space: normal;
+  overflow-wrap: break-word;
 }
 
 .purchase-bill-items th {
@@ -14022,7 +14059,7 @@ td.wrap-cell {
   padding: var(--space-4, 16px);
 }
 
-@media (max-width: 1100px) {
+@container (max-width: 820px) {
   .bill-details-layout {
     grid-template-columns: minmax(0, 1fr);
   }
@@ -14032,11 +14069,10 @@ td.wrap-cell {
   }
 }
 
-@media (max-width: 720px) {
+@container (max-width: 560px) {
   .bill-field-row,
   .bill-field-row.bill-field-row-4,
-  .purchase-bill-facts,
-  .purchase-bill-bottom {
+  .purchase-bill-facts {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 
