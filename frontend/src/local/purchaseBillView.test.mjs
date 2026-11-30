@@ -104,6 +104,11 @@ test("the bill and its charges fit a narrow or zoomed window", async () => {
   // no wrapper, so it pushed the figures off the window (30 Nov 2026, the owner's laptop).
   assert.match(css, /\.purchase-bill-items \{[^}]*min-width: 0;/);
   assert.match(css, /\.purchase-bill-sheet > \* \{\s*min-width: 0;/);
+  // The Large and Extra Large text sizes force every other table to 920px; the bill's dialog is 760px.
+  // Declared after that floor and as specific as it, so it wins.
+  const floor = css.indexOf(':root[data-app-font-size="extra-large"] table:not(.bill-table)');
+  const lift = css.search(/:root\[data-app-font-size\] table\.purchase-bill-items \{\s*min-width: 0;/);
+  assert.ok(floor > 0 && lift > floor);
   // The two columns follow the card's width, not the window's.
   assert.match(css, /\.bill-details-wrap \{\s*container-type: inline-size;/);
   assert.match(css, /@container \(max-width: 820px\) \{\s*\.bill-details-layout \{\s*grid-template-columns: minmax\(0, 1fr\);/);

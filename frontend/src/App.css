@@ -113,6 +113,12 @@
     min-width: max(100%, 920px);
   }
 
+  /* Nor the purchase bill in Bills -> View bill: its dialog is 760px with no scroll wrapper, so
+     the 920px floor pushed the figures out of the box (30 Nov 2026, the owner's laptop). */
+  :root[data-app-font-size] table.purchase-bill-items {
+    min-width: 0;
+  }
+
   :root[data-app-font-size="large"] th,
   :root[data-app-font-size="large"] td,
   :root[data-app-font-size="extra-large"] th,
