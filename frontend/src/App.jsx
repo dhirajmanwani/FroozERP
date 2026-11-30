@@ -186,6 +186,7 @@ import { UNKNOWN_COUNTER_SCOPE, counterMaySell, resolveCounterScope } from "./lo
 import { applyChargesToTotals, buildChargesForBill } from "./local/otherCharges";
 import { decidePaidNowRebate, paidNowAmountDue, rebateExplanation, settleBillRebate } from "./local/purchaseRebate";
 import { purchaseBillView, purchaseEntrySummary } from "./local/purchaseBillView";
+import { showSignInExitButton } from "./local/exitControls";
 import { purchaseChargeSelections, purchaseChargesPayload, purchaseChargesProblem, typedOtherCharges } from "./local/purchaseCharges";
 import { buildInvoiceLayout, buildInvoiceText } from "./local/invoiceLayout";
 import {
@@ -10468,7 +10469,7 @@ function App() {
               <button className="recovery-link-button" disabled={loginBusy} type="button" onClick={() => setRecoveryOpen(true)}>
                 Forgot Username or Password?
               </button>
-              {/* One row of equal buttons: none of the three is more important than the others. */}
+              {/* One row of equal buttons: none is more important than the others. */}
               <div className="login-secondary-actions">
                 {isTauriRuntime() && (
                   <>
@@ -10480,13 +10481,17 @@ function App() {
                     </button>
                   </>
                 )}
-                <button className="secondary-button login-close-exit-button" disabled={loginBusy} type="button" onClick={requestControlledExit}>
-                  Close &amp; Exit
-                </button>
+                {/* Only with the counter screen lock on, when the window has no cross of its own
+                    (local/exitControls.js). Otherwise the cross closes FroozERP the same way. */}
+                {showSignInExitButton({ shellHasKioskLock: SHELL_CAPABILITIES.kioskLock, fullscreenLockEnabled: loginDeviceControlSettings.fullscreen_lock_enabled }) && (
+                  <button className="secondary-button login-close-exit-button" disabled={loginBusy} type="button" onClick={requestControlledExit}>
+                    Close &amp; Exit
+                  </button>
+                )}
               </div>
-              <small className="login-exit-helper">
-                {loginDeviceControlSettings.fullscreen_lock_enabled ? "Owner code required to close FroozERP" : "Close FroozERP safely"}
-              </small>
+              {showSignInExitButton({ shellHasKioskLock: SHELL_CAPABILITIES.kioskLock, fullscreenLockEnabled: loginDeviceControlSettings.fullscreen_lock_enabled }) && (
+                <small className="login-exit-helper">Owner code required to close FroozERP</small>
+              )}
             </div>
           </form>
           {deviceGate && (
