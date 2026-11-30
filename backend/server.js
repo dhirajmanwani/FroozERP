@@ -1320,6 +1320,9 @@ const PERMISSION_KEYS = [
   // other purchase. Lets a counter with only a Cashier put new stock on sale while the Owner, who
   // holds `purchases`, enters the rate later in Pending Bills.
   "stock_arrival",
+  // Completed supplier bills on the Bills screen (30 Nov 2026). Drawn by the screen only: Owner
+  // always, Admin unless unticked, other roles when ticked. Purchase History stays on `reports`.
+  "completed_bills",
   "supplier_accounts",
   "customer_accounts",
   "expenses",
@@ -25471,12 +25474,12 @@ const completePendingBillLines = async (client, { req, purchaseId, oldPurchase, 
   for (const line of lines) {
     const itemId = parsePositiveInteger(line?.purchase_item_id);
     if (!itemId || linesByItem.has(itemId)) {
-      return refuse(409, "The fruits sent do not match this arrival, so nothing was changed. Reload Pending Bills and try again.", "PURCHASE_COMPLETE_LINES_MISMATCH");
+      return refuse(409, "The fruits sent do not match this arrival, so nothing was changed. Reload Bills and try again.", "PURCHASE_COMPLETE_LINES_MISMATCH");
     }
     linesByItem.set(itemId, line);
   }
   if (linesByItem.size !== items.length || items.some((item) => !linesByItem.has(Number(item.id)))) {
-    return refuse(409, `This arrival has ${items.length} fruits and a final rate is needed for every one of them, so nothing was changed. Reload Pending Bills and try again.`, "PURCHASE_COMPLETE_LINES_MISMATCH");
+    return refuse(409, `This arrival has ${items.length} fruits and a final rate is needed for every one of them, so nothing was changed. Reload Bills and try again.`, "PURCHASE_COMPLETE_LINES_MISMATCH");
   }
 
   const entries = [];

@@ -116,10 +116,10 @@ const modules = [
   },
   {
     id: "pending-bills",
-    label: "Pending Bills",
+    label: "Bills",
     icon: "alert",
     shortcut: "7",
-    keywords: ["unpaid", "outstanding", "due", "credit", "supplier payment"],
+    keywords: ["unpaid", "outstanding", "due", "credit", "supplier payment", "pending bills", "completed bills", "supplier bills"],
     sections: [],
   },
   {

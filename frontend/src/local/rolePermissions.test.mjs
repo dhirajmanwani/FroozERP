@@ -240,3 +240,18 @@ test("Purchase Entry draws the arrival-only plan", () => {
   assert.match(app, /disabled=\{purchasePlan\.arrivalOnly \|\| Boolean\(completionLines\)/, "the entry type is fixed for an arrival-only role");
   assert.match(app, /readOnly=\{purchasePlan\.saleRateFromProduct\}/, "the sale rate is the product's, shown read-only");
 });
+
+test("completed bills: Owner always, Admin by default, other roles only when ticked", async () => {
+  const { canSeeCompletedBills, permissionMatrixDraft } = await import("./rolePermissions.js");
+  assert.equal(canSeeCompletedBills({ role: "Owner", permissions: { completed_bills: false } }), true);
+  assert.equal(canSeeCompletedBills({ role: "Admin", permissions: {} }), true);
+  assert.equal(canSeeCompletedBills({ role: "Admin", permissions: { completed_bills: false } }), false, "the Owner can untick it for Admin");
+  assert.equal(canSeeCompletedBills({ role: "Purchase Manager", permissions: { purchases: true } }), false);
+  assert.equal(canSeeCompletedBills({ role: "Purchase Manager", permissions: { completed_bills: true } }), true);
+  // A map saved before the key existed: the matrix shows the default, so saving keeps it.
+  assert.equal(permissionMatrixDraft("Admin", { purchases: true }).completed_bills, true);
+  assert.equal(permissionMatrixDraft("Purchase Manager", { purchases: true }).completed_bills, false);
+  assert.equal(permissionMatrixDraft("Admin", { completed_bills: false }).completed_bills, false);
+  const backend = readFileSync(new URL("../../../backend/server.js", import.meta.url), "utf8");
+  assert.match(backend, /const PERMISSION_KEYS = \[[\s\S]*?"completed_bills",[\s\S]*?\];/, "the server saves the key");
+});

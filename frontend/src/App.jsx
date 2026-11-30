@@ -275,7 +275,7 @@ import {
   preserveVerifiedLocalCollection,
   preserveVerifiedLocalValue,
 } from "./local/cloudAvailability";
-import { PURCHASE_FORM_AFTER_SAVE, completionLinesPayload, completionLinesProblem, groupPurchaseBills, pendingCompletionLines, pendingItemRate, purchaseChangeBlock, purchaseHistoryAmounts, purchaseFormAfterSave, purchaseItemCounts, purchaseRowNet } from "./local/purchaseRows";
+import { PURCHASE_FORM_AFTER_SAVE, completionLinesPayload, billsBySupplier, completionLinesProblem, groupPurchaseBills, pendingCompletionLines, pendingItemRate, purchaseChangeBlock, purchaseHistoryAmounts, purchaseFormAfterSave, purchaseItemCounts, purchaseRowNet } from "./local/purchaseRows";
 import {
   describeFrostTransportFailure,
   hasCloudSession,
@@ -391,7 +391,7 @@ import {
 import { describeEnrolmentAttempt, readPastedActivation } from "./local/activationEnrolment";
 import { describeInitialPullFailure } from "./local/freshDeviceOnboarding";
 import { plainRefusalMessage } from "./local/refusalMessages";
-import { PENDING_BILL_MANAGER_NOTE, accountMasterTypeOptions, accountPaymentShortcut, accountTabsFor, allowedPaymentAction, branchesScreenPlan, mayReadReports, canEditAccountRow, canManagePendingPurchaseBills, defaultAccountMasterType, isRateManagerRole, missingArrivalRateMessage, purchaseEntryPlan, resolveAccountPermissions, resolveModuleAccess } from "./local/rolePermissions";
+import { PENDING_BILL_MANAGER_NOTE, accountMasterTypeOptions, accountPaymentShortcut, accountTabsFor, allowedPaymentAction, branchesScreenPlan, mayReadReports, canEditAccountRow, canManagePendingPurchaseBills, canSeeCompletedBills, permissionMatrixDraft, defaultAccountMasterType, isRateManagerRole, missingArrivalRateMessage, purchaseEntryPlan, resolveAccountPermissions, resolveModuleAccess } from "./local/rolePermissions";
 import { findPurchaseSupplier, findSaleCustomer, overpaymentWarning, paymentBalancePreview, resolveOutstandingPresentation, supplierLedgerKey } from "./local/accountsPresentation";
 import { productStockKeyResolver, wasteEntryProductId } from "./local/wasteStock";
 import { UNDRAWN_TRANSFER_ACTION_NOTE, crateAllocationsForApproval, drawableTransferActions, transferActionId, transferItemsForSend } from "./local/distributionWrites";
@@ -1293,7 +1293,7 @@ const navigationItems = [
   ["orders", "Orders"],
   ["products", "Products"],
   ["purchase", "Purchase Entry"],
-  ["pending-bills", "Pending Bills"],
+  ["pending-bills", "Bills"],
   ["accounts", "Accounts"],
   ["returns", "Sale Returns"],
   ["waste", "Waste Management"],
@@ -11984,7 +11984,7 @@ function App() {
                 )}
                 <Field label="Bill notes"><textarea value={purchaseRemarks} onChange={(event) => setPurchaseRemarks(event.target.value)} /></Field>
                 {activeSuppliers.length === 0 && <p className="form-note">No suppliers yet. Add one with Add supplier before saving a purchase.</p>}
-                {purchaseBillStatus === "BILL_PENDING" && <p className="form-note">The stock goes into the shop now. Profit on it stays provisional until the bill is completed in Pending Bills.</p>}
+                {purchaseBillStatus === "BILL_PENDING" && <p className="form-note">The stock goes into the shop now. Profit on it stays provisional until the bill is completed in Bills.</p>}
                 {/* Totals are the purchase's money; a role recording arrivals only does not see them. */}
                 {!purchasePlan.arrivalOnly && <PurchaseSummary summary={editingPurchaseId && !completionLines ? purchaseSummary : purchaseCartSummary} />}
                 <div className="button-row">
@@ -12006,7 +12006,7 @@ function App() {
                     </button>
                   )}
                   {purchaseCompletedFor && (
-                    <button className="secondary-button" onClick={() => { setPurchaseCompletedFor(""); clearPurchaseNotice(); navigate("pending-bills"); }} type="button">Back to Pending Bills</button>
+                    <button className="secondary-button" onClick={() => { setPurchaseCompletedFor(""); clearPurchaseNotice(); navigate("pending-bills"); }} type="button">Back to Bills</button>
                   )}
                   {!editingPurchaseId && !purchaseCompletedFor && <button className="secondary-button" onClick={() => navigate("accounts")}>Add supplier</button>}
                 </div>
@@ -12018,6 +12018,7 @@ function App() {
           {activeView === "pending-bills" && (
             <PendingBillsModule
               canManagePending={canManagePendingPurchaseBills(user.role)}
+              canSeeCompleted={canSeeCompletedBills({ role: user.role, permissions: rolePermissionMap.get(user.role) })}
               // Customer Payments from the role's permission map (Owner always), not a list of names.
               canReceivePayment={resolveAccountPermissions({ role: user.role, permissions: rolePermissionMap.get(user.role) }).customerPayments}
               customerPendingBills={customerPendingBills}
@@ -16259,18 +16260,26 @@ const matchesPendingBillSearch = (values, search) => {
   return values.some((value) => String(value ?? "").toLowerCase().includes(text));
 };
 
-function PendingPurchaseBillsModule({ actionNotice = null, canManagePending = false, loadState = { status: "ready", message: "" }, onCancelPurchase, onCompletePurchase, onEditPurchase, onOpenPurchaseAmendment, onReload, purchases, search = "" }) {
+function PendingPurchaseBillsModule({ actionNotice = null, canManagePending = false, canSeeCompleted = false, loadState = { status: "ready", message: "" }, onCancelPurchase, onCompletePurchase, onEditPurchase, onOpenPurchaseAmendment, onReload, purchases, search = "" }) {
   const [selectedSupplierKey, setSelectedSupplierKey] = useState("");
+  // Pending (arrived, bill to follow) or Completed (final rate entered). Completed only for a role
+  // that may see it (Settings -> Role Permissions -> Completed Bills; local/rolePermissions.js).
+  const [billView, setBillView] = useState("pending");
+  const showingCompleted = canSeeCompleted && billView === "completed";
   // A failed or unfinished read of the purchases is said, never shown as "nothing pending" (logic E).
   const presentation = pendingPurchasesPresentation(loadState);
-  const basePendingRows = purchases.filter((purchase) =>
+  const wantedStatus = showingCompleted ? "BILL_COMPLETED" : "BILL_PENDING";
+  const baseRows = purchases.filter((purchase) =>
     purchase.purchase_status !== "CANCELLED" &&
-    purchase.purchase_bill_status === "BILL_PENDING"
+    (wantedStatus === "BILL_COMPLETED" ? purchase.purchase_bill_status === "BILL_COMPLETED" : purchase.purchase_bill_status === "BILL_PENDING")
   );
   // "Apple 5.000 Kg × ₹95.00 = ₹475.00" (local/stockScreens.js).
   const narration = (purchase) => pendingItemNarration(purchase, pendingItemRate(purchase), (value) => currency.format(value));
   const estimatedValue = (purchase) => Number(purchase.quantity || 0) * pendingItemRate(purchase);
-  const pendingRows = basePendingRows.filter((purchase) => matchesPendingBillSearch([
+  // A pending bill is worth its estimate; a completed one its own net (the bill's total, sent on
+  // every item row of that bill, so it is read once per bill).
+  const billValue = (bill) => (showingCompleted ? Number(bill.net_payable || 0) : bill.items.reduce((sum, item) => sum + estimatedValue(item), 0));
+  const matchingRows = baseRows.filter((purchase) => matchesPendingBillSearch([
     purchase.supplier_name,
     purchase.firm_name,
     purchase.purchase_date,
@@ -16284,41 +16293,45 @@ function PendingPurchaseBillsModule({ actionNotice = null, canManagePending = fa
     purchase.purchase_rate,
     estimatedValue(purchase),
     narration(purchase),
-    "Pending Bill",
+    showingCompleted ? "Completed Bill" : "Pending Bill",
   ], search));
   // One entry per bill: the rows are one per item (local/purchaseRows.js).
-  const pendingBills = groupPurchaseBills(pendingRows);
-  const supplierSummaries = [...pendingBills.reduce((map, bill) => {
-    const purchase = bill;
-    const key = String(purchase.supplier_id || purchase.supplier_name || "UNKNOWN");
-    const summary = map.get(key) || {
-      key,
-      supplier_id: purchase.supplier_id,
-      supplier_name: purchase.supplier_name || "Unknown supplier",
-      from: toDateKey(purchase.purchase_date),
-      to: toDateKey(purchase.purchase_date),
-      billCount: 0,
-      itemCount: 0,
-      estimatedValue: 0,
-      rows: [],
-    };
-    const date = toDateKey(purchase.purchase_date);
-    summary.from = date < summary.from ? date : summary.from;
-    summary.to = date > summary.to ? date : summary.to;
-    summary.billCount += 1;
-    summary.itemCount += bill.itemCount;
-    summary.estimatedValue += bill.items.reduce((sum, item) => sum + estimatedValue(item), 0);
-    summary.rows.push(bill);
-    map.set(key, summary);
-    return map;
-  }, new Map()).values()].sort((left, right) => left.supplier_name.localeCompare(right.supplier_name));
+  const bills = groupPurchaseBills(matchingRows);
+  const supplierSummaries = billsBySupplier(bills, { amountOf: billValue, dateOf: toDateKey });
   const selectedSupplier = supplierSummaries.find((summary) => summary.key === selectedSupplierKey);
   const selectedRows = selectedSupplier?.rows || [];
   const showFigures = presentation.figures;
+  const chooseView = (view) => {
+    setBillView(view);
+    setSelectedSupplierKey("");
+  };
+  const emptyMessage = presentation.kind === "loading"
+    ? "Loading bills…"
+    : presentation.kind === "failed"
+      ? MISSING_VALUE
+      : baseRows.length
+        ? "No bills match the search."
+        : showingCompleted
+          ? "No completed bills yet."
+          : "No bills are waiting. Stock entered as \"bill to follow\" appears here.";
 
   return (
     <section className="settings-layout">
-      <ModuleCard eyebrow="Supplier bills" title="Waiting for a bill, by supplier" subtitle="Stock that has arrived but whose supplier bill is not complete yet.">
+      <ModuleCard
+        eyebrow="Supplier bills"
+        title={showingCompleted ? "Completed bills, by supplier" : "Waiting for a bill, by supplier"}
+        subtitle={showingCompleted ? "Bills whose final rate is entered. Open a supplier to see or edit a bill." : "Stock that has arrived but whose supplier bill is not complete yet."}
+      >
+        {canSeeCompleted && (
+          <div className="bill-view-choice">
+            <Field label="Show">
+              <select aria-label="Show pending or completed bills" value={showingCompleted ? "completed" : "pending"} onChange={(event) => chooseView(event.target.value)}>
+                <option value="pending">Pending bills</option>
+                <option value="completed">Completed bills</option>
+              </select>
+            </Field>
+          </div>
+        )}
         {presentation.kind === "failed" && (
           <div className="error-banner" role="alert">
             {`${presentation.message} What is shown may be out of date.`}{" "}
@@ -16327,9 +16340,9 @@ function PendingPurchaseBillsModule({ actionNotice = null, canManagePending = fa
         )}
         {!selectedSupplier && <SaveNotice notice={actionNotice} />}
         <div className="purchase-summary-grid supplier-payment-preview">
-          <SummaryMetric label="Suppliers waiting" value={showFigures ? supplierSummaries.length : MISSING_VALUE} featured />
-          <SummaryMetric label="Bills waiting" value={showFigures ? pendingBills.length : MISSING_VALUE} />
-          <SummaryMetric label="Estimated value" value={showFigures ? currency.format(pendingRows.reduce((sum, row) => sum + estimatedValue(row), 0)) : MISSING_VALUE} />
+          <SummaryMetric label={showingCompleted ? "Suppliers" : "Suppliers waiting"} value={showFigures ? supplierSummaries.length : MISSING_VALUE} featured />
+          <SummaryMetric label={showingCompleted ? "Completed bills" : "Bills waiting"} value={showFigures ? bills.length : MISSING_VALUE} />
+          <SummaryMetric label={showingCompleted ? "Bill value" : "Estimated value"} value={showFigures ? currency.format(supplierSummaries.reduce((sum, summary) => sum + summary.value, 0)) : MISSING_VALUE} />
         </div>
         <DataTable className="pending-bills-table" headers={["Supplier", "From", "To", { label: "Bills", numeric: true }, { label: "Items", numeric: true }, { label: "Value", numeric: true }, ""]}>
           {supplierSummaries.map((summary) => (
@@ -16339,24 +16352,26 @@ function PendingPurchaseBillsModule({ actionNotice = null, canManagePending = fa
               <td>{formatDisplayDate(summary.to)}</td>
               <td>{summary.billCount}</td>
               <td>{summary.itemCount}</td>
-              <td>{currency.format(summary.estimatedValue)}</td>
+              <td>{currency.format(summary.value)}</td>
               <td><button className="table-action" onClick={() => setSelectedSupplierKey(summary.key)} type="button">View bills</button></td>
             </tr>
           ))}
           {supplierSummaries.length === 0 && (
             <tr>
-              <td className="empty-cell" colSpan={7}>
-                {presentation.kind === "loading" ? "Loading pending bills…" : presentation.kind === "failed" ? MISSING_VALUE : basePendingRows.length ? "No pending bills match the search." : "No bills are waiting. Stock entered as \"bill to follow\" appears here."}
-              </td>
+              <td className="empty-cell" colSpan={7}>{emptyMessage}</td>
             </tr>
           )}
         </DataTable>
       </ModuleCard>
 
       {selectedSupplier && (
-        <ModuleCard eyebrow="Bills from one supplier" title={selectedSupplier.supplier_name} subtitle="Complete a bill when the supplier's bill comes in. Edit or cancel an entry that was wrong.">
+        <ModuleCard
+          eyebrow={showingCompleted ? "Completed bills from one supplier" : "Bills from one supplier"}
+          title={selectedSupplier.supplier_name}
+          subtitle={showingCompleted ? "Edit a bill to change its rate, charges or payment, or cancel a wrong one." : "Complete a bill when the supplier's bill comes in. Edit or cancel an entry that was wrong."}
+        >
           <SaveNotice notice={actionNotice} />
-          <DataTable className="pending-bills-table" headers={["Arrived", "Items", { label: "Estimated", numeric: true }, "Actions"]}>
+          <DataTable className="pending-bills-table" headers={[showingCompleted ? "Date" : "Arrived", "Items", { label: showingCompleted ? "Bill value" : "Estimated", numeric: true }, "Actions"]}>
             {selectedRows.map((bill) => {
               const purchase = bill.items[0];
               const itemsNarration = bill.items.map(narration).join("; ");
@@ -16365,19 +16380,24 @@ function PendingPurchaseBillsModule({ actionNotice = null, canManagePending = fa
               // No row click: it used to open the amendment screen without saying so. The buttons
               // say what each one does.
               <tr key={bill.key}>
-                <td>{formatDisplayDate(purchase.purchase_date)}<small className="cell-note">{`Bill #${purchase.id}`}</small>{purchase.created_by_name && <small className="cell-note">{`Entered by ${purchase.created_by_name}`}</small>}</td>
+                <td>
+                  {formatDisplayDate(purchase.purchase_date)}
+                  <small className="cell-note">{`Bill #${purchase.id}`}</small>
+                  {showingCompleted && purchase.bill_number && <small className="cell-note">{`Supplier bill ${purchase.bill_number}`}</small>}
+                  {purchase.created_by_name && <small className="cell-note">{`Entered by ${purchase.created_by_name}`}</small>}
+                </td>
                 <td className="primary-cell purchase-items-cell">
                   <span title={itemsNarration}>{itemsNarration}</span>
                   {changeBlock && <small className="cell-note">{changeBlock}</small>}
                 </td>
-                <td>{currency.format(bill.items.reduce((sum, item) => sum + estimatedValue(item), 0))}</td>
+                <td>{currency.format(billValue(bill))}</td>
                 <td>
-                  {/* The server lets only Owner and Admin complete, edit or cancel a pending bill
-                      (requireRateManager). Anyone else got three buttons that could only fail. */}
+                  {/* The server lets only Owner and Admin complete, edit or cancel a purchase bill
+                      (requireRateManager). Anyone else got buttons that could only fail. */}
                   {canManagePending ? (
                     <div className="button-row table-actions-row">
-                      <button className="primary-button compact-button" onClick={() => onCompletePurchase(purchase)} type="button">Complete bill</button>
-                      <button className="table-action" disabled={Boolean(changeBlock)} onClick={() => onEditPurchase(purchase)} title={changeBlock || undefined} type="button">Edit</button>
+                      {!showingCompleted && <button className="primary-button compact-button" onClick={() => onCompletePurchase(purchase)} type="button">Complete bill</button>}
+                      <button className="table-action" disabled={Boolean(changeBlock)} onClick={() => onEditPurchase(bill.items[0])} title={changeBlock || undefined} type="button">Edit</button>
                       <button className="danger-text-button" onClick={() => onCancelPurchase(purchase)} type="button">Cancel</button>
                     </div>
                   ) : <small className="cell-note">{PENDING_BILL_MANAGER_NOTE}</small>}
@@ -16387,7 +16407,7 @@ function PendingPurchaseBillsModule({ actionNotice = null, canManagePending = fa
             })}
           </DataTable>
           <div className="button-row">
-            <button className="secondary-button" onClick={() => onOpenPurchaseAmendment(selectedRows[0]?.items[0])} type="button">Add forgotten item</button>
+            {!showingCompleted && <button className="secondary-button" onClick={() => onOpenPurchaseAmendment(selectedRows[0]?.items[0])} type="button">Add forgotten item</button>}
             <button className="secondary-button" onClick={() => setSelectedSupplierKey("")} type="button">Back to all suppliers</button>
           </div>
         </ModuleCard>
@@ -16398,7 +16418,7 @@ function PendingPurchaseBillsModule({ actionNotice = null, canManagePending = fa
 
 const CUSTOMER_PAYMENT_MODES = Object.freeze([["CASH", "Cash"], ["UPI", "UPI"], ["CARD", "Card"], ["BANK_TRANSFER", "Bank transfer"]]);
 
-function PendingBillsModule({ canManagePending = false, canReceivePayment = false, customerPendingBills = { summary: [], invoices: [] }, customerPendingBillsError = "", customers = [], onCancelPurchase, onCompletePurchase, onEditPurchase, onOpenPurchaseAmendment, onReload, onViewInvoice, purchaseActionNotice = null, purchases, purchasesLoad = { status: "ready", message: "" }, user }) {
+function PendingBillsModule({ canManagePending = false, canReceivePayment = false, canSeeCompleted = false, customerPendingBills = { summary: [], invoices: [] }, customerPendingBillsError = "", customers = [], onCancelPurchase, onCompletePurchase, onEditPurchase, onOpenPurchaseAmendment, onReload, onViewInvoice, purchaseActionNotice = null, purchases, purchasesLoad = { status: "ready", message: "" }, user }) {
   const [activeTab, setActiveTab] = useState("purchase");
   const [selectedCustomerKey, setSelectedCustomerKey] = useState("");
   const [pendingSearch, setPendingSearch] = useState("");
@@ -16534,6 +16554,7 @@ function PendingBillsModule({ canManagePending = false, canReceivePayment = fals
         <PendingPurchaseBillsModule
           actionNotice={purchaseActionNotice}
           canManagePending={canManagePending}
+          canSeeCompleted={canSeeCompleted}
           loadState={purchasesLoad}
           onCancelPurchase={onCancelPurchase}
           onCompletePurchase={onCompletePurchase}
@@ -26973,6 +26994,8 @@ const permissionLabels = [
   ["purchases", "Purchases"],
   // Records a stock arrival (bill to follow) and no other purchase; the stock sells at today's rate.
   ["stock_arrival", "Stock Arrival (bill to follow)"],
+  // Completed supplier bills in Bills; Owner and Admin by default, staff only when ticked.
+  ["completed_bills", "Completed Bills (see in Bills)"],
   ["supplier_accounts", "Supplier Accounts"],
   // A-4d. Kept adjacent to Supplier Accounts because the pair is the whole point: the two sides of
   // the account master are now separately grantable, so revoking one does not revoke the other.
@@ -27005,13 +27028,13 @@ const permissionLabels = [
 function PermissionSettings({ canManage, notice = null, onClearNotice = () => {}, onNotice = () => {}, onReload, roles, user }) {
   const [drafts, setDrafts] = useState(() => {
     const next = {};
-    for (const role of roles || []) next[role.role_name] = role.permissions || {};
+    for (const role of roles || []) next[role.role_name] = permissionMatrixDraft(role.role_name, role.permissions);
     return next;
   });
   const [savingRole, setSavingRole] = useState("");
   const roleRows = roles || [];
   const changedRoles = new Set(roleRows
-    .filter((role) => permissionLabels.some(([key]) => Boolean(drafts[role.role_name]?.[key]) !== Boolean(role.permissions?.[key])))
+    .filter((role) => permissionLabels.some(([key]) => Boolean(drafts[role.role_name]?.[key]) !== Boolean(permissionMatrixDraft(role.role_name, role.permissions)[key])))
     .map((role) => role.role_name));
   const toggle = (roleName, key) => {
     onClearNotice();

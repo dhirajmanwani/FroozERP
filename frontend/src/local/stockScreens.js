@@ -90,7 +90,7 @@ export const purchaseEntryHeadings = ({ completing = false, editing = false, pen
     eyebrow: "New purchase",
     title: "Purchase entry",
     subtitle: pending
-      ? "Stock that arrived without a bill. Add each fruit; the bill is completed later from Pending Bills."
+      ? "Stock that arrived without a bill. Add each fruit; the bill is completed later from Bills."
       : "Choose the supplier, add each fruit on the bill, then save.",
     itemsEyebrow: "Items",
     itemsTitle: "Fruit on this bill",
@@ -106,7 +106,7 @@ export const purchaseSavedMessage = ({ completing = false, editing = false, pend
   if (queuedOffline) return `Purchase${forSupplier} saved on this computer. It is sent to the cloud when the connection is back.`;
   if (completing) return `Bill completed${forSupplier}.`;
   if (editing) return `Purchase${forSupplier} corrected.`;
-  if (pending) return `Stock arrival${from} saved. The bill is waiting in Pending Bills.`;
+  if (pending) return `Stock arrival${from} saved. The bill is waiting in Bills.`;
   return `Purchase saved${forSupplier}.`;
 };
 

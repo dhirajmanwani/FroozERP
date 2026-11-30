@@ -101,11 +101,11 @@ const finiteNumber = (value) => {
  */
 export const pendingCompletionLines = (rows = []) => {
   const list = Array.isArray(rows) ? rows : [];
-  if (list.length === 0) return { error: "This arrival's fruits could not be read. Reload Pending Bills and try again." };
+  if (list.length === 0) return { error: "This arrival's fruits could not be read. Reload Bills and try again." };
   const lines = [];
   for (const row of list) {
     if (row?.purchase_item_id === null || row?.purchase_item_id === undefined || row?.purchase_item_id === "") {
-      return { error: "This arrival's fruits could not be told apart, so it cannot be completed from here yet. Reload Pending Bills and try again; if it repeats, the server needs updating." };
+      return { error: "This arrival's fruits could not be told apart, so it cannot be completed from here yet. Reload Bills and try again; if it repeats, the server needs updating." };
     }
     const expectedRate = pendingItemRate(row);
     lines.push({
@@ -197,3 +197,53 @@ export const PURCHASE_FORM_AFTER_SAVE = Object.freeze({ RESET_FORM: "RESET_FORM"
 export const purchaseFormAfterSave = ({ wasEditing = false, amendmentMode = false } = {}) => (
   amendmentMode && !wasEditing ? PURCHASE_FORM_AFTER_SAVE.CLEAR_ITEMS : PURCHASE_FORM_AFTER_SAVE.RESET_FORM
 );
+
+/**
+ * Supplier bills grouped by supplier, for the Bills screen's Pending and Completed lists.
+ *
+ * `bills` are `groupPurchaseBills` entries; `valueOf(bill)` is the money a bill counts for (an
+ * estimate for a pending arrival, the net payable for a completed bill). Suppliers come back in
+ * name order, and each supplier's bills newest first so the bill just entered is at the top.
+ */
+/**
+ * Bills (from `groupPurchaseBills`) grouped by supplier for the Bills screen: one row per supplier
+ * with its first and last bill date, bill and item counts and value, and its bills newest first.
+ * Pending and completed bills both use it; only the value differs (estimated for a pending bill,
+ * the bill's net for a completed one), so the caller passes `amountOf`. `dateOf` turns a stored
+ * date into a day key (the screen's `toDateKey`, which reads a timestamp in local time).
+ */
+export const billsBySupplier = (bills = [], { amountOf = () => 0, dateOf = (value) => String(value || "").slice(0, 10) } = {}) => {
+  const groups = new Map();
+  for (const bill of Array.isArray(bills) ? bills : []) {
+    const key = String(bill?.supplier_id || bill?.supplier_name || "UNKNOWN");
+    const date = bill?.purchase_date ? dateOf(bill.purchase_date) : "";
+    const group = groups.get(key) || {
+      key,
+      supplier_id: bill?.supplier_id,
+      supplier_name: bill?.supplier_name || "Unknown supplier",
+      from: date,
+      to: date,
+      billCount: 0,
+      itemCount: 0,
+      value: 0,
+      rows: [],
+    };
+    if (date && (!group.from || date < group.from)) group.from = date;
+    if (date && (!group.to || date > group.to)) group.to = date;
+    group.billCount += 1;
+    group.itemCount += Number(bill?.itemCount) || 0;
+    const value = Number(amountOf(bill));
+    group.value += Number.isFinite(value) ? value : 0;
+    group.rows.push({ bill, date });
+    groups.set(key, group);
+  }
+  return [...groups.values()]
+    .map((group) => ({
+      ...group,
+      value: Math.round(group.value * 100) / 100,
+      rows: group.rows
+        .sort((left, right) => right.date.localeCompare(left.date) || Number(right.bill?.id || 0) - Number(left.bill?.id || 0))
+        .map(({ bill }) => bill),
+    }))
+    .sort((left, right) => left.supplier_name.localeCompare(right.supplier_name));
+};
