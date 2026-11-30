@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
-import { completionLinesPayload, completionLinesProblem, groupPurchaseBills, pendingCompletionLines, pendingItemRate, purchaseChangeBlock, purchaseHistoryAmounts, purchaseItemCounts, purchaseRowNet } from "./purchaseRows.js";
+import { billsBySupplier, completionLinesPayload, completionLinesProblem, groupPurchaseBills, pendingCompletionLines, pendingItemRate, purchaseChangeBlock, purchaseHistoryAmounts, purchaseItemCounts, purchaseRowNet } from "./purchaseRows.js";
 
 const rows = [
   { id: 7, supplier_id: 1, product_name: "Apple", quantity: "10", net_payable: "900.00", item_net_payable: "500.00" },
@@ -149,4 +149,38 @@ test("after a save, an edited or completed purchase is let go; a forgotten item 
   const reset = app.slice(app.indexOf("  const resetPurchaseForm = () => {"), app.indexOf("  const resetPurchaseItemFields = () => {"));
   assert.match(reset, /setEditingPurchaseId\(null\);/);
   assert.match(reset, /setPurchaseAmendmentMode\(false\);/);
+});
+
+test("Bills groups bills by supplier, newest first, with the value the caller picks", () => {
+  const bills = groupPurchaseBills([
+    { id: 11, supplier_id: 2, supplier_name: "Ramesh", purchase_date: "2026-11-20", net_payable: "500.00" },
+    { id: 12, supplier_id: 2, supplier_name: "Ramesh", purchase_date: "2026-11-28", net_payable: "300.50" },
+    { id: 12, supplier_id: 2, supplier_name: "Ramesh", purchase_date: "2026-11-28", net_payable: "300.50" },
+    { id: 13, supplier_id: 1, supplier_name: "Anil", purchase_date: "2026-11-25", net_payable: "not a number" },
+  ]);
+  const groups = billsBySupplier(bills, { amountOf: (bill) => bill.net_payable });
+  assert.deepEqual(groups.map((group) => group.supplier_name), ["Anil", "Ramesh"]);
+  const ramesh = groups[1];
+  assert.equal(ramesh.billCount, 2, "a two-fruit bill counts once");
+  assert.equal(ramesh.itemCount, 3);
+  assert.equal(ramesh.value, 800.5, "each bill's net once, not once per fruit");
+  assert.equal(ramesh.from, "2026-11-20");
+  assert.equal(ramesh.to, "2026-11-28");
+  assert.deepEqual(ramesh.rows.map((bill) => bill.id), [12, 11], "newest bill first");
+  assert.equal(groups[0].value, 0, "an unreadable value adds nothing rather than NaN");
+  const shifted = billsBySupplier(bills, { dateOf: () => "2026-12-01" });
+  assert.equal(shifted[1].from, "2026-12-01", "the screen's own day key is used");
+  assert.deepEqual(billsBySupplier(null), []);
+});
+
+test("Bills offers Pending and Completed, and Completed only when the role may see it", () => {
+  const app = readFileSync(new URL("../App.jsx", import.meta.url), "utf8");
+  const start = app.indexOf("function PendingPurchaseBillsModule(");
+  const module = app.slice(start, app.indexOf("\nfunction ", start + 10));
+  assert.match(module, /purchase_bill_status === "BILL_COMPLETED"/);
+  assert.match(module, /billsBySupplier\(/);
+  assert.match(module, /\{canSeeCompleted && \(/, "the Completed choice is drawn only for a role that may see it");
+  assert.match(module, /onEditPurchase\(bill\.items\[0\]\)/, "a completed bill can be edited");
+  assert.match(app, /canSeeCompleted=\{canSeeCompletedBills\(/);
+  assert.match(app, /\["completed_bills", "Completed Bills \(see in Bills\)"\]/, "the tick is in Settings -> Role Permissions");
 });

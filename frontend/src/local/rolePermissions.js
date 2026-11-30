@@ -161,7 +161,7 @@ export const missingArrivalRateMessage = (productName) =>
  */
 export const canManagePendingPurchaseBills = (role) => isRateManagerRole(role);
 
-export const PENDING_BILL_MANAGER_NOTE = "Only the Owner or an Admin can complete, edit or cancel a pending bill.";
+export const PENDING_BILL_MANAGER_NOTE = "Only the Owner or an Admin can complete, edit or cancel a supplier bill.";
 
 /**
  * Account types this person may create or edit in Account Master. A customer account needs
@@ -257,4 +257,29 @@ export const allowedPaymentAction = (current, permissions = {}) => {
   ];
   if (allowed.includes(current)) return current;
   return allowed[0] || null;
+};
+
+/**
+ * Completed supplier bills in Bills (owner's rule, 30 Nov 2026: "completed wala ... staff ko
+ * dikhana ya na dikhana uska b option hona chahiye"). Owner always; Admin unless the Owner unticks
+ * it; any other role only when ticked in Settings -> Role Permissions. Pending bills are unchanged.
+ *
+ * This decides what the Bills screen draws. The purchase list itself is read on `purchases`, and
+ * Purchase History in Reports stays on `reports`.
+ */
+export const COMPLETED_BILLS_KEY = "completed_bills";
+
+export const canSeeCompletedBills = ({ role, permissions } = {}) =>
+  roleGrants({ role, permissions, key: COMPLETED_BILLS_KEY });
+
+/**
+ * A role's map as the permission matrix should show and save it. A key added after the role was
+ * saved is missing from its stored map; the matrix drew that as unticked, and the next Save wrote
+ * `false`, so an Admin would lose Completed bills just by saving an unrelated tick. Filled with the
+ * same default the screens use.
+ */
+export const permissionMatrixDraft = (roleName, permissions = {}) => {
+  const map = permissions && typeof permissions === "object" ? permissions : {};
+  if (defines(map, COMPLETED_BILLS_KEY)) return map;
+  return { ...map, [COMPLETED_BILLS_KEY]: canSeeCompletedBills({ role: roleName, permissions: map }) };
 };

@@ -2527,6 +2527,18 @@ td.origin-rate {
   gap: 8px;
 }
 
+/* Bills: the Pending / Completed choice above the supplier table. A plain labelled select, kept
+   narrow so it does not stretch across the card. */
+.bill-view-choice {
+  max-width: 260px;
+  margin-bottom: var(--space-3, 12px);
+}
+
+.bill-view-choice label {
+  display: grid;
+  gap: 6px;
+}
+
 /* Pending Bills' tab pair renders as .settings-tabs > button / .tab-active; it had no rule at all
    and showed as grey native buttons. It is the same segmented pill as the account tabs. */
 .settings-tabs {

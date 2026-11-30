@@ -81,7 +81,7 @@ test("a saved purchase is reported with what was saved and for whom", () => {
   assert.equal(purchaseSavedMessage({ supplierName: "Ramesh" }), "Purchase saved for Ramesh.");
   assert.equal(purchaseSavedMessage({ completing: true, editing: true, supplierName: "Ramesh" }), "Bill completed for Ramesh.");
   assert.equal(purchaseSavedMessage({ editing: true, supplierName: "Ramesh" }), "Purchase for Ramesh corrected.");
-  assert.match(purchaseSavedMessage({ pending: true, supplierName: "Ramesh" }), /^Stock arrival from Ramesh saved\. The bill is waiting in Pending Bills\.$/);
+  assert.match(purchaseSavedMessage({ pending: true, supplierName: "Ramesh" }), /^Stock arrival from Ramesh saved\. The bill is waiting in Bills\.$/);
   assert.match(purchaseSavedMessage({ queuedOffline: true, supplierName: "Ramesh" }), /saved on this computer/);
   assert.equal(purchaseSavedMessage({}), "Purchase saved.");
 });
