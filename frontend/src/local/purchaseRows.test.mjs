@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
-import { billsBySupplier, completionLinesPayload, completionLinesProblem, groupPurchaseBills, pendingCompletionLines, pendingItemRate, purchaseChangeBlock, purchaseHistoryAmounts, purchaseItemCounts, purchaseRowNet } from "./purchaseRows.js";
+import { billsBySupplier, completionLinesPayload, completionLinesProblem, groupPurchaseBills, keptLines, lineRemoved, pendingItemRate, purchaseHistoryAmounts, pendingCompletionLines, purchaseItemCounts, purchaseRowNet, toggleLineRemoved } from "./purchaseRows.js";
 
 const rows = [
   { id: 7, supplier_id: 1, product_name: "Apple", quantity: "10", net_payable: "900.00", item_net_payable: "500.00" },
@@ -27,13 +27,6 @@ test("ids are compared as opaque strings, never as numbers", () => {
   assert.equal(counts.get("4"), 1);
 });
 
-test("Edit is blocked only for a bill with several items, and the note no longer names Complete Bill", () => {
-  assert.equal(purchaseChangeBlock(1), "");
-  assert.equal(purchaseChangeBlock(undefined), "");
-  assert.match(purchaseChangeBlock(3), /3 fruits.*Cancel the bill and enter it again/);
-  assert.doesNotMatch(purchaseChangeBlock(3), /Complete/);
-});
-
 test("a several-item bill shows each item's own net, never the bill's net on every row", () => {
   assert.equal(purchaseRowNet(rows[0], 2), 500);
   assert.equal(purchaseRowNet(rows[1], 2), 400);
@@ -43,12 +36,14 @@ test("a several-item bill shows each item's own net, never the bill's net on eve
   assert.equal(purchaseRowNet({ net_payable: null, total_amount: "75" }, 1), 75, "one-item bills read as before");
 });
 
-test("Pending Bills and the amendment table use the grouping and the block", () => {
+test("Pending Bills and the amendment table use the grouping and the pending-only note", () => {
   const app = readFileSync(new URL("../App.jsx", import.meta.url), "utf8");
   const start = app.indexOf("function PendingPurchaseBillsModule(");
   const pending = app.slice(start, app.indexOf("\nfunction ", start + 10));
   assert.match(pending, /groupPurchaseBills\(/);
-  assert.match(pending, /purchaseChangeBlock\(/);
+  assert.match(pending, /PENDING_SEVERAL_FRUITS_NOTE/);
+  assert.doesNotMatch(app, /purchaseChangeBlock/, "a completed bill with several fruits is no longer blocked from Edit");
+  assert.match(app, /cancelPurchaseFruit\(purchase\)/);
   assert.doesNotMatch(pending, /key=\{purchase\.id\}/, "one React key per bill, not per item row");
   assert.match(app, /amendmentItemCounts/);
   assert.match(app, /purchaseRowNet\(purchase, /);
@@ -102,6 +97,23 @@ test("the request names each fruit by its purchase item id", () => {
     { purchase_item_id: 31, quantity: "10.000", purchase_rate: "40", lot_name: "A1", lot_size: "" },
     { purchase_item_id: 32, quantity: "5.000", purchase_rate: "95", lot_name: "", lot_size: "" },
   ]);
+});
+
+test("a fruit marked to come off needs no rate, is sent by id only, and leaves the totals", () => {
+  const { lines } = pendingCompletionLines(pendingRows);
+  const marked = toggleLineRemoved(lines, "31", true);
+  assert.equal(lineRemoved(marked[0]), true, "ids are compared as canonical strings");
+  assert.equal(lineRemoved(marked[1]), false);
+  assert.equal(lineRemoved({ remove: "true" }), false, "only a real true marks a line");
+  assert.deepEqual(keptLines(marked).map((line) => line.purchase_item_id), [32]);
+  assert.equal(completionLinesProblem([{ ...marked[0], purchase_rate: "" }, marked[1]]), "", "a fruit coming off needs no rate");
+  assert.match(completionLinesProblem(toggleLineRemoved(marked, 32, true)), /Every fruit is marked to come off/);
+  assert.deepEqual(completionLinesPayload(marked)[0], { purchase_item_id: 31, remove: true });
+  assert.equal(completionLinesPayload(marked).length, 2, "every fruit of the bill is still named once");
+  const restored = toggleLineRemoved(marked, 31, false);
+  assert.equal(lineRemoved(restored[0]), false);
+  assert.equal(restored[1], marked[1], "other lines are returned as they were");
+  assert.deepEqual(keptLines(undefined), []);
 });
 
 test("Purchase History counts a bill with several fruits once, not once per fruit", () => {

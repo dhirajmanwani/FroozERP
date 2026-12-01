@@ -9098,6 +9098,29 @@ button.shortcut-sheet-row:focus-visible {
   opacity: 0.8;
 }
 
+/* A fruit marked "Take off" in Edit bill / Complete bill: still listed until the save, so the owner
+   can press Keep, but plainly out of the bill. Its note stays readable; only its figures fade. */
+tr.line-removed > td {
+  color: var(--ink-faint);
+}
+
+tr.line-removed > td.primary-cell {
+  text-decoration: line-through;
+  text-decoration-color: var(--danger-line);
+}
+
+/* An inline-block on its own line: a block child would inherit the strike-through, which
+   text-decoration: none cannot undo. */
+tr.line-removed > td.primary-cell .cell-note {
+  display: inline-block;
+  width: 100%;
+  color: var(--danger-ink);
+}
+
+tr.line-removed input:disabled {
+  opacity: 0.55;
+}
+
 .pm-summary {
   max-width: 520px;
   margin: 0 0 16px;
@@ -11639,6 +11662,20 @@ button.shortcut-sheet-row:focus-visible {
 /* Two or three small buttons in a row need their own width, not the shared 250px floor. */
 :is(.expense-register, .pending-bills-table, .purchase-cart-table, .purchase-amendment-table) .table-actions-row {
   min-width: 0;
+}
+
+/* A bill with several fruits has three actions per row (Edit bill, Cancel this fruit, Cancel whole
+   bill); they wrap inside the cell instead of running out of the table. A table cell grows to its
+   content's one-line width, so the wrap needs a width to wrap at. */
+.purchase-amendment-table .table-actions-row {
+  flex-wrap: wrap;
+  max-width: 290px;
+}
+
+.purchase-amendment-table .table-actions-row + .cell-note {
+  display: block;
+  max-width: 290px;
+  white-space: normal;
 }
 
 /* A notes box straight under a form grid, then the buttons: the same gap as between fields. */

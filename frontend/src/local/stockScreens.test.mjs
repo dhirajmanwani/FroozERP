@@ -71,7 +71,12 @@ test("Purchase Entry's headings say what is being done, in plain words", () => {
   assert.equal(editing.title, "Correct a saved purchase");
   const fresh = purchaseEntryHeadings({});
   assert.equal(fresh.title, "Purchase entry");
-  for (const heading of [completing, editing, fresh]) {
+  // A bill with several fruits is corrected as a bill, one line per fruit (1 Dec 2026).
+  const billEdit = purchaseEntryHeadings({ editing: true, multiFruit: 4, supplierName: "SRT Firm" });
+  assert.equal(billEdit.title, "Correct the bill from SRT Firm");
+  assert.equal(billEdit.itemsTitle, "4 fruits on this bill");
+  assert.match(billEdit.itemsSubtitle, /Take off/);
+  for (const heading of [completing, editing, fresh, billEdit]) {
     // No developer words, no internal numbers, sentence case.
     assert.doesNotMatch(Object.values(heading).join(" "), /workflow|Amendment|inventory protection|#\d/);
   }

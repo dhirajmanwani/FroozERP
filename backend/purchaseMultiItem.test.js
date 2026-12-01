@@ -59,7 +59,7 @@ test("the purchase reports pair each item with its own lot too", () => {
 
 test("complete-bill takes a final rate for every fruit before the one-fruit path and its guard", () => {
   const body = between("const completePurchaseBillHandler", "\n};\n");
-  const lines = body.indexOf("completePendingBillLines(client, {");
+  const lines = body.indexOf("rewritePurchaseBillLines(client, {");
   const guard = body.indexOf('refuseMultiItemPurchaseChange(client, purchaseId, "complete")');
   const manager = body.indexOf("requireRateManager(req.auth.userId, client)");
   const pendingCheck = body.indexOf('purchase_bill_status !== "BILL_PENDING"');
@@ -69,7 +69,7 @@ test("complete-bill takes a final rate for every fruit before the one-fruit path
 });
 
 test("completing several fruits names every fruit once, prices each, and keeps each lot's branch", () => {
-  const helper = between("const completePendingBillLines = async", "\n};\n");
+  const helper = between("const rewritePurchaseBillLines = async", "\n};\n");
   assert.doesNotMatch(helper, /LIMIT 1/);
   assert.match(helper, /FROM purchase_items WHERE purchase_id = \$1 ORDER BY id FOR UPDATE/);
   assert.match(helper, /FROM inventory_batches WHERE purchase_id = \$1 ORDER BY id FOR UPDATE/);
@@ -81,7 +81,7 @@ test("completing several fruits names every fruit once, prices each, and keeps e
   assert.equal((helper.match(/branch_id = COALESCE\(branch_id, \$\d+\)/g) || []).length, 1);
   assert.match(helper, /recalculateSalesForBatch\(client, lot\.id\)/);
   assert.match(helper, /purchase_bill_status = 'BILL_COMPLETED'/);
-  assert.match(helper, /'COMPLETE_BILL'/);
+  assert.match(helper, /editing \? "EDIT" : "COMPLETE_BILL"/);
   assert.doesNotMatch(helper, /SET product_id/, "a fruit cannot be swapped for another while completing");
 });
 
@@ -90,9 +90,46 @@ test("completing a pending bill reprices sold stock at the basic rate, never the
   // other charges (less rebates) from the purchase itself. Repricing the allocations of a completed
   // pending bill at effective_cost_per_unit counted those charges a second time.
   const reprice = /UPDATE sale_batch_allocations SET purchase_rate = \$1, cost_amount = ROUND\(\(quantity \* \$1\)::NUMERIC, 2\) WHERE inventory_batch_id = \$2",\s*\[entry\.purchaseRate, (lot|batch)\.id\]/;
-  for (const start of ["const completePendingBillLines = async", "const completePurchaseBillHandler"]) {
+  for (const start of ["const rewritePurchaseBillLines = async", "const completePurchaseBillHandler"]) {
     const body = between(start, "\n};\n");
     assert.match(body, reprice, start);
     assert.doesNotMatch(body, /\[financials\.effectiveCostPerUnit, (lot|batch)\.id\]/, start);
   }
+});
+
+// 1 Dec 2026: the owner could not correct or cancel one fruit of a bill with 4-5 fruits.
+test("a bill with several fruits is corrected one line per fruit, Owner/Admin only, never half done", () => {
+  const handler = between("const editPurchaseBillLinesHandler = async", "\n};\n");
+  const manager = handler.indexOf("requireRateManager(req.auth.userId, client)");
+  const loaded = handler.indexOf('loadPurchaseForChange(client, req, purchaseId, "edit")');
+  const pending = handler.indexOf('purchase_bill_status === "BILL_PENDING"');
+  const rewrite = handler.indexOf('rewritePurchaseBillLines(client, {');
+  assert.ok(manager > 0 && loaded > manager && pending > loaded && rewrite > pending);
+  assert.match(handler, /mode: "edit"/);
+  assert.match(handler, /Edit reason is required/);
+  assert.match(source, /app\.put\("\/api\/v3\/purchases\/:id\/lines", rateLimitSyncRequest, v3WriteAdapter\(editPurchaseBillLinesHandler\)\)/);
+  const loader = between("const loadPurchaseForChange = async", "\n};\n");
+  assert.match(loader, /FOR UPDATE/);
+  assert.match(loader, /company_id = \$2 AND branch_id = \$3 AND operational_location_id = \$4/);
+  assert.match(loader, /purchaseBillPaymentsRefusal\(client, purchaseId, action\)/);
+  const helper = between("const rewritePurchaseBillLines = async", "\n};\n");
+  assert.match(helper, /PURCHASE_LINES_ALL_REMOVED/);
+  assert.match(helper, /purchase_status = \$34/);
+  // Every fruit that stays is checked before any fruit is taken off.
+  assert.ok(helper.indexOf("splitOutCancelledPurchaseItem(client") > helper.indexOf("cannot be less than already sold quantity"));
+});
+
+test("a fruit taken off a bill is kept as a cancelled purchase of its own, never deleted", () => {
+  const split = between("const splitOutCancelledPurchaseItem = async", "\n};\n");
+  assert.doesNotMatch(split, /DELETE FROM/);
+  assert.match(split, /PURCHASE_ITEM_ALREADY_SOLD/);
+  assert.match(split, /'CANCELLED'/);
+  assert.match(split, /Taken off bill #\$\{purchase\.id\}/);
+  assert.match(split, /UPDATE purchase_items SET purchase_id = \$1 WHERE id = \$2/);
+  assert.match(split, /UPDATE inventory_batches SET purchase_id = \$1, remaining_qty = 0, batch_status = 'CANCELLED' WHERE id = \$2/);
+  assert.match(split, /'OUT'/);
+  const single = between("const cancelPurchaseItemHandler = async", "\n};\n");
+  assert.match(single, /PURCHASE_ITEM_CANCEL_NEEDS_EDIT/, "a completed bill's charges and payment are shared out again through Edit");
+  assert.match(single, /paired\.length < 2/);
+  assert.match(source, /app\.post\("\/api\/v3\/purchases\/:id\/items\/:itemId\/cancel", rateLimitSyncRequest, v3WriteAdapter\(cancelPurchaseItemHandler\)\)/);
 });
