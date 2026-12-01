@@ -171,6 +171,18 @@ const mergeAllocationRows = (items) => {
   return merged;
 };
 
+/**
+ * How a receipt line was priced, read as one phrase: "1.25 Kg × ₹180.00". A figure that cannot be
+ * read is left out rather than printed as 0; with no quantity there is nothing to say.
+ */
+export const calcTextFor = (quantity, unit, rate) => {
+  if (quantity === null || quantity === undefined || !Number.isFinite(Number(quantity))) return "";
+  const unitText = unit && unit !== EMPTY_LABEL ? ` ${unit}` : "";
+  const rateNumber = rate === null || rate === undefined ? null : Number(rate);
+  const rateText = rateNumber !== null && Number.isFinite(rateNumber) ? ` × ${formatBillMoney(rateNumber)}` : "";
+  return `${formatBillQuantity(quantity)}${unitText}${rateText}`;
+};
+
 const buildLine = (item, index, { showItemDiscounts }) => {
   const quantity = readAmount(item.quantity);
   const rate = firstAmount(item.selling_rate, item.rate);
@@ -217,6 +229,8 @@ const buildLine = (item, index, { showItemDiscounts }) => {
     unit: labelFor("unit", item.unit),
     rate,
     rateText: formatBillNumber(rate),
+    // The receipt's second line under the product: "1.25 Kg × ₹180.00".
+    calcText: calcTextFor(quantity, labelFor("unit", item.unit), rate),
     // The Amount column shows the line before its own discount, so the column adds up to
     // Items total and the discount printed under the line is subtracted exactly once, in
     // Total discount. Printing the net here would make every item discount look taken twice.
@@ -281,6 +295,7 @@ const buildBlocks = (lines, issues) => {
       qtyText: formatBillQuantity(combo.qty),
       rate: combo.price,
       rateText: formatBillNumber(combo.price),
+      calcText: calcTextFor(combo.qty, "", combo.price),
       amount,
       amountText: formatBillNumber(amount),
       components,
@@ -406,22 +421,19 @@ const buildTotals = (sale, lines, settings) => {
   });
 
   const rows = [{ key: "items-total", label: "Items total", amount: itemsTotal, amountText: formatBillMoney(itemsTotal), kind: "row" }];
+  // Every discount row is money off, printed with its minus, and the rows foot to the grand total
+  // as read top to bottom. With both kinds on one bill they print as two rows of their own; the old
+  // "Total discount" over two positive "detail" rows read as three discounts (1 Dec 2026, owner:
+  // "keep it clear without any confusion"). The total saved is the "You saved" line.
   if (discountPaise - comboPaise > 0) {
     const both = itemDiscountValue > 0 && billDiscountValue > 0;
     const billLabel = billDiscountLabel(sale);
-    rows.push({
-      key: "total-discount",
-      label: "Total discount",
-      note: both ? "" : itemDiscountValue > 0 ? "On items" : billLabel,
-      amount: -totalDiscount,
-      amountText: formatBillMoney(-totalDiscount),
-      kind: "discount",
-    });
-    if (both) {
-      rows.push({ key: "item-discounts", label: "Item discounts", amount: itemDiscountValue, amountText: formatBillMoney(itemDiscountValue), kind: "detail" });
-      if (settings.show_bill_discount_row_receipt !== false) {
-        rows.push({ key: "bill-discount", label: billLabel, amount: billDiscountValue, amountText: formatBillMoney(billDiscountValue), kind: "detail" });
-      }
+    const discountRow = (key, label, amount, note = "") => ({ key, label, note, amount: -amount, amountText: formatBillMoney(-amount), kind: "discount" });
+    if (both && settings.show_bill_discount_row_receipt !== false) {
+      rows.push(discountRow("item-discounts", "Item discount", itemDiscountValue));
+      rows.push(discountRow("bill-discount", billLabel, billDiscountValue));
+    } else {
+      rows.push(discountRow("total-discount", "Discount", totalDiscount, both ? "" : itemDiscountValue > 0 ? "On items" : billLabel));
     }
   }
   if (toPaise(tax) !== 0) {
@@ -619,8 +631,7 @@ export const buildInvoiceText = (layout, { maxLength = INVOICE_TEXT_MAX_LENGTH }
 
   const tail = [];
   for (const row of totals.rows) {
-    const label = row.kind === "detail" ? `  ${row.label}` : row.label;
-    tail.push(`${label}: ${row.key === "round-off" ? row.amountText.replace(MINUS, "-") : plainMoney(row.amount)}`);
+    tail.push(`${row.label}: ${row.key === "round-off" ? row.amountText.replace(MINUS, "-") : plainMoney(row.amount)}`);
   }
   tail.push(`*Grand total: ${plainMoney(totals.grandTotal)}*`);
   for (const row of payment.rows) {

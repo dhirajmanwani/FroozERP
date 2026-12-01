@@ -5187,23 +5187,32 @@ tbody tr:has(> .empty-cell):hover {
   font-size: 0.85em !important;
 }
 
-.bill-paper .bill-table-stacked thead tr:first-child th {
-  padding-bottom: 1px !important;
-  border-bottom: 0 !important;
+/* The thermal receipt: name and amount on one line, how it was priced under it. No rule between
+   items, only air; one rule closes the list. */
+.bill-paper .bill-table-stacked .bill-line {
+  border-bottom: 0;
 }
 
-.bill-paper .bill-table-stacked .bill-figure-heads th:first-child,
-.bill-paper .bill-table-stacked .bill-line-figures td:first-child {
-  padding-left: 0 !important;
-  text-align: left;
+.bill-paper .bill-table-stacked tbody:last-of-type {
+  border-bottom: 1px solid var(--paper-ink);
+}
+
+.bill-paper .bill-table-stacked .bill-line > tr:first-child > td {
+  padding-top: 7px !important;
+}
+
+.bill-paper .bill-table-stacked .bill-line > tr:last-child > td {
+  padding-bottom: 7px !important;
 }
 
 .bill-paper .bill-table-stacked .bill-line-name td {
   padding-bottom: 1px !important;
 }
 
-.bill-paper .bill-table-stacked .bill-line-figures td {
-  padding-left: 6px !important;
+.bill-paper .bill-table .bill-line-calc {
+  color: var(--paper-ink-muted);
+  font-size: 0.9em !important;
+  font-variant-numeric: tabular-nums;
 }
 
 .bill-totals {
@@ -13859,12 +13868,12 @@ td.wrap-cell {
   margin-bottom: 10px;
 }
 
-.bill-lines {
+.money-lines {
   display: grid;
   margin: 0;
 }
 
-.bill-line {
+.money-line {
   display: flex;
   justify-content: space-between;
   gap: 16px;
@@ -13872,11 +13881,11 @@ td.wrap-cell {
   font-size: 14px;
 }
 
-.bill-line dt {
+.money-line dt {
   color: var(--ink-muted);
 }
 
-.bill-line dd {
+.money-line dd {
   margin: 0;
   color: var(--ink-body);
   font-variant-numeric: tabular-nums;
@@ -13884,27 +13893,27 @@ td.wrap-cell {
   white-space: nowrap;
 }
 
-.bill-line.bill-line-subtotal {
+.money-line.money-line-subtotal {
   margin-top: 4px;
   padding-top: 10px;
   border-top: 1px solid var(--line);
 }
 
-.bill-line.bill-line-subtotal dt,
-.bill-line.bill-line-subtotal dd {
+.money-line.money-line-subtotal dt,
+.money-line.money-line-subtotal dd {
   color: var(--ink-strong);
   font-weight: 600;
 }
 
-.bill-line.bill-line-total {
+.money-line.money-line-total {
   margin: 6px 0 2px;
   padding: 10px 0;
   border-top: 2px solid var(--ink-strong);
   border-bottom: 1px solid var(--line);
 }
 
-.bill-line.bill-line-total dt,
-.bill-line.bill-line-total dd {
+.money-line.money-line-total dt,
+.money-line.money-line-total dd {
   color: var(--ink-strong);
   font-size: 18px;
   font-weight: 700;
