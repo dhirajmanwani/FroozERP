@@ -100,8 +100,11 @@ const INDIRECT_ACTORS = [
  * 59 -> 60 on 23 Oct 2026: deleting a combo nothing was billed with (`DELETE /api/v3/combos/:id`).
  * 60 -> 61 on 13 Nov 2026: the shops a packing send can go between (`GET /api/v3/packing/shops`).
  *   The send itself (`POST /api/v3/packing/transfers`) goes through `packingWriteRoute`'s one call.
+ * 61 -> 63 on 1 Dec 2026: correcting a bill with several fruits one line per fruit
+ *   (`PUT /api/v3/purchases/:id/lines`) and taking one fruit off a pending arrival
+ *   (`POST /api/v3/purchases/:id/items/:itemId/cancel`). Owner/Admin, as edit and cancel are.
  */
-const SESSION_DERIVED_RATE_MANAGER_CALLS = 61;
+const SESSION_DERIVED_RATE_MANAGER_CALLS = 63;
 
 /** Every `requireRateManager(` occurrence in the file, session-derived or listed above. */
 const TOTAL_RATE_MANAGER_CALLS = SESSION_DERIVED_RATE_MANAGER_CALLS + INDIRECT_ACTORS.length;

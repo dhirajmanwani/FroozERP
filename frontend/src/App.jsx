@@ -277,7 +277,7 @@ import {
   preserveVerifiedLocalCollection,
   preserveVerifiedLocalValue,
 } from "./local/cloudAvailability";
-import { PURCHASE_FORM_AFTER_SAVE, completionLinesPayload, billsBySupplier, completionLinesProblem, groupPurchaseBills, pendingCompletionLines, pendingItemRate, purchaseChangeBlock, purchaseHistoryAmounts, purchaseFormAfterSave, purchaseItemCounts, purchaseRowNet } from "./local/purchaseRows";
+import { PURCHASE_FORM_AFTER_SAVE, completionLinesPayload, billsBySupplier, completionLinesProblem, groupPurchaseBills, keptLines, lineRemoved, pendingCompletionLines, pendingItemRate, purchaseHistoryAmounts, purchaseFormAfterSave, purchaseItemCounts, purchaseRowNet, toggleLineRemoved } from "./local/purchaseRows";
 import {
   describeFrostTransportFailure,
   hasCloudSession,
@@ -4841,7 +4841,7 @@ function App() {
   }, [expectedPurchaseRate, purchaseBillStatus, purchaseChargesPriced, purchaseDate, purchaseFreightCharges, purchaseLabourCharges, purchaseOtherCharges, purchasePaidAmount, purchasePaymentDate, purchaseQuantity, purchaseRateInput, purchaseRules, purchaseType, selectedPurchaseProduct]);
 
   const purchaseCartSummary = useMemo(() => {
-    const items = completionLines ? completionLines.map((line) => ({
+    const items = completionLines ? keptLines(completionLines).map((line) => ({
       quantity: Number(line.quantity || 0),
       purchase_rate: Number(line.purchase_rate || 0),
       expected_purchase_rate: Number(line.expected_rate || 0),
@@ -9492,6 +9492,14 @@ function App() {
           completionWrite.body,
           completionWrite.config
         );
+      } else if (editingPurchaseId && completionLines) {
+        // A bill with several fruits: every fruit goes together, a fruit taken off as `remove`.
+        const linesWrite = createOperationalWrite(user, { ...payload, items: completionLinesPayload(completionLines) });
+        await axios.put(
+          `${SYNC_API_URL}/api/v3/purchases/${editingPurchaseId}/lines`,
+          linesWrite.body,
+          linesWrite.config
+        );
       } else if (editingPurchaseId) {
         const updateWrite = createOperationalWrite(user, payload);
         await axios.put(
@@ -9885,7 +9893,9 @@ function App() {
     }
   };
 
-  const editPurchase = (purchase) => {
+  // `removeItemId`: open the bill with that fruit already marked to come off ("Cancel fruit" on a
+  // completed bill), so its new totals are seen before anything is saved.
+  const editPurchase = (purchase, { removeItemId = null } = {}) => {
     setCompletionLines(null);
     setEditingPurchaseId(purchase.id);
     setPurchaseAmendmentMode(true);
@@ -9929,6 +9939,18 @@ function App() {
     clearPurchaseNotice();
     clearPurchaseItemNotice();
     setPurchaseCompletedFor("");
+    // A completed bill with several fruits is corrected as the bill, one line per fruit (1 Dec
+    // 2026): any fruit's quantity, rate or lot, or a fruit taken off (local/purchaseRows.js).
+    const billRows = purchases.filter((row) => inventoryIdsEqual(row.id, purchase.id));
+    if (billRows.length > 1 && purchase.purchase_bill_status !== "BILL_PENDING") {
+      const prepared = pendingCompletionLines(billRows);
+      if (prepared.error) {
+        setEditingPurchaseId(null);
+        reportPurchaseAction(errorNotice(prepared.error));
+        return;
+      }
+      setCompletionLines(removeItemId ? toggleLineRemoved(prepared.lines, removeItemId, true) : prepared.lines);
+    }
     // navigate(), not setActiveView: the address then names Purchase Entry, and Back returns to
     // the list this was opened from.
     if (activeView !== "purchase") navigate("purchase");
@@ -10073,6 +10095,40 @@ function App() {
       reportPurchaseAction(successNotice(`Purchase #${purchase.id}${supplier} cancelled.`));
     } catch (error) {
       reportPurchaseAction(errorNotice(getErrorMessage(error, `Purchase #${purchase.id} could not be cancelled.`)));
+    }
+  };
+
+  // One fruit of a bill with several (1 Dec 2026). A pending arrival has no money on it yet, so the
+  // fruit comes off at once; a completed bill opens with the fruit marked, so its charges, rebate
+  // and payment are seen worked out again before Save.
+  const cancelPurchaseFruit = async (purchase) => {
+    clearPurchaseActionNotice();
+    const fruit = purchase.product_name || "this fruit";
+    if (purchase.purchase_bill_status !== "BILL_PENDING") {
+      editPurchase(purchase, { removeItemId: purchase.purchase_item_id });
+      reportPurchaseAction(successNotice(`${fruit} is marked to come off bill #${purchase.id}. Check the new total, then press Save.`));
+      return;
+    }
+    const reason = await askReason({
+      title: `Take ${fruit} off bill #${purchase.id}?`,
+      message: "The other fruits stay on the bill. This fruit is kept in the history, marked cancelled, and its stock is removed.",
+      label: "Reason",
+      confirmLabel: `Take ${fruit} off`,
+      cancelLabel: "Keep it",
+      tone: "danger",
+    });
+    if (!reason?.trim()) return;
+    try {
+      const write = createOperationalWrite(user, { reason });
+      await axios.post(
+        `${SYNC_API_URL}/api/v3/purchases/${purchase.id}/items/${purchase.purchase_item_id}/cancel`,
+        write.body,
+        write.config
+      );
+      await Promise.all([loadPurchases(), loadDashboardData(), loadSupplierData(), loadAccounts(), loadAccountOutstanding()]);
+      reportPurchaseAction(successNotice(`${fruit} taken off bill #${purchase.id}.`));
+    } catch (error) {
+      reportPurchaseAction(errorNotice(getErrorMessage(error, `${fruit} could not be taken off bill #${purchase.id}.`)));
     }
   };
 
@@ -11792,11 +11848,12 @@ function App() {
                   <SaveNotice notice={purchaseActionNotice} />
                   <DataTable className="purchase-amendment-table" headers={markNumericColumns(["Bill", "Item", "Quantity", "Rate", "Status", "Net", "Actions"])}>
                     {amendmentPurchases.map((purchase, rowIndex) => {
-                      // One row per item. A bill with several items is completed with a rate per
-                      // fruit, and edited only by cancelling it and entering it again
-                      // (local/purchaseRows.js).
+                      // One row per item. A bill with several items is completed and edited one line
+                      // per fruit, and one fruit can be taken off it (local/purchaseRows.js). A
+                      // pending arrival with several fruits is corrected through Complete bill.
                       const itemCount = amendmentItemCounts.get(canonicalInventoryId(purchase.id)) || 1;
-                      const changeBlock = purchaseChangeBlock(itemCount);
+                      const pendingSeveral = itemCount > 1 && purchase.purchase_bill_status === "BILL_PENDING";
+                      const changeBlock = pendingSeveral ? PENDING_SEVERAL_FRUITS_NOTE : "";
                       const rowNet = purchaseRowNet(purchase, itemCount);
                       // The lot as staff named it; the internal batch code is not shown.
                       const lotWords = [purchase.lot_name || purchase.item_lot_name, purchase.lot_size || purchase.item_lot_size].filter(Boolean).join(" / ");
@@ -11812,9 +11869,10 @@ function App() {
                           {/* Edit, complete and cancel are Owner/Admin on the server (requireRateManager). */}
                           {canManagePendingPurchaseBills(user.role) ? (
                             <div className="button-row table-actions-row">
-                              <button className="table-action" disabled={purchase.purchase_status === "CANCELLED" || Boolean(changeBlock)} onClick={() => editPurchase(purchase)} title={changeBlock || undefined}>Edit</button>
+                              <button className="table-action" disabled={purchase.purchase_status === "CANCELLED" || Boolean(changeBlock)} onClick={() => editPurchase(purchase)} title={changeBlock || undefined}>{itemCount > 1 ? "Edit bill" : "Edit"}</button>
                               {purchase.purchase_bill_status === "BILL_PENDING" && <button className="primary-button compact-button" disabled={purchase.purchase_status === "CANCELLED"} onClick={() => completePendingPurchase(purchase)}>Complete bill</button>}
-                              <button className="danger-text-button" disabled={purchase.purchase_status === "CANCELLED"} onClick={() => cancelPurchase(purchase)}>Cancel</button>
+                              {itemCount > 1 && <button aria-label={`Cancel only ${purchase.product_name || "this fruit"} on bill #${purchase.id}`} className="danger-text-button" disabled={purchase.purchase_status === "CANCELLED"} onClick={() => cancelPurchaseFruit(purchase)} title="The other fruits stay on the bill">Cancel this fruit</button>}
+                              <button className="danger-text-button" disabled={purchase.purchase_status === "CANCELLED"} onClick={() => cancelPurchase(purchase)}>{itemCount > 1 ? "Cancel whole bill" : "Cancel"}</button>
                             </div>
                           ) : <small className="cell-note">Only the Owner or an Admin can edit, complete or cancel a purchase.</small>}
                           {changeBlock && purchase.purchase_status !== "CANCELLED" && <small className="cell-note">{changeBlock}</small>}
@@ -11876,16 +11934,24 @@ function App() {
 
               <ModuleCard eyebrow={purchaseHeadings.itemsEyebrow} onChange={clearPurchaseItemNotice} title={purchaseHeadings.itemsTitle} subtitle={purchaseHeadings.itemsSubtitle}>
                 {completionLines && (
-                  <DataTable headers={["Product", "Lot / grade", "Quantity", { label: "Arrival rate", numeric: true }, "Final rate (₹)"]}>
-                    {completionLines.map((line, index) => (
-                      <tr key={canonicalInventoryId(line.purchase_item_id)}>
-                        <td className="primary-cell">{line.product_name}<small className="cell-note">{labelFor("origin", line.origin_type)}</small></td>
+                  <DataTable headers={["Product", "Lot / grade", "Quantity", { label: purchaseCompleting ? "Arrival rate" : "Saved rate", numeric: true }, purchaseCompleting ? "Final rate (₹)" : "Rate (₹)", ""]}>
+                    {completionLines.map((line, index) => {
+                      const removed = lineRemoved(line);
+                      return (
+                      <tr className={removed ? "line-removed" : undefined} key={canonicalInventoryId(line.purchase_item_id)}>
+                        <td className="primary-cell">{line.product_name}<small className="cell-note">{removed ? "Comes off this bill when you save" : labelFor("origin", line.origin_type)}</small></td>
                         <td>{line.lot_name || MISSING_VALUE}{line.lot_size ? ` / ${line.lot_size}` : ""}</td>
-                        <td><input type="number" min="0" step="0.001" aria-label={`Quantity of ${line.product_name}`} value={line.quantity} onChange={(event) => setCompletionLines((current) => current.map((entry, entryIndex) => entryIndex === index ? { ...entry, quantity: event.target.value } : entry))} />{line.unit && <small className="cell-note">{labelFor("unit", line.unit)}</small>}</td>
+                        <td><input disabled={removed} type="number" min="0" step="0.001" aria-label={`Quantity of ${line.product_name}`} value={line.quantity} onChange={(event) => setCompletionLines((current) => current.map((entry, entryIndex) => entryIndex === index ? { ...entry, quantity: event.target.value } : entry))} />{line.unit && <small className="cell-note">{labelFor("unit", line.unit)}</small>}</td>
                         <td>{line.expected_rate > 0 ? currency.format(line.expected_rate) : MISSING_VALUE}</td>
-                        <td><input autoFocus={index === 0} type="number" min="0" step="0.01" aria-label={`Final purchase rate of ${line.product_name}`} value={line.purchase_rate} onChange={(event) => setCompletionLines((current) => current.map((entry, entryIndex) => entryIndex === index ? { ...entry, purchase_rate: event.target.value } : entry))} /></td>
+                        <td><input autoFocus={index === 0 && !removed} disabled={removed} type="number" min="0" step="0.01" aria-label={`${purchaseCompleting ? "Final purchase rate" : "Purchase rate"} of ${line.product_name}`} value={line.purchase_rate} onChange={(event) => setCompletionLines((current) => current.map((entry, entryIndex) => entryIndex === index ? { ...entry, purchase_rate: event.target.value } : entry))} /></td>
+                        <td>
+                          {removed
+                            ? <button className="table-action" onClick={() => setCompletionLines((current) => toggleLineRemoved(current, line.purchase_item_id, false))} type="button">Keep</button>
+                            : <button aria-label={`Take ${line.product_name} off this bill`} className="danger-text-button" onClick={() => setCompletionLines((current) => toggleLineRemoved(current, line.purchase_item_id, true))} type="button">Take off</button>}
+                        </td>
                       </tr>
-                    ))}
+                      );
+                    })}
                   </DataTable>
                 )}
                 {!completionLines && (
@@ -16420,7 +16486,7 @@ function PendingPurchaseBillsModule({ actionNotice = null, businessName = "", ca
             {selectedRows.map((bill) => {
               const purchase = bill.items[0];
               const itemsNarration = bill.items.map(narration).join("; ");
-              const changeBlock = purchaseChangeBlock(bill.itemCount);
+              const changeBlock = bill.itemCount > 1 && purchase.purchase_bill_status === "BILL_PENDING" ? PENDING_SEVERAL_FRUITS_NOTE : "";
               return (
               // No row click: it used to open the amendment screen without saying so. The buttons
               // say what each one does.
@@ -16446,8 +16512,8 @@ function PendingPurchaseBillsModule({ actionNotice = null, businessName = "", ca
                     <div className="button-row table-actions-row">
                       {showingCompleted && <button className="table-action" onClick={() => setViewingBill(bill)} type="button">View bill</button>}
                       {!showingCompleted && <button className="primary-button compact-button" onClick={() => onCompletePurchase(purchase)} type="button">Complete bill</button>}
-                      <button className="table-action" disabled={Boolean(changeBlock)} onClick={() => onEditPurchase(bill.items[0])} title={changeBlock || undefined} type="button">Edit</button>
-                      <button className="danger-text-button" onClick={() => onCancelPurchase(purchase)} type="button">Cancel</button>
+                      <button className="table-action" disabled={Boolean(changeBlock)} onClick={() => onEditPurchase(bill.items[0])} title={changeBlock || undefined} type="button">{bill.itemCount > 1 ? "Edit bill" : "Edit"}</button>
+                      <button className="danger-text-button" onClick={() => onCancelPurchase(purchase)} type="button">{bill.itemCount > 1 ? "Cancel whole bill" : "Cancel"}</button>
                     </div>
                   ) : <small className="cell-note">{PENDING_BILL_MANAGER_NOTE}</small>}
                 </td>
@@ -16465,6 +16531,10 @@ function PendingPurchaseBillsModule({ actionNotice = null, businessName = "", ca
     </section>
   );
 }
+
+// A pending arrival with several fruits is corrected through Complete bill (a rate, quantity or
+// Take off per fruit); Edit is for a bill that is complete.
+const PENDING_SEVERAL_FRUITS_NOTE = "Use Complete bill to correct each fruit or take one off.";
 
 const CUSTOMER_PAYMENT_MODES = Object.freeze([["CASH", "Cash"], ["UPI", "UPI"], ["CARD", "Card"], ["BANK_TRANSFER", "Bank transfer"]]);
 

@@ -6,10 +6,10 @@
  * have to group the rows by bill first: counting rows counted every fruit as its own bill, and the
  * bill's net was shown again on every fruit's row.
  *
- * Edit still works on one item only, so the server refuses it for a bill with several items
- * (`PURCHASE_MULTI_ITEM_CHANGE_UNSUPPORTED`). `purchaseChangeBlock` says so before the button is
- * pressed. Complete Bill takes a final rate for every fruit (`pendingCompletionLines` and the
- * helpers after it), and Cancel covers every item; both are always offered.
+ * A bill with several items is completed and edited one line per fruit (`pendingCompletionLines`
+ * and the helpers after it): Complete Bill takes a final rate for every fruit, and Edit (1 Dec
+ * 2026) corrects any fruit's quantity, rate or lot, or takes a fruit off the bill. Cancel covers
+ * every item; one fruit alone comes off through Edit, or `Cancel fruit` on a pending arrival.
  */
 
 import { canonicalInventoryId } from "./stockInventory.js";
@@ -47,12 +47,8 @@ export const groupPurchaseBills = (rows = []) => {
   return [...bills.values()];
 };
 
-/** The plain reason Edit cannot be used on this bill, or "" when it can. */
-export const purchaseChangeBlock = (itemCount) => {
-  const count = Number(itemCount);
-  if (!Number.isFinite(count) || count <= 1) return "";
-  return `This bill has ${count} fruits, so its items cannot be edited one by one. Cancel the bill and enter it again to change it.`;
-};
+/** True when this line's fruit is marked to come off the bill. */
+export const lineRemoved = (line) => line?.remove === true;
 
 /**
  * The net to show on one item row. A one-item bill shows the bill's net as before. On a bill with
@@ -124,10 +120,15 @@ export const pendingCompletionLines = (rows = []) => {
   return { lines };
 };
 
-/** The first thing stopping these lines from being saved, in plain words, or "". */
+/**
+ * The first thing stopping these lines from being saved, in plain words, or "". A fruit marked to
+ * come off needs no rate, but at least one fruit has to stay: a bill with none is cancelled instead.
+ */
 export const completionLinesProblem = (lines = []) => {
   if (!Array.isArray(lines) || lines.length === 0) return "This arrival has no fruits to complete.";
+  if (lines.every(lineRemoved)) return "Every fruit is marked to come off. Keep at least one, or cancel the whole bill instead.";
   for (const line of lines) {
+    if (lineRemoved(line)) continue;
     const quantity = finiteNumber(line?.quantity);
     if (quantity === null || quantity <= 0) return `Please enter quantity for ${line?.product_name || "every fruit"}`;
     const rate = finiteNumber(line?.purchase_rate);
@@ -136,14 +137,31 @@ export const completionLinesProblem = (lines = []) => {
   return "";
 };
 
-/** The `items` the complete-bill route takes: one per fruit, named by its purchase item id. */
-export const completionLinesPayload = (lines = []) => (Array.isArray(lines) ? lines : []).map((line) => ({
-  purchase_item_id: line.purchase_item_id,
-  quantity: line.quantity,
-  purchase_rate: line.purchase_rate,
-  lot_name: line.lot_name,
-  lot_size: line.lot_size,
-}));
+/**
+ * The `items` the complete-bill and edit-lines routes take: one per fruit, named by its purchase
+ * item id. A fruit marked to come off is sent as `{ purchase_item_id, remove: true }`, so the server
+ * still sees every fruit of the bill named once.
+ */
+export const completionLinesPayload = (lines = []) => (Array.isArray(lines) ? lines : []).map((line) => (lineRemoved(line)
+  ? { purchase_item_id: line.purchase_item_id, remove: true }
+  : {
+    purchase_item_id: line.purchase_item_id,
+    quantity: line.quantity,
+    purchase_rate: line.purchase_rate,
+    lot_name: line.lot_name,
+    lot_size: line.lot_size,
+  }));
+
+/** The lines that stay on the bill, for its totals. */
+export const keptLines = (lines = []) => (Array.isArray(lines) ? lines : []).filter((line) => !lineRemoved(line));
+
+/**
+ * Marks one fruit to come off the bill, or puts it back. `purchaseItemId` is compared as a
+ * canonical id, never with Number(); every other line is returned as it was.
+ */
+export const toggleLineRemoved = (lines = [], purchaseItemId, remove) => (Array.isArray(lines) ? lines : []).map((line) => (
+  canonicalInventoryId(line?.purchase_item_id) === canonicalInventoryId(purchaseItemId) ? { ...line, remove: Boolean(remove) } : line
+));
 
 /**
  * The money one Purchase History row stands for.

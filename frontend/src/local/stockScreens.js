@@ -72,8 +72,18 @@ export const purchaseEntryHeadings = ({ completing = false, editing = false, pen
       itemsEyebrow: "Final rates",
       itemsTitle: multiFruit > 1 ? "Final rate for each fruit" : "Final rate",
       itemsSubtitle: multiFruit > 1
-        ? `This arrival has ${multiFruit} fruits. Enter the final purchase rate from the supplier's bill for each one.`
+        ? `This arrival has ${multiFruit} fruits. Enter the final purchase rate from the supplier's bill for each one, or press Take off for a fruit that did not come.`
         : "Enter the final purchase rate from the supplier's bill.",
+    };
+  }
+  if (editing && multiFruit > 1) {
+    return {
+      eyebrow: "Correct a purchase",
+      title: supplier ? `Correct the bill from ${supplier}` : "Correct a saved bill",
+      subtitle: "Change any fruit on this bill, or take one off. Charges, rebate and payment are worked out again for the fruits that stay. The change is kept in the purchase's history.",
+      itemsEyebrow: "Fruits on this bill",
+      itemsTitle: `${multiFruit} fruits on this bill`,
+      itemsSubtitle: "Change a quantity or rate, or press Take off for a fruit that should not be on the bill. A quantity cannot go below what has already been sold, and a fruit already sold from cannot be taken off.",
     };
   }
   if (editing) {

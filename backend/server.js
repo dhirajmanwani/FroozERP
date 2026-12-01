@@ -25419,9 +25419,11 @@ app.put("/api/v3/purchases/:id", rateLimitSyncRequest, v3WriteAdapter(updatePurc
  * one item and one lot per fruit, so editing it rewrote the first fruit (as whichever fruit was
  * clicked) and set the bill's totals to one line's figures, and completing it priced only the
  * first fruit, left the others pending for good and under-stated what the supplier is owed.
- * Editing still refuses such a bill and says what to do instead. Completing it now goes through
- * `completePendingBillLines`, which takes a final rate for every fruit; only a request without
- * those lines (an app from before that) is refused here. Cancelling handles every line.
+ * The one-fruit edit still refuses such a bill; it is corrected through `PUT /api/v3/purchases/:id/lines`
+ * (1 Dec 2026). Completing it goes through `rewritePurchaseBillLines`, which takes a final rate for
+ * every fruit; only a request without those lines (an app from before that) is refused here.
+ * Cancelling handles every line, and one fruit comes off with `rewritePurchaseBillLines` or
+ * `cancelPurchaseItemHandler`.
  *
  * @returns {Promise<null | {status: number, body: object}>}
  */
@@ -25436,7 +25438,7 @@ const refuseMultiItemPurchaseChange = async (client, purchaseId, action) => {
       items,
       message: action === "complete"
         ? `This arrival has ${items} fruits on one bill, and the final rate came for only one of them, so nothing was changed. Update the app, then complete the bill again with a rate for every fruit.`
-        : `This bill has ${items} fruits. Editing a bill with several fruits is not supported yet, so nothing was changed. Cancel the bill and enter it again.`,
+        : `This bill has ${items} fruits, so it is edited one line per fruit. Update the app, then open the bill with Edit again.`,
     },
   };
 };
@@ -25456,13 +25458,11 @@ const refuseMultiItemPurchaseChange = async (client, purchaseId, action) => {
  *
  * @returns {Promise<{error: {status: number, body: object}} | {purchase: object, items: object[], lots: object[]}>}
  */
-const completePendingBillLines = async (client, { req, purchaseId, oldPurchase, manager, context, lines }) => {
-  const refuse = (status, message, code) => ({ error: { status, body: code ? { code, message } : { message } } });
-  const baseEntry = readPurchaseEntryPayload({ ...req.body, purchase_bill_status: "BILL_COMPLETED" }, req.auth.userId);
-  const items = (await client.query("SELECT * FROM purchase_items WHERE purchase_id = $1 ORDER BY id FOR UPDATE", [purchaseId])).rows;
-  const lots = (await client.query("SELECT * FROM inventory_batches WHERE purchase_id = $1 ORDER BY id FOR UPDATE", [purchaseId])).rows;
-  if (items.length === 0) return refuse(404, "Linked pending inventory batch not found");
-
+/**
+ * A purchase's items, each with its own lot, paired the way `GET /purchases` pairs them: by
+ * product, then by order within that product. `lot` is undefined when an item has none.
+ */
+const pairPurchaseItemsWithLots = (items, lots) => {
   const lotsByProduct = new Map();
   for (const lot of lots) {
     const key = String(lot.product_id);
@@ -25470,26 +25470,162 @@ const completePendingBillLines = async (client, { req, purchaseId, oldPurchase, 
     lotsByProduct.get(key).push(lot);
   }
   const usedPerProduct = new Map();
+  return items.map((item) => {
+    const key = String(item.product_id);
+    const position = usedPerProduct.get(key) || 0;
+    usedPerProduct.set(key, position + 1);
+    return { item, lot: (lotsByProduct.get(key) || [])[position] };
+  });
+};
+
+/** True when the request asks for this line's fruit to be taken off the bill. */
+const purchaseLineRemoved = (line) => line?.remove === true || line?.remove === "true";
+
+/**
+ * Takes one fruit off a bill with several (1 Dec 2026, owner: a bill of 4-5 fruits could not have
+ * one of them corrected or cancelled). Nothing is deleted: the fruit and its lot move to a purchase
+ * of their own, marked cancelled with the reason and the bill they came from, and the lot leaves
+ * stock. The bill it came from keeps every other fruit, and every existing reader (the list, the
+ * reports, cancel, complete, the supplier's ledger) sees two ordinary purchases, one of them
+ * cancelled, with no new column or status to learn. Refused when any of the fruit has been sold.
+ *
+ * @returns {Promise<{error: {status: number, body: object}} | {cancelledPurchase: object, item: object, lot: object}>}
+ */
+const splitOutCancelledPurchaseItem = async (client, { purchase, item, lot, manager, reason, productName }) => {
+  const name = productName || "This fruit";
+  const purchaseQty = Number(lot?.purchase_qty || item.quantity || 0);
+  const sold = lot ? roundUnitCost(purchaseQty - Number(lot.remaining_qty || 0)) : 0;
+  if (!lot) {
+    return { error: { status: 404, body: { message: `${name} has no stock lot on this bill, so it could not be taken off. Reload and try again.` } } };
+  }
+  if (sold > 0) {
+    return {
+      error: {
+        status: 409,
+        body: {
+          code: "PURCHASE_ITEM_ALREADY_SOLD",
+          message: `${name} from this bill has already been sold (${sold}), so it cannot be taken off. Change its quantity instead, down to what was sold.`,
+        },
+      },
+    };
+  }
+  const cancellationReason = `Taken off bill #${purchase.id}: ${reason}`;
+  const pending = purchase.purchase_bill_status === "BILL_PENDING";
+  const itemNet = Number(item.net_payable || 0);
+  const cancelledResult = await client.query(
+    `INSERT INTO purchases (
+       supplier_id, supplier_name, total_amount, branch_id, created_by,
+       basic_amount, mandi_tax_amount, other_charges, freight_charges, labour_charges,
+       gross_amount, rebate_amount, net_payable, paid_amount, balance_amount,
+       effective_cost_per_unit, purchase_type, payment_status, purchase_date,
+       remarks, purchase_bill_status, purchase_status, temporary_sale_rate, expected_purchase_rate,
+       bill_number, bill_date, lot_name, lot_size, stock_source,
+       company_id, operational_location_id,
+       cancelled_by, cancelled_at, cancellation_reason
+     ) VALUES (
+       $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,0,0,$14,$15,'CANCELLED',$16,
+       $17,$18,'CANCELLED',$19,$20,$21,$22,$23,$24,$25,$26,$27,$28,CURRENT_TIMESTAMP,$29
+     ) RETURNING *`,
+    [
+      purchase.supplier_id, purchase.supplier_name, itemNet, purchase.branch_id, purchase.created_by,
+      Number(item.basic_amount || 0), Number(item.mandi_tax_amount || 0), Number(item.other_charges || 0),
+      Number(item.freight_charges || 0), Number(item.labour_charges || 0),
+      roundCurrency(Number(item.basic_amount || 0) + Number(item.mandi_tax_amount || 0) + Number(item.other_charges || 0) + Number(item.freight_charges || 0) + Number(item.labour_charges || 0)),
+      Number(item.rebate_amount || 0), itemNet,
+      Number(item.effective_cost_per_unit || item.purchase_rate || 0),
+      pending ? "PENDING_BILL" : purchase.purchase_type || "CREDIT",
+      purchase.purchase_date, purchase.remarks, purchase.purchase_bill_status,
+      Number(lot.temporary_sale_rate || 0), pending ? Number(item.purchase_rate || 0) : 0,
+      purchase.bill_number, purchase.bill_date, item.lot_name, item.lot_size, purchase.stock_source || "PURCHASE",
+      purchase.company_id, purchase.operational_location_id,
+      manager.id, cancellationReason,
+    ]
+  );
+  const cancelledPurchase = cancelledResult.rows[0];
+  const movedItem = (await client.query(
+    "UPDATE purchase_items SET purchase_id = $1 WHERE id = $2 RETURNING *",
+    [cancelledPurchase.id, item.id]
+  )).rows[0];
+  const movedLot = (await client.query(
+    "UPDATE inventory_batches SET purchase_id = $1, remaining_qty = 0, batch_status = 'CANCELLED' WHERE id = $2 RETURNING *",
+    [cancelledPurchase.id, lot.id]
+  )).rows[0];
+  const remainingQty = Number(lot.remaining_qty || 0);
+  if (remainingQty > 0) {
+    await client.query(
+      `INSERT INTO stock_transactions (
+         product_id, quantity, transaction_type, remarks, user_id, branch_id,
+         company_id, operational_location_id
+       ) VALUES ($1, $2, 'OUT', $3, $4, $5, $6, $7)`,
+      [
+        lot.product_id || item.product_id, remainingQty, `${name} taken off purchase #${purchase.id}`, manager.id,
+        lot.branch_id || purchase.branch_id, lot.company_id || purchase.company_id || null,
+        lot.operational_location_id || purchase.operational_location_id || null,
+      ]
+    );
+  }
+  await client.query(
+    "INSERT INTO purchase_audit_trail (purchase_id, action, old_value, new_value, reason, edited_by) VALUES ($1, 'CANCEL', $2::jsonb, $3::jsonb, $4, $5)",
+    [
+      cancelledPurchase.id,
+      JSON.stringify({ from_purchase_id: purchase.id, item, batch: lot }),
+      JSON.stringify({ purchase: cancelledPurchase, item: movedItem, batch: movedLot }),
+      cancellationReason,
+      manager.id,
+    ]
+  );
+  return { cancelledPurchase, item: movedItem, lot: movedLot };
+};
+
+/**
+ * Rewrites a bill with several fruits from one line per fruit: completing a pending arrival
+ * (`mode: "complete"`, 4 Oct 2026) or correcting a completed bill (`mode: "edit"`, 1 Dec 2026).
+ *
+ * `lines` is one entry per purchase item: `{ purchase_item_id, purchase_rate, quantity?,
+ * lot_name?, lot_size?, remove? }`. Every item of the bill must be named exactly once, so a bill
+ * can never come out half done. A line with `remove: true` takes that fruit off the bill
+ * (`splitOutCancelledPurchaseItem`); at least one fruit must stay, otherwise the bill is cancelled
+ * instead. The money follows the completed path of `createPurchaseBillHandler`: charges are shared
+ * across the fruits that stay by value, each fruit gets its own mandi tax, rebate and net, and the
+ * bill's header is the sum of its fruits.
+ *
+ * The product of a line cannot change here; a wrong fruit is taken off and entered again.
+ *
+ * @returns {Promise<{error: {status: number, body: object}} | {purchase: object, items: object[], lots: object[]}>}
+ */
+const rewritePurchaseBillLines = async (client, { req, purchaseId, oldPurchase, manager, context, lines, mode = "complete" }) => {
+  const editing = mode === "edit";
+  const refuse = (status, message, code) => ({ error: { status, body: code ? { code, message } : { message } } });
+  const reason = cleanText(req.body.reason) || (editing ? "" : "Pending purchase bill completed");
+  if (!reason) return refuse(400, "Edit reason is required");
+  const billWord = editing ? "bill" : "arrival";
+  const baseEntry = readPurchaseEntryPayload({ ...req.body, purchase_bill_status: "BILL_COMPLETED" }, req.auth.userId);
+  const items = (await client.query("SELECT * FROM purchase_items WHERE purchase_id = $1 ORDER BY id FOR UPDATE", [purchaseId])).rows;
+  const lots = (await client.query("SELECT * FROM inventory_batches WHERE purchase_id = $1 ORDER BY id FOR UPDATE", [purchaseId])).rows;
+  if (items.length === 0) return refuse(404, "Linked pending inventory batch not found");
+
   const linesByItem = new Map();
   for (const line of lines) {
     const itemId = parsePositiveInteger(line?.purchase_item_id);
     if (!itemId || linesByItem.has(itemId)) {
-      return refuse(409, "The fruits sent do not match this arrival, so nothing was changed. Reload Bills and try again.", "PURCHASE_COMPLETE_LINES_MISMATCH");
+      return refuse(409, `The fruits sent do not match this ${billWord}, so nothing was changed. Reload Bills and try again.`, "PURCHASE_COMPLETE_LINES_MISMATCH");
     }
     linesByItem.set(itemId, line);
   }
   if (linesByItem.size !== items.length || items.some((item) => !linesByItem.has(Number(item.id)))) {
-    return refuse(409, `This arrival has ${items.length} fruits and a final rate is needed for every one of them, so nothing was changed. Reload Bills and try again.`, "PURCHASE_COMPLETE_LINES_MISMATCH");
+    return refuse(409, `This ${billWord} has ${items.length} fruits and ${editing ? "every one of them must be sent" : "a final rate is needed for every one of them"}, so nothing was changed. Reload Bills and try again.`, "PURCHASE_COMPLETE_LINES_MISMATCH");
   }
 
+  const paired = pairPurchaseItemsWithLots(items, lots);
+  const removals = paired.filter(({ item }) => purchaseLineRemoved(linesByItem.get(Number(item.id))));
+  if (removals.length === paired.length) {
+    return refuse(409, `Every fruit on this ${billWord} would be taken off, so nothing was changed. Cancel the whole bill instead.`, "PURCHASE_LINES_ALL_REMOVED");
+  }
   const entries = [];
-  for (const item of items) {
-    const key = String(item.product_id);
-    const position = usedPerProduct.get(key) || 0;
-    usedPerProduct.set(key, position + 1);
-    const lot = (lotsByProduct.get(key) || [])[position];
+  for (const { item, lot } of paired) {
     if (!lot) return refuse(404, "Linked pending inventory batch not found");
     const line = linesByItem.get(Number(item.id));
+    if (purchaseLineRemoved(line)) continue;
     const oldQuantity = Number(lot.purchase_qty || item.quantity || 0);
     const hasQuantity = line.quantity !== undefined && line.quantity !== null && line.quantity !== "";
     const entry = readPurchaseEntryPayload({
@@ -25559,6 +25695,18 @@ const completePendingBillLines = async (client, { req, purchaseId, oldPurchase, 
     });
   }
 
+  // Taken off only once every fruit that stays has been checked, so a refusal changes nothing.
+  const removedPurchases = [];
+  for (const { item, lot } of removals) {
+    const productName = (await client.query("SELECT product_name FROM products WHERE id = $1", [item.product_id])).rows[0]?.product_name;
+    // A fruit taken off while completing a bill, with no reason typed, says so instead of
+    // carrying the completion's default wording ("Pending purchase bill completed").
+    const removalReason = cleanText(req.body.reason) || "not on the supplier's bill when it was completed";
+    const removed = await splitOutCancelledPurchaseItem(client, { purchase: oldPurchase, item, lot, manager, reason: removalReason, productName });
+    if (removed.error) return removed;
+    removedPurchases.push(removed);
+  }
+
   const basicTotal = roundCurrency(completed.reduce((sum, line) => sum + Number(line.financials.basicAmount || 0), 0));
   const mandiTaxTotal = roundCurrency(completed.reduce((sum, line) => sum + Number(line.financials.mandiTaxAmount || 0), 0));
   const grossTotal = roundCurrency(completed.reduce((sum, line) => sum + Number(line.financials.grossAmount || 0), 0));
@@ -25595,7 +25743,7 @@ const completePendingBillLines = async (client, { req, purchaseId, oldPurchase, 
         freight_charges = $17, labour_charges = $18, rebate_rule_id = $19,
         payment_due_days = $20, payment_status = $21, payment_date = $22,
         purchase_type = $23, payment_mode = $24, payment_reference_number = $25,
-        remarks = $26, purchase_status = 'ACTIVE', purchase_bill_status = 'BILL_COMPLETED',
+        remarks = $26, purchase_status = $34, purchase_bill_status = 'BILL_COMPLETED',
         bill_number = $27, bill_date = $28, edited_by = $29,
         edited_at = CURRENT_TIMESTAMP, edit_reason = $30,
         lot_name = $32, lot_size = $33, stock_source = 'PURCHASE'
@@ -25614,8 +25762,9 @@ const completePendingBillLines = async (client, { req, purchaseId, oldPurchase, 
       baseEntry.purchaseType, baseEntry.purchaseType === "CASH" ? baseEntry.paymentMode : null,
       baseEntry.purchaseType === "CASH" ? baseEntry.paymentReferenceNumber : null,
       baseEntry.remarks, baseEntry.billNumber, baseEntry.billDate, manager.id,
-      cleanText(req.body.reason) || "Pending purchase bill completed", purchaseId,
+      reason, purchaseId,
       singleLine ? singleLine.lotName : null, singleLine ? singleLine.lotSize : null,
+      editing ? "EDITED" : "ACTIVE",
     ]
   );
   const charges = await replacePurchaseCharges(client, purchaseId, pricedCharges.lines);
@@ -25685,7 +25834,7 @@ const completePendingBillLines = async (client, { req, purchaseId, oldPurchase, 
           item.product_id,
           Math.abs(delta),
           delta > 0 ? "IN" : "OUT",
-          `Pending bill #${purchaseId} completed quantity adjustment`,
+          editing ? `Purchase #${purchaseId} edited` : `Pending bill #${purchaseId} completed quantity adjustment`,
           manager.id,
           lot.branch_id || baseEntry.branchId,
           context?.company_id || oldPurchase.company_id || null,
@@ -25696,16 +25845,23 @@ const completePendingBillLines = async (client, { req, purchaseId, oldPurchase, 
   }
 
   await client.query(
-    "INSERT INTO purchase_audit_trail (purchase_id, action, old_value, new_value, reason, edited_by) VALUES ($1, 'COMPLETE_BILL', $2::jsonb, $3::jsonb, $4, $5)",
+    "INSERT INTO purchase_audit_trail (purchase_id, action, old_value, new_value, reason, edited_by) VALUES ($1, $6, $2::jsonb, $3::jsonb, $4, $5)",
     [
       purchaseId,
       JSON.stringify({ purchase: oldPurchase, items, batches: lots }),
-      JSON.stringify({ purchase: purchaseResult.rows[0], items: updatedItems, batches: updatedLots, charges }),
-      cleanText(req.body.reason) || "Pending purchase bill completed",
+      JSON.stringify({
+        purchase: purchaseResult.rows[0], items: updatedItems, batches: updatedLots, charges,
+        removed: removedPurchases.map((entry) => ({ purchase_id: entry.cancelledPurchase.id, item: entry.item, batch: entry.lot })),
+      }),
+      reason,
       manager.id,
+      editing ? "EDIT" : "COMPLETE_BILL",
     ]
   );
-  return { purchase: purchaseResult.rows[0], items: updatedItems, lots: updatedLots, charges };
+  return {
+    purchase: purchaseResult.rows[0], items: updatedItems, lots: updatedLots, charges,
+    removed: removedPurchases.map((entry) => entry.cancelledPurchase),
+  };
 };
 
 const completePurchaseBillHandler = async (req, res) => {
@@ -25757,7 +25913,7 @@ const completePurchaseBillHandler = async (req, res) => {
       return res.status(400).json({ message: "Only pending purchase bills can be completed" });
     }
     if (completionLines) {
-      const completion = await completePendingBillLines(client, { req, purchaseId, oldPurchase, manager, context, lines: completionLines });
+      const completion = await rewritePurchaseBillLines(client, { req, purchaseId, oldPurchase, manager, context, lines: completionLines, mode: "complete" });
       if (completion.error) {
         await client.query("ROLLBACK");
         return res.status(completion.error.status).json(completion.error.body);
@@ -25889,7 +26045,7 @@ const completePurchaseBillHandler = async (req, res) => {
       ]
     );
     const completedCharges = await replacePurchaseCharges(client, purchaseId, pricedCharges.lines);
-    // At the basic purchase rate, as in completePendingBillLines: the P&L adds the charges itself.
+    // At the basic purchase rate, as in rewritePurchaseBillLines: the P&L adds the charges itself.
     await client.query(
       "UPDATE sale_batch_allocations SET purchase_rate = $1, cost_amount = ROUND((quantity * $1)::NUMERIC, 2) WHERE inventory_batch_id = $2",
       [entry.purchaseRate, batch.id]
@@ -25933,6 +26089,186 @@ const completePurchaseBillHandler = async (req, res) => {
 };
 app.post("/purchase/:id/complete-bill", completePurchaseBillHandler);
 app.post("/api/v3/purchases/:id/complete-bill", rateLimitSyncRequest, v3WriteAdapter(completePurchaseBillHandler));
+
+/**
+ * Loads a purchase for a change the way edit, complete and cancel do: locked, inside the device's
+ * scope on the v3 path, not cancelled, and with no supplier payment booked against it.
+ *
+ * @returns {Promise<{error: {status: number, body: object}} | {purchase: object}>}
+ */
+const loadPurchaseForChange = async (client, req, purchaseId, action) => {
+  const context = req.v3OperationalContext;
+  const result = await client.query(
+    `SELECT * FROM purchases
+     WHERE id = $1
+       AND ($2::INTEGER IS NULL OR (
+         company_id = $2 AND branch_id = $3 AND operational_location_id = $4
+       ))
+     FOR UPDATE`,
+    [purchaseId, context?.company_id || null, context?.branch_id || null, context?.operational_location_id || null]
+  );
+  const purchase = result.rows[0];
+  if (!purchase) return { error: { status: 404, body: { message: "Purchase not found" } } };
+  if (purchase.purchase_status === "CANCELLED") {
+    return { error: { status: 400, body: { message: "This purchase is cancelled, so it cannot be changed." } } };
+  }
+  const paymentsRefusal = await purchaseBillPaymentsRefusal(client, purchaseId, action);
+  if (paymentsRefusal) return { error: paymentsRefusal };
+  return { purchase };
+};
+
+/**
+ * Corrects a completed bill with several fruits, one line per fruit (1 Dec 2026). The owner could
+ * not correct one fruit of a 4-5 fruit bill: Edit was refused (`PURCHASE_MULTI_ITEM_CHANGE_UNSUPPORTED`)
+ * and Cancel took the whole bill. The body is Purchase Entry's form (charges, payment, bill number,
+ * reason) plus `items`, as Complete Bill sends it; a line with `remove: true` takes that fruit off.
+ */
+const editPurchaseBillLinesHandler = async (req, res) => {
+  const client = await pool.connect();
+  try {
+    const purchaseId = parsePositiveInteger(Number(req.params.id));
+    const lines = Array.isArray(req.body.items) ? req.body.items : [];
+    if (!purchaseId) return res.status(400).json({ message: "Invalid purchase" });
+    if (!cleanText(req.body.reason)) return res.status(400).json({ message: "Edit reason is required" });
+    if (lines.length === 0) return res.status(400).json({ message: "Send one line for every fruit on the bill." });
+
+    await client.query("BEGIN");
+    const replay = await beginV3BusinessOperation(client, req, "purchase");
+    if (replay) return sendV3Replay(client, res, replay);
+    const manager = await requireRateManager(req.auth.userId, client);
+    if (!manager) {
+      await client.query("ROLLBACK");
+      return res.status(403).json({ message: "Only Owner or Admin can edit purchases" });
+    }
+    const loaded = await loadPurchaseForChange(client, req, purchaseId, "edit");
+    if (loaded.error) {
+      await client.query("ROLLBACK");
+      return res.status(loaded.error.status).json(loaded.error.body);
+    }
+    if (loaded.purchase.purchase_bill_status === "BILL_PENDING") {
+      await client.query("ROLLBACK");
+      return res.status(409).json({
+        code: "PURCHASE_LINES_BILL_PENDING",
+        message: "This arrival's bill has not come yet. Use Complete bill to enter its final rates.",
+      });
+    }
+    const edit = await rewritePurchaseBillLines(client, {
+      req, purchaseId, oldPurchase: loaded.purchase, manager, context: req.v3OperationalContext, lines, mode: "edit",
+    });
+    if (edit.error) {
+      await client.query("ROLLBACK");
+      return res.status(edit.error.status).json(edit.error.body);
+    }
+    const responsePayload = { success: true, purchase: edit.purchase, items: edit.items, lots: edit.lots, charges: edit.charges, removed: edit.removed };
+    await completeV3BusinessOperation(client, req, "purchase", purchaseId, responsePayload);
+    await client.query("COMMIT");
+    return res.json(responsePayload);
+  } catch (error) {
+    await client.query("ROLLBACK");
+    console.error(error);
+    return res.status(500).json({ message: "Error Updating Purchase" });
+  } finally {
+    client.release();
+  }
+};
+app.put("/api/v3/purchases/:id/lines", rateLimitSyncRequest, v3WriteAdapter(editPurchaseBillLinesHandler));
+
+/**
+ * Takes one fruit off a pending arrival with several fruits (1 Dec 2026): the fruit that did not
+ * come, or came back. A pending arrival carries no money yet, so only its provisional figures are
+ * worked out again from the fruits that stay. A completed bill is corrected through
+ * `editPurchaseBillLinesHandler` instead, where its charges and payment are shared out again.
+ */
+const cancelPurchaseItemHandler = async (req, res) => {
+  const client = await pool.connect();
+  try {
+    const purchaseId = parsePositiveInteger(Number(req.params.id));
+    const itemId = parsePositiveInteger(Number(req.params.itemId));
+    const reason = cleanText(req.body.reason);
+    if (!purchaseId || !itemId) return res.status(400).json({ message: "Invalid purchase" });
+    if (!reason) return res.status(400).json({ message: "Cancellation reason is required" });
+
+    await client.query("BEGIN");
+    const replay = await beginV3BusinessOperation(client, req, "purchase");
+    if (replay) return sendV3Replay(client, res, replay);
+    const manager = await requireRateManager(req.auth.userId, client);
+    if (!manager) {
+      await client.query("ROLLBACK");
+      return res.status(403).json({ message: "Only Owner or Admin can cancel purchases" });
+    }
+    const loaded = await loadPurchaseForChange(client, req, purchaseId, "cancel");
+    if (loaded.error) {
+      await client.query("ROLLBACK");
+      return res.status(loaded.error.status).json(loaded.error.body);
+    }
+    const purchase = loaded.purchase;
+    if (purchase.purchase_bill_status !== "BILL_PENDING") {
+      await client.query("ROLLBACK");
+      return res.status(409).json({
+        code: "PURCHASE_ITEM_CANCEL_NEEDS_EDIT",
+        message: "This bill is complete, so taking a fruit off changes its charges and payment. Open the bill with Edit and remove the fruit there.",
+      });
+    }
+    const items = (await client.query("SELECT * FROM purchase_items WHERE purchase_id = $1 ORDER BY id FOR UPDATE", [purchaseId])).rows;
+    const lots = (await client.query("SELECT * FROM inventory_batches WHERE purchase_id = $1 ORDER BY id FOR UPDATE", [purchaseId])).rows;
+    const paired = pairPurchaseItemsWithLots(items, lots);
+    const target = paired.find(({ item }) => Number(item.id) === itemId);
+    if (!target) {
+      await client.query("ROLLBACK");
+      return res.status(404).json({ message: "This fruit is no longer on the bill. Reload Bills and try again." });
+    }
+    if (paired.length < 2) {
+      await client.query("ROLLBACK");
+      return res.status(409).json({ code: "PURCHASE_LINES_ALL_REMOVED", message: "This is the only fruit on the bill. Cancel the whole bill instead." });
+    }
+    const productName = (await client.query("SELECT product_name FROM products WHERE id = $1", [target.item.product_id])).rows[0]?.product_name;
+    const removed = await splitOutCancelledPurchaseItem(client, { purchase, item: target.item, lot: target.lot, manager, reason, productName });
+    if (removed.error) {
+      await client.query("ROLLBACK");
+      return res.status(removed.error.status).json(removed.error.body);
+    }
+    // The arrival's provisional figures, as createPurchaseBillHandler wrote them, from what stays.
+    const staying = paired.filter(({ item }) => Number(item.id) !== itemId);
+    const provisionalBasic = roundCurrency(staying.reduce((sum, { item }) => sum + Number(item.quantity || 0) * Number(item.purchase_rate || 0), 0));
+    const totalQuantity = staying.reduce((sum, { item }) => sum + Number(item.quantity || 0), 0);
+    const expectedRate = totalQuantity > 0 ? roundUnitCost(provisionalBasic / totalQuantity) : 0;
+    const saleRates = new Set(staying.map(({ lot }) => Number(lot?.temporary_sale_rate || 0)));
+    const single = staying.length === 1 ? staying[0].item : null;
+    const updated = await client.query(
+      `UPDATE purchases
+       SET expected_purchase_rate = $1, effective_cost_per_unit = $1, temporary_sale_rate = $2,
+           lot_name = $3, lot_size = $4, edited_by = $5, edited_at = CURRENT_TIMESTAMP, edit_reason = $6
+       WHERE id = $7
+       RETURNING *`,
+      [
+        expectedRate, saleRates.size === 1 ? [...saleRates][0] : null,
+        single ? single.lot_name : null, single ? single.lot_size : null,
+        manager.id, `${productName || "A fruit"} taken off: ${reason}`, purchaseId,
+      ]
+    );
+    await client.query(
+      "INSERT INTO purchase_audit_trail (purchase_id, action, old_value, new_value, reason, edited_by) VALUES ($1, 'EDIT_PENDING_ARRIVAL', $2::jsonb, $3::jsonb, $4, $5)",
+      [
+        purchaseId,
+        JSON.stringify({ purchase, items, batches: lots }),
+        JSON.stringify({ purchase: updated.rows[0], removed: { purchase_id: removed.cancelledPurchase.id, item: removed.item, batch: removed.lot } }),
+        reason,
+        manager.id,
+      ]
+    );
+    const responsePayload = { success: true, purchase: updated.rows[0], removed: removed.cancelledPurchase };
+    await completeV3BusinessOperation(client, req, "purchase", purchaseId, responsePayload);
+    await client.query("COMMIT");
+    return res.json(responsePayload);
+  } catch (error) {
+    await client.query("ROLLBACK");
+    console.error(error);
+    return res.status(500).json({ message: "Error Cancelling Purchase" });
+  } finally {
+    client.release();
+  }
+};
+app.post("/api/v3/purchases/:id/items/:itemId/cancel", rateLimitSyncRequest, v3WriteAdapter(cancelPurchaseItemHandler));
 
 const cancelPurchaseHandler = async (req, res) => {
   const client = await pool.connect();
