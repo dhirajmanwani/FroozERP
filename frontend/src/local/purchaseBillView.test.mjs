@@ -118,3 +118,17 @@ test("the bill and its charges fit a narrow or zoomed window", async () => {
   const app = readFileSync(new URL("../App.jsx", import.meta.url), "utf8");
   assert.match(app, /<div className="bill-details-wrap">/);
 });
+
+test("the purchase summary's rows never style the customer bill's item rows", async () => {
+  const { readFileSync } = await import("node:fs");
+  const css = readFileSync(new URL("../App.css", import.meta.url), "utf8");
+  const app = readFileSync(new URL("../App.jsx", import.meta.url), "utf8");
+  // PR #77 named these rows `.bill-line` with `display: flex`; the customer bill's item rows are
+  // `<tbody className="bill-line">`, so every receipt printed its items in a broken column
+  // (1 Dec 2026). The summary rows are `.money-line`, and no bare `.bill-line` rule exists.
+  assert.doesNotMatch(css, /^\.bill-line(\.[\w-]+)* \{/m);
+  assert.match(css, /^\.money-line \{\s*display: flex;/m);
+  assert.match(app, /className=\{`money-line \$\{className\}`\.trim\(\)\}/);
+  // The thermal receipt reads name + amount, then how it was priced; A4 keeps five columns.
+  assert.match(app, /stacked=\{billVariant !== "a4"\}/);
+});

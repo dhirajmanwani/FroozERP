@@ -10,6 +10,7 @@ import {
   billDiscountLabel,
   buildInvoiceLayout,
   buildInvoiceText,
+  calcTextFor,
   formatBillMoney,
   formatBillNumber,
   formatBillQuantity,
@@ -338,7 +339,7 @@ test("the bill-discount row prints the whole bill discount; the slab's name only
     payments: [{ mode: "CASH", amount: "436.00" }],
   }), settings);
   assert.equal(row(both, "bill-discount").label, "Bill discount");
-  assert.equal(row(both, "bill-discount").amountText, "₹20.00");
+  assert.equal(row(both, "bill-discount").amountText, "−₹20.00");
 });
 
 test("item and bill discounts together, with tax and charges, all foot to the grand total", () => {
@@ -350,10 +351,13 @@ test("item and bill discounts together, with tax and charges, all foot to the gr
   });
   const layout = buildInvoiceLayout(sale, settings);
   assert.equal(layout.totals.reconciled, true);
-  assert.deepEqual(rowKeys(layout), ["items-total", "total-discount", "item-discounts", "bill-discount", "tax", "charges"]);
-  assert.equal(row(layout, "total-discount").amountText, "−₹44.00");
-  assert.equal(row(layout, "item-discounts").amountText, "₹24.00");
-  assert.equal(row(layout, "bill-discount").amountText, "₹20.00");
+  // Each discount once, as money off; no "Total discount" over them (1 Dec 2026).
+  assert.deepEqual(rowKeys(layout), ["items-total", "item-discounts", "bill-discount", "tax", "charges"]);
+  assert.equal(row(layout, "item-discounts").label, "Item discount");
+  assert.equal(row(layout, "item-discounts").amountText, "−₹24.00");
+  assert.equal(row(layout, "bill-discount").amountText, "−₹20.00");
+  const footed = layout.totals.rows.reduce((sum, entry) => sum + Math.round(entry.amount * 100), 0);
+  assert.equal(footed, Math.round(layout.totals.grandTotal * 100), "the rows read top to bottom foot to the grand total");
   assert.equal(row(layout, "tax").label, "Mandi tax (1%)");
   assert.equal(row(layout, "tax").note, "", "taxed on the discounted value, which is already on the bill");
   assert.equal(row(layout, "charges").amountText, "₹30.00");
@@ -488,7 +492,7 @@ test("the text bill has the same structure as the printed one", () => {
   assert.match(message, /Alphonso Mango \(Large\)\n {2}1\.5 Kg x ₹160\.00 = ₹240\.00\n {2}Discount 10%: -₹24\.00/);
   assert.match(message, /Kiwi\n {2}2 Box x ₹120\.00 = ₹240\.00\n/);
   assert.match(message, /Items total: ₹480\.00/);
-  assert.match(message, /Total discount: -₹44\.00/);
+  assert.match(message, /Item discount: -₹24\.00\nBill discount: -₹20\.00/);
   assert.match(message, /\*Grand total: ₹436\.00\*/);
   assert.match(message, /Paid · Cash: ₹436\.00/);
   assert.match(message, /\*You saved ₹44\.00 on this bill\*/);
@@ -622,4 +626,25 @@ test("a bill from an untouched seeded settings row prints THE PEP, not the old d
   const typed = buildInvoiceLayout(localSale(), { business_name: "Sardar Fruits", invoice_footer_text: "Visit again" });
   assert.equal(typed.header.shopName, "Sardar Fruits");
   assert.equal(typed.footer.message, "Visit again");
+});
+
+test("a bill with both discounts and the bill-discount row switched off prints one Discount row", () => {
+  const sale = serverSale({
+    gross_amount: "480.00", item_discount_amount: "24.00", invoice_discount_amount: "20.00", total_amount: "436.00",
+    payments: [{ mode: "CASH", amount: "436.00" }],
+  });
+  const layout = buildInvoiceLayout(sale, { ...settings, show_bill_discount_row_receipt: false });
+  assert.deepEqual(rowKeys(layout), ["items-total", "total-discount"]);
+  assert.equal(row(layout, "total-discount").label, "Discount");
+  assert.equal(row(layout, "total-discount").amountText, "−₹44.00");
+});
+
+test("a receipt line says how it was priced in one phrase", () => {
+  assert.equal(calcTextFor(1.25, "Kg", 180), "1.25 Kg × ₹180.00");
+  assert.equal(calcTextFor(12, "Piece", 6), "12 Piece × ₹6.00");
+  assert.equal(calcTextFor(2, "", 150), "2 × ₹150.00");
+  assert.equal(calcTextFor(2, "—", null), "2", "an unreadable rate is left out, never printed as 0");
+  assert.equal(calcTextFor(null, "Kg", 10), "");
+  const layout = buildInvoiceLayout(serverSale(), settings);
+  assert.equal(layout.lines[0].calcText, "1.5 Kg × ₹160.00");
 });

@@ -33559,12 +33559,14 @@ function PaymentReceiptModal({ canWhatsappSend = false, payment, onClose, user }
  * decision about what to show lives in local/invoiceLayout.js, where it is tested; this only lays
  * it out. The same markup serves the screen, the A4 and thermal prints and the PDF capture.
  *
- * `stacked` is the 58mm receipt: too narrow for five columns, so the product takes its own row
- * under a "Product" heading and the four figures sit beneath it under "Qty Unit Rate Amount".
+ * `stacked` is the thermal receipt (80mm and 58mm): too narrow for five columns, so each item reads
+ * as its name with the amount at the right, and under it how it was priced ("1.25 Kg × ₹180.00").
+ * Five columns on 80mm broke names mid-word ("Pomegranat/e"). A4 keeps the five-column table.
  */
 function InvoiceBill({ layout, stacked = false, upi = null }) {
   const { header, meta, lines, totals, payment, savings, footer } = layout;
   const [productHeading, ...figureHeadings] = layout.columns;
+  const amountHeading = figureHeadings[figureHeadings.length - 1];
   const figureCells = (line) => (
     <>
       <td className="bill-num">{line.qtyText}</td>
@@ -33603,8 +33605,7 @@ function InvoiceBill({ layout, stacked = false, upi = null }) {
         <thead>
           {stacked ? (
             <>
-              <tr><th className="bill-product" colSpan={4}>{productHeading}</th></tr>
-              <tr className="bill-figure-heads">{figureHeadings.map((heading, index) => <th className={index === 1 ? "bill-unit" : "bill-num"} key={heading}>{heading}</th>)}</tr>
+              <tr><th className="bill-product">{productHeading}</th><th className="bill-num">{amountHeading}</th></tr>
             </>
           ) : (
             <tr>
@@ -33618,8 +33619,8 @@ function InvoiceBill({ layout, stacked = false, upi = null }) {
           <tbody className="bill-line bill-combo" key={block.key}>
             {stacked ? (
               <>
-                <tr className="bill-line-name">{productCell({ product: block.title }, 4)}</tr>
-                <tr className="bill-line-figures">{figureCells({ qtyText: block.qtyText, unit: "", rateText: block.rateText, amountText: block.amountText })}</tr>
+                <tr className="bill-line-name">{productCell({ product: block.title })}<td className="bill-num bill-amount">{block.amountText}</td></tr>
+                {block.calcText && <tr className="bill-line-figures"><td className="bill-line-calc" colSpan={2}>{block.calcText}</td></tr>}
               </>
             ) : (
               <tr className="bill-line-main">{productCell({ product: block.title })}{figureCells({ qtyText: block.qtyText, unit: "", rateText: block.rateText, amountText: block.amountText })}</tr>
@@ -33627,7 +33628,7 @@ function InvoiceBill({ layout, stacked = false, upi = null }) {
             {block.components.map((part) => (
               <tr className="bill-combo-item" key={part.key}>
                 {stacked ? (
-                  <td className="bill-product" colSpan={4}>{`· ${part.product} ${part.qtyText} ${part.unit || ""}`.trim()}</td>
+                  <td className="bill-product" colSpan={2}>{`· ${part.product} ${part.qtyText} ${part.unit || ""}`.trim()}</td>
                 ) : (
                   <>
                     <td className="bill-product">{`· ${part.product}`}</td>
@@ -33646,14 +33647,14 @@ function InvoiceBill({ layout, stacked = false, upi = null }) {
           <tbody className="bill-line" key={line.key}>
             {stacked ? (
               <>
-                <tr className="bill-line-name">{productCell(line, 4)}</tr>
-                <tr className="bill-line-figures">{figureCells(line)}</tr>
+                <tr className="bill-line-name">{productCell(line)}<td className="bill-num bill-amount">{line.amountText}</td></tr>
+                {line.calcText && <tr className="bill-line-figures"><td className="bill-line-calc" colSpan={2}>{line.calcText}</td></tr>}
               </>
             ) : (
               <tr className="bill-line-main">{productCell(line)}{figureCells(line)}</tr>
             )}
             {line.discount && (
-              <tr className="bill-line-discount"><td colSpan={stacked ? 4 : 5}>{line.discount.text}</td></tr>
+              <tr className="bill-line-discount"><td colSpan={stacked ? 2 : 5}>{line.discount.text}</td></tr>
             )}
           </tbody>
           );
@@ -33859,7 +33860,7 @@ function InvoiceModal({ autoPrintMode = null, canCancel = false, canEdit = false
         <article ref={invoiceRef} className={`invoice-paper bill-paper bill-${billVariant} ${activePrintMode === "A4" ? "invoice-a4 print-profile-a4-portrait" : `invoice-thermal ${printSettings.receipt_width === "58MM" ? "invoice-58mm print-profile-thermal-58" : "invoice-80mm print-profile-thermal-80"}`}`}>
           <InvoiceBill
             layout={layout}
-            stacked={billVariant === "thermal-58"}
+            stacked={billVariant !== "a4"}
             upi={(
               <>
                 {shouldShowUpiWarning && <p className="form-note stock-low no-print">Please add UPI ID in Settings to show QR code.</p>}
@@ -33909,7 +33910,7 @@ function BillMoneyLine({ amount, className = "", label, negative = false, note =
     ? (note || MISSING_VALUE)
     : `${negative && amount > 0 ? "−" : ""}${currency.format(amount)}`;
   return (
-    <div className={`bill-line ${className}`.trim()}>
+    <div className={`money-line ${className}`.trim()}>
       <dt>{label}</dt>
       <dd>{figure}</dd>
     </div>
@@ -33926,14 +33927,14 @@ function PurchaseSummary({ chargeLines = [], purchaseType = "CREDIT", summary })
         <span className="eyebrow">{view.pending ? "Estimate" : "Bill summary"}</span>
         {!view.pending && <span className="origin-rate">{view.mandiTaxBadge}</span>}
       </div>
-      <dl className="bill-lines">
+      <dl className="money-lines">
         <BillMoneyLine amount={view.itemsAmount} label={view.pending ? "Items at expected rate" : "Items"} />
         {view.charges.map((row) => <BillMoneyLine amount={row.amount} key={row.key} label={row.label} />)}
         {!view.pending && (
           <>
-            <BillMoneyLine amount={view.gross} className="bill-line-subtotal" label="Gross amount" />
+            <BillMoneyLine amount={view.gross} className="money-line-subtotal" label="Gross amount" />
             <BillMoneyLine amount={view.rebate.amount} label={view.rebate.label} negative note={view.rebate.note} />
-            <BillMoneyLine amount={view.net} className="bill-line-total" label="Net payable" />
+            <BillMoneyLine amount={view.net} className="money-line-total" label="Net payable" />
             {view.paid !== null && <BillMoneyLine amount={view.paid} label="Paid now" />}
             {view.balance !== null && <BillMoneyLine amount={view.balance} label="Balance" />}
           </>
@@ -34003,12 +34004,12 @@ function PurchaseBillDialog({ bill, businessName = "", onClose }) {
               <small className="cell-note">{view.laterPaymentsNote}</small>
               {view.notes && <p className="purchase-bill-notes">{view.notes}</p>}
             </div>
-            <dl className="bill-lines purchase-bill-totals">
+            <dl className="money-lines purchase-bill-totals">
               <BillMoneyLine amount={view.itemsAmount} label="Items" />
               {view.charges.map((row) => <BillMoneyLine amount={row.amount} key={row.key} label={row.label} />)}
-              <BillMoneyLine amount={view.gross} className="bill-line-subtotal" label="Gross amount" />
+              <BillMoneyLine amount={view.gross} className="money-line-subtotal" label="Gross amount" />
               <BillMoneyLine amount={view.rebate.amount} label={view.rebate.label} negative />
-              <BillMoneyLine amount={view.net} className="bill-line-total" label="Net payable" />
+              <BillMoneyLine amount={view.net} className="money-line-total" label="Net payable" />
             </dl>
           </div>
         </article>
