@@ -37,7 +37,17 @@ test("cancelled payments are not counted as paid", () => {
     { payment_amount: 100, rebate_amount: 5 },
     { payment_amount: 900, rebate_amount: 10, cancelled: true },
   ]);
-  assert.deepEqual(totals, { payments: 100, rebates: 5, cancelled: 900, entries: 2 });
+  assert.deepEqual(totals, { payments: 100, rebates: 5, cancelled: 900, setOff: 0, entries: 2 });
+});
+
+test("a set-off moved no money: counted apart, never as a payment", () => {
+  const totals = paymentReportTotals([
+    { payment_amount: 100, payment_mode: "CASH" },
+    { payment_amount: 600, payment_mode: "SET_OFF", rebate_amount: 0 },
+    { payment_amount: 600, payment_mode: "SET_OFF" },
+    { payment_amount: 50, payment_mode: "SET_OFF", cancelled: true },
+  ]);
+  assert.deepEqual(totals, { payments: 100, rebates: 0, cancelled: 50, setOff: 1200, entries: 4 });
 });
 
 test("a cancellation is not labelled as the sale it reverses", () => {

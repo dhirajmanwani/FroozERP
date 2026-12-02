@@ -99,6 +99,8 @@ export const PAYMENT_MODE_LABELS = freeze({
   OTHER: "Other",
   ALL: "All modes",
   MULTIPLE: "Multiple",
+  // Both halves of a set-off between one firm's customer and supplier accounts: no money moved.
+  SET_OFF: "Set-off (no cash)",
 });
 
 /**
@@ -120,6 +122,8 @@ export const ACCOUNT_TYPE_LABELS = freeze({
   CASH: "Cash",
   BANK: "Bank",
   SUMMARY: "Summary",
+  // A customer and a supplier linked as one firm (Accounts ledger, `PARTY-<id>`).
+  PARTY: "Same firm",
 });
 
 /** `supplier_type`. backend SUPPLIER_TYPES. */
@@ -183,6 +187,7 @@ export const TRANSACTION_TYPE_LABELS = freeze({
   CONTRA_PAYMENT: "Cash/bank transfer out",
   CONTRA_RECEIPT: "Cash/bank transfer in",
   CASH_BOOK_DATE_SUMMARY: "Day summary",
+  SET_OFF: "Set-off",
 });
 
 /**

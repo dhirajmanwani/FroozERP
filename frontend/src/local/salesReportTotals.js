@@ -71,15 +71,22 @@ export const salesHistoryMoneyTotals = (invoices = [], { itemGross = () => 0 } =
 
 const isCancelledPayment = (row) => row?.cancelled === true || String(row?.status || "").toUpperCase() === "CANCELLED";
 
-/** Payment Report tiles: active payments and rebates, with cancelled ones counted apart. */
+const isSetOffPayment = (row) => String(row?.payment_mode || "").trim().toUpperCase() === "SET_OFF";
+
+/**
+ * Payment Report tiles: active payments and rebates, with cancelled ones counted apart. A set-off
+ * (mode SET_OFF: one firm's customer and supplier accounts settled against each other) moved no
+ * money, so it is counted apart as well, in `setOff`, and never in `payments`.
+ */
 export const paymentReportTotals = (rows = []) => {
   const list = Array.isArray(rows) ? rows : [];
   const active = list.filter((row) => !isCancelledPayment(row));
   const cancelled = list.filter(isCancelledPayment);
   return {
-    payments: active.reduce((sum, row) => sum + amountOf(row.payment_amount), 0),
+    payments: active.filter((row) => !isSetOffPayment(row)).reduce((sum, row) => sum + amountOf(row.payment_amount), 0),
     rebates: active.reduce((sum, row) => sum + amountOf(row.rebate_amount), 0),
     cancelled: cancelled.reduce((sum, row) => sum + amountOf(row.payment_amount), 0),
+    setOff: active.filter(isSetOffPayment).reduce((sum, row) => sum + amountOf(row.payment_amount), 0),
     entries: list.length,
   };
 };

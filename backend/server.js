@@ -100,6 +100,7 @@ const discountRules = require("./discounts");
 const purchaseRebate = require("./purchaseRebate");
 const rebateFormula = require("./rebateFormula");
 const purchaseBillJoin = require("./purchaseBillJoin");
+const partyLinkRules = require("./partyLinks");
 const saleReturnRules = require("./saleReturns");
 const {
   REFERENCE_BOOTSTRAP_PROTOCOL,
@@ -3051,6 +3052,32 @@ const initializeDatabase = async () => {
       edited_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
     );
 
+    -- One firm that is both a customer and a supplier (2 Dec 2026, migration 030). The owner links
+    -- the two in Accounts; nothing links them by name or mobile. An unlink stamps unlinked_at and
+    -- keeps the row. A customer and a supplier can each be in at most one active link. company_id
+    -- is bare, as on suppliers and customers: companies is created by migrations, not at startup.
+    -- A set-off is one customer receipt and one supplier payment, both mode SET_OFF, carrying the
+    -- link and one shared set_off_ref; no money moves, so no cash or bank figure counts them.
+    CREATE TABLE IF NOT EXISTS party_links (
+      id SERIAL PRIMARY KEY,
+      company_id INTEGER NOT NULL,
+      customer_id INTEGER NOT NULL REFERENCES customers(id),
+      supplier_id INTEGER NOT NULL REFERENCES suppliers(id),
+      created_by INTEGER REFERENCES users(id),
+      created_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP,
+      unlinked_at TIMESTAMPTZ,
+      unlinked_by INTEGER REFERENCES users(id)
+    );
+    CREATE UNIQUE INDEX IF NOT EXISTS party_links_active_customer_uidx ON party_links (customer_id) WHERE unlinked_at IS NULL;
+    CREATE UNIQUE INDEX IF NOT EXISTS party_links_active_supplier_uidx ON party_links (supplier_id) WHERE unlinked_at IS NULL;
+    CREATE INDEX IF NOT EXISTS party_links_company_idx ON party_links (company_id);
+    ALTER TABLE customer_payments ADD COLUMN IF NOT EXISTS party_link_id INTEGER REFERENCES party_links(id);
+    ALTER TABLE customer_payments ADD COLUMN IF NOT EXISTS set_off_ref VARCHAR(64);
+    ALTER TABLE supplier_payments ADD COLUMN IF NOT EXISTS party_link_id INTEGER REFERENCES party_links(id);
+    ALTER TABLE supplier_payments ADD COLUMN IF NOT EXISTS set_off_ref VARCHAR(64);
+    CREATE INDEX IF NOT EXISTS customer_payments_set_off_ref_idx ON customer_payments (set_off_ref);
+    CREATE INDEX IF NOT EXISTS supplier_payments_set_off_ref_idx ON supplier_payments (set_off_ref);
+
     CREATE TABLE IF NOT EXISTS sale_items (
       id SERIAL PRIMARY KEY,
       sale_id INTEGER NOT NULL REFERENCES sales(id) ON DELETE CASCADE,
@@ -4595,7 +4622,9 @@ const previousDateKey = (dateValue) => {
  * balance. The two figures are answers to two different questions, which is why the caller has to
  * name the question. See `resolveMoneyScope`.
  */
-const getSupplierSummaryRows = async ({ active, search, supplierId, dateTo, branchId, companyId } = {}) => {
+// `db` (optional, the pool by default) lets the set-off read a balance on its own transaction's
+// client, after it has locked the link and both accounts. Customers take it the same way.
+const getSupplierSummaryRows = async ({ active, search, supplierId, dateTo, branchId, companyId, db = null } = {}) => {
   const scope = resolveMoneyScope({ branchId, companyId });
   if (scope.isCompany) await assertCompanyBranchLink();
   // Only this company's suppliers (or ones with no company recorded). In branch scope the company
@@ -4630,7 +4659,7 @@ const getSupplierSummaryRows = async ({ active, search, supplierId, dateTo, bran
     )`);
   }
   const whereClause = filters.length ? `WHERE ${filters.join(" AND ")}` : "";
-  const result = await pool.query(
+  const result = await (db || pool).query(
     `
     WITH purchase_summary AS (
       SELECT
@@ -4892,7 +4921,7 @@ const SALE_CUSTOMER_MATCH_LATERAL_SQL = `JOIN LATERAL (
         LIMIT 1
       ) matched ON TRUE`;
 
-const getCustomerSummaryRows = async ({ active, search, customerId, dateTo, branchId, companyId } = {}) => {
+const getCustomerSummaryRows = async ({ active, search, customerId, dateTo, branchId, companyId, db = null } = {}) => {
   const scope = resolveMoneyScope({ branchId, companyId });
   if (scope.isCompany) await assertCompanyBranchLink();
   // Only this company's customers (or ones with no company recorded), as for suppliers.
@@ -4932,7 +4961,7 @@ const getCustomerSummaryRows = async ({ active, search, customerId, dateTo, bran
         WHERE ob.active IS DISTINCT FROM FALSE
           AND ob.company_id IS NOT DISTINCT FROM (SELECT company_id FROM branches WHERE id = $1)
       ) = 1 THEN COALESCE(c.opening_balance, 0) ELSE 0 END`;
-  const result = await pool.query(
+  const result = await (db || pool).query(
     `
     WITH sale_summary AS (
       SELECT
@@ -5255,6 +5284,8 @@ const getCashBookReport = async ({
       WHERE cp.branch_id = $2
         AND cp.cancelled = FALSE
         AND cp.payment_date <= $1
+        -- A set-off (customer and supplier settled against each other) moves no money.
+        AND cp.payment_mode IS DISTINCT FROM 'SET_OFF'
       UNION ALL
       -- A pending bill completed later is paid on its payment_date, not its arrival date.
       SELECT
@@ -5298,6 +5329,7 @@ const getCashBookReport = async ({
       WHERE sp.branch_id = $2
         AND sp.cancelled = FALSE
         AND sp.payment_date <= $1
+        AND sp.payment_mode IS DISTINCT FROM 'SET_OFF'
       UNION ALL
       SELECT
         e.expense_date AS date,
@@ -5697,7 +5729,7 @@ const getDashboardSummary = async (branchId) => {
     `, [branchId]),
     readDashboardMetric("todaySupplierPayments", `
       SELECT
-        COALESCE((SELECT SUM(payment_amount) FROM supplier_payments WHERE branch_id = $1 AND payment_date = CURRENT_DATE AND cancelled = FALSE), 0)
+        COALESCE((SELECT SUM(payment_amount) FROM supplier_payments WHERE branch_id = $1 AND payment_date = CURRENT_DATE AND cancelled = FALSE AND payment_mode IS DISTINCT FROM 'SET_OFF'), 0)
         + COALESCE((SELECT SUM(paid_amount) FROM purchases WHERE branch_id = $1 AND COALESCE(payment_date, purchase_date) = CURRENT_DATE AND COALESCE(purchase_status, 'ACTIVE') <> 'CANCELLED' AND COALESCE(purchase_bill_status, 'BILL_COMPLETED') = 'BILL_COMPLETED'), 0) AS value
     `, [branchId]),
     readDashboardMetric("supplier_count", "SELECT COALESCE(COUNT(*), 0) AS value FROM suppliers"),
@@ -19058,6 +19090,26 @@ app.get("/sale-rate-history", async (req, res) => {
 });
 
 /**
+ * This company's active customer-supplier links (2 Dec 2026, `partyLinks.js`). `companyId` is
+ * required, as for `loadUnifiedAccounts`: a link is a company fact.
+ */
+const loadActivePartyLinks = async ({ companyId, linkId = null, db = null } = {}) => {
+  if (!parsePositiveInteger(companyId)) throw new Error("loadActivePartyLinks requires a companyId");
+  const values = [companyId];
+  const linkFilter = linkId ? `AND id = $${values.push(linkId)}` : "";
+  const result = await (db || pool).query(
+    `
+    SELECT id, company_id, customer_id, supplier_id, created_by, created_at
+    FROM party_links
+    WHERE company_id = $1 AND unlinked_at IS NULL ${linkFilter}
+    ORDER BY id
+    `,
+    values
+  );
+  return result.rows;
+};
+
+/**
  * Customers, suppliers and standalone accounts as one directory, with company-level balances.
  *
  * `accounts` has no `branch_id` — like `customers` and `suppliers` it is company-wide master data —
@@ -19069,11 +19121,32 @@ const loadUnifiedAccounts = async ({ companyId } = {}) => {
   if (!parsePositiveInteger(companyId)) {
     throw new Error("loadUnifiedAccounts requires a companyId");
   }
-  const [customerRows, supplierRows, genericRows] = await Promise.all([
+  const [customerRows, supplierRows, genericRows, linkRows] = await Promise.all([
     getCustomerSummaryRows({ companyId }),
     getSupplierSummaryRows({ companyId }),
     pool.query("SELECT * FROM accounts ORDER BY active DESC, account_name"),
+    loadActivePartyLinks({ companyId }),
   ]);
+  // A customer and a supplier the owner marked as the same firm (2 Dec 2026). Each row keeps its own
+  // gross balance -- every total is still the sum of these -- and also names its partner and the
+  // pair's combined figure. A link whose other half is not in this company's list is not shown.
+  const customerBalance = new Map(customerRows.map((row) => [String(row.id), Number(row.outstanding_balance || 0)]));
+  const supplierBalance = new Map(supplierRows.map((row) => [String(row.id), Number(row.outstanding_balance || 0)]));
+  const linkByCustomer = new Map();
+  const linkBySupplier = new Map();
+  for (const link of linkRows) {
+    const customerKey = String(link.customer_id);
+    const supplierKey = String(link.supplier_id);
+    if (!customerBalance.has(customerKey) || !supplierBalance.has(supplierKey)) continue;
+    const pair = {
+      party_link_id: link.id,
+      party_account_key: `PARTY-${link.id}`,
+      party_net: partyLinkRules.partyNet({ receivable: customerBalance.get(customerKey), payable: supplierBalance.get(supplierKey) }),
+    };
+    linkByCustomer.set(customerKey, { ...pair, linked_account_key: `SUPPLIER-${link.supplier_id}` });
+    linkBySupplier.set(supplierKey, { ...pair, linked_account_key: `CUSTOMER-${link.customer_id}` });
+  }
+  const unlinked = { party_link_id: null, party_account_key: null, linked_account_key: null, party_net: null };
   return [
     ...customerRows.map((account) => ({
       ...account,
@@ -19086,6 +19159,7 @@ const loadUnifiedAccounts = async ({ companyId } = {}) => {
       outstanding_balance: Number(account.outstanding_balance || 0),
       receivable_balance: Number(account.outstanding_balance || 0),
       payable_balance: 0,
+      ...(linkByCustomer.get(String(account.id)) || unlinked),
     })),
     ...supplierRows.map((account) => ({
       ...account,
@@ -19098,6 +19172,7 @@ const loadUnifiedAccounts = async ({ companyId } = {}) => {
       outstanding_balance: Number(account.outstanding_balance || 0),
       receivable_balance: 0,
       payable_balance: Number(account.outstanding_balance || 0),
+      ...(linkBySupplier.get(String(account.id)) || unlinked),
     })),
     ...genericRows.rows.map((account) => ({
       ...account,
@@ -19434,6 +19509,8 @@ const getUnifiedPaymentRows = async ({ accountKey, companyId } = {}) => {
         cp.cancellation_reason,
         cp.edited_at,
         cp.edit_reason,
+        cp.party_link_id,
+        cp.set_off_ref,
         cp.created_at
       FROM customer_payments cp
       JOIN customers c ON c.id = cp.customer_id
@@ -19468,6 +19545,8 @@ const getUnifiedPaymentRows = async ({ accountKey, companyId } = {}) => {
         sp.cancellation_reason,
         sp.edited_at,
         sp.edit_reason,
+        sp.party_link_id,
+        sp.set_off_ref,
         sp.created_at
       FROM supplier_payments sp
       JOIN suppliers s ON s.id = sp.supplier_id
@@ -19807,158 +19886,232 @@ app.get("/accounts/outstanding", async (req, res) => {
   }
 });
 
+/**
+ * One customer's ledger in Accounts, ending on the balance the account list shows. Null when the
+ * customer is not in this company's list. Each row carries `created_at`, which the combined ledger
+ * of a linked firm orders by; the screen ignores it.
+ */
+const loadCustomerAccountLedger = async ({ customerId, companyId }) => {
+  const customers = await getCustomerSummaryRows({ customerId, companyId });
+  if (customers.length === 0) return null;
+  const ledgerResult = await pool.query(
+    `
+    SELECT *
+    FROM (
+      SELECT s.sale_date AS date, 'Sale' AS transaction_type,
+        COALESCE(s.invoice_no, 'Sale #' || s.id) AS invoice_no,
+        s.total_amount AS sale_amount,
+        s.payment_mode,
+        s.total_amount AS debit,
+        COALESCE(pay.total_paid, 0) AS credit,
+        s.total_amount - COALESCE(pay.total_paid, 0) AS delta,
+        COALESCE(s.customer_name, c.customer_name, 'Walk-in Customer') || ' - ' || COALESCE(s.invoice_no, 'Sale #' || s.id) AS remarks,
+        s.created_at
+      FROM sales s
+      ${SALE_CUSTOMER_MATCH_LATERAL_SQL}
+      JOIN customers c ON c.id = matched.customer_id
+      LEFT JOIN (
+        SELECT sale_id, SUM(amount) AS total_paid
+        FROM sale_payments
+        WHERE payment_mode IS DISTINCT FROM 'CREDIT'
+        GROUP BY sale_id
+      ) pay ON pay.sale_id = s.id
+      WHERE matched.customer_id = $1
+        AND s.sale_status <> 'CANCELLED'
+        AND s.branch_id IN (SELECT id FROM branches WHERE company_id = $2)
+      UNION ALL
+      SELECT cp.payment_date AS date,
+        CASE WHEN cp.payment_mode = 'SET_OFF' THEN 'Set-off' ELSE 'Customer Payment' END AS transaction_type,
+        COALESCE(cp.reference_number, '') AS invoice_no,
+        0::NUMERIC AS sale_amount,
+        cp.payment_mode,
+        0 AS debit,
+        cp.payment_amount AS credit,
+        -cp.payment_amount AS delta,
+        COALESCE(cp.remarks, cp.reference_number, 'Customer payment') AS remarks,
+        cp.created_at
+      FROM customer_payments cp
+      WHERE cp.customer_id = $1 AND cp.cancelled = FALSE
+        AND cp.branch_id IN (SELECT id FROM branches WHERE company_id = $2)
+      UNION ALL
+      -- Credit-note returns only, matched through the bill as getCustomerSummaryRows matches
+      -- them, so this ledger ends on the balance the account list shows.
+      SELECT sr.return_date AS date, 'Sale Return' AS transaction_type,
+        COALESCE(sr.return_no, 'RET-' || sr.id) AS invoice_no,
+        0::NUMERIC AS sale_amount,
+        sr.refund_type AS payment_mode,
+        0 AS debit,
+        sr.total_return_amount AS credit,
+        -sr.total_return_amount AS delta,
+        'Return ' || COALESCE(sr.return_no, 'RET-' || sr.id) || ' against ' || COALESCE(s.invoice_no, 'Sale #' || s.id) || ' (' || sr.refund_type || ')' AS remarks,
+        sr.created_at
+      FROM sale_returns sr
+      JOIN sales s ON s.id = sr.sale_id
+      ${SALE_CUSTOMER_MATCH_LATERAL_SQL}
+      WHERE matched.customer_id = $1
+        AND sr.refund_type IN ${saleReturnRules.CUSTOMER_CREDIT_REFUND_TYPES_SQL}
+        AND s.sale_status <> 'CANCELLED'
+        AND s.branch_id IN (SELECT id FROM branches WHERE company_id = $2)
+    ) entries
+    ORDER BY date, created_at
+    `,
+    [customerId, companyId]
+  );
+  let balance = Number(customers[0].opening_balance || 0);
+  const ledger = [];
+  if (balance > 0) {
+    ledger.push({ date: toDateKey(customers[0].created_at), transaction_type: "Opening Balance", debit: balance, credit: 0, balance, remarks: "Opening customer receivable balance" });
+  }
+  for (const row of ledgerResult.rows) {
+    balance = roundCurrency(balance + Number(row.delta || 0));
+    ledger.push({
+      date: toDateKey(row.date),
+      invoice_no: row.invoice_no || "",
+      transaction_type: row.transaction_type,
+      sale_amount: Number(row.sale_amount || 0),
+      payment_mode: row.payment_mode || "",
+      debit: Number(row.debit || 0),
+      credit: Number(row.credit || 0),
+      balance,
+      remarks: row.remarks || "",
+      created_at: row.created_at || null,
+    });
+  }
+  return { account: customers[0], ledger };
+};
+
+/** One supplier's ledger in Accounts; see `loadCustomerAccountLedger`. Null when not found. */
+const loadSupplierAccountLedger = async ({ supplierId, companyId }) => {
+  const supplierPayload = await pool.query("SELECT * FROM suppliers WHERE id = $1", [supplierId]);
+  if (supplierPayload.rows.length === 0) return null;
+  const suppliers = await getSupplierSummaryRows({ supplierId, companyId });
+  const ledgerResult = await pool.query(
+    `
+    SELECT *
+    FROM (
+      SELECT p.purchase_date AS date, 'Purchase' AS transaction_type,
+        COALESCE(NULLIF(p.gross_amount, 0), p.total_amount, 0) AS debit,
+        COALESCE(p.rebate_amount, 0) + COALESCE(p.paid_amount, 0) AS credit,
+        COALESCE(NULLIF(p.gross_amount, 0), p.total_amount, 0) - COALESCE(p.rebate_amount, 0) - COALESCE(p.paid_amount, 0) AS delta,
+        p.supplier_name AS account_name,
+        COALESCE(p.payment_timing, '') AS remarks,
+        '' AS payment_mode,
+        p.created_at
+      FROM purchases p
+      WHERE p.supplier_id = $1
+        AND p.branch_id IN (SELECT id FROM branches WHERE company_id = $2)
+        AND COALESCE(p.purchase_status, 'ACTIVE') <> 'CANCELLED'
+        AND COALESCE(p.purchase_bill_status, 'BILL_COMPLETED') = 'BILL_COMPLETED'
+      UNION ALL
+      SELECT sp.payment_date AS date,
+        CASE
+          WHEN sp.payment_mode = 'SET_OFF' THEN 'Set-off'
+          WHEN sp.rebate_amount > 0 AND sp.payment_amount = 0 THEN 'Rebate'
+          ELSE 'Supplier Payment'
+        END AS transaction_type,
+        0 AS debit,
+        sp.payment_amount + sp.rebate_amount AS credit,
+        -(sp.payment_amount + sp.rebate_amount) AS delta,
+        s.supplier_name AS account_name,
+        COALESCE(sp.remarks, sp.reference_number, '') AS remarks,
+        sp.payment_mode,
+        sp.created_at
+      FROM supplier_payments sp
+      JOIN suppliers s ON s.id = sp.supplier_id
+      WHERE sp.supplier_id = $1 AND sp.cancelled = FALSE
+        AND sp.branch_id IN (SELECT id FROM branches WHERE company_id = $2)
+    ) entries
+    ORDER BY date, created_at
+    `,
+    [supplierId, companyId]
+  );
+  let balance = Number(suppliers[0]?.opening_balance || 0);
+  const ledger = [];
+  if (balance > 0) {
+    ledger.push({ date: toDateKey(suppliers[0].created_at), transaction_type: "Opening Balance", debit: balance, credit: 0, balance, remarks: "Opening supplier payable balance" });
+  }
+  for (const row of ledgerResult.rows) {
+    balance = roundCurrency(balance + Number(row.delta || 0));
+    ledger.push({
+      date: toDateKey(row.date),
+      transaction_type: row.transaction_type,
+      payment_mode: row.payment_mode || "",
+      debit: Number(row.debit || 0),
+      credit: Number(row.credit || 0),
+      balance,
+      remarks: row.remarks || "",
+      created_at: row.created_at || null,
+    });
+  }
+  return { account: suppliers[0] || supplierPayload.rows[0], ledger };
+};
+
+/**
+ * The combined ledger of a linked firm (`PARTY-<linkId>`): the customer's and the supplier's
+ * ledgers merged by date, one running balance, + they owe us (`partyLinks.mergePartyLedgers`).
+ * Null when the link is not an active one of this company, or either half is not in its lists.
+ */
+const loadPartyAccountLedger = async ({ linkId, companyId }) => {
+  const [link] = await loadActivePartyLinks({ companyId, linkId });
+  if (!link) return null;
+  const [customerLedger, supplierLedger] = await Promise.all([
+    loadCustomerAccountLedger({ customerId: link.customer_id, companyId }),
+    loadSupplierAccountLedger({ supplierId: link.supplier_id, companyId }),
+  ]);
+  if (!customerLedger || !supplierLedger) return null;
+  const customer = customerLedger.account;
+  const supplier = supplierLedger.account;
+  // A supplier row from outside this company's list carries no balance; it is not this pair.
+  if (supplier.outstanding_balance === undefined) return null;
+  const receivable = roundCurrency(Number(customer.outstanding_balance || 0));
+  const payable = roundCurrency(Number(supplier.outstanding_balance || 0));
+  return {
+    account: {
+      account_key: `PARTY-${link.id}`,
+      source: "PARTY",
+      source_id: link.id,
+      party_link_id: link.id,
+      account_type: "PARTY",
+      account_name: partyLinkRules.partyDisplayName({ customer, supplier }),
+      customer_account_key: `CUSTOMER-${customer.id}`,
+      supplier_account_key: `SUPPLIER-${supplier.id}`,
+      customer_name: customer.customer_name,
+      supplier_name: supplier.supplier_name,
+      mobile_number: customer.mobile_number || supplier.mobile_number || null,
+      whatsapp_number: customer.whatsapp_number || supplier.whatsapp_number || null,
+      whatsapp_opt_in: customer.whatsapp_opt_in !== false && supplier.whatsapp_opt_in !== false,
+      receivable_balance: receivable,
+      payable_balance: payable,
+      party_net: partyLinkRules.partyNet({ receivable, payable }),
+      set_off_limit: partyLinkRules.setOffLimit({ receivable, payable }),
+    },
+    ledger: partyLinkRules.mergePartyLedgers({
+      customerLedger: customerLedger.ledger,
+      supplierLedger: supplierLedger.ledger,
+    }),
+  };
+};
+
 app.get("/accounts/ledger", async (req, res) => {
   try {
     const accountKey = String(req.query.account_key || "");
+    const partyLinkId = partyLinkRules.parsePartyAccountKey(accountKey);
+    if (partyLinkId) {
+      const payload = await loadPartyAccountLedger({ linkId: partyLinkId, companyId: req.auth.companyId });
+      return res.json(payload || { account: null, ledger: [] });
+    }
     const [source, idValue] = accountKey.split("-");
     const sourceId = parsePositiveInteger(Number(idValue));
     if (!sourceId || !["CUSTOMER", "SUPPLIER", "ACCOUNT"].includes(source)) {
       return res.json({ account: null, ledger: [] });
     }
     if (source === "CUSTOMER") {
-      const customers = await getCustomerSummaryRows({ customerId: sourceId, companyId: req.auth.companyId });
-      if (customers.length === 0) return res.json({ account: null, ledger: [] });
-      const ledgerResult = await pool.query(
-        `
-        SELECT *
-        FROM (
-          SELECT s.sale_date AS date, 'Sale' AS transaction_type,
-            COALESCE(s.invoice_no, 'Sale #' || s.id) AS invoice_no,
-            s.total_amount AS sale_amount,
-            s.payment_mode,
-            s.total_amount AS debit,
-            COALESCE(pay.total_paid, 0) AS credit,
-            s.total_amount - COALESCE(pay.total_paid, 0) AS delta,
-            COALESCE(s.customer_name, c.customer_name, 'Walk-in Customer') || ' - ' || COALESCE(s.invoice_no, 'Sale #' || s.id) AS remarks,
-            s.created_at
-          FROM sales s
-          ${SALE_CUSTOMER_MATCH_LATERAL_SQL}
-          JOIN customers c ON c.id = matched.customer_id
-          LEFT JOIN (
-            SELECT sale_id, SUM(amount) AS total_paid
-            FROM sale_payments
-            WHERE payment_mode IS DISTINCT FROM 'CREDIT'
-            GROUP BY sale_id
-          ) pay ON pay.sale_id = s.id
-          WHERE matched.customer_id = $1
-            AND s.sale_status <> 'CANCELLED'
-            AND s.branch_id IN (SELECT id FROM branches WHERE company_id = $2)
-          UNION ALL
-          SELECT cp.payment_date AS date, 'Customer Payment' AS transaction_type,
-            COALESCE(cp.reference_number, '') AS invoice_no,
-            0::NUMERIC AS sale_amount,
-            cp.payment_mode,
-            0 AS debit,
-            cp.payment_amount AS credit,
-            -cp.payment_amount AS delta,
-            COALESCE(cp.remarks, cp.reference_number, 'Customer payment') AS remarks,
-            cp.created_at
-          FROM customer_payments cp
-          WHERE cp.customer_id = $1 AND cp.cancelled = FALSE
-            AND cp.branch_id IN (SELECT id FROM branches WHERE company_id = $2)
-          UNION ALL
-          -- Credit-note returns only, matched through the bill as getCustomerSummaryRows matches
-          -- them, so this ledger ends on the balance the account list shows.
-          SELECT sr.return_date AS date, 'Sale Return' AS transaction_type,
-            COALESCE(sr.return_no, 'RET-' || sr.id) AS invoice_no,
-            0::NUMERIC AS sale_amount,
-            sr.refund_type AS payment_mode,
-            0 AS debit,
-            sr.total_return_amount AS credit,
-            -sr.total_return_amount AS delta,
-            'Return ' || COALESCE(sr.return_no, 'RET-' || sr.id) || ' against ' || COALESCE(s.invoice_no, 'Sale #' || s.id) || ' (' || sr.refund_type || ')' AS remarks,
-            sr.created_at
-          FROM sale_returns sr
-          JOIN sales s ON s.id = sr.sale_id
-          ${SALE_CUSTOMER_MATCH_LATERAL_SQL}
-          WHERE matched.customer_id = $1
-            AND sr.refund_type IN ${saleReturnRules.CUSTOMER_CREDIT_REFUND_TYPES_SQL}
-            AND s.sale_status <> 'CANCELLED'
-            AND s.branch_id IN (SELECT id FROM branches WHERE company_id = $2)
-        ) entries
-        ORDER BY date, created_at
-        `,
-        [sourceId, req.auth.companyId]
-      );
-      let balance = Number(customers[0].opening_balance || 0);
-      const ledger = [];
-      if (balance > 0) {
-        ledger.push({ date: toDateKey(customers[0].created_at), transaction_type: "Opening Balance", debit: balance, credit: 0, balance, remarks: "Opening customer receivable balance" });
-      }
-      for (const row of ledgerResult.rows) {
-        balance = roundCurrency(balance + Number(row.delta || 0));
-        ledger.push({
-          date: toDateKey(row.date),
-          invoice_no: row.invoice_no || "",
-          transaction_type: row.transaction_type,
-          sale_amount: Number(row.sale_amount || 0),
-          payment_mode: row.payment_mode || "",
-          debit: Number(row.debit || 0),
-          credit: Number(row.credit || 0),
-          balance,
-          remarks: row.remarks || "",
-        });
-      }
-      return res.json({ account: customers[0], ledger });
+      const payload = await loadCustomerAccountLedger({ customerId: sourceId, companyId: req.auth.companyId });
+      return res.json(payload || { account: null, ledger: [] });
     }
     if (source === "SUPPLIER") {
-      const supplierPayload = await pool.query("SELECT * FROM suppliers WHERE id = $1", [sourceId]);
-      if (supplierPayload.rows.length === 0) return res.json({ account: null, ledger: [] });
-      const ledgerPayload = await (async () => {
-        const suppliers = await getSupplierSummaryRows({ supplierId: sourceId, companyId: req.auth.companyId });
-        const ledgerResult = await pool.query(
-          `
-          SELECT *
-          FROM (
-            SELECT p.purchase_date AS date, 'Purchase' AS transaction_type,
-              COALESCE(NULLIF(p.gross_amount, 0), p.total_amount, 0) AS debit,
-              COALESCE(p.rebate_amount, 0) + COALESCE(p.paid_amount, 0) AS credit,
-              COALESCE(NULLIF(p.gross_amount, 0), p.total_amount, 0) - COALESCE(p.rebate_amount, 0) - COALESCE(p.paid_amount, 0) AS delta,
-              p.supplier_name AS account_name,
-              COALESCE(p.payment_timing, '') AS remarks,
-              p.created_at
-            FROM purchases p
-            WHERE p.supplier_id = $1
-              AND p.branch_id IN (SELECT id FROM branches WHERE company_id = $2)
-              AND COALESCE(p.purchase_status, 'ACTIVE') <> 'CANCELLED'
-              AND COALESCE(p.purchase_bill_status, 'BILL_COMPLETED') = 'BILL_COMPLETED'
-            UNION ALL
-            SELECT sp.payment_date AS date,
-              CASE WHEN sp.rebate_amount > 0 AND sp.payment_amount = 0 THEN 'Rebate' ELSE 'Supplier Payment' END AS transaction_type,
-              0 AS debit,
-              sp.payment_amount + sp.rebate_amount AS credit,
-              -(sp.payment_amount + sp.rebate_amount) AS delta,
-              s.supplier_name AS account_name,
-              COALESCE(sp.remarks, sp.reference_number, '') AS remarks,
-              sp.created_at
-            FROM supplier_payments sp
-            JOIN suppliers s ON s.id = sp.supplier_id
-            WHERE sp.supplier_id = $1 AND sp.cancelled = FALSE
-              AND sp.branch_id IN (SELECT id FROM branches WHERE company_id = $2)
-          ) entries
-          ORDER BY date, created_at
-          `,
-          [sourceId, req.auth.companyId]
-        );
-        let balance = Number(suppliers[0]?.opening_balance || 0);
-        const ledger = [];
-        if (balance > 0) {
-          ledger.push({ date: toDateKey(suppliers[0].created_at), transaction_type: "Opening Balance", debit: balance, credit: 0, balance, remarks: "Opening supplier payable balance" });
-        }
-        for (const row of ledgerResult.rows) {
-          balance = roundCurrency(balance + Number(row.delta || 0));
-          ledger.push({
-            date: toDateKey(row.date),
-            transaction_type: row.transaction_type,
-            debit: Number(row.debit || 0),
-            credit: Number(row.credit || 0),
-            balance,
-            remarks: row.remarks || "",
-          });
-        }
-        return { account: suppliers[0] || supplierPayload.rows[0], ledger };
-      })();
-      return res.json(ledgerPayload);
+      const payload = await loadSupplierAccountLedger({ supplierId: sourceId, companyId: req.auth.companyId });
+      return res.json(payload || { account: null, ledger: [] });
     }
     const accountResult = await pool.query("SELECT * FROM accounts WHERE id = $1", [sourceId]);
     const account = accountResult.rows[0];
@@ -19979,6 +20132,312 @@ app.get("/accounts/ledger", async (req, res) => {
     console.error(error);
     return res.status(500).json({ message: "Error Loading Account Ledger" });
   }
+});
+
+/**
+ * Link one customer and one supplier as the same firm (2 Dec 2026, `partyLinks.js`). Owner or Admin
+ * only: the owner chooses, nothing is linked by name or mobile. Both accounts must be this company's
+ * (or carry no company, as the account list shows them), the Walk-in system customer is refused,
+ * and each side may be in one active link only (a partial unique index backs the check).
+ */
+app.post("/accounts/party-links", async (req, res) => {
+  const customerId = parsePositiveInteger(req.body.customer_id);
+  const supplierId = parsePositiveInteger(req.body.supplier_id);
+  if (!customerId || !supplierId) {
+    return res.status(400).json({ code: "PARTY_LINK_ACCOUNTS_REQUIRED", message: "Choose one customer and one supplier." });
+  }
+  const companyId = parsePositiveInteger(req.auth.companyId);
+  if (!companyId) {
+    return res.status(403).json({ code: "COMPANY_SCOPE_REQUIRED", message: "This session has no company, so accounts cannot be linked." });
+  }
+  const manager = await requireRateManager(req.auth.userId).catch(() => null);
+  if (!manager) {
+    return res.status(403).json({ code: "PARTY_LINK_OWNER_ADMIN_ONLY", message: "Only the Owner or an Admin can mark two accounts as the same firm." });
+  }
+  const client = await pool.connect();
+  try {
+    await client.query("BEGIN");
+    const refuse = async (status, body) => {
+      await client.query("ROLLBACK");
+      return res.status(status).json(body);
+    };
+    const customerResult = await client.query(
+      `
+      SELECT id, customer_name, system_account
+      FROM customers
+      WHERE id = $1 AND (company_id IS NULL OR company_id = $2)
+      FOR UPDATE
+      `,
+      [customerId, companyId]
+    );
+    const customer = customerResult.rows[0];
+    if (!customer) return await refuse(404, { code: "CUSTOMER_NOT_FOUND", message: "That customer was not found. Refresh the list and try again." });
+    if (customer.system_account === true) {
+      return await refuse(400, { code: "SYSTEM_ACCOUNT_NOT_LINKABLE", message: "The Walk-in customer cannot be linked to a supplier." });
+    }
+    const supplierResult = await client.query(
+      `
+      SELECT id, supplier_name
+      FROM suppliers
+      WHERE id = $1 AND (company_id IS NULL OR company_id = $2)
+      FOR UPDATE
+      `,
+      [supplierId, companyId]
+    );
+    if (!supplierResult.rows[0]) {
+      return await refuse(404, { code: "SUPPLIER_NOT_FOUND", message: "That supplier was not found. Refresh the list and try again." });
+    }
+    const existing = await client.query(
+      `
+      SELECT id, customer_id, supplier_id
+      FROM party_links
+      WHERE company_id = $1 AND unlinked_at IS NULL AND (customer_id = $2 OR supplier_id = $3)
+      `,
+      [companyId, customerId, supplierId]
+    );
+    if (existing.rows.length > 0) {
+      const sameCustomer = existing.rows.some((row) => Number(row.customer_id) === customerId);
+      return await refuse(409, {
+        code: "PARTY_ALREADY_LINKED",
+        message: sameCustomer
+          ? "This customer is already linked to a supplier. Unlink it first."
+          : "This supplier is already linked to a customer. Unlink it first.",
+      });
+    }
+    const inserted = await client.query(
+      `
+      INSERT INTO party_links (company_id, customer_id, supplier_id, created_by)
+      VALUES ($1, $2, $3, $4)
+      RETURNING *
+      `,
+      [companyId, customerId, supplierId, req.auth.userId]
+    );
+    await client.query("COMMIT");
+    return res.status(201).json({ ...inserted.rows[0], party_account_key: `PARTY-${inserted.rows[0].id}` });
+  } catch (error) {
+    await client.query("ROLLBACK").catch(() => {});
+    if (error.code === "23505") {
+      return res.status(409).json({ code: "PARTY_ALREADY_LINKED", message: "One of these accounts is already linked. Unlink it first." });
+    }
+    console.error(error);
+    return res.status(500).json({ message: "Error Linking Accounts" });
+  } finally {
+    client.release();
+  }
+});
+
+/** Unlink: stamps unlinked_at and keeps the row, and every set-off made under it stays as it is. */
+app.delete("/accounts/party-links/:id", async (req, res) => {
+  try {
+    const linkId = parsePositiveInteger(req.params.id);
+    if (!linkId) return res.status(400).json({ code: "PARTY_LINK_NOT_FOUND", message: "Choose the link again." });
+    const companyId = parsePositiveInteger(req.auth.companyId);
+    if (!companyId) {
+      return res.status(403).json({ code: "COMPANY_SCOPE_REQUIRED", message: "This session has no company, so nothing can be unlinked." });
+    }
+    const manager = await requireRateManager(req.auth.userId);
+    if (!manager) {
+      return res.status(403).json({ code: "PARTY_LINK_OWNER_ADMIN_ONLY", message: "Only the Owner or an Admin can unlink two accounts." });
+    }
+    const result = await pool.query(
+      `
+      UPDATE party_links
+      SET unlinked_at = CURRENT_TIMESTAMP, unlinked_by = $1
+      WHERE id = $2 AND company_id = $3 AND unlinked_at IS NULL
+      RETURNING *
+      `,
+      [req.auth.userId, linkId, companyId]
+    );
+    if (!result.rows[0]) {
+      return res.status(404).json({ code: "PARTY_LINK_NOT_FOUND", message: "This link was not found, or is already unlinked. Refresh the list." });
+    }
+    return res.json({ success: true, link: result.rows[0] });
+  } catch (error) {
+    console.error(error);
+    return res.status(500).json({ message: "Error Unlinking Accounts" });
+  }
+});
+
+/**
+ * Settle a linked firm's two balances against each other (set-off). Owner or Admin only.
+ *
+ * Inside one transaction: the link is locked FOR UPDATE (so two set-offs on one firm queue), then
+ * the customer and the supplier, and only then are both balances read -- on this transaction's
+ * client, after the locks -- and the amount checked against them (`partyLinks.decideSetOff`: more
+ * than zero, and at most the smaller of what they owe us and what we owe them). It records one
+ * customer receipt and one supplier payment of that amount, both mode SET_OFF with no rebate, both
+ * at the signed-in branch, both carrying the link and one shared `set_off_ref`. No money moves, so
+ * no cash, bank or payment-mode figure counts either half; cancelling either cancels both.
+ */
+app.post("/accounts/party-links/:id/settle", async (req, res) => {
+  const linkId = parsePositiveInteger(req.params.id);
+  if (!linkId) return res.status(400).json({ code: "PARTY_LINK_NOT_FOUND", message: "Choose the firm again." });
+  const companyId = parsePositiveInteger(req.auth.companyId);
+  const branchId = parsePositiveInteger(req.auth.branchId);
+  if (!companyId || !branchId) {
+    return res.status(403).json({ code: "SCOPE_REQUIRED", message: "This session has no shop, so nothing can be settled." });
+  }
+  const today = saleReturnRules.indiaBusinessDateKey();
+  const rawDate = req.body.date ?? req.body.payment_date;
+  const settleDate = isBlankField(rawDate) ? today : String(rawDate).trim();
+  if (!isDateInput(settleDate) || settleDate > today) {
+    return res.status(400).json({ code: "INVALID_SET_OFF_DATE", message: "Enter the set-off date (today or earlier)." });
+  }
+  const note = nullableText(req.body.note);
+  const client = await pool.connect();
+  try {
+    const manager = await requireRateManager(req.auth.userId, client);
+    if (!manager) {
+      return res.status(403).json({ code: "SET_OFF_OWNER_ADMIN_ONLY", message: "Only the Owner or an Admin can settle two accounts against each other." });
+    }
+    await client.query("BEGIN");
+    const refuse = async (status, body) => {
+      await client.query("ROLLBACK");
+      return res.status(status).json(body);
+    };
+    const linkResult = await client.query(
+      `
+      SELECT id, customer_id, supplier_id
+      FROM party_links
+      WHERE id = $1 AND company_id = $2 AND unlinked_at IS NULL
+      FOR UPDATE
+      `,
+      [linkId, companyId]
+    );
+    const link = linkResult.rows[0];
+    if (!link) return await refuse(404, { code: "PARTY_LINK_NOT_FOUND", message: "This firm is not linked any more. Refresh the list." });
+    await client.query("SELECT id FROM customers WHERE id = $1 AND (company_id IS NULL OR company_id = $2) FOR UPDATE", [link.customer_id, companyId]);
+    await client.query("SELECT id FROM suppliers WHERE id = $1 AND (company_id IS NULL OR company_id = $2) FOR UPDATE", [link.supplier_id, companyId]);
+    // Re-read now, under the locks: the balances the screen showed may be minutes old.
+    const customerRows = await getCustomerSummaryRows({ customerId: link.customer_id, companyId, db: client });
+    const supplierRows = await getSupplierSummaryRows({ supplierId: link.supplier_id, companyId, db: client });
+    if (!customerRows[0] || !supplierRows[0]) {
+      return await refuse(409, { code: "PARTY_ACCOUNT_MISSING", message: "One of the two accounts is not in this company's list any more. Nothing was settled." });
+    }
+    const decision = partyLinkRules.decideSetOff({
+      amount: req.body.amount,
+      receivable: customerRows[0].outstanding_balance,
+      payable: supplierRows[0].outstanding_balance,
+    });
+    if (!decision.ok) {
+      return await refuse(decision.code === "INVALID_SET_OFF_AMOUNT" ? 400 : 409, {
+        code: decision.code,
+        message: decision.message,
+        set_off_limit: decision.limit,
+      });
+    }
+    const setOffRef = `SETOFF-${link.id}-${crypto.randomUUID()}`;
+    const referenceNumber = `Set-off ${setOffRef.slice(-8).toUpperCase()}`;
+    const customerName = customerRows[0].customer_name;
+    const supplierName = supplierRows[0].supplier_name;
+    const customerPayment = await client.query(
+      `
+      INSERT INTO customer_payments (
+        customer_id, payment_date, payment_amount, payment_mode, reference_number,
+        remarks, branch_id, created_by, party_link_id, set_off_ref
+      )
+      VALUES ($1, $2, $3, 'SET_OFF', $4, $5, $6, $7, $8, $9)
+      RETURNING *
+      `,
+      [
+        link.customer_id, settleDate, decision.amount, referenceNumber,
+        `Set-off against supplier account ${supplierName}${note ? ` | ${note}` : ""}`,
+        branchId, req.auth.userId, link.id, setOffRef,
+      ]
+    );
+    const supplierPayment = await client.query(
+      `
+      INSERT INTO supplier_payments (
+        supplier_id, payment_date, payment_amount, rebate_amount, payment_mode, reference_number,
+        remarks, branch_id, created_by, party_link_id, set_off_ref
+      )
+      VALUES ($1, $2, $3, 0, 'SET_OFF', $4, $5, $6, $7, $8, $9)
+      RETURNING *
+      `,
+      [
+        link.supplier_id, settleDate, decision.amount, referenceNumber,
+        `Set-off against customer account ${customerName}${note ? ` | ${note}` : ""}`,
+        branchId, req.auth.userId, link.id, setOffRef,
+      ]
+    );
+    await client.query("COMMIT");
+    return res.status(201).json({
+      set_off_ref: setOffRef,
+      amount: decision.amount,
+      receivable_after: decision.receivableAfter,
+      payable_after: decision.payableAfter,
+      party_net: decision.net,
+      customer_payment: customerPayment.rows[0],
+      supplier_payment: supplierPayment.rows[0],
+    });
+  } catch (error) {
+    await client.query("ROLLBACK").catch(() => {});
+    console.error(error);
+    return res.status(500).json({ message: "Error Settling Accounts" });
+  } finally {
+    client.release();
+  }
+});
+
+/**
+ * Cancel both halves of a set-off, on the caller's transaction (the routes that cancel a payment
+ * call this when the payment carries a `set_off_ref`, after checking the caller is Owner or Admin).
+ * Each half is locked, cancelled with the same reason, and gets its own CANCEL audit row.
+ */
+const cancelSetOffPair = async (client, { setOffRef, cancelledBy, reason }) => {
+  const why = `${reason} (set-off: both sides cancelled together)`;
+  const customerRows = (await client.query("SELECT * FROM customer_payments WHERE set_off_ref = $1 FOR UPDATE", [setOffRef])).rows;
+  const supplierRows = (await client.query("SELECT * FROM supplier_payments WHERE set_off_ref = $1 FOR UPDATE", [setOffRef])).rows;
+  const cancelled = { customer: [], supplier: [] };
+  for (const oldPayment of customerRows.filter((row) => !row.cancelled)) {
+    const result = await client.query(
+      `
+      UPDATE customer_payments
+      SET cancelled = TRUE, cancelled_by = $1, cancelled_at = CURRENT_TIMESTAMP, cancellation_reason = $2
+      WHERE id = $3
+      RETURNING *
+      `,
+      [cancelledBy, why, oldPayment.id]
+    );
+    await client.query(
+      `
+      INSERT INTO customer_payment_audit (customer_payment_id, action, old_value, new_value, reason, edited_by)
+      VALUES ($1, 'CANCEL', $2::jsonb, $3::jsonb, $4, $5)
+      `,
+      [oldPayment.id, JSON.stringify(oldPayment), JSON.stringify(result.rows[0]), why, cancelledBy]
+    );
+    cancelled.customer.push(result.rows[0]);
+  }
+  for (const oldPayment of supplierRows.filter((row) => !row.cancelled)) {
+    const result = await client.query(
+      `
+      UPDATE supplier_payments
+      SET cancelled = TRUE, cancelled_by = $1, cancelled_at = CURRENT_TIMESTAMP, cancellation_reason = $2
+      WHERE id = $3
+      RETURNING *
+      `,
+      [cancelledBy, why, oldPayment.id]
+    );
+    await client.query(
+      `
+      INSERT INTO supplier_payment_audit (supplier_payment_id, action, old_value, new_value, reason, edited_by)
+      VALUES ($1, 'CANCEL', $2::jsonb, $3::jsonb, $4, $5)
+      `,
+      [oldPayment.id, JSON.stringify(oldPayment), JSON.stringify(result.rows[0]), why, cancelledBy]
+    );
+    cancelled.supplier.push(result.rows[0]);
+  }
+  return cancelled;
+};
+
+/** An edit would leave the two halves of a set-off disagreeing; it is cancelled and redone instead. */
+const SET_OFF_EDIT_REFUSAL = Object.freeze({
+  code: "SET_OFF_LOCKED",
+  message: "This is a set-off between the customer and supplier accounts of one firm, so it cannot be edited. Cancel it (both sides are cancelled together) and settle again.",
+});
+const SET_OFF_CANCEL_REFUSAL = Object.freeze({
+  code: "SET_OFF_OWNER_ADMIN_ONLY",
+  message: "This is a set-off; cancelling it cancels both sides, so only the Owner or an Admin can do it.",
 });
 
 app.get("/accounts/payments", async (req, res) => {
@@ -20177,6 +20636,10 @@ app.put("/accounts/payments/:paymentKey", async (req, res) => {
         await client.query("ROLLBACK");
         return res.status(400).json({ message: "Cancelled customer payments cannot be edited" });
       }
+      if (oldPayment.set_off_ref) {
+        await client.query("ROLLBACK");
+        return res.status(409).json(SET_OFF_EDIT_REFUSAL);
+      }
       const result = await client.query(
         `
         UPDATE customer_payments
@@ -20215,6 +20678,10 @@ app.put("/accounts/payments/:paymentKey", async (req, res) => {
       if (oldPayment.cancelled) {
         await client.query("ROLLBACK");
         return res.status(400).json({ message: "Cancelled supplier payments cannot be edited" });
+      }
+      if (oldPayment.set_off_ref) {
+        await client.query("ROLLBACK");
+        return res.status(409).json(SET_OFF_EDIT_REFUSAL);
       }
       if (oldPayment.purchase_id) {
         const locked = billPaymentEditRefusal(oldPayment, { supplierId: accountId, paymentDate, paymentAmount, body: req.body });
@@ -20317,6 +20784,15 @@ app.post("/accounts/payments/:paymentKey/cancel", async (req, res) => {
         await client.query("ROLLBACK");
         return res.status(400).json({ message: "Customer payment is already cancelled" });
       }
+      if (oldPayment.set_off_ref) {
+        if (!(await requireRateManager(req.auth.userId, client))) {
+          await client.query("ROLLBACK");
+          return res.status(403).json(SET_OFF_CANCEL_REFUSAL);
+        }
+        const pair = await cancelSetOffPair(client, { setOffRef: oldPayment.set_off_ref, cancelledBy, reason });
+        await client.query("COMMIT");
+        return res.json({ success: true, payment: pair.customer[0] || null, set_off_cancelled: pair });
+      }
       const result = await client.query(
         `
         UPDATE customer_payments
@@ -20346,6 +20822,15 @@ app.post("/accounts/payments/:paymentKey/cancel", async (req, res) => {
       if (oldPayment.cancelled) {
         await client.query("ROLLBACK");
         return res.status(400).json({ message: "Supplier payment is already cancelled" });
+      }
+      if (oldPayment.set_off_ref) {
+        if (!(await requireRateManager(req.auth.userId, client))) {
+          await client.query("ROLLBACK");
+          return res.status(403).json(SET_OFF_CANCEL_REFUSAL);
+        }
+        const pair = await cancelSetOffPair(client, { setOffRef: oldPayment.set_off_ref, cancelledBy, reason });
+        await client.query("COMMIT");
+        return res.json({ success: true, payment: pair.supplier[0] || null, set_off_cancelled: pair });
       }
       const result = await client.query(
         `
@@ -22915,13 +23400,16 @@ app.get("/reports/summary", async (req, res) => {
           WHERE s.sale_status <> 'CANCELLED' AND s.sale_date BETWEEN $1 AND $2 AND s.branch_id = $3
             AND sp.payment_mode IS DISTINCT FROM 'CREDIT'
           UNION ALL
+          -- A set-off is not money taken in or paid out in any mode, so it is not in this summary.
           SELECT cp.payment_date AS transaction_date, 'Customer Receipt' AS source, cp.payment_mode, cp.payment_amount AS amount
           FROM customer_payments cp
           WHERE cp.cancelled = FALSE AND cp.payment_date BETWEEN $1 AND $2 AND cp.branch_id = $3
+            AND cp.payment_mode IS DISTINCT FROM 'SET_OFF'
           UNION ALL
           SELECT sp.payment_date AS transaction_date, 'Supplier Payment' AS source, sp.payment_mode, sp.payment_amount AS amount
           FROM supplier_payments sp
           WHERE sp.cancelled = FALSE AND sp.payment_date BETWEEN $1 AND $2 AND sp.branch_id = $3
+            AND sp.payment_mode IS DISTINCT FROM 'SET_OFF'
           UNION ALL
           SELECT e.expense_date AS transaction_date, 'Expense' AS source, e.payment_mode, e.amount
           FROM expenses e
@@ -23396,6 +23884,10 @@ app.put("/supplier-payments/:id", async (req, res) => {
       await client.query("ROLLBACK");
       return res.status(400).json({ message: "Cancelled supplier payments cannot be edited" });
     }
+    if (oldPayment.set_off_ref) {
+      await client.query("ROLLBACK");
+      return res.status(409).json(SET_OFF_EDIT_REFUSAL);
+    }
     // A payment against a bill keeps its supplier, date, amount and rebate (see
     // billPaymentEditRefusal); this older route then rewrites the same values, so only the mode,
     // reference and remarks actually change.
@@ -23472,6 +23964,15 @@ app.post("/supplier-payments/:id/cancel", async (req, res) => {
     if (oldPayment.cancelled) {
       await client.query("ROLLBACK");
       return res.status(400).json({ message: "Supplier payment is already cancelled" });
+    }
+    if (oldPayment.set_off_ref) {
+      if (!(await requireRateManager(req.auth.userId, client))) {
+        await client.query("ROLLBACK");
+        return res.status(403).json(SET_OFF_CANCEL_REFUSAL);
+      }
+      const pair = await cancelSetOffPair(client, { setOffRef: oldPayment.set_off_ref, cancelledBy, reason });
+      await client.query("COMMIT");
+      return res.json({ success: true, payment: pair.supplier[0] || null, set_off_cancelled: pair });
     }
     const result = await client.query(
       `

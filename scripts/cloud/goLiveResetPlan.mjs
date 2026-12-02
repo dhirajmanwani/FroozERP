@@ -73,6 +73,7 @@ export const KEEP = Object.freeze({
   suppliers: "supplier master incl. opening balance",
   customers: "customer master incl. opening balance and the Walk-in system account",
   accounts: "other ledger accounts incl. opening balance",
+  party_links: "which customer and which supplier the owner marked as the same firm; links two kept masters",
 
   // Settings
   business_settings: "business settings",

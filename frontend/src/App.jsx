@@ -394,6 +394,7 @@ import {
 import { describeEnrolmentAttempt, readPastedActivation } from "./local/activationEnrolment";
 import { describeInitialPullFailure } from "./local/freshDeviceOnboarding";
 import { plainRefusalMessage } from "./local/refusalMessages";
+import { canOfferPartyLink, combinePartyRows, defaultSetOffAmount, isSetOffPayment, partyBalanceLine, partyBalanceWords, partyLinkCandidates, partyLinkRequest, partyPaymentShortcut, setOffRefusal } from "./local/partyLinks";
 import { PENDING_BILL_MANAGER_NOTE, accountMasterTypeOptions, accountPaymentShortcut, accountTabsFor, allowedPaymentAction, branchesScreenPlan, mayReadReports, canEditAccountRow, canManagePendingPurchaseBills, canSeeCompletedBills, permissionMatrixDraft, defaultAccountMasterType, isRateManagerRole, missingArrivalRateMessage, purchaseEntryPlan, resolveAccountPermissions, resolveModuleAccess } from "./local/rolePermissions";
 import { findPurchaseSupplier, findSaleCustomer, overpaymentWarning, paymentBalancePreview, resolveOutstandingPresentation, supplierLedgerKey } from "./local/accountsPresentation";
 import { productStockKeyResolver, wasteEntryProductId } from "./local/wasteStock";
@@ -20495,7 +20496,8 @@ function ReportsModule({ accounts = [], loadPackingStock = null, canCancelSales,
       // Cancelled payments are not money paid; counted apart, as the Expense Report does.
       summary: (rows) => {
         const totals = paymentReportTotals(rows);
-        return [["Payments", money(totals.payments), true], ["Rebates", money(totals.rebates)], ["Cancelled", money(totals.cancelled)], ["Entries", totals.entries]];
+        // A set-off (customer and supplier of one firm settled against each other) moved no money.
+        return [["Payments", money(totals.payments), true], ["Rebates", money(totals.rebates)], ["Cancelled", money(totals.cancelled)], ...(totals.setOff ? [["Set-off (no cash)", money(totals.setOff)]] : []), ["Entries", totals.entries]];
       },
       headers: ["Date", "Type", "Party", "Payment", "Rebate", "Mode", "Status", "Reference"],
       render: (row, index) => <tr key={`${row.payment_date}-${index}`}><td>{row.payment_date}</td><td>{labelFor("transactionType", row.payment_type)}</td><td className="primary-cell">{row.party_name}</td><td>{money(row.payment_amount)}</td><td>{money(row.rebate_amount)}</td><td>{labelFor("paymentMode", row.payment_mode)}</td><td>{row.cancelled ? "Cancelled" : "Active"}</td><td>{row.reference_number || MISSING_VALUE}</td></tr>,
@@ -24783,6 +24785,18 @@ function AccountsModule({ accounts, accountLedger, accountOutstanding = null, ac
   const [ledgerNotice, showLedgerNotice, clearLedgerNotice] = useSaveNotice();
   const [accountSaving, runAccountSave] = useSaveInFlight();
   const [paymentSaving, runPaymentSave] = useSaveInFlight();
+  // One firm as both customer and supplier (local/partyLinks.js). The Owner or an Admin links the
+  // two ("Same firm as…"), settles them against each other, and unlinks; the server checks again.
+  const canManagePartyLinks = isRateManagerRole(user?.role || user?.role_name);
+  // The row being linked and the partner chosen for it.
+  const [partyLinkDraft, setPartyLinkDraft] = useState(null);
+  // A linked pair's set-off form: { pair, amount, date, note }.
+  const [setOffDraft, setSetOffDraft] = useState(null);
+  // Linked pairs opened to show their customer and supplier rows.
+  const [openParties, setOpenParties] = useState(() => new Set());
+  const [partyNotice, showPartyNotice, clearPartyNotice] = useSaveNotice();
+  const [partySaving, runPartySave] = useSaveInFlight();
+  const confirmPartyChange = useConfirm();
   // From the role's permission map (Owner always), as the server decides them -- a Cashier whose
   // Customer Payments box is unticked no longer gets a form that can only be refused.
   const canUseSupplierPayments = accountPermissions.supplierPayments === true;
@@ -25185,9 +25199,14 @@ function AccountsModule({ accounts, accountLedger, accountOutstanding = null, ac
   };
   const cancelPayment = async (row) => {
     clearPaymentListNotice();
+    const setOff = isSetOffPayment(row);
     const reason = await askPaymentReason({
-      title: `Cancel the ${currency.format(Number(row.payment_amount || 0))} payment for ${row.account_name}?`,
-      message: "The payment stays in the history, marked cancelled, and the balance goes back to what it was.",
+      title: setOff
+        ? `Cancel the ${currency.format(Number(row.payment_amount || 0))} set-off for ${row.account_name}?`
+        : `Cancel the ${currency.format(Number(row.payment_amount || 0))} payment for ${row.account_name}?`,
+      message: setOff
+        ? "A set-off has two sides, the customer account and the supplier account. Both are cancelled together, stay in the history marked cancelled, and both balances go back to what they were."
+        : "The payment stays in the history, marked cancelled, and the balance goes back to what it was.",
       label: "Why is it being cancelled?",
       confirmLabel: "Cancel payment",
       cancelLabel: "Keep payment",
@@ -25197,7 +25216,7 @@ function AccountsModule({ accounts, accountLedger, accountOutstanding = null, ac
     try {
       await axios.post(`${API_URL}/accounts/payments/${row.payment_key}/cancel`, { reason, cancelled_by: user.id });
       const refresh = await onReload().then(() => "", (error) => getErrorMessage(error, "the list did not refresh"));
-      const done = `Payment for ${row.account_name} cancelled.`;
+      const done = setOff ? `Set-off for ${row.account_name} cancelled, on both sides.` : `Payment for ${row.account_name} cancelled.`;
       showPaymentListNotice(refresh ? warningNotice(`${done} But ${refresh}; press Refresh Payment History.`) : successNotice(done));
     } catch (error) {
       showPaymentListNotice(errorNotice(getErrorMessage(error, "The payment was not cancelled. Nothing was changed; try again.")));
@@ -25242,6 +25261,189 @@ function AccountsModule({ accounts, accountLedger, accountOutstanding = null, ac
     if (!shortcut) return null;
     return (
       <button className="primary-button compact-button" onClick={() => startAccountPayment(account, shortcut)} title={`${shortcut.label} ${currency.format(Number(shortcut.amount))}`} type="button">{shortcut.label}</button>
+    );
+  };
+
+  // ----- One firm as both customer and supplier (local/partyLinks.js) -----
+  // Accounts is a cloud screen; under Local Only nothing is sent, and the screen says why.
+  const partyCloudRefusal = () => (readConnectivityMode() === CONNECTIVITY_MODES.LOCAL_ONLY
+    ? "Linking and settling accounts needs the cloud. Turn Local Only off first."
+    : "");
+  const partyMoney = (value) => currency.format(value);
+  // A linked firm's combined ledger runs + they owe us; its balances read in words.
+  const isPartyLedger = accountLedger.account?.source === "PARTY";
+  const ledgerBalanceText = (value) => (isPartyLedger ? partyBalanceWords(value, { money: partyMoney }) : currency.format(value));
+  // The list with each linked pair as one line; the search can split a pair, and then both rows
+  // show on their own.
+  const accountListEntries = combinePartyRows(filteredAccounts);
+  const partyLedgerOptions = combinePartyRows(accounts).filter((entry) => entry.kind === "PARTY");
+  const partyLinkChoices = partyLinkDraft ? partyLinkCandidates(partyLinkDraft.account, accounts) : [];
+  const toggleParty = (key) => setOpenParties((current) => {
+    const next = new Set(current);
+    if (next.has(key)) next.delete(key); else next.add(key);
+    return next;
+  });
+  const openPartyLink = (account) => {
+    clearPartyNotice();
+    clearAccountListNotice();
+    setSetOffDraft(null);
+    setPartyLinkDraft({ account, partnerKey: "" });
+    focusField("party-partner", { scroll: true });
+  };
+  const savePartyLink = () => runPartySave(async () => {
+    clearPartyNotice();
+    const partner = partyLinkChoices.find((row) => row.account_key === partyLinkDraft?.partnerKey);
+    const body = partner ? partyLinkRequest(partyLinkDraft.account, partner) : null;
+    if (!body) {
+      showPartyNotice(errorNotice("Choose the account that is the same firm.", "party-partner"));
+      focusField("party-partner", { scroll: false });
+      return;
+    }
+    const offline = partyCloudRefusal();
+    if (offline) {
+      showPartyNotice(errorNotice(offline));
+      return;
+    }
+    try {
+      await axios.post(`${API_URL}/accounts/party-links`, body);
+      const done = `${partyLinkDraft.account.account_name} and ${partner.account_name} now show as one firm.`;
+      setPartyLinkDraft(null);
+      const refresh = await onReload().then(() => "", (error) => getErrorMessage(error, "the list did not refresh"));
+      showAccountListNotice(refresh ? warningNotice(`${done} But ${refresh}; press Refresh.`) : successNotice(done));
+    } catch (error) {
+      showPartyNotice(errorNotice(getErrorMessage(error, "The two accounts were not linked. Nothing was changed; try again.")));
+    }
+  });
+  const unlinkParty = async (pair) => {
+    clearAccountListNotice();
+    const offline = partyCloudRefusal();
+    if (offline) {
+      showAccountListNotice(errorNotice(offline));
+      return;
+    }
+    const sure = await confirmPartyChange({
+      title: `Unlink ${pair.account_name}?`,
+      message: `${pair.customer.account_name} (customer) and ${pair.supplier.account_name} (supplier) will show as two accounts again. Every entry stays as it is, set-offs too.`,
+      confirmLabel: "Unlink",
+      cancelLabel: "Keep linked",
+    });
+    if (!sure) return;
+    try {
+      await axios.delete(`${API_URL}/accounts/party-links/${pair.party_link_id}`);
+      if (setOffDraft?.pair?.account_key === pair.account_key) setSetOffDraft(null);
+      const refresh = await onReload().then(() => "", (error) => getErrorMessage(error, "the list did not refresh"));
+      const done = `${pair.account_name} unlinked.`;
+      showAccountListNotice(refresh ? warningNotice(`${done} But ${refresh}; press Refresh.`) : successNotice(done));
+    } catch (error) {
+      showAccountListNotice(errorNotice(getErrorMessage(error, "The accounts were not unlinked. Nothing was changed; try again.")));
+    }
+  };
+  const openSetOff = (pair) => {
+    clearPartyNotice();
+    clearAccountListNotice();
+    setPartyLinkDraft(null);
+    // Starts at the smaller side: what can be settled without either account going into advance.
+    setSetOffDraft({ pair, amount: defaultSetOffAmount(pair), date: toDateKey(new Date()), note: "" });
+    focusField("set-off-amount", { scroll: true });
+  };
+  const saveSetOff = () => runPartySave(async () => {
+    clearPartyNotice();
+    const pair = setOffDraft?.pair;
+    if (!pair) return;
+    const refusal = setOffRefusal(setOffDraft.amount, pair, { money: partyMoney });
+    if (refusal) {
+      showPartyNotice(errorNotice(refusal, "set-off-amount"));
+      focusField("set-off-amount", { scroll: false });
+      return;
+    }
+    if (!setOffDraft.date) {
+      showPartyNotice(errorNotice("Enter the set-off date.", "set-off-date"));
+      focusField("set-off-date", { scroll: false });
+      return;
+    }
+    const offline = partyCloudRefusal();
+    if (offline) {
+      showPartyNotice(errorNotice(offline));
+      return;
+    }
+    try {
+      const response = await axios.post(`${API_URL}/accounts/party-links/${pair.party_link_id}/settle`, {
+        amount: Number(setOffDraft.amount),
+        date: setOffDraft.date,
+        note: setOffDraft.note,
+      });
+      setSetOffDraft(null);
+      const settled = Number(response.data?.amount ?? setOffDraft.amount);
+      const done = `${currency.format(settled)} settled between ${pair.account_name}'s two accounts. No cash moved.`;
+      const refresh = await onReload().then(() => "", (error) => getErrorMessage(error, "the list did not refresh"));
+      showAccountListNotice(refresh ? warningNotice(`${done} But ${refresh}; press Refresh.`) : successNotice(done));
+    } catch (error) {
+      showPartyNotice(errorNotice(getErrorMessage(error, "Nothing was settled. Try again.")));
+    }
+  });
+  const openPartyLedger = async (pair) => {
+    setTab("ledger");
+    setLedgerMode("ANY");
+    await loadLedger(pair.account_key);
+  };
+  const partyPaymentButton = (pair) => {
+    const shortcut = partyPaymentShortcut(pair, accountPermissions);
+    if (!shortcut) return null;
+    return (
+      <button className="primary-button compact-button" onClick={() => startAccountPayment(shortcut.account, shortcut)} title={`${shortcut.label} ${currency.format(Number(shortcut.amount))} (${shortcut.account.account_name})`} type="button">{shortcut.label}</button>
+    );
+  };
+  const accountRow = (account, { nested = false } = {}) => (
+    <tr className={nested ? "party-member-row" : undefined} key={account.account_key}>
+      <td className="primary-cell">
+        {nested ? `↳ ${account.account_name}` : account.account_name}
+        {(account.system_account || account.firm_name || account.city || account.address) && <small className="cell-note">{account.system_account ? "System Account" : account.firm_name || account.city || account.address}</small>}
+      </td>
+      <td><span className="tag">{labelFor("accountType", account.account_type)}</span></td>
+      <td>{account.mobile_number || MISSING_VALUE}</td>
+      <td>{currency.format(Number(account.opening_balance || 0))}</td>
+      <td>{currency.format(Number(account.receivable_balance || 0))}</td>
+      <td>{currency.format(Number(account.payable_balance || 0))}</td>
+      <td><span className={account.active !== false ? "stock-ok" : "stock-low"}>{account.active !== false ? "Active" : "Inactive"}</span></td>
+      <td>
+        <div className="button-row table-actions-row">
+          {accountPaymentButton(account)}
+          <button className="table-action" disabled={!canEditAccountRow(account, accountPermissions)} onClick={() => editAccount(account)} title={!account.system_account && !canEditAccountRow(account, accountPermissions) ? "Your role cannot change this type of account." : undefined}>{account.system_account ? "Protected" : "Edit"}</button>
+          {canManagePartyLinks && !nested && canOfferPartyLink(account) && (
+            <button className="table-action" onClick={() => openPartyLink(account)} title={account.account_type === "CUSTOMER" ? "This customer also sells to you: link it to its supplier account." : "This supplier also buys from you: link it to its customer account."} type="button">Same firm as…</button>
+          )}
+        </div>
+      </td>
+    </tr>
+  );
+  const partyRows = (pair) => {
+    const open = openParties.has(pair.account_key);
+    return (
+      <React.Fragment key={pair.account_key}>
+        <tr className="party-row">
+          <td className="primary-cell">
+            {pair.account_name}
+            <small className="cell-note">{partyBalanceLine(pair, { money: partyMoney })}</small>
+          </td>
+          <td><span className="tag">{labelFor("accountType", "PARTY")}</span></td>
+          <td>{pair.customer.mobile_number || pair.supplier.mobile_number || MISSING_VALUE}</td>
+          <td>{MISSING_VALUE}</td>
+          <td>{formatKnownFigure(pair.receivable, (value) => currency.format(value))}</td>
+          <td>{formatKnownFigure(pair.payable, (value) => currency.format(value))}</td>
+          <td><span className={pair.active ? "stock-ok" : "stock-low"}>{pair.active ? "Active" : "Inactive"}</span></td>
+          <td>
+            <div className="button-row table-actions-row">
+              {partyPaymentButton(pair)}
+              {canManagePartyLinks && <button className="table-action" onClick={() => openSetOff(pair)} type="button">Settle against each other</button>}
+              <button className="table-action" onClick={() => openPartyLedger(pair)} type="button">Ledger</button>
+              <button aria-expanded={open} className="table-action" onClick={() => toggleParty(pair.account_key)} type="button">{open ? "Hide both accounts" : "Show both accounts"}</button>
+              {canManagePartyLinks && <button className="table-action" onClick={() => unlinkParty(pair)} type="button">Unlink</button>}
+            </div>
+          </td>
+        </tr>
+        {open && accountRow(pair.customer, { nested: true })}
+        {open && accountRow(pair.supplier, { nested: true })}
+      </React.Fragment>
     );
   };
 
@@ -25313,27 +25515,48 @@ function AccountsModule({ accounts, accountLedger, accountOutstanding = null, ac
               <button className="secondary-button" onClick={onReload}>Refresh</button>
             </div>
             <SaveNotice notice={accountListNotice} />
+            {partyLinkDraft && (
+              <div className="pm-form-section" role="group" aria-label="Same firm">
+                <h3>{`Same firm as ${partyLinkDraft.account.account_name}`}</h3>
+                <p className="form-note">
+                  {partyLinkDraft.account.account_type === "CUSTOMER"
+                    ? "Choose the supplier account of this same firm. Both accounts stay, with their own entries; Accounts shows them as one line, and you can settle one against the other."
+                    : "Choose the customer account of this same firm. Both accounts stay, with their own entries; Accounts shows them as one line, and you can settle one against the other."}
+                </p>
+                <div className="form-grid">
+                  <Field label={partyLinkDraft.account.account_type === "CUSTOMER" ? "Supplier account" : "Customer account"}>
+                    <select aria-invalid={partyNotice?.field === "party-partner" ? "true" : undefined} id="party-partner" value={partyLinkDraft.partnerKey} onChange={(event) => setPartyLinkDraft({ ...partyLinkDraft, partnerKey: event.target.value })}>
+                      <option value="">{partyLinkChoices.length ? "Choose account" : "No account left to link"}</option>
+                      {partyLinkChoices.map((row) => <option key={row.account_key} value={row.account_key}>{row.account_name}{row.mobile_number ? ` - ${row.mobile_number}` : ""}</option>)}
+                    </select>
+                  </Field>
+                </div>
+                <div className="button-row">
+                  <button className="primary-button" disabled={partySaving} onClick={savePartyLink} type="button">{partySaving ? "Linking…" : "Link as same firm"}</button>
+                  <button className="secondary-button" disabled={partySaving} onClick={() => { clearPartyNotice(); setPartyLinkDraft(null); }} type="button">Cancel</button>
+                </div>
+                <SaveNotice notice={partyNotice} />
+              </div>
+            )}
+            {setOffDraft && (
+              <div className="pm-form-section" role="group" aria-label="Settle against each other">
+                <h3>{`Settle ${setOffDraft.pair.account_name} against each other`}</h3>
+                <p className="form-note">{partyBalanceLine(setOffDraft.pair, { money: partyMoney })}</p>
+                <p className="form-note">This takes the same amount off what they owe us and off what we owe them. No cash or bank money moves.</p>
+                <div className="form-grid">
+                  <Field label={<RequiredLabel>Amount to settle</RequiredLabel>}><input aria-invalid={partyNotice?.field === "set-off-amount" ? "true" : undefined} id="set-off-amount" min="0" step="0.01" type="number" value={setOffDraft.amount} onChange={(event) => setSetOffDraft({ ...setOffDraft, amount: event.target.value })} /></Field>
+                  <Field label="Date"><input aria-invalid={partyNotice?.field === "set-off-date" ? "true" : undefined} id="set-off-date" max={toDateKey(new Date())} type="date" value={setOffDraft.date} onChange={(event) => setSetOffDraft({ ...setOffDraft, date: event.target.value })} /></Field>
+                  <Field label="Note"><input placeholder="Optional" value={setOffDraft.note} onChange={(event) => setSetOffDraft({ ...setOffDraft, note: event.target.value })} /></Field>
+                </div>
+                <div className="button-row">
+                  <button className="primary-button" disabled={partySaving} onClick={saveSetOff} type="button">{partySaving ? "Settling…" : `Settle ${setOffDraft.amount ? currency.format(Number(setOffDraft.amount) || 0) : ""}`.trim()}</button>
+                  <button className="secondary-button" disabled={partySaving} onClick={() => { clearPartyNotice(); setSetOffDraft(null); }} type="button">Cancel</button>
+                </div>
+                <SaveNotice notice={partyNotice} />
+              </div>
+            )}
             <DataTable headers={markNumericColumns(["Account", "Type", "Mobile", "Opening", "Receivable", "Payable", "Status", "Actions"])}>
-              {filteredAccounts.map((account) => (
-                <tr key={account.account_key}>
-                  <td className="primary-cell">
-                    {account.account_name}
-                    {(account.system_account || account.firm_name || account.city || account.address) && <small className="cell-note">{account.system_account ? "System Account" : account.firm_name || account.city || account.address}</small>}
-                  </td>
-                  <td><span className="tag">{labelFor("accountType", account.account_type)}</span></td>
-                  <td>{account.mobile_number || MISSING_VALUE}</td>
-                  <td>{currency.format(Number(account.opening_balance || 0))}</td>
-                  <td>{currency.format(Number(account.receivable_balance || 0))}</td>
-                  <td>{currency.format(Number(account.payable_balance || 0))}</td>
-                  <td><span className={account.active !== false ? "stock-ok" : "stock-low"}>{account.active !== false ? "Active" : "Inactive"}</span></td>
-                  <td>
-                    <div className="button-row table-actions-row">
-                      {accountPaymentButton(account)}
-                      <button className="table-action" disabled={!canEditAccountRow(account, accountPermissions)} onClick={() => editAccount(account)} title={!account.system_account && !canEditAccountRow(account, accountPermissions) ? "Your role cannot change this type of account." : undefined}>{account.system_account ? "Protected" : "Edit"}</button>
-                    </div>
-                  </td>
-                </tr>
-              ))}
+              {accountListEntries.map((entry) => (entry.kind === "PARTY" ? partyRows(entry) : accountRow(entry.account)))}
               {filteredAccounts.length === 0 && (
                 <tr><td className="empty-cell" colSpan={8}>{search ? "No account matches this search." : "No accounts yet. Press Add account to make the first one."}</td></tr>
               )}
@@ -25354,6 +25577,8 @@ function AccountsModule({ accounts, accountLedger, accountOutstanding = null, ac
               <select value={ledgerAccountKey} onChange={(event) => loadLedger(event.target.value)}>
                 <option value="">Select account</option>
                 {ledgerAccounts.map((account) => <option key={account.account_key} value={account.account_key}>{account.account_name} - {labelFor("accountType", account.account_type)}</option>)}
+                {/* A linked firm's two ledgers as one statement (+ they owe us). */}
+                {ledgerMode === "ANY" && partyLedgerOptions.map((pair) => <option key={pair.account_key} value={pair.account_key}>{pair.account_name} - {labelFor("accountType", "PARTY")} (both accounts)</option>)}
               </select>
             </Field>
             <button className="secondary-button" onClick={() => loadLedger(ledgerAccountKey)}>Refresh Ledger</button>
@@ -25371,24 +25596,25 @@ function AccountsModule({ accounts, accountLedger, accountOutstanding = null, ac
               <BrandLogo invoice />
               <div>
                 <strong>{accountLedger.account?.account_name || accountLedger.account?.supplier_name || accountLedger.account?.customer_name || "Account Ledger"}</strong>
-                <span>Ledger Statement</span>
+                <span>{isPartyLedger ? "Ledger Statement - customer and supplier accounts together" : "Ledger Statement"}</span>
               </div>
             </header>
+            {isPartyLedger && <p className="form-note">{partyBalanceLine({ receivable: accountLedger.account.receivable_balance, payable: accountLedger.account.payable_balance }, { money: partyMoney })}</p>}
             <div className="purchase-summary-grid supplier-payment-preview">
-              <SummaryMetric label="Opening Balance" value={formatKnownFigure(ledgerBounds.opening, (value) => currency.format(value))} />
-              <SummaryMetric label="Closing Balance" value={formatKnownFigure(ledgerBounds.closing, (value) => currency.format(value))} featured />
+              <SummaryMetric label="Opening Balance" value={formatKnownFigure(ledgerBounds.opening, ledgerBalanceText)} />
+              <SummaryMetric label="Closing Balance" value={formatKnownFigure(ledgerBounds.closing, ledgerBalanceText)} featured />
             </div>
             <DataTable headers={markNumericColumns(["Date", "Invoice Number", "Transaction Type", "Sale Amount", "Payment Mode", "Debit", "Credit", "Balance", "Narration"])}>
               {printableLedgerRows.map((row, index) => (
                 <tr key={`${row.date}-${row.transaction_type}-${index}`}>
                   <td>{formatDisplayDate(row.date)}</td>
                   <td>{row.invoice_no || MISSING_VALUE}</td>
-                  <td><span className="tag">{labelFor("transactionType", row.transaction_type)}</span></td>
+                  <td><span className="tag">{labelFor("transactionType", row.transaction_type)}</span>{row.side_label && <small className="cell-note">{row.side_label}</small>}</td>
                   <td>{row.sale_amount ? currency.format(Number(row.sale_amount || 0)) : MISSING_VALUE}</td>
                   <td>{labelFor("paymentMode", row.payment_mode)}</td>
                   <td>{currency.format(Number(row.debit || 0))}</td>
                   <td>{currency.format(Number(row.credit || 0))}</td>
-                  <td className="balance-cell">{currency.format(Number(row.balance || 0))}</td>
+                  <td className="balance-cell">{ledgerBalanceText(Number(row.balance || 0))}</td>
                   <td className="wrap-cell">{row.remarks || MISSING_VALUE}</td>
                 </tr>
               ))}
@@ -25496,7 +25722,7 @@ function AccountsModule({ accounts, accountLedger, accountOutstanding = null, ac
                 <td>{row.reference_number || MISSING_VALUE}</td>
                 <td>{row.cancellation_reason || row.edit_reason || row.remarks || MISSING_VALUE}</td>
                 <td className="table-actions-row">
-                  <button className="table-action" disabled={row.cancelled} onClick={() => editPayment(row)}>Edit</button>
+                  <button className="table-action" disabled={row.cancelled || isSetOffPayment(row)} onClick={() => editPayment(row)} title={isSetOffPayment(row) ? "A set-off cannot be edited. Cancel it and settle again." : undefined}>Edit</button>
                   <button className="remove-button" disabled={row.cancelled || !canCancel} title={canCancel ? undefined : "Cancelling a payment needs Invoice Cancellation permission."} onClick={() => cancelPayment(row)}>Cancel</button>
                   <button className="table-action" onClick={() => viewPaymentHistory(row)}>History</button>
                   <button className="table-action" onClick={() => setReceiptPayment(row)}>Print</button>
@@ -25525,7 +25751,11 @@ function AccountsModule({ accounts, accountLedger, accountOutstanding = null, ac
               <DataTable headers={markNumericColumns(["Account", "Type", "Receivable", "Payable", "Status", ""])}>
                 {[...outstandingView.customerOutstanding, ...outstandingView.supplierOutstanding].map((account) => (
                   <tr key={account.account_key}>
-                    <td className="primary-cell">{account.account_name}</td>
+                    <td className="primary-cell">
+                      {account.account_name}
+                      {/* Totals stay gross; a linked firm's combined figure is only a note here. */}
+                      {account.party_link_id !== null && account.party_link_id !== undefined && <small className="cell-note">{`Same firm, both accounts: ${partyBalanceWords(account.party_net, { money: partyMoney })}`}</small>}
+                    </td>
                     <td><span className="tag">{labelFor("accountType", account.account_type)}</span></td>
                     <td>{currency.format(Number(account.receivable_balance || 0))}</td>
                     <td>{currency.format(Number(account.payable_balance || 0))}</td>
