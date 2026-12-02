@@ -132,3 +132,23 @@ test("the purchase summary's rows never style the customer bill's item rows", as
   // The thermal receipt reads name + amount, then how it was priced; A4 keeps five columns.
   assert.match(app, /stacked=\{billVariant !== "a4"\}/);
 });
+
+test("a rebate a slab formula decided is labelled by its formula, not its effective percent", () => {
+  const base = {
+    basicAmount: 10000, mandiTaxPercent: 7, mandiTaxAmount: 700, freightCharges: 0, labourCharges: 0, typedOtherCharges: 0,
+    otherCharges: 0, grossAmount: 10700, rebatePercent: 1.869, rebateAmount: 200, netPayable: 10500, paidAmount: 10500,
+    balanceAmount: 0, paymentStatus: "Paid",
+  };
+  const entry = purchaseEntrySummary({ ...base, rebateDecision: { status: "APPLIED", formula: "amount × 105 / 107" } }, { purchaseType: "CASH" });
+  assert.equal(entry.rebate.label, "Rebate (× 105 / 107)");
+  assert.equal(entry.rebate.amount, 200);
+  const byPercent = purchaseEntrySummary({ ...base, rebateDecision: { status: "APPLIED", formula: "" } }, { purchaseType: "CASH" });
+  assert.equal(byPercent.rebate.label, "Rebate (1.869%)");
+  const broken = purchaseEntrySummary({ ...base, rebateAmount: 0, rebateDecision: { status: "BAD_FORMULA" } }, { purchaseType: "CASH" });
+  assert.equal(broken.rebate.amount, null, "a formula that cannot be worked out is a dash, never ₹0");
+
+  const saved = { id: 7, rebate_percent: "1.869", rebate_amount: "200.00", rebate_formula: "amount × 105 / 107", purchase_type: "CASH" };
+  assert.equal(purchaseBillView(saved).rebate.label, "Rebate (× 105 / 107)");
+  assert.equal(purchaseBillView({ ...saved, rebate_formula: null }).rebate.label, "Rebate (1.869%)", "a bill saved by percent, or a device that has no formula column");
+  assert.equal(purchaseBillView({ ...saved, rebate_formula: "amount - 2% × amount" }).rebate.label, "Rebate (amount - 2% × amount)");
+});

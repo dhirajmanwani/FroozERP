@@ -185,6 +185,7 @@ import { CLOUD_CALL_REFUSAL_CODES, createCloudCallGuard, createCloudCallRefusalE
 import { UNKNOWN_COUNTER_SCOPE, counterMaySell, resolveCounterScope } from "./local/locationScope";
 import { applyChargesToTotals, buildChargesForBill } from "./local/otherCharges";
 import { decidePaidNowRebate, paidNowAmountDue, rebateExplanation, settleBillRebate } from "./local/purchaseRebate";
+import { rebateFormulaPreview } from "./local/rebateFormula";
 import { purchaseBillView, purchaseEntrySummary } from "./local/purchaseBillView";
 import { showSignInExitButton } from "./local/exitControls";
 import { purchaseChargeSelections, purchaseChargesPayload, purchaseChargesProblem, typedOtherCharges } from "./local/purchaseCharges";
@@ -25439,7 +25440,7 @@ function AccountsModule({ accounts, accountLedger, accountOutstanding = null, ac
           <div className="purchase-summary-grid supplier-payment-preview">
             <SummaryMetric label={isSupplierPayment ? "Outstanding Payable Before" : "Outstanding Receivable Before"} value={payment.account_key ? currency.format(outstandingBefore) : MISSING_VALUE} />
             <SummaryMetric label={isSupplierPayment ? "This payment" : "This receipt"} value={currency.format(paymentAmount)} />
-            {isSupplierPayment && <SummaryMetric label={selectedBill ? "Rebate (automatic)" : "Rebate Received"} value={billPreview?.status === "BAD_DATE" ? MISSING_VALUE : currency.format(rebateAmount)} positive />}
+            {isSupplierPayment && <SummaryMetric label={selectedBill ? "Rebate (automatic)" : "Rebate Received"} value={billPreview?.status === "BAD_DATE" || billPreview?.status === "BAD_FORMULA" ? MISSING_VALUE : currency.format(rebateAmount)} positive />}
             <SummaryMetric label={balancePreview.overpaid ? "Balance After Payment (advance)" : "Balance After Payment"} value={payment.account_key ? currency.format(outstandingAfter) : MISSING_VALUE} featured />
           </div>
           {overpaymentNote && <div className="warning-note" role="status">{overpaymentNote}</div>}
@@ -26668,30 +26669,41 @@ function ChargeTypeRow({ canManage, chargeType, onNotice = () => {}, onReload, u
   );
 }
 
+// The live line under a slab's formula box (local/rebateFormula.js): "₹10,700 → pay ₹10,500,
+// rebate ₹200", the reason it cannot be used, or "Uses the % above." when the box is empty.
+function RebateFormulaHint({ formula }) {
+  const preview = rebateFormulaPreview(formula);
+  return <small className={preview.isError ? "field-hint is-error" : "field-hint"} role={preview.isError ? "alert" : undefined}>{preview.text}</small>;
+}
+
 function RebateSettings({ canManage, onReload, rules, user }) {
-  const [newRule, setNewRule] = useState({ rule_name: "", pay_within_days: "", rebate_percent: "", active: true });
+  const [newRule, setNewRule] = useState({ rule_name: "", pay_within_days: "", rebate_percent: "", formula: "", active: true });
   const rebateSave = useSettingsSave();
   const addRebateRule = () => rebateSave.run(async () => {
     await axios.post(`${API_URL}/settings/rebate-rules`, { ...newRule, updated_by: user.id });
     const added = `Rebate rule ${newRule.rule_name ? `"${newRule.rule_name}" ` : ""}added.`;
-    setNewRule({ rule_name: "", pay_within_days: "", rebate_percent: "", active: true });
+    setNewRule({ rule_name: "", pay_within_days: "", rebate_percent: "", formula: "", active: true });
     await onReload();
     return successNotice(added);
   }, "The rebate rule could not be added. Nothing was changed; try again.");
   return (
-    <ModuleCard eyebrow="Supplier Rebate Settings" title="Payment-Speed Rebate Slabs" onChange={rebateSave.clearNotice} subtitle="Picked automatically: days are counted from the goods' arrival to the payment date.">
+    <ModuleCard eyebrow="Supplier Rebate Settings" title="Payment-Speed Rebate Slabs" onChange={rebateSave.clearNotice} subtitle="Picked automatically: days are counted from the goods' arrival to the payment date. A formula, if you type one, says what you pay and is used instead of the %.">
       <div className="form-grid settings-add-grid">
         <Field label="Rule Name"><input disabled={!canManage} value={newRule.rule_name} onChange={(event) => setNewRule({ ...newRule, rule_name: event.target.value })} /></Field>
         <Field label="Pay Within Days"><input disabled={!canManage} min="0" type="number" value={newRule.pay_within_days} onChange={(event) => setNewRule({ ...newRule, pay_within_days: event.target.value })} /></Field>
         <Field label="Rebate Percentage"><input disabled={!canManage} min="0" step="0.001" type="number" value={newRule.rebate_percent} onChange={(event) => setNewRule({ ...newRule, rebate_percent: event.target.value })} /></Field>
+        <Field label="Formula (what you pay)">
+          <input disabled={!canManage} placeholder="amount × 105 / 107" spellCheck={false} value={newRule.formula} onChange={(event) => setNewRule({ ...newRule, formula: event.target.value })} />
+          <RebateFormulaHint formula={newRule.formula} />
+        </Field>
       </div>
       <div className="button-row">
         <button className="primary-button" disabled={!canManage || rebateSave.saving} onClick={addRebateRule}>{rebateSave.saving ? "Adding…" : "Add Rebate Rule"}</button>
       </div>
       <SaveNotice notice={rebateSave.notice} />
-      <DataTable headers={["Rule", { label: "Pay Within Days", numeric: true }, { label: "Rebate Percentage", numeric: true }, "Status", ""]}>
+      <DataTable headers={["Rule", { label: "Pay Within Days", numeric: true }, { label: "Rebate Percentage", numeric: true }, "Formula (what you pay)", "Status", ""]}>
         {rules.map((rule) => <RebateRuleRow canManage={canManage} key={rule.id} onNotice={rebateSave.showNotice} onReload={onReload} rule={rule} user={user} />)}
-        {rules.length === 0 && <tr><td className="empty-cell" colSpan={5}>No rebate rules yet.</td></tr>}
+        {rules.length === 0 && <tr><td className="empty-cell" colSpan={6}>No rebate rules yet.</td></tr>}
       </DataTable>
     </ModuleCard>
   );
@@ -27056,7 +27068,7 @@ function MandiRuleRow({ canManage, onNotice = () => {}, onReload, rule, user }) 
 }
 
 function RebateRuleRow({ canManage, onNotice = () => {}, onReload, rule, user }) {
-  const [draft, setDraft] = useState(() => ({ ...rule, rebate_percent: tidyStoredDecimal(rule.rebate_percent) }));
+  const [draft, setDraft] = useState(() => ({ ...rule, rebate_percent: tidyStoredDecimal(rule.rebate_percent), formula: rule.formula || "" }));
   const confirmRemove = useConfirm();
   const ruleName = rule.rule_name || "this";
   const save = async () => {
@@ -27091,6 +27103,10 @@ function RebateRuleRow({ canManage, onNotice = () => {}, onReload, rule, user })
       <td><input className="settings-table-input" disabled={!canManage} value={draft.rule_name} onChange={(event) => setDraft({ ...draft, rule_name: event.target.value })} /></td>
       <td><input className="table-input" disabled={!canManage} min="0" type="number" value={draft.pay_within_days} onChange={(event) => setDraft({ ...draft, pay_within_days: event.target.value })} /></td>
       <td><input className="table-input" disabled={!canManage} min="0" step="0.001" type="number" value={draft.rebate_percent} onChange={(event) => setDraft({ ...draft, rebate_percent: event.target.value })} /></td>
+      <td>
+        <input aria-label={`Formula (what you pay) for ${ruleName}`} className="settings-table-input" disabled={!canManage} placeholder="amount × 105 / 107" spellCheck={false} value={draft.formula} onChange={(event) => setDraft({ ...draft, formula: event.target.value })} />
+        <RebateFormulaHint formula={draft.formula} />
+      </td>
       <td><label className="check-field"><input checked={draft.active} disabled={!canManage} type="checkbox" onChange={(event) => setDraft({ ...draft, active: event.target.checked })} /><span>{draft.active ? "Active" : "Inactive"}</span></label></td>
       <td><div className="button-row table-actions-row"><button className="table-action" disabled={!canManage} onClick={save}>Save</button><button aria-label={`Remove the rebate rule ${ruleName}`} className="remove-button" disabled={!canManage} onClick={remove} title="Remove rule"><Icon name="trash" size={15} /></button></div></td>
     </tr>

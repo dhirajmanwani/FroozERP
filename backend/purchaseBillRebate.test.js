@@ -450,3 +450,100 @@ test("general payments cover the oldest bills first, so a bill already paid that
     assert.equal(money(summary.body.suppliers[0].outstanding_balance), 0);
   });
 });
+
+test("a slab formula is checked before it is saved, and it decides the bill and the clearing payment", async () => {
+  await withDatabase(async ({ db }) => {
+    const save = (method, url, body) => probe(app, method, url, headers, { pay_within_days: 0, rebate_percent: 0, active: true, ...body });
+    // Refused with the parser's own sentence, and nothing is written.
+    const injected = await save("POST", "/settings/rebate-rules", { rule_name: "Bad", formula: "process.exit()" });
+    assert.equal(injected.status, 400);
+    assert.equal(injected.body.code, "INVALID_REBATE_FORMULA");
+    assert.match(injected.body.message, /^"process" is not allowed\./);
+    const more = await save("POST", "/settings/rebate-rules", { rule_name: "Bad", formula: "amount + 5" });
+    assert.equal(more.status, 400);
+    assert.match(more.body.message, /more than the bill/);
+    const zero = await save("POST", "/settings/rebate-rules", { rule_name: "Bad", formula: "amount / 0" });
+    assert.equal(zero.body.message, "The formula divides by zero.");
+    const noAmount = await save("POST", "/settings/rebate-rules", { rule_name: "Bad", formula: "105 / 107" });
+    assert.equal(noAmount.status, 400);
+    assert.equal(money((await one(db, "SELECT COUNT(*) AS n FROM rebate_rules WHERE rule_name = $1", ["Bad"])).n), 0);
+
+    // The seeded Same Day slab (3%) gets the owner's formula; its percent may be 0 with one.
+    const sameDay = await one(db, "SELECT id FROM rebate_rules WHERE pay_within_days = 0");
+    const url = `/settings/rebate-rules/${sameDay.id}`;
+    const put = await save("PUT", url, { rule_name: "Same Day", formula: "amount x 105/107" });
+    assert.equal(put.status, 200, JSON.stringify(put.body));
+    assert.equal(put.body.formula, "amount × 105 / 107", "stored the way the app writes it");
+    assert.equal(money(put.body.rebate_percent), 0);
+    const badPut = await save("PUT", url, { rule_name: "Same Day", formula: "amount ^ 2" });
+    assert.equal(badPut.status, 400);
+    // An older app's save sends no formula: the slab keeps it.
+    const older = await probe(app, "PUT", url, headers, { rule_name: "Same Day", pay_within_days: 0, rebate_percent: 0, active: true });
+    assert.equal(older.status, 200, JSON.stringify(older.body));
+    assert.equal(older.body.formula, "amount × 105 / 107");
+    const added = await save("POST", "/settings/rebate-rules", { rule_name: "Fortnight", pay_within_days: 14, formula: "amount / 1.005" });
+    assert.equal(added.status, 201, JSON.stringify(added.body));
+    assert.equal(added.body.formula, "amount / 1.005");
+
+    // Paid now the same day, two fruits: gross 1530; 1530 x 105 / 107 = 1501.40 to pay, rebate 28.60.
+    const body = creditBill({
+      purchase_type: "CASH", payment_mode: "CASH", payment_date: "2026-11-01", paid_amount: 1501.4,
+      other_charges: 0, purchase_charges: [],
+      items: [{ product_id: 10, quantity: 10, purchase_rate: 100 }, { product_id: 11, quantity: 5, purchase_rate: 100 }],
+    });
+    const saved = await callHandler(server.createPurchaseBillHandler, { body });
+    assert.equal(saved.status, 201, JSON.stringify(saved.body));
+    const bill = await one(db, "SELECT * FROM purchases WHERE id = $1", [saved.body.purchase_id]);
+    assert.equal(money(bill.gross_amount), 1530);
+    assert.equal(money(bill.rebate_amount), 28.6, "not 45.90 (3%)");
+    assert.equal(money(bill.net_payable), 1501.4);
+    assert.equal(money(bill.balance_amount), 0);
+    assert.equal(money(bill.rebate_percent), 1.869, "the effective percent, kept for display");
+    assert.equal(bill.rebate_formula, "amount × 105 / 107");
+    const items = (await db.query("SELECT rebate_amount FROM purchase_items WHERE purchase_id = $1 ORDER BY id", [bill.id])).rows;
+    assert.equal(Math.round(items.reduce((sum, item) => sum + money(item.rebate_amount), 0) * 100) / 100, 28.6, "the lines add up to the bill to the paisa");
+
+    // A credit bill cleared the same day: 1124 x 105 / 107 = 1102.99, rebate 21.01.
+    const credit = await callHandler(server.createPurchaseBillHandler, { body: creditBill({ bill_number: "MT-F" }) });
+    assert.equal(credit.status, 201, JSON.stringify(credit.body));
+    const over = await pay({ purchase_id: credit.body.purchase_id, amount: 1110, payment_date: "2026-11-01" });
+    assert.equal(over.status, 400);
+    assert.match(over.body.message, /needs only ₹1,102\.99 to clear after the ₹21\.01 rebate/);
+    const clearing = await pay({ purchase_id: credit.body.purchase_id, amount: 1102.99, payment_date: "2026-11-01" });
+    assert.equal(clearing.status, 201, JSON.stringify(clearing.body));
+    assert.equal(money(clearing.body.rebate_amount), 21.01);
+    assert.equal(money(clearing.body.rebate_percent), 1.869);
+    assert.equal(clearing.body.rebate_formula, "amount × 105 / 107");
+    assert.equal(clearing.body.rebate_rule_name, "Same Day");
+
+    // Cleared: blank goes back to the percent, and a later bill earns 3% as before.
+    const cleared = await save("PUT", url, { rule_name: "Same Day", rebate_percent: 3, formula: "" });
+    assert.equal(cleared.status, 200, JSON.stringify(cleared.body));
+    assert.equal(cleared.body.formula, null);
+    const byPercent = await callHandler(server.createPurchaseBillHandler, {
+      body: creditBill({ bill_number: "MT-P", purchase_type: "CASH", payment_mode: "CASH", payment_date: "2026-11-01", paid_amount: 989.4, other_charges: 0, purchase_charges: [] }),
+    });
+    assert.equal(byPercent.status, 201, JSON.stringify(byPercent.body));
+    const percentBill = await one(db, "SELECT * FROM purchases WHERE id = $1", [byPercent.body.purchase_id]);
+    assert.equal(money(percentBill.rebate_amount), 30.6, "3% of 1020");
+    assert.equal(percentBill.rebate_formula, null);
+  });
+});
+
+test("a slab formula that cannot be worked out refuses the bill rather than saving it with no rebate", async () => {
+  await withDatabase(async ({ db }) => {
+    // Only a direct database edit can store one; the route refuses it.
+    await db.query("UPDATE rebate_rules SET formula = $1 WHERE pay_within_days = 0", ["amount ** 2"]);
+    const body = creditBill({ purchase_type: "CASH", payment_mode: "CASH", payment_date: "2026-11-01", paid_amount: 989.4, other_charges: 0, purchase_charges: [] });
+    const refused = await callHandler(server.createPurchaseBillHandler, { body });
+    assert.equal(refused.status, 400);
+    assert.match(refused.body.message, /^The rebate formula for "Same Day" cannot be worked out/);
+    assert.equal(money((await one(db, "SELECT COUNT(*) AS n FROM purchases")).n), 0, "nothing was saved");
+
+    const credit = await callHandler(server.createPurchaseBillHandler, { body: creditBill() });
+    assert.equal(credit.status, 201, "a credit bill needs no rule at completion");
+    const payment = await pay({ purchase_id: credit.body.purchase_id, amount: 100, payment_date: "2026-11-01" });
+    assert.equal(payment.status, 400);
+    assert.equal(payment.body.code, "REBATE_FORMULA_INVALID");
+  });
+});

@@ -98,6 +98,7 @@ const {
 } = require("./saleRateUpdate");
 const discountRules = require("./discounts");
 const purchaseRebate = require("./purchaseRebate");
+const rebateFormula = require("./rebateFormula");
 const saleReturnRules = require("./saleReturns");
 const {
   REFERENCE_BOOTSTRAP_PROTOCOL,
@@ -2674,6 +2675,9 @@ const initializeDatabase = async () => {
       updated_by INTEGER REFERENCES users(id),
       updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
     );
+    -- A slab's formula for what is PAID, such as 'amount × 105 / 107' (2 Dec 2026, migration 029,
+    -- backend/rebateFormula.js). NULL keeps the slab's percent exactly as before.
+    ALTER TABLE rebate_rules ADD COLUMN IF NOT EXISTS formula TEXT;
 
     CREATE TABLE IF NOT EXISTS sale_rate_history (
       id SERIAL PRIMARY KEY,
@@ -2923,6 +2927,10 @@ const initializeDatabase = async () => {
     ALTER TABLE supplier_payments ADD COLUMN IF NOT EXISTS rebate_percent NUMERIC(6, 3);
     ALTER TABLE supplier_payments ADD COLUMN IF NOT EXISTS rebate_rule_name VARCHAR(120);
     CREATE INDEX IF NOT EXISTS supplier_payments_purchase_idx ON supplier_payments (purchase_id);
+    -- The slab formula that decided the rebate (2 Dec 2026, migration 029), as the app writes it;
+    -- NULL when the slab's percent did. rebate_percent then holds the effective percent.
+    ALTER TABLE supplier_payments ADD COLUMN IF NOT EXISTS rebate_formula TEXT;
+    ALTER TABLE purchases ADD COLUMN IF NOT EXISTS rebate_formula TEXT;
 
     CREATE TABLE IF NOT EXISTS supplier_payment_audit (
       id SERIAL PRIMARY KEY,
@@ -11576,6 +11584,25 @@ const deliverySettingsHandlers = deliverySettings.createDeliverySettingsHandlers
 app.get("/api/v3/delivery-settings", deliverySettingsHandlers.getHandler);
 app.put("/api/v3/delivery-settings", deliverySettingsHandlers.putHandler);
 
+/**
+ * The `formula` a rebate slab save sent (2 Dec 2026, `rebateFormula.js`).
+ *
+ * `{ sent: false }` when the body has no `formula` key, so an older app's save keeps the slab's
+ * formula rather than wiping it. Blank (null or "") is `{ sent: true, formula: null }`: the slab
+ * goes back to its percent. Anything else must pass `validateRebateFormula` and is stored the way
+ * the app writes it (`amount × 105 / 107`); otherwise `{ error }` with the parser's sentence.
+ */
+const readRebateFormulaInput = (body) => {
+  if (!body || !Object.prototype.hasOwnProperty.call(body, "formula") || body.formula === undefined) {
+    return { sent: false, formula: null };
+  }
+  if (rebateFormula.isBlankRebateFormula(body.formula)) return { sent: true, formula: null };
+  if (typeof body.formula !== "string") return { error: "Type the formula as text, like amount × 105 / 107." };
+  const checked = rebateFormula.validateRebateFormula(body.formula);
+  if (!checked.ok) return { error: checked.error };
+  return { sent: true, formula: checked.normalized };
+};
+
 app.post("/settings/rebate-rules", async (req, res) => {
   try {
     const { rule_name, pay_within_days, rebate_percent, active } = req.body;
@@ -11586,13 +11613,17 @@ app.post("/settings/rebate-rules", async (req, res) => {
     if (!rule_name?.trim() || !Number.isInteger(parsedDays) || parsedPercent === null) {
       return res.status(400).json({ message: "Enter valid rebate rule details" });
     }
+    const formulaInput = readRebateFormulaInput(req.body);
+    if (formulaInput.error) {
+      return res.status(400).json({ code: "INVALID_REBATE_FORMULA", message: formulaInput.error });
+    }
     const result = await pool.query(
       `
-      INSERT INTO rebate_rules (rule_name, pay_within_days, rebate_percent, active, updated_by)
-      VALUES ($1, $2, $3, $4, $5)
+      INSERT INTO rebate_rules (rule_name, pay_within_days, rebate_percent, active, updated_by, formula)
+      VALUES ($1, $2, $3, $4, $5, $6)
       RETURNING *
       `,
-      [rule_name.trim(), parsedDays, parsedPercent, active !== false, manager.id]
+      [rule_name.trim(), parsedDays, parsedPercent, active !== false, manager.id, formulaInput.formula]
     );
     return res.status(201).json(result.rows[0]);
   } catch (error) {
@@ -11612,14 +11643,20 @@ app.put("/settings/rebate-rules/:id", async (req, res) => {
     if (!ruleId || !rule_name?.trim() || !Number.isInteger(parsedDays) || parsedPercent === null) {
       return res.status(400).json({ message: "Enter valid rebate rule details" });
     }
+    const formulaInput = readRebateFormulaInput(req.body);
+    if (formulaInput.error) {
+      return res.status(400).json({ code: "INVALID_REBATE_FORMULA", message: formulaInput.error });
+    }
+    // No `formula` in the body (an older app) keeps the slab's formula as it is.
     const result = await pool.query(
       `
       UPDATE rebate_rules
-      SET rule_name = $1, pay_within_days = $2, rebate_percent = $3, active = $4, updated_by = $5, updated_at = CURRENT_TIMESTAMP
+      SET rule_name = $1, pay_within_days = $2, rebate_percent = $3, active = $4, updated_by = $5, updated_at = CURRENT_TIMESTAMP,
+          formula = CASE WHEN $7::BOOLEAN THEN $8::TEXT ELSE formula END
       WHERE id = $6
       RETURNING *
       `,
-      [rule_name.trim(), parsedDays, parsedPercent, active !== false, manager.id, ruleId]
+      [rule_name.trim(), parsedDays, parsedPercent, active !== false, manager.id, ruleId, formulaInput.sent, formulaInput.formula]
     );
     return result.rows[0] ? res.json(result.rows[0]) : res.status(404).json({ message: "Rebate rule not found" });
   } catch (error) {
@@ -19287,9 +19324,9 @@ const recordSupplierPayment = async ({
       INSERT INTO supplier_payments (
         supplier_id, payment_date, payment_amount, rebate_amount, payment_mode,
         reference_number, remarks, branch_id, created_by,
-        purchase_id, rebate_days, rebate_percent, rebate_rule_name
+        purchase_id, rebate_days, rebate_percent, rebate_rule_name, rebate_formula
       )
-      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
+      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
       RETURNING *
       `,
       [
@@ -19297,6 +19334,8 @@ const recordSupplierPayment = async ({
         referenceNumber, remarks, branchId, actorId,
         bill.id, decision.days, earned ? decision.percent : 0,
         earned ? String(decision.rule.rule_name || "").slice(0, 120) || null : null,
+        // The slab formula that decided it; rebate_percent is then its effective percent.
+        earned ? decision.formula || null : null,
       ]
     );
     await client.query("COMMIT");
@@ -23831,9 +23870,11 @@ const rebateRuleColumns = (decision) => {
  * its lot records.
  */
 const applyBillRebateToLines = (lines, decision) => {
+  // The decided rebate amount is shared as it is, so a formula slab's rebate is never re-derived
+  // from its rounded effective percent and the lines add up to the bill to the paisa.
   const shares = purchaseRebate.applyRebateToLines(
     lines.map((line) => ({ grossAmount: line.financials.grossAmount, quantity: line.entry.quantity })),
-    decision.percent
+    { rebateAmount: decision.applies ? decision.rebateAmount : 0 }
   );
   const rule = rebateRuleColumns(decision);
   lines.forEach((line, index) => {
@@ -23842,6 +23883,7 @@ const applyBillRebateToLines = (lines, decision) => {
     line.financials = {
       ...line.financials,
       rebatePercent: decision.percent,
+      rebateFormula: decision.applies ? decision.formula || null : null,
       rebateAmount: share.rebateAmount,
       netPayable: share.netPayable,
       balanceAmount: share.netPayable,
@@ -23950,9 +23992,15 @@ const buildPurchaseFinancials = async (client, entry, { arrivalDate = null } = {
   // One line is the whole bill here; the cart and Complete Bill price each fruit as a credit line
   // (0%) and decide the bill's rebate once on the whole gross afterwards.
   const rebateDecision = await decidePurchaseBillRebate(client, { entry, arrivalDate, grossAmount, paidAmount });
+  // A slab formula that cannot be worked out on this bill is refused, never saved as no rebate.
+  if (rebateDecision.error) return { error: rebateDecision.error.message, code: rebateDecision.error.code };
   const rebateRule = rebateRuleColumns(rebateDecision);
   const rebatePercent = rebateDecision.percent;
-  const [priced] = purchaseRebate.applyRebateToLines([{ grossAmount, quantity: entry.quantity }], rebatePercent);
+  const rebateFormulaText = rebateDecision.applies ? rebateDecision.formula || null : null;
+  const [priced] = purchaseRebate.applyRebateToLines(
+    [{ grossAmount, quantity: entry.quantity }],
+    { rebateAmount: rebateDecision.applies ? rebateDecision.rebateAmount : 0 }
+  );
   const rebateAmount = priced.rebateAmount;
   const netPayable = priced.netPayable;
   if (paidAmount > netPayable) return { error: "Paid amount cannot exceed net payable amount" };
@@ -23970,6 +24018,7 @@ const buildPurchaseFinancials = async (client, entry, { arrivalDate = null } = {
     financials: {
       mandiTaxPercent,
       rebatePercent,
+      rebateFormula: rebateFormulaText,
       basicAmount,
       mandiTaxAmount,
       grossAmount,
@@ -24410,9 +24459,9 @@ app.post("/purchase", async (req, res) => {
         payment_timing, effective_cost_per_unit, freight_charges, labour_charges,
         rebate_rule_id, payment_due_days, payment_status, payment_date,
         purchase_type, payment_mode, payment_reference_number, remarks, purchase_bill_status, bill_number, bill_date,
-        purchase_date
+        purchase_date, rebate_formula
       )
-      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, 'BILL_COMPLETED', $28, $29, $30)
+      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, 'BILL_COMPLETED', $28, $29, $30, $31)
       RETURNING *
       `,
       [
@@ -24428,6 +24477,7 @@ app.post("/purchase", async (req, res) => {
         // The arrival date the rebate was counted from, stored as entered (it defaulted to the
         // database's CURRENT_DATE, so a backdated bill was dated the day it was typed in).
         entry.purchaseDate,
+        financials.rebateFormula,
       ]
     );
     const purchase = purchaseResult.rows[0];
@@ -24908,6 +24958,10 @@ const createPurchaseBillHandler = async (req, res) => {
         grossAmount: grossTotal,
         paidAmount,
       });
+      if (billRebate.error) {
+        await client.query("ROLLBACK");
+        return res.status(400).json({ code: billRebate.error.code, message: billRebate.error.message });
+      }
       const billRule = applyBillRebateToLines(completedEntries, billRebate);
       const rebateTotal = roundCurrency(completedEntries.reduce((sum, item) => sum + Number(item.financials.rebateAmount || 0), 0));
       const netTotal = roundCurrency(completedEntries.reduce((sum, item) => sum + Number(item.financials.netPayable || 0), 0));
@@ -24931,10 +24985,10 @@ const createPurchaseBillHandler = async (req, res) => {
            rebate_rule_id, payment_due_days, payment_status, payment_date,
            purchase_type, payment_mode, payment_reference_number, remarks, purchase_bill_status,
            bill_number, bill_date, lot_name, lot_size, stock_source, company_id, operational_location_id,
-           purchase_date
+           purchase_date, rebate_formula
          ) VALUES (
            $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,
-           $24,$25,$26,$27,'BILL_COMPLETED',$28,$29,$30,$31,'PURCHASE',$32,$33,$34
+           $24,$25,$26,$27,'BILL_COMPLETED',$28,$29,$30,$31,'PURCHASE',$32,$33,$34,$35
          ) RETURNING *`,
         [
           first.supplier.id, first.supplier.supplier_name, netTotal, baseEntry.branchId, baseEntry.actorId,
@@ -24953,6 +25007,8 @@ const createPurchaseBillHandler = async (req, res) => {
           // from. It was left to the column default (the database's CURRENT_DATE), so a bill
           // queued offline and replayed days later was dated the day it reached the cloud.
           baseEntry.purchaseDate,
+          // The slab formula that decided the rebate; NULL when a percent did, or none applied.
+          billRebate.applies ? billRebate.formula || null : null,
         ]
       );
       purchase = purchaseResult.rows[0];
@@ -25305,7 +25361,7 @@ const updatePurchaseHandler = async (req, res) => {
           remarks = $26, purchase_status = 'EDITED', edited_by = $27,
           edited_at = CURRENT_TIMESTAMP, edit_reason = $28,
           purchase_bill_status = 'BILL_COMPLETED', bill_number = $29, bill_date = $30,
-          lot_name = $32, lot_size = $33, stock_source = 'PURCHASE'
+          lot_name = $32, lot_size = $33, stock_source = 'PURCHASE', rebate_formula = $34
       WHERE id = $31
       RETURNING *
       `,
@@ -25321,7 +25377,7 @@ const updatePurchaseHandler = async (req, res) => {
         entry.purchaseType, entry.purchaseType === "CASH" ? entry.paymentMode : null,
         entry.purchaseType === "CASH" ? entry.paymentReferenceNumber : null,
         entry.remarks, manager.id, reason, entry.billNumber, entry.billDate, purchaseId,
-        entry.lotName, entry.lotSize,
+        entry.lotName, entry.lotSize, financials.rebateFormula,
       ]
     );
 
@@ -25719,6 +25775,7 @@ const rewritePurchaseBillLines = async (client, { req, purchaseId, oldPurchase, 
     grossAmount: grossTotal,
     paidAmount,
   });
+  if (billRebate.error) return refuse(400, billRebate.error.message, billRebate.error.code);
   const rebateRule = applyBillRebateToLines(completed, billRebate);
   const rebateTotal = roundCurrency(completed.reduce((sum, line) => sum + Number(line.financials.rebateAmount || 0), 0));
   const netTotal = roundCurrency(completed.reduce((sum, line) => sum + Number(line.financials.netPayable || 0), 0));
@@ -25746,7 +25803,7 @@ const rewritePurchaseBillLines = async (client, { req, purchaseId, oldPurchase, 
         remarks = $26, purchase_status = $34, purchase_bill_status = 'BILL_COMPLETED',
         bill_number = $27, bill_date = $28, edited_by = $29,
         edited_at = CURRENT_TIMESTAMP, edit_reason = $30,
-        lot_name = $32, lot_size = $33, stock_source = 'PURCHASE'
+        lot_name = $32, lot_size = $33, stock_source = 'PURCHASE', rebate_formula = $35
     WHERE id = $31
     RETURNING *
     `,
@@ -25765,6 +25822,7 @@ const rewritePurchaseBillLines = async (client, { req, purchaseId, oldPurchase, 
       reason, purchaseId,
       singleLine ? singleLine.lotName : null, singleLine ? singleLine.lotSize : null,
       editing ? "EDITED" : "ACTIVE",
+      billRebate.applies ? billRebate.formula || null : null,
     ]
   );
   const charges = await replacePurchaseCharges(client, purchaseId, pricedCharges.lines);
@@ -25983,7 +26041,7 @@ const completePurchaseBillHandler = async (req, res) => {
           remarks = $26, purchase_status = 'ACTIVE', purchase_bill_status = 'BILL_COMPLETED',
           bill_number = $27, bill_date = $28, edited_by = $29,
           edited_at = CURRENT_TIMESTAMP, edit_reason = $30,
-          lot_name = $32, lot_size = $33, stock_source = 'PURCHASE'
+          lot_name = $32, lot_size = $33, stock_source = 'PURCHASE', rebate_formula = $34
       WHERE id = $31
       RETURNING *
       `,
@@ -26000,7 +26058,7 @@ const completePurchaseBillHandler = async (req, res) => {
         entry.purchaseType === "CASH" ? entry.paymentReferenceNumber : null,
         entry.remarks, entry.billNumber, entry.billDate, manager.id,
         cleanText(req.body.reason) || "Pending purchase bill completed", purchaseId,
-        entry.lotName, entry.lotSize,
+        entry.lotName, entry.lotSize, financials.rebateFormula,
       ]
     );
     await client.query(

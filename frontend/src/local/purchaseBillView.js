@@ -14,6 +14,7 @@
  *     claims a balance it cannot know; it says where later payments are.
  */
 import { formatQuantityWithUnit } from "./stockScreens.js";
+import { rebateFormulaLabel } from "./rebateFormula.js";
 
 const money2 = (value) => Math.round(value * 100) / 100;
 
@@ -34,6 +35,17 @@ const percentWords = (value) => {
   const number = Number(value);
   if (!Number.isFinite(number)) return "";
   return `${Number(number.toFixed(3))}%`;
+};
+
+/**
+ * "Rebate (× 105 / 107)" when a slab's formula decided it, "Rebate (1.869%)" from the percent, and
+ * plain "Rebate" when there is neither (or the percent is 0).
+ */
+const rebateLabel = (formula, percent) => {
+  const words = rebateFormulaLabel(formula);
+  if (words) return `Rebate (${words})`;
+  const number = Number(percent);
+  return Number.isFinite(number) && number > 0 ? `Rebate (${percentWords(number)})` : "Rebate";
 };
 
 const chargeLineLabel = (line) => {
@@ -88,10 +100,10 @@ export const purchaseEntrySummary = (summary = {}, { chargeLines = [], purchaseT
   const status = summary?.rebateDecision?.status;
   const rebate = status === "CREDIT"
     ? { label: "Rebate", amount: null, note: "Worked out when paid" }
-    : status === "BAD_DATE"
-      ? { label: "Rebate", amount: null, note: "" }
+    : status === "BAD_DATE" || status === "BAD_FORMULA"
+      ? { label: "Rebate", amount: null, note: status === "BAD_FORMULA" ? "Fix the slab's formula in Settings" : "" }
       : {
-        label: Number(summary?.rebatePercent) > 0 ? `Rebate (${percentWords(summary.rebatePercent)})` : "Rebate",
+        label: rebateLabel(summary?.rebateDecision?.formula, summary?.rebatePercent),
         amount: readMoney(summary?.rebateAmount),
         note: "",
       };
@@ -176,7 +188,7 @@ export const purchaseBillView = (bill = {}) => {
     }),
     gross: readMoney(bill?.gross_amount),
     rebate: {
-      label: Number.isFinite(rebatePercent) && rebatePercent > 0 ? `Rebate (${percentWords(rebatePercent)})` : "Rebate",
+      label: rebateLabel(bill?.rebate_formula, rebatePercent),
       amount: readMoney(bill?.rebate_amount),
     },
     net: readMoney(bill?.net_payable),

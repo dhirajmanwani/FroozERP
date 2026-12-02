@@ -268,6 +268,66 @@ test("Purchase Entry and Pay Supplier use these rules, and the rebate dropdown i
   assert.match(accounts, /accounts\/supplier-open-bills/);
 });
 
+// A slab's formula (2 Dec 2026): what is paid, such as amount × 105 / 107. Mirrors the backend's
+// cases in backend/purchaseRebate.test.js to the paisa.
+const formulaRules = [
+  { id: 1, rule_name: "Same Day", pay_within_days: 0, rebate_percent: "0.000", formula: "amount × 105 / 107", active: true },
+  { id: 2, rule_name: "Within 3 Days", pay_within_days: 3, rebate_percent: "2.000", formula: null, active: true },
+  { id: 3, rule_name: "Within 7 Days", pay_within_days: 7, rebate_percent: "1.000", formula: "", active: true },
+];
+
+test("a formula slab decides the rebate offline as the server does; no formula keeps the percent", () => {
+  const sameDay = decidePaidNowRebate({
+    rules: formulaRules, purchaseType: "CASH", arrivalDate: "2026-11-01", paymentDate: "2026-11-01", grossAmount: 10700, paidAmount: 10500,
+  });
+  assert.equal(sameDay.status, "APPLIED");
+  assert.equal(sameDay.rebateAmount, 200);
+  assert.equal(sameDay.netPayable, 10500);
+  assert.equal(sameDay.percent, 1.869);
+  assert.equal(sameDay.formula, "amount × 105 / 107");
+  assert.equal(
+    rebateExplanation(sameDay, { money }).text,
+    `Paid on the arrival day: Same Day (pay amount × 105 / 107), rebate ${money(200)}`,
+  );
+  assert.equal(paidNowAmountDue({ rules: formulaRules, arrivalDate: "2026-11-01", paymentDate: "2026-11-01", grossAmount: 100000 }), 98130.84);
+
+  const threeDays = decidePaidNowRebate({
+    rules: formulaRules, purchaseType: "CASH", arrivalDate: "2026-11-01", paymentDate: "2026-11-03", grossAmount: 10700, paidAmount: 10486,
+  });
+  assert.equal(threeDays.rebateAmount, 214);
+  assert.equal(threeDays.formula, "");
+  assert.equal(rebateExplanation(threeDays, { money }).text, `Paid 2 days after arrival: Within 3 Days, 2% rebate ${money(214)}`);
+  const sevenDays = paidNowAmountDue({ rules: formulaRules, arrivalDate: "2026-11-01", paymentDate: "2026-11-07", grossAmount: 10700 });
+  assert.equal(sevenDays, 10593, "an empty formula box is the 1%");
+});
+
+test("a formula that cannot be worked out is shown as an error, never as a rebate of ₹0", () => {
+  const broken = [{ id: 9, rule_name: "Same Day", pay_within_days: 0, rebate_percent: 3, formula: "amount ×× 2", active: true }];
+  const paidNow = decidePaidNowRebate({
+    rules: broken, purchaseType: "CASH", arrivalDate: "2026-11-01", paymentDate: "2026-11-01", grossAmount: 1000, paidAmount: 1000,
+  });
+  assert.equal(paidNow.status, "BAD_FORMULA");
+  assert.equal(paidNow.applies, false);
+  const note = rebateExplanation(paidNow, { money });
+  assert.equal(note.isError, true);
+  assert.match(note.text, /^The rebate formula for "Same Day" cannot be worked out: .*Fix it in Settings/);
+
+  const preview = settleBillRebate({ rules: broken, bill, paymentDate: "2026-11-27", paymentAmount: 100 });
+  assert.equal(preview.status, "BAD_FORMULA");
+  assert.ok(preview.refusal, "the payment cannot be saved while the slab is broken");
+  assert.equal(rebateExplanation(preview, { money }).isError, true);
+});
+
+test("clearing a bill under a formula slab previews the formula's rebate on the whole gross", () => {
+  const formulaBill = { ...bill, gross_amount: "10700.00" };
+  const preview = settleBillRebate({ rules: formulaRules, bill: formulaBill, paymentDate: bill.purchase_date, paymentAmount: 10500 });
+  assert.equal(preview.potential, 200);
+  assert.equal(preview.amountToSettle, 10500);
+  assert.equal(preview.status, "APPLIED");
+  assert.equal(preview.formula, "amount × 105 / 107");
+  assert.equal(preview.percent, 1.869);
+});
+
 test("what the supplier's general payments already covered on a bill is not open", () => {
   // 3 days after arrival: Within 3 Days, 2% of the whole 2000 = 40; 500 already covered.
   const preview = settleBillRebate({ rules, bill: { ...bill, general_paid: "500.00" }, paymentDate: "2026-11-30", paymentAmount: 1460 });

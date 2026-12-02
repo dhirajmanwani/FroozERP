@@ -9657,6 +9657,11 @@ tr.line-removed input:disabled {
   line-height: 1.4;
 }
 
+/* A rebate slab formula that cannot be used (Settings, Supplier Rebate). */
+.field-hint.is-error {
+  color: var(--danger-ink);
+}
+
 /* A row of buttons under a panel (Settings, Sync). */
 .toolbar-actions {
   display: flex;
