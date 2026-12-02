@@ -186,7 +186,7 @@ import { UNKNOWN_COUNTER_SCOPE, counterMaySell, resolveCounterScope } from "./lo
 import { applyChargesToTotals, buildChargesForBill } from "./local/otherCharges";
 import { decidePaidNowRebate, paidNowAmountDue, rebateExplanation, settleBillRebate } from "./local/purchaseRebate";
 import { rebateFormulaPreview } from "./local/rebateFormula";
-import { purchaseBillView, purchaseEntrySummary } from "./local/purchaseBillView";
+import { purchaseBillView, purchaseEntryPaymentStatus, purchaseEntrySummary } from "./local/purchaseBillView";
 import { showSignInExitButton } from "./local/exitControls";
 import { purchaseChargeSelections, purchaseChargesPayload, purchaseChargesProblem, typedOtherCharges } from "./local/purchaseCharges";
 import { buildInvoiceLayout, buildInvoiceText } from "./local/invoiceLayout";
@@ -4838,7 +4838,7 @@ function App() {
       balanceAmount: Math.max(netPayable - paidAmount, 0),
       effectiveCostPerUnit: quantity > 0 ? netPayable / quantity : 0,
       costPerUnit: costPerUnitSummary([{ quantity, unit: selectedPurchaseProduct?.unit }], netPayable),
-      paymentStatus: netPayable > 0 && paidAmount >= netPayable ? "Paid" : paidAmount > 0 ? "Partial" : "Pending",
+      paymentStatus: purchaseEntryPaymentStatus(netPayable, paidAmount),
     };
   }, [expectedPurchaseRate, purchaseBillStatus, purchaseChargesPriced, purchaseDate, purchaseFreightCharges, purchaseLabourCharges, purchaseOtherCharges, purchasePaidAmount, purchasePaymentDate, purchaseQuantity, purchaseRateInput, purchaseRules, purchaseType, selectedPurchaseProduct]);
 
@@ -4933,7 +4933,7 @@ function App() {
       balanceAmount: Math.max(netPayable - paidAmount, 0),
       effectiveCostPerUnit: receivedQuantity > 0 ? netPayable / receivedQuantity : 0,
       costPerUnit: costPerUnitSummary(items, netPayable),
-      paymentStatus: netPayable > 0 && paidAmount >= netPayable ? "Paid" : paidAmount > 0 ? "Partial" : "Pending",
+      paymentStatus: purchaseEntryPaymentStatus(netPayable, paidAmount),
     };
   }, [completionLines, editingPurchaseId, expectedPurchaseRate, purchaseBillStatus, purchaseCart, purchaseChargesPriced, purchaseDate, purchaseFreightCharges, purchaseLabourCharges, purchaseOtherCharges, purchasePaidAmount, purchasePaymentDate, purchaseQuantity, purchaseRateInput, purchaseRules, purchaseType, selectedPurchaseProduct]);
 
@@ -25421,7 +25421,7 @@ function AccountsModule({ accounts, accountLedger, accountOutstanding = null, ac
     return (
       <React.Fragment key={pair.account_key}>
         <tr className="party-row">
-          <td className="primary-cell">
+          <td className="primary-cell party-name-cell">
             {pair.account_name}
             <small className="cell-note">{partyBalanceLine(pair, { money: partyMoney })}</small>
           </td>
@@ -25434,9 +25434,9 @@ function AccountsModule({ accounts, accountLedger, accountOutstanding = null, ac
           <td>
             <div className="button-row table-actions-row">
               {partyPaymentButton(pair)}
-              {canManagePartyLinks && <button className="table-action" onClick={() => openSetOff(pair)} type="button">Settle against each other</button>}
+              {canManagePartyLinks && <button aria-label={`Settle ${pair.account_name} against each other`} className="table-action" onClick={() => openSetOff(pair)} title="Settle against each other: what they owe you comes off what you owe them. No cash moves." type="button">Settle</button>}
               <button className="table-action" onClick={() => openPartyLedger(pair)} type="button">Ledger</button>
-              <button aria-expanded={open} className="table-action" onClick={() => toggleParty(pair.account_key)} type="button">{open ? "Hide both accounts" : "Show both accounts"}</button>
+              <button aria-expanded={open} className="table-action" onClick={() => toggleParty(pair.account_key)} type="button">{open ? "Hide both" : "Show both"}</button>
               {canManagePartyLinks && <button className="table-action" onClick={() => unlinkParty(pair)} type="button">Unlink</button>}
             </div>
           </td>
@@ -26951,7 +26951,7 @@ function RebateSettings({ canManage, onReload, rules, user }) {
         <Field label="Pay Within Days"><input disabled={!canManage} min="0" type="number" value={newRule.pay_within_days} onChange={(event) => setNewRule({ ...newRule, pay_within_days: event.target.value })} /></Field>
         <Field label="Rebate Percentage"><input disabled={!canManage} min="0" step="0.001" type="number" value={newRule.rebate_percent} onChange={(event) => setNewRule({ ...newRule, rebate_percent: event.target.value })} /></Field>
         <Field label="Formula (what you pay)">
-          <input disabled={!canManage} placeholder="amount × 105 / 107" spellCheck={false} value={newRule.formula} onChange={(event) => setNewRule({ ...newRule, formula: event.target.value })} />
+          <input disabled={!canManage} placeholder="e.g. amount × 105 / 107" spellCheck={false} value={newRule.formula} onChange={(event) => setNewRule({ ...newRule, formula: event.target.value })} />
           <RebateFormulaHint formula={newRule.formula} />
         </Field>
       </div>
@@ -27362,7 +27362,7 @@ function RebateRuleRow({ canManage, onNotice = () => {}, onReload, rule, user })
       <td><input className="table-input" disabled={!canManage} min="0" type="number" value={draft.pay_within_days} onChange={(event) => setDraft({ ...draft, pay_within_days: event.target.value })} /></td>
       <td><input className="table-input" disabled={!canManage} min="0" step="0.001" type="number" value={draft.rebate_percent} onChange={(event) => setDraft({ ...draft, rebate_percent: event.target.value })} /></td>
       <td>
-        <input aria-label={`Formula (what you pay) for ${ruleName}`} className="settings-table-input" disabled={!canManage} placeholder="amount × 105 / 107" spellCheck={false} value={draft.formula} onChange={(event) => setDraft({ ...draft, formula: event.target.value })} />
+        <input aria-label={`Formula (what you pay) for ${ruleName}`} className="settings-table-input" disabled={!canManage} placeholder="e.g. amount × 105 / 107" spellCheck={false} value={draft.formula} onChange={(event) => setDraft({ ...draft, formula: event.target.value })} />
         <RebateFormulaHint formula={draft.formula} />
       </td>
       <td><label className="check-field"><input checked={draft.active} disabled={!canManage} type="checkbox" onChange={(event) => setDraft({ ...draft, active: event.target.checked })} /><span>{draft.active ? "Active" : "Inactive"}</span></label></td>
@@ -32128,7 +32128,7 @@ function PosBilling({ onOpenOrders = null, productPhotoIndex = null, canManualRa
                   <Icon name="parcel" size={15} /> Orders{openOrderCount > 0 && <span className="pos-orders-count">{openOrderCount}</span>}
                 </button>
               )}
-              <span className="shortcut-hint">F2 Search · F3 Barcode · F4 Checkout{effectiveQuantityMode === "SCALE" ? " · F6 Weight" : ""}</span>
+              <span className="shortcut-hint">` or F2 Search · F3 Barcode · F4 Checkout{effectiveQuantityMode === "SCALE" ? " · F6 Weight" : ""}</span>
             </div>
           </div>
           {/* Only where a weighing scale is switched on in Settings. Without one there is nothing to

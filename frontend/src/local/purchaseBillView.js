@@ -58,6 +58,21 @@ const chargeLineLabel = (line) => {
  * The charge lines a summary shows, in bill order, zeros left out. `lines` are the priced crate and
  * listed charges (`buildChargesForBill(...).lines`, or a saved bill's `purchase_charges`).
  */
+/**
+ * Paid, Partial or Pending for the bill being entered, compared in whole paise.
+ *
+ * The screen adds up unrounded line figures (a 2% mandi tax on ₹10,490.20 is ₹209.804), so the net
+ * could be ₹10,500.004 while ₹10,500.00 was paid in full, and the bill read "Partial" although the
+ * server saves it as PAID (found 2 Dec 2026). Both sides are rounded to the paisa first, as the
+ * server does.
+ */
+export const purchaseEntryPaymentStatus = (netPayable, paidAmount) => {
+  const net = Math.round(Number(netPayable || 0) * 100);
+  const paid = Math.round(Number(paidAmount || 0) * 100);
+  if (net > 0 && paid >= net) return "Paid";
+  return paid > 0 ? "Partial" : "Pending";
+};
+
 export const purchaseChargeLines = ({ mandiTaxAmount, mandiTaxLabel = "Mandi tax", freight, labour, typedOther, lines = [] } = {}) => {
   const rows = [
     { key: "mandi", label: mandiTaxLabel, amount: readMoney(mandiTaxAmount) },

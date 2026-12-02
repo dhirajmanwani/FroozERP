@@ -152,3 +152,12 @@ test("a rebate a slab formula decided is labelled by its formula, not its effect
   assert.equal(purchaseBillView({ ...saved, rebate_formula: null }).rebate.label, "Rebate (1.869%)", "a bill saved by percent, or a device that has no formula column");
   assert.equal(purchaseBillView({ ...saved, rebate_formula: "amount - 2% × amount" }).rebate.label, "Rebate (amount - 2% × amount)");
 });
+
+test("a bill paid in full reads Paid even when the screen's sum carries a fraction of a paisa", async () => {
+  const { purchaseEntryPaymentStatus } = await import("./purchaseBillView.js");
+  assert.equal(purchaseEntryPaymentStatus(10500.004, 10500), "Paid");
+  assert.equal(purchaseEntryPaymentStatus(10500.01, 10500), "Partial");
+  assert.equal(purchaseEntryPaymentStatus(10500, 0), "Pending");
+  assert.equal(purchaseEntryPaymentStatus(0, 0), "Pending");
+  assert.equal(purchaseEntryPaymentStatus(0, 50), "Partial");
+});

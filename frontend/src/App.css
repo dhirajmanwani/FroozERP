@@ -9662,6 +9662,15 @@ tr.line-removed input:disabled {
   color: var(--danger-ink);
 }
 
+/* Inside a slab row the hint (preview or error) wraps under its box instead of widening the
+   table and pushing the Rule and Days columns out of view. */
+td .field-hint {
+  display: block;
+  max-width: 240px;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
 /* A row of buttons under a panel (Settings, Sync). */
 .toolbar-actions {
   display: flex;
@@ -14136,4 +14145,16 @@ td.wrap-cell {
   .purchase-bill-bottom {
     grid-template-columns: minmax(0, 1fr);
   }
+}
+
+/* A same-firm line (Accounts) has five actions; they wrap in two rows, and the firm's name and
+   balance line keep a readable width, so the table fits a 1366px screen without hiding Unlink
+   off to the right (2 Dec 2026). */
+.party-row td.party-name-cell {
+  min-width: 150px;
+}
+
+.party-row .table-actions-row {
+  flex-wrap: wrap;
+  max-width: 240px;
 }
