@@ -278,7 +278,7 @@ import {
   preserveVerifiedLocalCollection,
   preserveVerifiedLocalValue,
 } from "./local/cloudAvailability";
-import { PURCHASE_FORM_AFTER_SAVE, completionLinesPayload, billsBySupplier, completionLinesProblem, groupPurchaseBills, keptLines, lineRemoved, pendingCompletionLines, pendingItemRate, purchaseHistoryAmounts, purchaseFormAfterSave, purchaseItemCounts, purchaseRowNet, toggleLineRemoved } from "./local/purchaseRows";
+import { PURCHASE_FORM_AFTER_SAVE, completionLinesPayload, billsBySupplier, completionLinesProblem, groupPurchaseBills, keptLines, lineRemoved, pendingCompletionLines, pendingItemRate, purchaseHistoryAmounts, purchaseFormAfterSave, purchaseItemCounts, purchaseRowNet, supplierDayBillToJoin, toggleLineRemoved } from "./local/purchaseRows";
 import {
   describeFrostTransportFailure,
   hasCloudSession,
@@ -4972,6 +4972,18 @@ function App() {
     multiFruit: completionLines?.length || 0,
     supplierName: activeSuppliers.find((supplier) => String(supplier.id) === String(purchaseSupplierId))?.supplier_name || "",
   });
+  // One bill per supplier per day: the open bill a new entry will go on, from the purchases already
+  // loaded (local/purchaseRows.js). A preview; the server decides on save and says what it did.
+  const purchaseJoinPreview = !editingPurchaseId && !purchaseCompleting
+    ? supplierDayBillToJoin(purchases, {
+      supplierId: purchaseSupplierId,
+      purchaseDate,
+      billStatus: purchaseBillStatus,
+      purchaseType,
+      billNumber: purchaseBillNumber,
+      dateOf: toDateKey,
+    })
+    : null;
   // Field labels carry the chosen product's unit: "Quantity (Kg)", "Purchase rate (₹ per kg)".
   const purchaseUnitName = selectedPurchaseProduct ? unitDisplayName(selectedPurchaseProduct.unit) : MISSING_VALUE;
   const purchaseUnitLabel = (label) => (purchaseUnitName === MISSING_VALUE ? label : `${label} (${purchaseUnitName})`);
@@ -9370,6 +9382,10 @@ function App() {
       const completing = purchaseCompleting;
       const savedSupplierName = getSupplierLabel(purchaseSupplierId);
       const savedAsPending = purchaseBillStatus === "BILL_PENDING";
+      // What the server answered about the supplier's bill for the day (one bill per supplier per
+      // day): set only by a new purchase saved online.
+      let savedBillJoin = null;
+      const savedOnToday = purchaseDate === toDateKey(new Date());
       const validation = validatePurchaseBeforeSave();
       if (validation) {
         showPurchaseNotice(errorNotice(validation.message, validation.field));
@@ -9515,12 +9531,20 @@ function App() {
           return;
         }
         const purchaseWrite = createOperationalWrite(user, aggregatePayload, aggregateOperationId);
-        await axios.post(
+        const purchaseResponse = await axios.post(
           `${SYNC_API_URL}/api/v3/purchase-bills`,
           purchaseWrite.body,
           purchaseWrite.config
         );
         purchaseSubmissionRef.current.complete(aggregateOperationId);
+        // The server adds a credit entry to the supplier's open bill for the day, whoever entered
+        // it; a paid bill or a "Paid now" entry makes a new one, and it says why.
+        savedBillJoin = {
+          joined: purchaseResponse?.data?.joined_existing_bill === true,
+          billId: purchaseResponse?.data?.purchase_id,
+          today: savedOnToday,
+          reason: purchaseResponse?.data?.separate_bill_reason || "",
+        };
       }
       if (purchaseFormAfterSave({ wasEditing, amendmentMode: purchaseAmendmentMode }) === PURCHASE_FORM_AFTER_SAVE.CLEAR_ITEMS) {
         setPurchaseCart([]);
@@ -9556,6 +9580,7 @@ function App() {
         editing: wasEditing,
         pending: savedAsPending,
         supplierName: savedSupplierName,
+        billJoin: savedBillJoin,
       }) + (completing ? completedBillOwedNote({ owed: owedAfterSave, supplierName: savedSupplierName, money: (value) => currency.format(value) }) : "")));
       if (completing) setPurchaseCompletedFor(savedSupplierName || "the supplier");
     } catch (error) {
@@ -11904,7 +11929,10 @@ function App() {
                       ))}
                     </select>
                   </Field>
-                  <Field label={purchaseBillStatus === "BILL_PENDING" ? "Arrival date" : "Purchase date"}><input type="date" value={purchaseDate} onChange={(event) => setPurchaseDate(event.target.value)} /></Field>
+                  <Field label={purchaseBillStatus === "BILL_PENDING" ? "Arrival date" : "Purchase date"}>
+                    <input type="date" value={purchaseDate} onChange={(event) => setPurchaseDate(event.target.value)} />
+                    {purchaseJoinPreview && <small className="cell-note">{`Will be added to bill #${purchaseJoinPreview.id}, already open for this supplier on this date.`}</small>}
+                  </Field>
                   {/* Where the fruit physically landed, which is not always where it was typed in.
                       Bought in bulk into a warehouse, then distributed -- see
                       docs/stock-distribution-decision.md. Only offered when there is somewhere else

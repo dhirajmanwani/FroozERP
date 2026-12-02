@@ -75,8 +75,19 @@ test("completing several fruits names every fruit once, prices each, and keeps e
   assert.match(helper, /FROM inventory_batches WHERE purchase_id = \$1 ORDER BY id FOR UPDATE/);
   assert.match(helper, /PURCHASE_COMPLETE_LINES_MISMATCH/);
   assert.match(helper, /linesByItem\.size !== items\.length/);
-  assert.match(helper, /const isLast = index === entries\.length - 1/);
-  assert.match(helper, /Paid amount cannot exceed net payable amount/);
+  // The money is priced by the maths a new bill uses (2 Dec 2026: shared with the create handler
+  // and the one-bill-per-day join, so the three cannot drift): the last line takes the rounding,
+  // and paying more than the net is refused before anything is written.
+  assert.match(helper, /await priceCompletedPurchaseBill\(client, \{/);
+  assert.match(helper, /if \(priced\.error\) return refuse\(/);
+  const pricing = between("const priceCompletedPurchaseBill = async", "\n};\n");
+  assert.match(pricing, /const isLast = index === lines\.length - 1/);
+  assert.match(pricing, /Paid amount cannot exceed net payable amount/);
+  assert.doesNotMatch(pricing, /client\.query\(/, "pricing writes nothing");
+  assert.ok(
+    helper.indexOf("splitOutCancelledPurchaseItem(client") > helper.indexOf("await priceCompletedPurchaseBill(client"),
+    "a bill that cannot be priced is refused before any fruit is taken off",
+  );
   assert.match(helper, /cannot be less than already sold quantity/);
   assert.equal((helper.match(/branch_id = COALESCE\(branch_id, \$\d+\)/g) || []).length, 1);
   assert.match(helper, /recalculateSalesForBatch\(client, lot\.id\)/);

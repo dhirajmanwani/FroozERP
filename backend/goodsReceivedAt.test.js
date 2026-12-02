@@ -135,10 +135,12 @@ test("both stock-writing paths land at the resolved destination, not the session
   // and each writes a paired stock_transactions row. Fixing one and not the others would put the
   // lot at the warehouse while the movement history said the shop, which is the summary-vs-detail
   // disagreement CLAUDE.md records.
-  const handler = SOURCE.slice(
-    SOURCE.indexOf("const createPurchaseBillHandler"),
-    SOURCE.indexOf("const createPurchaseBillHandler") + 30000,
-  );
+  // The whole handler, up to its route. It was a fixed 30000-character window, which the
+  // one-bill-per-supplier-per-day join (2 Dec 2026) grew the handler past, so the completed arm's
+  // writes fell outside it. The counts below are unchanged: a joined entry's lots and movements are
+  // the same two inserts, and the bill's own lots are only repriced, never moved.
+  const handlerStart = SOURCE.indexOf("const createPurchaseBillHandler");
+  const handler = SOURCE.slice(handlerStart, SOURCE.indexOf('app.post("/purchase-bill"', handlerStart));
   // Exactly eight: two lot inserts and two stock_transactions rows, each naming a branch and a
   // location. Pinned as an equality rather than a floor, because a floor is what let the first
   // version of this test pass while one of the four writes still used the session's scope -- the
