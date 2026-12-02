@@ -98,6 +98,7 @@ const {
 } = require("./saleRateUpdate");
 const discountRules = require("./discounts");
 const purchaseRebate = require("./purchaseRebate");
+const purchaseBillJoin = require("./purchaseBillJoin");
 const saleReturnRules = require("./saleReturns");
 const {
   REFERENCE_BOOTSTRAP_PROTOCOL,
@@ -23872,6 +23873,14 @@ const pricePurchaseCharges = async (client, { requests, companyId }) => {
 /** The bill's charge lines, replacing whatever it had. Returns the rows written. */
 const replacePurchaseCharges = async (client, purchaseId, lines) => {
   await client.query("DELETE FROM purchase_charges WHERE purchase_id = $1", [purchaseId]);
+  return insertPurchaseCharges(client, purchaseId, lines);
+};
+
+/**
+ * Charge lines added to a bill, beside the ones it has: an entry joined to the supplier's bill for
+ * the day brings its own crates. Returns the rows written.
+ */
+const insertPurchaseCharges = async (client, purchaseId, lines) => {
   const written = [];
   for (const line of Array.isArray(lines) ? lines : []) {
     const result = await client.query(
@@ -23980,6 +23989,94 @@ const buildPurchaseFinancials = async (client, entry, { arrivalDate = null } = {
       effectiveCostPerUnit,
       paymentStatus,
     },
+  };
+};
+
+/**
+ * The money of a completed bill from its lines: shared by a new bill (`createPurchaseBillHandler`),
+ * an entry joined to the supplier's bill for the day (the same handler), and a bill completed or
+ * corrected line by line (`rewritePurchaseBillLines`). One copy, so the three cannot drift apart.
+ *
+ * `billEntry` carries the bill's charges (freight, labour, other with the crates already folded in)
+ * and its payment (`purchaseType`, `paidAmountInput`, `paymentDate`). `lines` is
+ * `[{ entry, ...anything }]`, in bill order; whatever rides beside `entry` comes back on the line.
+ * Charges are shared across the lines by value (the last line takes the rounding), each line is
+ * priced as a credit line, and the rebate is decided once on the whole gross from `arrivalDate`.
+ *
+ * Writes nothing. Returns `{ completed, totals }` or `{ error: { status, message } }`.
+ */
+const priceCompletedPurchaseBill = async (client, { billEntry, lines, arrivalDate }) => {
+  const itemBasicTotal = lines.reduce((sum, { entry }) => sum + Number(entry.quantity || 0) * Number(entry.purchaseRate || 0), 0);
+  if (itemBasicTotal <= 0) return { error: { status: 400, message: "Completed purchase items require valid purchase rates" } };
+  const completed = [];
+  let usedFreight = 0;
+  let usedLabour = 0;
+  let usedOther = 0;
+  for (let index = 0; index < lines.length; index += 1) {
+    const { entry, ...rest } = lines[index];
+    const itemBasic = Number(entry.quantity || 0) * Number(entry.purchaseRate || 0);
+    const isLast = index === lines.length - 1;
+    const freight = isLast ? roundCurrency(billEntry.freightCharges - usedFreight) : roundCurrency(billEntry.freightCharges * itemBasic / itemBasicTotal);
+    const labour = isLast ? roundCurrency(billEntry.labourCharges - usedLabour) : roundCurrency(billEntry.labourCharges * itemBasic / itemBasicTotal);
+    const other = isLast ? roundCurrency(billEntry.otherCharges - usedOther) : roundCurrency(billEntry.otherCharges * itemBasic / itemBasicTotal);
+    usedFreight = roundCurrency(usedFreight + freight);
+    usedLabour = roundCurrency(usedLabour + labour);
+    usedOther = roundCurrency(usedOther + other);
+    const itemEntry = { ...entry, freightCharges: freight, labourCharges: labour, otherCharges: other, purchaseType: "CREDIT", paidAmountInput: 0 };
+    const calculation = await buildPurchaseFinancials(client, itemEntry);
+    if (calculation.error) return { error: { status: calculation.status || 400, message: calculation.error } };
+    completed.push({ ...rest, ...calculation, entry: itemEntry });
+  }
+
+  const basicTotal = roundCurrency(completed.reduce((sum, line) => sum + Number(line.financials.basicAmount || 0), 0));
+  const mandiTaxTotal = roundCurrency(completed.reduce((sum, line) => sum + Number(line.financials.mandiTaxAmount || 0), 0));
+  const grossTotal = roundCurrency(completed.reduce((sum, line) => sum + Number(line.financials.grossAmount || 0), 0));
+  const paidAmount = billEntry.purchaseType === "CASH" ? Number(billEntry.paidAmountInput || 0) : 0;
+  // The rebate is the bill's, decided once on the whole gross: "Paid now" in full earns the rule
+  // its payment date picks; a credit bill earns it later, from Accounts.
+  const billRebate = await decidePurchaseBillRebate(client, { entry: billEntry, arrivalDate, grossAmount: grossTotal, paidAmount });
+  const billRule = applyBillRebateToLines(completed, billRebate);
+  const rebateTotal = roundCurrency(completed.reduce((sum, line) => sum + Number(line.financials.rebateAmount || 0), 0));
+  const netTotal = roundCurrency(completed.reduce((sum, line) => sum + Number(line.financials.netPayable || 0), 0));
+  const totalQuantity = completed.reduce((sum, line) => sum + Number(line.entry.quantity || 0), 0);
+  if (paidAmount > netTotal) return { error: { status: 400, message: "Paid amount cannot exceed net payable amount" } };
+  const balanceAmount = roundCurrency(netTotal - paidAmount);
+  return {
+    completed,
+    totals: {
+      basicTotal,
+      mandiTaxTotal,
+      grossTotal,
+      rebateTotal,
+      netTotal,
+      paidAmount,
+      balanceAmount,
+      paymentStatus: balanceAmount === 0 ? "PAID" : paidAmount > 0 ? "PARTIAL" : "PENDING",
+      mandiTaxPercent: basicTotal > 0 ? roundUnitCost(mandiTaxTotal * 100 / basicTotal) : 0,
+      rebatePercent: billRebate.percent,
+      effectiveCostPerUnit: totalQuantity > 0 ? roundUnitCost(netTotal / totalQuantity) : 0,
+      billRule,
+    },
+  };
+};
+
+/**
+ * A stock arrival's provisional header, from its fruits: the expected rate across them by quantity,
+ * the temporary sale rate when they all share one, and the lot when there is only one. Shared by a
+ * new arrival and an arrival joined to the supplier's arrival for the day.
+ *
+ * `lines` is `[{ quantity, expectedRate, temporarySaleRate, lotName, lotSize }]`.
+ */
+const arrivalProvisionalHeader = (lines) => {
+  const provisionalBasic = roundCurrency(lines.reduce((sum, line) => sum + Number(line.quantity || 0) * Number(line.expectedRate || 0), 0));
+  const totalQuantity = lines.reduce((sum, line) => sum + Number(line.quantity || 0), 0);
+  const saleRates = new Set(lines.map((line) => Number(line.temporarySaleRate || 0)));
+  const single = lines.length === 1 ? lines[0] : null;
+  return {
+    expectedRate: totalQuantity > 0 ? roundUnitCost(provisionalBasic / totalQuantity) : 0,
+    temporarySaleRate: saleRates.size === 1 ? [...saleRates][0] : null,
+    lotName: single ? single.lotName : null,
+    lotSize: single ? single.lotSize : null,
   };
 };
 
@@ -24246,7 +24343,8 @@ app.get("/purchases", async (req, res) => {
         ib.batch_status,
         COALESCE(NULLIF(entered.full_name, ''), entered.username) AS created_by_name,
         charges.purchase_charges,
-        charges.purchase_charges_amount
+        charges.purchase_charges_amount,
+        bill_payments.active_bill_payments
       FROM purchases p
       -- Who saved it, shown in Pending Bills beside each arrival.
       LEFT JOIN users entered ON entered.id = p.created_by
@@ -24290,6 +24388,13 @@ app.get("/purchases", async (req, res) => {
         FROM purchase_charges pc
         WHERE pc.purchase_id = p.id
       ) charges ON TRUE
+      -- Payments recorded against the bill in Accounts: Purchase Entry's "Will be added to bill #X"
+      -- note offers only a bill with none, as the server's one-bill-per-day join does.
+      LEFT JOIN LATERAL (
+        SELECT COUNT(*)::INTEGER AS active_bill_payments
+        FROM supplier_payments sp
+        WHERE sp.purchase_id = p.id AND sp.cancelled IS NOT TRUE
+      ) bill_payments ON TRUE
       WHERE p.branch_id = $1
       ORDER BY p.purchase_date DESC, p.created_at DESC, p.id DESC, pi.id
       LIMIT 250
@@ -24692,6 +24797,40 @@ const createPurchaseBillHandler = async (req, res) => {
       }
     }
 
+    // One bill per supplier per day (2 Dec 2026, `purchaseBillJoin.js`). The shop, supplier and day
+    // are locked before the bill is looked for, so two staff saving at once cannot make two bills:
+    // the second save waits for the first and then finds the bill it made. Decided here, by the
+    // server; the client cannot opt out. A "Paid now" entry, or a day whose bill is paid, gets a
+    // bill of its own and is told why.
+    const dayEntry = { ...baseEntry, companyId: context?.company_id || null };
+    const sameDayBills = await purchaseBillJoin.lockSupplierDayBills(client, dayEntry);
+    const joinChoice = purchaseBillJoin.choosePurchaseBillToJoin(sameDayBills, dayEntry);
+    let joinBill = joinChoice.bill;
+    let separateBillReason = purchaseBillJoin.separateBillReason({
+      reason: joinChoice.reason,
+      bill: joinChoice.blockingBill,
+      today: toDateKey(new Date()),
+    });
+    let joinedItems = [];
+    let joinedLots = [];
+    let joinedPairs = [];
+    let joinedCharges = [];
+    if (joinBill) {
+      // The bill's own fruits and lots, locked as an edit locks them, paired as `GET /purchases` pairs them.
+      joinedItems = (await client.query("SELECT * FROM purchase_items WHERE purchase_id = $1 ORDER BY id FOR UPDATE", [joinBill.id])).rows;
+      joinedLots = (await client.query("SELECT * FROM inventory_batches WHERE purchase_id = $1 ORDER BY id FOR UPDATE", [joinBill.id])).rows;
+      joinedPairs = pairPurchaseItemsWithLots(joinedItems, joinedLots);
+      if (joinedPairs.length === 0 || joinedPairs.some(({ lot }) => !lot)) {
+        // A bill whose fruits and lots do not pair up is not added to: it is left as it is for
+        // someone to look at, and this entry is a bill of its own.
+        separateBillReason = `Bill #${joinBill.id} from this supplier could not be added to, so this is a new bill.`;
+        joinBill = null;
+        joinedPairs = [];
+      } else {
+        joinedCharges = (await client.query("SELECT * FROM purchase_charges WHERE purchase_id = $1 ORDER BY id", [joinBill.id])).rows;
+      }
+    }
+
     const createdItems = [];
     const createdLots = [];
     let createdCharges = [];
@@ -24737,39 +24876,41 @@ const createPurchaseBillHandler = async (req, res) => {
         productRates.set(entry.productId, entry.temporarySaleRate);
         arrivals.push(arrival);
       }
-      const provisionalBasic = roundCurrency(entries.reduce(
-        (sum, entry) => sum + Number(entry.quantity || 0) * Number(entry.expectedPurchaseRate || 0),
-        0
-      ));
-      const totalQuantity = entries.reduce((sum, entry) => sum + Number(entry.quantity || 0), 0);
-      const aggregateExpectedRate = totalQuantity > 0 ? roundUnitCost(provisionalBasic / totalQuantity) : 0;
-      const singleTemporaryRate = new Set(entries.map((entry) => Number(entry.temporarySaleRate || 0))).size === 1
-        ? Number(entries[0].temporarySaleRate || 0)
-        : null;
-      const singleLotName = entries.length === 1 ? entries[0].lotName : null;
-      const singleLotSize = entries.length === 1 ? entries[0].lotSize : null;
+      const entryArrivalLines = entries.map((entry) => ({
+        quantity: entry.quantity,
+        expectedRate: entry.expectedPurchaseRate,
+        temporarySaleRate: entry.temporarySaleRate,
+        lotName: entry.lotName,
+        lotSize: entry.lotSize,
+      }));
       const supplier = arrivals[0].supplier;
-      const purchaseResult = await client.query(
-        `INSERT INTO purchases (
-           supplier_id, supplier_name, total_amount, branch_id, created_by,
-           basic_amount, gross_amount, net_payable, paid_amount, balance_amount,
-           effective_cost_per_unit, purchase_type, payment_status, purchase_date,
-           remarks, purchase_bill_status, temporary_sale_rate, expected_purchase_rate,
-           bill_number, bill_date, lot_name, lot_size, stock_source,
-           company_id, operational_location_id
-         ) VALUES (
-           $1,$2,0,$3,$4,0,0,0,0,0,$5,'PENDING_BILL','BILL_PENDING',$6,$7,
-           'BILL_PENDING',$8,$9,$10,$11,$12,$13,'PURCHASE',$14,$15
-         ) RETURNING *`,
-        [
-          supplier.id, supplier.supplier_name, baseEntry.branchId, baseEntry.actorId,
-          aggregateExpectedRate, baseEntry.purchaseDate, baseEntry.remarks,
-          singleTemporaryRate, aggregateExpectedRate, baseEntry.billNumber, baseEntry.billDate,
-          singleLotName, singleLotSize, context?.company_id || null,
-          context?.operational_location_id || null,
-        ]
-      );
-      purchase = purchaseResult.rows[0];
+      if (joinBill) {
+        // Joined: the fruits below go on the day's arrival; its header is worked out again after them.
+        purchase = joinBill;
+      } else {
+        const header = arrivalProvisionalHeader(entryArrivalLines);
+        const purchaseResult = await client.query(
+          `INSERT INTO purchases (
+             supplier_id, supplier_name, total_amount, branch_id, created_by,
+             basic_amount, gross_amount, net_payable, paid_amount, balance_amount,
+             effective_cost_per_unit, purchase_type, payment_status, purchase_date,
+             remarks, purchase_bill_status, temporary_sale_rate, expected_purchase_rate,
+             bill_number, bill_date, lot_name, lot_size, stock_source,
+             company_id, operational_location_id
+           ) VALUES (
+             $1,$2,0,$3,$4,0,0,0,0,0,$5,'PENDING_BILL','BILL_PENDING',$6,$7,
+             'BILL_PENDING',$8,$9,$10,$11,$12,$13,'PURCHASE',$14,$15
+           ) RETURNING *`,
+          [
+            supplier.id, supplier.supplier_name, baseEntry.branchId, baseEntry.actorId,
+            header.expectedRate, baseEntry.purchaseDate, baseEntry.remarks,
+            header.temporarySaleRate, header.expectedRate, baseEntry.billNumber, baseEntry.billDate,
+            header.lotName, header.lotSize, context?.company_id || null,
+            context?.operational_location_id || null,
+          ]
+        );
+        purchase = purchaseResult.rows[0];
+      }
 
       for (let index = 0; index < entries.length; index += 1) {
         const entry = entries[index];
@@ -24848,6 +24989,33 @@ const createPurchaseBillHandler = async (req, res) => {
           [productId, arrival?.product?.selling_rate || 0, temporaryRate, manager.id, `Temporary sale rate for pending purchase #${purchase.id}`]
         );
       }
+      if (joinBill) {
+        // The day's arrival now holds its own fruits and this entry's: its provisional header is
+        // worked out from all of them, as a new arrival's is. A bill number it already has is kept.
+        const header = arrivalProvisionalHeader([
+          ...joinedPairs.map(({ item, lot }) => ({
+            quantity: item.quantity,
+            expectedRate: item.purchase_rate,
+            temporarySaleRate: lot.temporary_sale_rate,
+            lotName: lot.lot_name || item.lot_name,
+            lotSize: lot.lot_size || item.lot_size,
+          })),
+          ...entryArrivalLines,
+        ]);
+        purchase = (await client.query(
+          `UPDATE purchases
+           SET expected_purchase_rate = $1, effective_cost_per_unit = $1, temporary_sale_rate = $2,
+               lot_name = $3, lot_size = $4,
+               bill_number = COALESCE(NULLIF(bill_number, ''), $5), bill_date = COALESCE(bill_date, $6),
+               remarks = COALESCE(NULLIF(remarks, ''), $7)
+           WHERE id = $8
+           RETURNING *`,
+          [
+            header.expectedRate, header.temporarySaleRate, header.lotName, header.lotSize,
+            baseEntry.billNumber, baseEntry.billDate, baseEntry.remarks, joinBill.id,
+          ]
+        )).rows[0];
+      }
     } else {
       const itemBasicTotal = entries.reduce(
         (sum, entry) => sum + Number(entry.quantity || 0) * Number(entry.purchaseRate || 0),
@@ -24873,90 +25041,155 @@ const createPurchaseBillHandler = async (req, res) => {
         });
       }
       baseEntry.otherCharges = roundCurrency(Number(baseEntry.otherCharges || 0) + pricedCharges.amount);
-      const completedEntries = [];
-      let usedFreight = 0;
-      let usedLabour = 0;
-      let usedOther = 0;
-      for (let index = 0; index < entries.length; index += 1) {
-        const entry = entries[index];
-        const itemBasic = Number(entry.quantity || 0) * Number(entry.purchaseRate || 0);
-        const isLast = index === entries.length - 1;
-        const freight = isLast ? roundCurrency(baseEntry.freightCharges - usedFreight) : roundCurrency(baseEntry.freightCharges * itemBasic / itemBasicTotal);
-        const labour = isLast ? roundCurrency(baseEntry.labourCharges - usedLabour) : roundCurrency(baseEntry.labourCharges * itemBasic / itemBasicTotal);
-        const other = isLast ? roundCurrency(baseEntry.otherCharges - usedOther) : roundCurrency(baseEntry.otherCharges * itemBasic / itemBasicTotal);
-        usedFreight = roundCurrency(usedFreight + freight);
-        usedLabour = roundCurrency(usedLabour + labour);
-        usedOther = roundCurrency(usedOther + other);
-        const itemEntry = { ...entry, freightCharges: freight, labourCharges: labour, otherCharges: other, purchaseType: "CREDIT", paidAmountInput: 0 };
-        const calculation = await buildPurchaseFinancials(client, itemEntry);
-        if (calculation.error) {
-          await client.query("ROLLBACK");
-          return res.status(calculation.status || 400).json({ message: calculation.error });
+      // Joined: the bill's charges and this entry's add up (its other charges already hold its own
+      // crates), and the whole bill is priced again, its own fruits first and this entry's after,
+      // by the same maths a new bill and an edit use.
+      const billEntryFor = (bill) => (bill
+        ? {
+          ...baseEntry,
+          freightCharges: roundCurrency(Number(bill.freight_charges || 0) + Number(baseEntry.freightCharges || 0)),
+          labourCharges: roundCurrency(Number(bill.labour_charges || 0) + Number(baseEntry.labourCharges || 0)),
+          otherCharges: roundCurrency(Number(bill.other_charges || 0) + Number(baseEntry.otherCharges || 0)),
         }
-        completedEntries.push({ entry: itemEntry, ...calculation });
-      }
-
-      const basicTotal = roundCurrency(completedEntries.reduce((sum, item) => sum + Number(item.financials.basicAmount || 0), 0));
-      const mandiTaxTotal = roundCurrency(completedEntries.reduce((sum, item) => sum + Number(item.financials.mandiTaxAmount || 0), 0));
-      const grossTotal = roundCurrency(completedEntries.reduce((sum, item) => sum + Number(item.financials.grossAmount || 0), 0));
-      const paidAmount = baseEntry.purchaseType === "CASH" ? Number(baseEntry.paidAmountInput || 0) : 0;
-      // The rebate is the bill's, decided once on the whole gross: "Paid now" in full earns the
-      // rule its payment date picks; a credit bill earns it later, from Accounts.
-      const billRebate = await decidePurchaseBillRebate(client, {
-        entry: baseEntry,
+        : baseEntry);
+      const priceBill = (bill, pairs) => priceCompletedPurchaseBill(client, {
+        billEntry: billEntryFor(bill),
+        lines: [
+          ...pairs.map(({ item, lot }) => ({
+            // The bill's own fruit, at its own quantity and rate: only its share of the charges moves.
+            entry: {
+              ...entries[0],
+              productId: item.product_id,
+              productGlobalId: null,
+              quantity: Number(lot.purchase_qty || item.quantity || 0),
+              purchaseRate: Number(item.purchase_rate || 0),
+              unit: item.unit,
+              originType: item.origin_type,
+              lotName: lot.lot_name || item.lot_name,
+              lotSize: lot.lot_size || item.lot_size,
+              remarks: lot.remarks,
+              lineIndex: null,
+              lineGlobalId: null,
+              lotGlobalId: null,
+            },
+            item,
+            lot,
+          })),
+          ...entries.map((entry) => ({ entry })),
+        ],
         arrivalDate: baseEntry.purchaseDate,
-        grossAmount: grossTotal,
-        paidAmount,
       });
-      const billRule = applyBillRebateToLines(completedEntries, billRebate);
-      const rebateTotal = roundCurrency(completedEntries.reduce((sum, item) => sum + Number(item.financials.rebateAmount || 0), 0));
-      const netTotal = roundCurrency(completedEntries.reduce((sum, item) => sum + Number(item.financials.netPayable || 0), 0));
-      const totalQuantity = entries.reduce((sum, entry) => sum + Number(entry.quantity || 0), 0);
-      if (paidAmount > netTotal) {
-        await client.query("ROLLBACK");
-        return res.status(400).json({ message: "Paid amount cannot exceed net payable amount" });
+      let priced = await priceBill(joinBill, joinedPairs);
+      if (priced.error && joinBill) {
+        // The day's bill cannot be priced again as it stands (a fruit on it made inactive since,
+        // say). Pricing writes nothing, so the bill is left exactly as it is and this entry is a
+        // bill of its own; if the entry cannot be priced alone either, that refusal is what is said.
+        separateBillReason = `Bill #${joinBill.id} from this supplier could not be added to (${priced.error.message}), so this is a new bill.`;
+        joinBill = null;
+        joinedPairs = [];
+        priced = await priceBill(null, []);
       }
-      const balanceAmount = roundCurrency(netTotal - paidAmount);
-      const paymentStatus = balanceAmount === 0 ? "PAID" : paidAmount > 0 ? "PARTIAL" : "PENDING";
-      const mandiTaxPercent = basicTotal > 0 ? roundUnitCost(mandiTaxTotal * 100 / basicTotal) : 0;
-      const rebatePercent = billRebate.percent;
-      const effectiveCostPerUnit = totalQuantity > 0 ? roundUnitCost(netTotal / totalQuantity) : 0;
+      if (priced.error) {
+        await client.query("ROLLBACK");
+        return res.status(priced.error.status).json({ message: priced.error.message });
+      }
+      const billEntry = billEntryFor(joinBill);
+      const { totals } = priced;
+      const repricedLines = priced.completed.filter((line) => line.item);
+      const completedEntries = priced.completed.filter((line) => !line.item);
+      const { billRule } = totals;
       const first = completedEntries[0];
-      const purchaseResult = await client.query(
-        `INSERT INTO purchases (
-           supplier_id, supplier_name, total_amount, branch_id, created_by, basic_amount,
-           mandi_tax_percent, mandi_tax_amount, other_charges, gross_amount,
-           rebate_percent, rebate_amount, net_payable, paid_amount, balance_amount,
-           payment_timing, effective_cost_per_unit, freight_charges, labour_charges,
-           rebate_rule_id, payment_due_days, payment_status, payment_date,
-           purchase_type, payment_mode, payment_reference_number, remarks, purchase_bill_status,
-           bill_number, bill_date, lot_name, lot_size, stock_source, company_id, operational_location_id,
-           purchase_date
-         ) VALUES (
-           $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,
-           $24,$25,$26,$27,'BILL_COMPLETED',$28,$29,$30,$31,'PURCHASE',$32,$33,$34
-         ) RETURNING *`,
-        [
-          first.supplier.id, first.supplier.supplier_name, netTotal, baseEntry.branchId, baseEntry.actorId,
-          basicTotal, mandiTaxPercent, mandiTaxTotal, baseEntry.otherCharges, grossTotal,
-          rebatePercent, rebateTotal, netTotal, paidAmount, balanceAmount,
-          billRule.rule_name, effectiveCostPerUnit, baseEntry.freightCharges, baseEntry.labourCharges,
-          billRule.id, billRule.pay_within_days, paymentStatus,
-          baseEntry.purchaseType === "CREDIT" ? null : baseEntry.paymentDate,
-          baseEntry.purchaseType, baseEntry.purchaseType === "CASH" ? baseEntry.paymentMode : null,
-          baseEntry.purchaseType === "CASH" ? baseEntry.paymentReferenceNumber : null,
-          baseEntry.remarks, baseEntry.billNumber, baseEntry.billDate,
-          entries.length === 1 ? entries[0].lotName : null,
-          entries.length === 1 ? entries[0].lotSize : null,
-          context?.company_id || null, context?.operational_location_id || null,
-          // The arrival date, as entered: the date a later payment's rebate days are counted
-          // from. It was left to the column default (the database's CURRENT_DATE), so a bill
-          // queued offline and replayed days later was dated the day it reached the cloud.
-          baseEntry.purchaseDate,
-        ]
-      );
-      purchase = purchaseResult.rows[0];
-      createdCharges = await replacePurchaseCharges(client, purchase.id, pricedCharges.lines);
+      if (joinBill) {
+        // Still on credit with nothing paid (that is what let it be joined), so no payment field
+        // moves. A bill number or date it already has is kept; else the entry's is taken.
+        purchase = (await client.query(
+          `UPDATE purchases
+           SET total_amount = $1, basic_amount = $2, mandi_tax_percent = $3, mandi_tax_amount = $4,
+               other_charges = $5, gross_amount = $6, rebate_percent = $7, rebate_amount = $8,
+               net_payable = $9, balance_amount = $10, payment_timing = $11,
+               effective_cost_per_unit = $12, freight_charges = $13, labour_charges = $14,
+               rebate_rule_id = $15, payment_due_days = $16, payment_status = $17,
+               bill_number = COALESCE(NULLIF(bill_number, ''), $18), bill_date = COALESCE(bill_date, $19),
+               remarks = COALESCE(NULLIF(remarks, ''), $20), lot_name = NULL, lot_size = NULL
+           WHERE id = $21
+           RETURNING *`,
+          [
+            totals.netTotal, totals.basicTotal, totals.mandiTaxPercent, totals.mandiTaxTotal,
+            billEntry.otherCharges, totals.grossTotal, totals.rebatePercent, totals.rebateTotal,
+            totals.netTotal, totals.balanceAmount, billRule.rule_name,
+            totals.effectiveCostPerUnit, billEntry.freightCharges, billEntry.labourCharges,
+            billRule.id, billRule.pay_within_days, totals.paymentStatus,
+            baseEntry.billNumber, baseEntry.billDate, baseEntry.remarks, joinBill.id,
+          ]
+        )).rows[0];
+        // The bill's own fruits take their new share of the charges. Quantity, rate and what is
+        // left in stock do not change, and a sale is costed at the basic rate, so no sale moves.
+        for (const line of repricedLines) {
+          const { entry, item, lot, rebateRule, financials } = line;
+          await client.query(
+            `UPDATE purchase_items
+             SET amount = $1, basic_amount = $2, mandi_tax_amount = $3, other_charges = $4,
+                 rebate_amount = $5, net_payable = $6, effective_cost_per_unit = $7,
+                 freight_charges = $8, labour_charges = $9
+             WHERE id = $10`,
+            [
+              financials.netPayable, financials.basicAmount, financials.mandiTaxAmount, entry.otherCharges,
+              financials.rebateAmount, financials.netPayable, financials.effectiveCostPerUnit,
+              entry.freightCharges, entry.labourCharges, item.id,
+            ]
+          );
+          await client.query(
+            `UPDATE inventory_batches
+             SET effective_cost_per_unit = $1, mandi_tax_amount = $2, freight_charges = $3,
+                 labour_charges = $4, other_charges = $5, gross_amount = $6, rebate_amount = $7,
+                 net_payable = $8, payment_timing = $9, balance_amount = $10
+             WHERE id = $11`,
+            [
+              financials.effectiveCostPerUnit, financials.mandiTaxAmount, entry.freightCharges,
+              entry.labourCharges, entry.otherCharges, financials.grossAmount, financials.rebateAmount,
+              financials.netPayable, rebateRule.rule_name, financials.balanceAmount, lot.id,
+            ]
+          );
+        }
+        // The entry's crates go beside the bill's own lines.
+        createdCharges = [...joinedCharges, ...(await insertPurchaseCharges(client, purchase.id, pricedCharges.lines))];
+      } else {
+        const purchaseResult = await client.query(
+          `INSERT INTO purchases (
+             supplier_id, supplier_name, total_amount, branch_id, created_by, basic_amount,
+             mandi_tax_percent, mandi_tax_amount, other_charges, gross_amount,
+             rebate_percent, rebate_amount, net_payable, paid_amount, balance_amount,
+             payment_timing, effective_cost_per_unit, freight_charges, labour_charges,
+             rebate_rule_id, payment_due_days, payment_status, payment_date,
+             purchase_type, payment_mode, payment_reference_number, remarks, purchase_bill_status,
+             bill_number, bill_date, lot_name, lot_size, stock_source, company_id, operational_location_id,
+             purchase_date
+           ) VALUES (
+             $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,
+             $24,$25,$26,$27,'BILL_COMPLETED',$28,$29,$30,$31,'PURCHASE',$32,$33,$34
+           ) RETURNING *`,
+          [
+            first.supplier.id, first.supplier.supplier_name, totals.netTotal, baseEntry.branchId, baseEntry.actorId,
+            totals.basicTotal, totals.mandiTaxPercent, totals.mandiTaxTotal, baseEntry.otherCharges, totals.grossTotal,
+            totals.rebatePercent, totals.rebateTotal, totals.netTotal, totals.paidAmount, totals.balanceAmount,
+            billRule.rule_name, totals.effectiveCostPerUnit, baseEntry.freightCharges, baseEntry.labourCharges,
+            billRule.id, billRule.pay_within_days, totals.paymentStatus,
+            baseEntry.purchaseType === "CREDIT" ? null : baseEntry.paymentDate,
+            baseEntry.purchaseType, baseEntry.purchaseType === "CASH" ? baseEntry.paymentMode : null,
+            baseEntry.purchaseType === "CASH" ? baseEntry.paymentReferenceNumber : null,
+            baseEntry.remarks, baseEntry.billNumber, baseEntry.billDate,
+            entries.length === 1 ? entries[0].lotName : null,
+            entries.length === 1 ? entries[0].lotSize : null,
+            context?.company_id || null, context?.operational_location_id || null,
+            // The arrival date, as entered: the date a later payment's rebate days are counted
+            // from. It was left to the column default (the database's CURRENT_DATE), so a bill
+            // queued offline and replayed days later was dated the day it reached the cloud.
+            baseEntry.purchaseDate,
+          ]
+        );
+        purchase = purchaseResult.rows[0];
+        createdCharges = await replacePurchaseCharges(client, purchase.id, pricedCharges.lines);
+      }
 
       for (const item of completedEntries) {
         const { entry, product, originType, unit, rebateRule, financials } = item;
@@ -25020,10 +25253,25 @@ const createPurchaseBillHandler = async (req, res) => {
       lots: createdLots,
       charges: createdCharges,
     };
-    await client.query(
-      "INSERT INTO purchase_audit_trail (purchase_id, action, old_value, new_value, reason, edited_by) VALUES ($1,'ADDED_ITEMS',NULL,$2::jsonb,$3,$4)",
-      [purchase.id, JSON.stringify(aggregatePayload), "Purchase aggregate created", baseEntry.actorId]
-    );
+    if (joinBill) {
+      // Who entered what, and the bill as it was before: `edited_by` is the person who saved this
+      // entry, whoever made the bill.
+      await client.query(
+        "INSERT INTO purchase_audit_trail (purchase_id, action, old_value, new_value, reason, edited_by) VALUES ($1,'JOINED_ENTRY',$2::jsonb,$3::jsonb,$4,$5)",
+        [
+          purchase.id,
+          JSON.stringify({ purchase: joinBill, items: joinedItems, batches: joinedLots, charges: joinedCharges }),
+          JSON.stringify({ ...aggregatePayload, entered_by: baseEntry.actorId }),
+          `Entry added to this supplier's bill for ${baseEntry.purchaseDate}`,
+          baseEntry.actorId,
+        ]
+      );
+    } else {
+      await client.query(
+        "INSERT INTO purchase_audit_trail (purchase_id, action, old_value, new_value, reason, edited_by) VALUES ($1,'ADDED_ITEMS',NULL,$2::jsonb,$3,$4)",
+        [purchase.id, JSON.stringify(aggregatePayload), "Purchase aggregate created", baseEntry.actorId]
+      );
+    }
     const purchaseChange = await logSyncChange(client, {
       branchId: context?.branch_id || baseEntry.branchId,
       operationalLocationId: context?.operational_location_id || null,
@@ -25045,6 +25293,11 @@ const createPurchaseBillHandler = async (req, res) => {
       lots: createdLots,
       charges: createdCharges,
       aggregate_change_id: purchaseChange.change_id,
+      // One bill per supplier per day: whether this entry went on that day's open bill (then
+      // `purchase_id` is that bill, and `items` / `lots` are only what this entry added), and, when
+      // a new bill was made although the supplier had one that day, why, in the owner's words.
+      joined_existing_bill: Boolean(joinBill),
+      separate_bill_reason: joinBill ? null : separateBillReason,
       ...serverTimePayload(),
     };
     await completeV3BusinessOperation(client, req, "purchase", purchase.id, responsePayload, 201);
@@ -25663,36 +25916,25 @@ const rewritePurchaseBillLines = async (client, { req, purchaseId, oldPurchase, 
     };
   }
   baseEntry.otherCharges = roundCurrency(Number(baseEntry.otherCharges || 0) + pricedCharges.amount);
+  // Priced by the same maths as a new bill and a joined entry (`priceCompletedPurchaseBill`):
+  // charges shared across the fruits that stay by value, and the bill's rebate decided once on the
+  // whole gross from the stored arrival date (the day the goods came, not the day the bill was
+  // completed). Nothing is written by it.
+  const priced = await priceCompletedPurchaseBill(client, {
+    billEntry: baseEntry,
+    lines: entries,
+    arrivalDate: toDateKey(oldPurchase.purchase_date),
+  });
+  if (priced.error) return refuse(priced.error.status, priced.error.message);
   const completed = [];
-  let usedFreight = 0;
-  let usedLabour = 0;
-  let usedOther = 0;
-  for (let index = 0; index < entries.length; index += 1) {
-    const { entry, item, lot, oldQuantity } = entries[index];
-    const itemBasic = entry.quantity * entry.purchaseRate;
-    const isLast = index === entries.length - 1;
-    const freight = isLast ? roundCurrency(baseEntry.freightCharges - usedFreight) : roundCurrency(baseEntry.freightCharges * itemBasic / itemBasicTotal);
-    const labour = isLast ? roundCurrency(baseEntry.labourCharges - usedLabour) : roundCurrency(baseEntry.labourCharges * itemBasic / itemBasicTotal);
-    const other = isLast ? roundCurrency(baseEntry.otherCharges - usedOther) : roundCurrency(baseEntry.otherCharges * itemBasic / itemBasicTotal);
-    usedFreight = roundCurrency(usedFreight + freight);
-    usedLabour = roundCurrency(usedLabour + labour);
-    usedOther = roundCurrency(usedOther + other);
-    const itemEntry = { ...entry, freightCharges: freight, labourCharges: labour, otherCharges: other, purchaseType: "CREDIT", paidAmountInput: 0 };
-    const calculation = await buildPurchaseFinancials(client, itemEntry);
-    if (calculation.error) return refuse(calculation.status || 400, calculation.error);
+  for (const line of priced.completed) {
+    const { entry: itemEntry, lot, oldQuantity, product } = line;
     const oldRemaining = Number(lot.remaining_qty || 0);
     const soldQuantity = roundUnitCost(oldQuantity - oldRemaining);
     if (itemEntry.quantity < soldQuantity) {
-      return refuse(409, `Quantity of ${calculation.product.product_name} cannot be less than already sold quantity (${soldQuantity}).`);
+      return refuse(409, `Quantity of ${product.product_name} cannot be less than already sold quantity (${soldQuantity}).`);
     }
-    completed.push({
-      ...calculation,
-      entry: itemEntry,
-      item,
-      lot,
-      oldQuantity,
-      nextRemaining: roundUnitCost(oldRemaining + (itemEntry.quantity - oldQuantity)),
-    });
+    completed.push({ ...line, nextRemaining: roundUnitCost(oldRemaining + (itemEntry.quantity - oldQuantity)) });
   }
 
   // Taken off only once every fruit that stays has been checked, so a refusal changes nothing.
@@ -25707,28 +25949,10 @@ const rewritePurchaseBillLines = async (client, { req, purchaseId, oldPurchase, 
     removedPurchases.push(removed);
   }
 
-  const basicTotal = roundCurrency(completed.reduce((sum, line) => sum + Number(line.financials.basicAmount || 0), 0));
-  const mandiTaxTotal = roundCurrency(completed.reduce((sum, line) => sum + Number(line.financials.mandiTaxAmount || 0), 0));
-  const grossTotal = roundCurrency(completed.reduce((sum, line) => sum + Number(line.financials.grossAmount || 0), 0));
-  const paidAmount = baseEntry.purchaseType === "CASH" ? Number(baseEntry.paidAmountInput || 0) : 0;
-  // The bill's rebate, decided once on the whole gross from the stored arrival date (the day the
-  // goods came, not the day the bill was completed).
-  const billRebate = await decidePurchaseBillRebate(client, {
-    entry: baseEntry,
-    arrivalDate: toDateKey(oldPurchase.purchase_date),
-    grossAmount: grossTotal,
-    paidAmount,
-  });
-  const rebateRule = applyBillRebateToLines(completed, billRebate);
-  const rebateTotal = roundCurrency(completed.reduce((sum, line) => sum + Number(line.financials.rebateAmount || 0), 0));
-  const netTotal = roundCurrency(completed.reduce((sum, line) => sum + Number(line.financials.netPayable || 0), 0));
-  const totalQuantity = completed.reduce((sum, line) => sum + Number(line.entry.quantity || 0), 0);
-  if (paidAmount > netTotal) return refuse(400, "Paid amount cannot exceed net payable amount");
-  const balanceAmount = roundCurrency(netTotal - paidAmount);
-  const paymentStatus = balanceAmount === 0 ? "PAID" : paidAmount > 0 ? "PARTIAL" : "PENDING";
-  const mandiTaxPercent = basicTotal > 0 ? roundUnitCost(mandiTaxTotal * 100 / basicTotal) : 0;
-  const rebatePercent = billRebate.percent;
-  const effectiveCostPerUnit = totalQuantity > 0 ? roundUnitCost(netTotal / totalQuantity) : 0;
+  const {
+    basicTotal, mandiTaxTotal, grossTotal, rebateTotal, netTotal, paidAmount, balanceAmount,
+    paymentStatus, mandiTaxPercent, rebatePercent, effectiveCostPerUnit, billRule: rebateRule,
+  } = priced.totals;
   const { supplier } = completed[0];
   const singleLine = completed.length === 1 ? completed[0].entry : null;
 
@@ -29175,6 +29399,8 @@ module.exports = {
   updatePurchaseHandler,
   completePurchaseBillHandler,
   cancelPurchaseHandler,
+  // Exported so `purchaseBillJoin.test.js` can correct a bill made of two joined entries.
+  editPurchaseBillLinesHandler,
   pricePurchaseCharges,
   getSupplierOpenBills,
   recordSupplierPayment,

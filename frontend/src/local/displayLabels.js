@@ -283,6 +283,8 @@ export const AUDIT_ACTION_LABELS = freeze({
   INVENTORY_LOT_TRANSFER_OUT: "Moved out",
   INVENTORY_LOT_TRANSFER_IN: "Moved in",
   ADDED_ITEMS: "Items added",
+  // A purchase entry added to the supplier's open bill for the day (one bill per supplier per day).
+  JOINED_ENTRY: "Added to the day's bill",
   COMPLETE_BILL: "Bill completed",
   EDIT_PENDING_ARRIVAL: "Pending arrival edited",
   APPROVE: "Approved",

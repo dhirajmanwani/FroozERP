@@ -91,6 +91,32 @@ test("a saved purchase is reported with what was saved and for whom", () => {
   assert.equal(purchaseSavedMessage({}), "Purchase saved.");
 });
 
+test("a purchase added to the supplier's bill for the day says which bill; a new bill says why", () => {
+  assert.equal(
+    purchaseSavedMessage({ supplierName: "Neeraj", billJoin: { joined: true, billId: 41, today: true } }),
+    "Added to today's bill #41 from Neeraj.",
+  );
+  assert.equal(
+    purchaseSavedMessage({ supplierName: "Neeraj", billJoin: { joined: true, billId: 41, today: false } }),
+    "Added to that day's bill #41 from Neeraj.",
+  );
+  assert.equal(
+    purchaseSavedMessage({ pending: true, supplierName: "Neeraj", billJoin: { joined: true, billId: "41", today: true } }),
+    "Stock arrival added to today's bill #41 from Neeraj. The bill is waiting in Bills.",
+  );
+  assert.equal(
+    purchaseSavedMessage({ supplierName: "Neeraj", billJoin: { joined: false, billId: 42, reason: "Bill #41 from this supplier today is already paid, so this is a new bill." } }),
+    "Purchase saved for Neeraj. Bill #41 from this supplier today is already paid, so this is a new bill.",
+  );
+  assert.equal(purchaseSavedMessage({ supplierName: "Neeraj", billJoin: { joined: false, billId: 42, reason: "" } }), "Purchase saved for Neeraj.");
+  assert.equal(purchaseSavedMessage({ supplierName: "Neeraj", billJoin: { joined: true, billId: "" } }), "Purchase saved for Neeraj.", "no bill number, no claim");
+  assert.equal(
+    purchaseSavedMessage({ editing: true, supplierName: "Neeraj", billJoin: { joined: true, billId: 41, today: true } }),
+    "Purchase for Neeraj corrected.",
+    "an edit is never reported as joined",
+  );
+});
+
 test("Pending Bills never shows a failed load as nothing pending (logic E)", () => {
   assert.deepEqual(pendingPurchasesPresentation({ status: "failed", message: "Network down" }), { kind: "failed", figures: false, message: "Network down" });
   assert.equal(pendingPurchasesPresentation({ status: "failed" }).message, "The purchases could not be loaded.");
