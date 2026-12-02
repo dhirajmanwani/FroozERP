@@ -5,7 +5,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { formatShortcut, navigationRegistry } from "./appNavigation.js";
-import { SHORTCUT_SHEET_STATUS, buildShortcutSheet, isShortcutSheetChord } from "./keyboardShortcuts.js";
+import { SHORTCUT_SHEET_STATUS, buildShortcutSheet, isProductSearchKey, isShortcutSheetChord } from "./keyboardShortcuts.js";
 
 /**
  * The one list of shortcuts a person reads. Half of this proves the list matches the registry the
@@ -90,6 +90,26 @@ test("the keys the list names by hand are still handled in App.jsx", () => {
   for (const key of ["F2", "F3", "F4", "F6"]) {
     assert.match(app, new RegExp(`event\\.key === "${key}"`), `${key} inside POS Billing`);
   }
+});
+
+test("the ` key goes to the POS product search, only as a bare key and never mid-IME", () => {
+  const base = { code: "Backquote", key: "`", ctrlKey: false, metaKey: false, altKey: false, shiftKey: false };
+  assert.equal(isProductSearchKey(base), true);
+  assert.equal(isProductSearchKey({ ...base, key: "ё" }), true, "the physical key, whatever the layout types there");
+  assert.equal(isProductSearchKey({ ...base, code: "" }), true, "a keyboard that sends no code");
+  assert.equal(isProductSearchKey({ ...base, shiftKey: true, key: "~" }), false, "Shift ` is ~");
+  assert.equal(isProductSearchKey({ ...base, ctrlKey: true }), false);
+  assert.equal(isProductSearchKey({ ...base, altKey: true }), false);
+  assert.equal(isProductSearchKey({ ...base, isComposing: true }), false);
+  assert.equal(isProductSearchKey({ ...base, keyCode: 229 }), false);
+  assert.equal(isProductSearchKey({ ...base, code: "Digit1", key: "1" }), false);
+  assert.equal(isProductSearchKey(null), false);
+  const sheet = buildShortcutSheet({ visibleModuleIds: ["sales"] });
+  const pos = sheet.groups.find((group) => group.id === "pos");
+  assert.match(pos.rows[0].keys, /^` or F2$/);
+  const start = app.indexOf("function PosBilling(");
+  const posSource = app.slice(start, app.indexOf("\nfunction PosLeaveDialog(", start));
+  assert.match(posSource, /if \(event\.key === "F2" \|\| isProductSearchKey\(event\)\) \{\s*event\.preventDefault\(\);\s*searchRef\.current\?\.focus\(\);\s*searchRef\.current\?\.select\?\.\(\);/);
 });
 
 test("the list is reachable from the top bar and lists what the sidebar shows", () => {

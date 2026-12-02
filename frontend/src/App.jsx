@@ -124,7 +124,7 @@ import {
 import { SETTINGS_GROUPS, formatShortcut, navigationRegistry, resolveShortcutTarget } from "./local/appNavigation";
 import { DEFAULT_THEME_MODE, SYSTEM_DARK_QUERY, THEME_MODES, applyThemeMode, describeThemeMode, readThemeMode, resolveTheme, systemPrefersDarkFrom, watchSystemTheme, writeThemePreference } from "./local/themePreference";
 import { buildCommandIndex, highlightSegments, searchCommands } from "./local/commandPalette";
-import { SHORTCUT_SHEET_CHORD, SHORTCUT_SHEET_STATUS, buildShortcutSheet, isShortcutSheetChord } from "./local/keyboardShortcuts";
+import { SHORTCUT_SHEET_CHORD, SHORTCUT_SHEET_STATUS, buildShortcutSheet, isProductSearchKey, isShortcutSheetChord } from "./local/keyboardShortcuts";
 import { WHATSAPP_OPENED, describeChatHandoff, initialWhatsappSelection } from "./local/whatsappHandoff";
 import { RETURN_INVOICE_DEFAULT_DAYS, buildSaleReturnDraft, filterReturnInvoices, refundPerUnit, returnInvoiceListParams, saleReturnFingerprint, saleReturnPayload } from "./local/saleReturnDraft";
 import { CHECKOUT_GATE, cartEntryFits, cartLineProblem, chargeRefusalProblem, checkoutDateReasonDialog, checkoutGateDialog, checkoutGateRefusal, describeMandiTaxPanel, describeSavedBillRefreshFailure, editLineAmount, editedBillDateTime, lotLeftAfterCart, lotTapQuantity, resolveDateOverrideReason, resolvePosBillDateTime, saleEditTotals } from "./local/posCheckout";
@@ -31691,9 +31691,12 @@ function PosBilling({ onOpenOrders = null, productPhotoIndex = null, canManualRa
     // An in-app question (a checkout gate) is open: its keys are its own.
     if (appDialogQueue.current()) return;
     if (paymentConfirm || discountApproval || comboAsk || lotSelectorProduct) return;
-    if (event.key === "F2") {
+    // ` (left of 1) and F2: to the product search, its text selected so the next fruit is typed
+    // straight over the last one. The ` itself is never typed into whatever box had focus.
+    if (event.key === "F2" || isProductSearchKey(event)) {
       event.preventDefault();
       searchRef.current?.focus();
+      searchRef.current?.select?.();
     }
     if (event.key === "F3") {
       event.preventDefault();
@@ -31879,7 +31882,7 @@ function PosBilling({ onOpenOrders = null, productPhotoIndex = null, canManualRa
             <label className="icon-input">
               <Icon name="search" />
               <input
-                placeholder="Search product name"
+                placeholder="Search product name  ( ` or F2 )"
                 ref={searchRef}
                 value={search}
                 onChange={(event) => { setSearch(event.target.value); setHighlightedIndex(0); }}

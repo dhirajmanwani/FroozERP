@@ -39,8 +39,28 @@ const ANYWHERE_ROWS = Object.freeze([
   Object.freeze({ keys: "Esc", label: "Close search, this list or FROST" }),
 ]);
 
+/**
+ * The ` key (left of 1, under Esc) jumps to the POS product search, asked for on 2 Dec 2026 so the
+ * next fruit can be searched straight after adding one, without the mouse. F2 does the same.
+ *
+ * Only the bare key: Shift ` is ~, and Ctrl/Alt chords belong to the browser and the app. Matched
+ * on `code` first, so a keyboard layout that types another character there still works, and on
+ * `key` for a layout or remote keyboard that sends no `code`. Never while an input method is
+ * composing a character (Hindi or other IME typing).
+ */
+export const PRODUCT_SEARCH_KEY = "`";
+
+export const isProductSearchKey = (event) => {
+  if (!event) return false;
+  if (event.isComposing === true || event.keyCode === 229) return false;
+  if (event.ctrlKey === true || event.metaKey === true || event.altKey === true || event.shiftKey === true) return false;
+  const code = typeof event.code === "string" ? event.code : "";
+  if (code === "Backquote") return true;
+  return code === "" && event.key === PRODUCT_SEARCH_KEY;
+};
+
 const POS_ROWS = Object.freeze([
-  Object.freeze({ keys: "F2", label: "Go to product search" }),
+  Object.freeze({ keys: `${PRODUCT_SEARCH_KEY} or F2`, label: "Go to product search (the ` key is left of 1)" }),
   Object.freeze({ keys: "F3", label: "Go to barcode scan" }),
   // F4 is Checkout, the one checkout button (22 Nov 2026). The saved bill opens on screen with its
   // own Print button, and prints by itself when Settings > "Auto print after billing" is on.
