@@ -19,7 +19,14 @@
  *
  * A date that is missing or not a real date is its own state (`BAD_DATE`). It is never shown as
  * "0%": a rebate that could not be worked out is not a rebate of nothing.
+ *
+ * A rule may carry a formula instead of its percent (2 Dec 2026, `rebateFormula.js`): what is PAID
+ * for the bill, such as `amount × 105 / 107`; the rebate is gross - that. When it has one the
+ * formula decides and the percent is not used; `percent` is then the effective one (rebate / gross,
+ * 3 dp) and `formula` carries the text. A formula that cannot be worked out is `BAD_FORMULA`, never
+ * a rebate of 0.
  */
+import { evaluateRebateFormula, formulaRupees, isBlankRebateFormula, parseRebateFormula } from "./rebateFormula.js";
 
 /** Paisa tolerance when comparing two rupee amounts. */
 export const MONEY_TOLERANCE = 0.005;
@@ -83,12 +90,16 @@ export const rebateDays = (fromDateKey, toDateKey) => {
   return Math.max(0, Math.round(to - from));
 };
 
+/** The rule's formula text, or "" when it has none (blank means "use the percent"). */
+const ruleFormula = (rule) => (isBlankRebateFormula(rule?.formula) ? "" : String(rule.formula).trim());
+
 /**
  * The rule for a payment made `days` after arrival.
  *
  * Active rules only (`active !== false`). Among those with `pay_within_days >= days`, the smallest
- * `pay_within_days` wins; a tie goes to the higher percentage. A rule whose days or percentage is
- * missing is skipped, never read as 0 days or 0% (`pay_within_days` 0 is a real "same day" rule).
+ * `pay_within_days` wins; a tie goes to the higher percentage. A rule whose days are missing is
+ * skipped, never read as 0 days (`pay_within_days` 0 is a real "same day" rule), and so is one with
+ * no percentage unless it has a formula (a formula rule's percentage is not used).
  *
  * @returns {{ rule: object|null, percent: number }}
  */
@@ -99,14 +110,55 @@ export const pickRebateRule = (rules, days) => {
   for (const rule of Array.isArray(rules) ? rules : []) {
     if (!rule || rule.active === false) continue;
     const within = finiteOrNaN(rule.pay_within_days);
-    const percent = finiteOrNaN(rule.rebate_percent);
-    if (!Number.isFinite(within) || !Number.isFinite(percent) || percent < 0) continue;
+    const stated = finiteOrNaN(rule.rebate_percent);
+    const hasFormula = ruleFormula(rule) !== "";
+    if (!Number.isFinite(within)) continue;
+    if (!hasFormula && (!Number.isFinite(stated) || stated < 0)) continue;
+    const percent = Number.isFinite(stated) && stated >= 0 ? stated : 0;
     if (within < elapsed) continue;
     if (!best || within < best.within || (within === best.within && percent > best.percent)) {
       best = { rule, within, percent };
     }
   }
   return best ? { rule: best.rule, percent: best.percent } : { rule: null, percent: 0 };
+};
+
+const roundPercent = (value) => Math.round((value + Number.EPSILON) * 1000) / 1000;
+
+/**
+ * The rebate `rule` gives on `grossAmount`: by its formula when it has one, else by its percent
+ * exactly as before. Mirrors `ruleRebate` in `backend/purchaseRebate.js`.
+ *
+ * @returns {{ rebateAmount: number, percent: number, formula: string, error: string }}
+ *   `formula` is the formula as the app writes it ("" for a percent rule); `error` a plain sentence
+ *   when the formula cannot be worked out or gives a rebate below 0 or above the bill.
+ */
+export const ruleRebate = (rule, grossAmount) => {
+  const gross = roundMoney(grossAmount);
+  const formula = ruleFormula(rule);
+  if (!formula) {
+    const stated = finiteOrNaN(rule?.rebate_percent);
+    const percent = Number.isFinite(stated) && stated > 0 ? stated : 0;
+    return { rebateAmount: roundMoney(gross * percent / 100), percent, formula: "", error: "" };
+  }
+  const name = text(rule?.rule_name) || "this slab";
+  const refuse = (reason) => ({
+    rebateAmount: 0,
+    percent: 0,
+    formula: parseRebateFormula(formula).normalized || formula,
+    error: `The rebate formula for "${name}" cannot be worked out: ${reason} Fix it in Settings, Supplier Rebate.`,
+  });
+  const result = evaluateRebateFormula(formula, gross);
+  if (!result.ok) return refuse(result.error);
+  if (result.rebate < 0 || result.rebate > gross) {
+    return refuse(`on this bill of ${formulaRupees(gross)} it gives ${formulaRupees(result.payable)} to pay.`);
+  }
+  return {
+    rebateAmount: result.rebate,
+    percent: gross > 0 ? roundPercent(result.rebate * 100 / gross) : 0,
+    formula: result.normalized,
+    error: "",
+  };
 };
 
 /** Which date stops a rebate from being worked out: "ARRIVAL", "PAYMENT", or "" when both are fine. */
@@ -120,14 +172,16 @@ const dateProblem = (arrivalDate, paymentDate) => {
  * The rebate on a bill being saved in Purchase Entry.
  *
  * @returns {{
- *   status: "CREDIT"|"BAD_DATE"|"APPLIED"|"NO_RULE"|"ZERO_RULE"|"NOT_PAID_IN_FULL",
- *   applies: boolean, days: number|null, rule: object|null, percent: number,
+ *   status: "CREDIT"|"BAD_DATE"|"BAD_FORMULA"|"APPLIED"|"NO_RULE"|"ZERO_RULE"|"NOT_PAID_IN_FULL",
+ *   applies: boolean, days: number|null, rule: object|null, percent: number, formula: string,
  *   candidateRebate: number, amountDue: number, rebateAmount: number, netPayable: number,
- *   paidAmount: number, dateProblem: string
+ *   paidAmount: number, dateProblem: string, formulaError: string
  * }}
- * `percent` is the rule's percentage only when the rebate applies, so a summary never shows a
- * percentage next to a rebate of ₹0. `candidateRebate` and `amountDue` say what full payment
- * would have earned.
+ * `percent` is the rule's percentage (for a formula rule the effective one) only when the rebate
+ * applies, so a summary never shows a percentage next to a rebate of ₹0; `formula` likewise.
+ * `candidateRebate` and `amountDue` say what full payment would have earned. "BAD_FORMULA" is a
+ * formula that cannot be worked out on this bill (`formulaError` says why); the server refuses
+ * such a bill, so it is never shown as a rebate of ₹0.
  */
 export const decidePaidNowRebate = ({ rules, purchaseType, arrivalDate, paymentDate, grossAmount, paidAmount } = {}) => {
   const gross = roundMoney(grossAmount);
@@ -137,12 +191,14 @@ export const decidePaidNowRebate = ({ rules, purchaseType, arrivalDate, paymentD
     days: null,
     rule: null,
     percent: 0,
+    formula: "",
     candidateRebate: 0,
     amountDue: gross,
     rebateAmount: 0,
     netPayable: gross,
     paidAmount: paid,
     dateProblem: "",
+    formulaError: "",
   };
   if (purchaseType !== "CASH") return { ...none, status: "CREDIT", paidAmount: 0 };
 
@@ -150,14 +206,24 @@ export const decidePaidNowRebate = ({ rules, purchaseType, arrivalDate, paymentD
   if (problem) return { ...none, status: "BAD_DATE", dateProblem: problem };
 
   const days = rebateDays(arrivalDate, paymentDate);
-  const { rule, percent } = pickRebateRule(rules, days);
-  const candidateRebate = roundMoney(gross * percent / 100);
+  const { rule } = pickRebateRule(rules, days);
+  if (!rule) return { ...none, days, status: "NO_RULE" };
+  const earned = ruleRebate(rule, gross);
+  if (earned.error) return { ...none, days, rule, status: "BAD_FORMULA", formulaError: earned.error };
+  const candidateRebate = earned.rebateAmount;
   const amountDue = roundMoney(gross - candidateRebate);
   const base = { ...none, days, rule, candidateRebate, amountDue };
-  if (!rule) return { ...base, status: "NO_RULE" };
-  if (candidateRebate <= 0) return { ...base, status: "ZERO_RULE" };
+  if (candidateRebate <= 0) return { ...base, status: "ZERO_RULE", formula: earned.formula };
   if (paid + MONEY_TOLERANCE >= amountDue) {
-    return { ...base, status: "APPLIED", applies: true, percent, rebateAmount: candidateRebate, netPayable: amountDue };
+    return {
+      ...base,
+      status: "APPLIED",
+      applies: true,
+      percent: earned.percent,
+      formula: earned.formula,
+      rebateAmount: candidateRebate,
+      netPayable: amountDue,
+    };
   }
   return { ...base, status: "NOT_PAID_IN_FULL" };
 };
@@ -205,6 +271,7 @@ export const settleBillRebate = ({ rules, bill, paymentDate, paymentAmount, mone
     days: null,
     rule: null,
     percent: 0,
+    formula: "",
     potential: 0,
     amountToSettle: Math.max(0, open),
     settles: false,
@@ -226,14 +293,25 @@ export const settleBillRebate = ({ rules, bill, paymentDate, paymentAmount, mone
     };
   }
   const days = rebateDays(bill.purchase_date, paymentDate);
-  const { rule, percent } = pickRebateRule(rules, days);
-  const ruleRebate = roundMoney(gross * percent / 100);
+  const { rule } = pickRebateRule(rules, days);
+  const earned = rule ? ruleRebate(rule, gross) : { rebateAmount: 0, percent: 0, formula: "", error: "" };
+  if (earned.error) {
+    return { ...base, days, rule, status: "BAD_FORMULA", refusal: earned.error };
+  }
   const potential = Math.min(
     open,
-    Math.max(0, roundMoney(ruleRebate - amountOrZero(bill?.rebate_amount) - amountOrZero(bill?.linked_rebate))),
+    Math.max(0, roundMoney(earned.rebateAmount - amountOrZero(bill?.rebate_amount) - amountOrZero(bill?.linked_rebate))),
   );
   const amountToSettle = roundMoney(open - potential);
-  const decided = { ...base, days, rule, percent: potential > 0 ? percent : 0, potential, amountToSettle };
+  const decided = {
+    ...base,
+    days,
+    rule,
+    percent: potential > 0 ? earned.percent : 0,
+    formula: potential > 0 ? earned.formula : "",
+    potential,
+    amountToSettle,
+  };
   if (!Number.isFinite(amount) || amount < 0) {
     return { ...decided, status: "NO_AMOUNT", refusal: "Enter the amount paid." };
   }
@@ -288,13 +366,22 @@ export const rebateExplanation = (decision, { money = defaultMoney } = {}) => {
       };
     case "APPLIED":
       return {
-        text: `Paid ${dayWords(days)}: ${ruleName(decision.rule)}, ${percentWords(decision.percent)} rebate ${money(decision.rebateAmount)}`,
+        text: decision.formula
+          ? `Paid ${dayWords(days)}: ${ruleName(decision.rule)} (pay ${decision.formula}), rebate ${money(decision.rebateAmount)}`
+          : `Paid ${dayWords(days)}: ${ruleName(decision.rule)}, ${percentWords(decision.percent)} rebate ${money(decision.rebateAmount)}`,
         isError: false,
       };
     case "NO_RULE":
       return { text: `No rebate: paid ${dayWords(days)}`, isError: false };
     case "ZERO_RULE":
-      return { text: `No rebate: paid ${dayWords(days)} (${ruleName(decision.rule)}, 0%)`, isError: false };
+      return {
+        text: decision.formula
+          ? `No rebate: paid ${dayWords(days)} (${ruleName(decision.rule)}, pay ${decision.formula})`
+          : `No rebate: paid ${dayWords(days)} (${ruleName(decision.rule)}, 0%)`,
+        isError: false,
+      };
+    case "BAD_FORMULA":
+      return { text: decision.formulaError || decision.refusal || "Rebate not worked out: the slab's formula cannot be used.", isError: true };
     case "NOT_PAID_IN_FULL":
       return {
         text: `No rebate: ${ruleName(decision.rule)} gives ${money(decision.candidateRebate)} only if ${money(decision.amountDue)} is paid in full.`,
