@@ -103,8 +103,14 @@ const INDIRECT_ACTORS = [
  * 61 -> 63 on 1 Dec 2026: correcting a bill with several fruits one line per fruit
  *   (`PUT /api/v3/purchases/:id/lines`) and taking one fruit off a pending arrival
  *   (`POST /api/v3/purchases/:id/items/:itemId/cancel`). Owner/Admin, as edit and cancel are.
+ * 63 -> 69 on 2 Dec 2026: one firm as both customer and supplier. Linking and unlinking the two
+ *   accounts (`POST /accounts/party-links`, `DELETE /accounts/party-links/:id`), settling them
+ *   against each other (`POST /accounts/party-links/:id/settle`), and cancelling a set-off from
+ *   either side through the three payment-cancel routes (`POST /accounts/payments/:paymentKey/cancel`
+ *   on its customer and its supplier branch, `POST /supplier-payments/:id/cancel`), since that
+ *   cancels both halves. Owner/Admin, each reading `req.auth.userId`.
  */
-const SESSION_DERIVED_RATE_MANAGER_CALLS = 63;
+const SESSION_DERIVED_RATE_MANAGER_CALLS = 69;
 
 /** Every `requireRateManager(` occurrence in the file, session-derived or listed above. */
 const TOTAL_RATE_MANAGER_CALLS = SESSION_DERIVED_RATE_MANAGER_CALLS + INDIRECT_ACTORS.length;
