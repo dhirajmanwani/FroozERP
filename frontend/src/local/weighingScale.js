@@ -110,6 +110,9 @@ export const plainScaleError = (error, port = "the scale's port") => {
   if (/dropped/.test(text)) {
     return `The link to the scale on ${port} dropped. Check it is ON and in range.`;
   }
+  if (/sent nothing for/.test(text)) {
+    return `The scale on ${port} went quiet (OFF, asleep, or out of range). It connects again by itself as soon as it is ON.`;
+  }
   return raw ? `The scale on ${port} is not working: ${raw}` : `The scale on ${port} is not working.`;
 };
 

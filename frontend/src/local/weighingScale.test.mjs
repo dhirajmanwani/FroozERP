@@ -151,6 +151,7 @@ test("errors: Windows' words become what to do, and a reader that is retrying sa
   assert.match(plainScaleError("COM12 could not be opened: Access is denied.", "COM12"), /being used by another program/);
   assert.match(plainScaleError("COM9 could not be opened: The system cannot find the file specified.", "COM9"), /not on this computer any more.*PIN 0111/);
   assert.match(plainScaleError("The link to the scale on COM12 dropped: broken pipe", "COM12"), /dropped.*ON and in range/);
+  assert.match(plainScaleError("The scale on COM12 sent nothing for 6 seconds (link lost)", "COM12"), /went quiet.*connects again by itself/);
   assert.equal(plainScaleError("something new", "COM3"), "The scale on COM3 is not working: something new");
   assert.equal(plainScaleError(null, "COM3"), "The scale on COM3 is not working.");
 

@@ -23,7 +23,7 @@ use std::io::{ErrorKind, Read};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::thread;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// The manual's settings. A Bluetooth virtual port ignores them; a wired one needs them.
 const BAUD_RATE: u32 = 9600;
@@ -33,6 +33,12 @@ const READ_TIMEOUT: Duration = Duration::from_millis(400);
 const TEXT_TAIL: usize = 160;
 /// How long to wait before trying a port that failed again.
 const RETRY_DELAY: Duration = Duration::from_secs(3);
+/// The scale sends its weight several times a second, all the time. An open port that has heard
+/// nothing for this long has lost the scale: a Windows Bluetooth port often never reports the link
+/// going, its reads simply time out for ever, so the reader closes it and opens it again.
+const SILENCE_REOPEN: Duration = Duration::from_secs(6);
+/// After a link that was working goes, the first try comes quickly; later ones wait `retry_delay`.
+const FIRST_RETRY_AFTER_DROP: Duration = Duration::from_millis(800);
 /// After this many failures in a row, only every tenth one is logged.
 const LOG_EVERY_FAILURE_UNTIL: u32 = 3;
 
@@ -95,6 +101,11 @@ fn wait_while_current(generation: u64, total: Duration) -> bool {
         waited += step;
     }
     is_current(generation)
+}
+
+/// True once an open port has heard nothing for `limit`. Bytes, not readings, count as heard.
+pub(crate) fn went_quiet(last_heard: Instant, now: Instant, limit: Duration) -> bool {
+    now.saturating_duration_since(last_heard) >= limit
 }
 
 fn status_cell() -> &'static Mutex<ScaleStatus> {
@@ -285,13 +296,21 @@ fn read_port_with(port_name: String, generation: u64, retry_delay: Duration) {
             return;
         }
         let mut buffer = [0u8; 256];
+        let mut last_heard = Instant::now();
         let dropped = loop {
             if !is_current(generation) {
                 return;
             }
+            if went_quiet(last_heard, Instant::now(), SILENCE_REOPEN) {
+                break format!(
+                    "The scale on {port_name} sent nothing for {} seconds (link lost)",
+                    SILENCE_REOPEN.as_secs()
+                );
+            }
             match port.read(&mut buffer) {
                 Ok(0) => {}
                 Ok(read) => {
+                    last_heard = Instant::now();
                     let at = now_ms();
                     let current = update_if_current(generation, |status| {
                         append_tail(&mut status.text, &buffer[..read], TEXT_TAIL);
@@ -315,7 +334,7 @@ fn read_port_with(port_name: String, generation: u64, retry_delay: Duration) {
             status.attempts = 1;
             status.retrying = true;
         });
-        if !current || !wait_while_current(generation, retry_delay) {
+        if !current || !wait_while_current(generation, retry_delay.min(FIRST_RETRY_AFTER_DROP)) {
             return;
         }
         if !update_if_current(generation, |status| {
@@ -344,6 +363,18 @@ mod tests {
         }
         assert_eq!(long.len(), 30);
         assert!(long.ends_with("+002.500 kg\r\n"));
+    }
+
+    #[test]
+    fn an_open_port_that_hears_nothing_for_the_limit_counts_as_lost() {
+        let start = Instant::now();
+        assert!(!went_quiet(start, start, SILENCE_REOPEN));
+        assert!(!went_quiet(start, start + Duration::from_millis(5_900), SILENCE_REOPEN));
+        assert!(went_quiet(start, start + SILENCE_REOPEN, SILENCE_REOPEN));
+        assert!(went_quiet(start, start + Duration::from_secs(60), SILENCE_REOPEN));
+        // A clock that reads earlier than the last byte is not silence.
+        assert!(!went_quiet(start + Duration::from_secs(1), start, SILENCE_REOPEN));
+        assert!(SILENCE_REOPEN > READ_TIMEOUT * 4, "several reads fit in the window before it gives up");
     }
 
     #[test]
