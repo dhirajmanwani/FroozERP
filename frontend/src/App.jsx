@@ -405,7 +405,7 @@ import { UNKNOWN_FIGURE, briefingCardFigure, customerDueCard, formatKnownFigure,
 import { UPI_BANK_PAYMENT_MODES, dayBookVoucherLabel, paymentReportTotals, saleGrossAmount, salesHistoryMoneyTotals } from "./local/salesReportTotals";
 import { checkoutFingerprint, heldApprovalFor, resolveCheckoutRef } from "./local/checkoutRetry";
 import { shouldRefreshAfterSync, shouldSyncAfterLocalSale, shouldSyncAfterPurchaseSave } from "./local/syncRefreshPolicy";
-import { SCALE_STATES, addScaleWeight, addedWeightMessage, createSteadiness, describeScale, findScalePort, formatKg, isWeighedUnit, nextSteadiness, readSavedScalePort, saveScalePort, scaleLineQuantity, scaleQuantityFor, scaleTargetLine } from "./local/weighingScale";
+import { SCALE_STATES, addScaleWeight, addedWeightMessage, createSteadiness, panEmptiedSince, scaleLineAfterWeight, describeScale, findScalePort, formatKg, isWeighedUnit, nextSteadiness, readSavedScalePort, saveScalePort, scaleLineQuantity, scaleQuantityFor, scaleTargetLine } from "./local/weighingScale";
 
 const isDesktopShell = () => Boolean(window.__TAURI_INTERNALS__ || window.__TAURI__);
 // The phone app is a Tauri runtime too, so `isDesktopShell()` is true there as well. What differs on
@@ -26288,6 +26288,7 @@ const sameScaleView = (left, right) => left.state === right.state
   && left.kg === right.kg
   && left.steady === right.steady
   && left.readingId === right.readingId
+  && left.emptiedCount === right.emptiedCount
   && left.message === right.message;
 
 /**
@@ -26481,7 +26482,7 @@ function PosSettingsSection({ canManage, onReload, posSettings, user }) {
       <div className="form-grid supplier-form-grid">
         <label className="check-field"><input checked={draft.enable_weighing_scale === true} disabled={!canManage} type="checkbox" onChange={(event) => updateDraft("enable_weighing_scale", event.target.checked)} /><span>Use the weighing scale in POS (all counters)</span></label>
       </div>
-      <p className="form-note">In POS, put the fruit on the scale and add the item: its steady weight becomes the quantity (kg items only). F6 reads the weight again into the item being edited. F8 (or the + key on the number pad) adds the next crate's weight to the same item (3.250 + 2.800 = 6.050 kg).</p>
+      <p className="form-note">In POS, put the fruit on the scale and add the item: its steady weight becomes the quantity (kg items only). F6 reads the weight again into the item being edited. Weighing the same fruit again after lifting the last crate off adds to its line by itself (7 + 8 = 15 kg); F8 (or the + key on the number pad) adds the weight on the scale to the item at any time.</p>
       <div className="button-row">
         <button className="primary-button" disabled={!canManage || posSave.saving} onClick={save}>{posSave.saving ? "Saving…" : "Save POS Settings"}</button>
       </div>
@@ -30461,6 +30462,13 @@ function PosBilling({ onOpenOrders = null, productPhotoIndex = null, canManualRa
   // the next item does not take that same weight again (local/weighingScale.js).
   const scale = useWeighingScale(effectiveQuantityMode === "SCALE");
   const [takenScaleReading, setTakenScaleReading] = useState(null);
+  // How many times the pan had been emptied when that weight was taken (local/weighingScale.js):
+  // a later weight after another emptying is a new crate, added to the fruit's line.
+  const [takenScaleEmpties, setTakenScaleEmpties] = useState(null);
+  const takeScaleReading = () => {
+    setTakenScaleReading(scale.readingId);
+    setTakenScaleEmpties(Number.isInteger(scale.emptiedCount) ? scale.emptiedCount : null);
+  };
   const lotSelectionMode = String(saleRateSettings.pos_lot_selection_mode || "ASK_MULTIPLE").toUpperCase();
   const rawLotBalance = (lot) => Number(lot?.remaining_qty ?? lot?.balance_qty ?? 0);
   const lotBalance = (lot) => lotAvailableQuantity(lot);
@@ -30876,7 +30884,10 @@ function PosBilling({ onOpenOrders = null, productPhotoIndex = null, canManualRa
     const currentItem = cart.find((item) => item.cart_identity === cartIdentity && String(item.combo_line_key || "") === comboKey);
     // A scale weight sets the line (the pan holds all of it); a plain tap adds one. 3 decimals.
     const currentQuantity = Number(currentItem?.quantity || 0);
-    const nextQuantity = scaleLineQuantity({ existing: currentQuantity, added: addQuantity, fromScale: weighed !== null });
+    // Weighed crate by crate: the line is the crates already lifted off plus the pan (local/weighingScale.js).
+    const newCrate = weighed !== null && Boolean(currentItem) && panEmptiedSince(scale, takenScaleEmpties);
+    const scaleLine = weighed !== null ? scaleLineAfterWeight({ existing: currentQuantity, base: currentItem?.scale_base_kg, kg: weighed, newCrate }) : null;
+    const nextQuantity = scaleLine ? scaleLine.quantity : scaleLineQuantity({ existing: currentQuantity, added: addQuantity, fromScale: false });
     const quantityChange = nextQuantity - currentQuantity;
     // Stock promised to orders is not the counter's to sell. Checked at product level and before
     // the per-lot arithmetic below, which is left exactly as it was — it handles money, and this
@@ -30908,7 +30919,7 @@ function PosBilling({ onOpenOrders = null, productPhotoIndex = null, canManualRa
 
     const priceCombo = (items) => (comboKey ? repriceCustomCombo(items, comboKey) : items);
     setCart((items) => priceCombo(currentItem
-      ? items.map((item) => item.line_id === currentItem.line_id ? { ...item, quantity: nextQuantity, discount_amount: roundUi(Number(item.lot_discount_per_unit || 0) * nextQuantity) } : item)
+      ? items.map((item) => item.line_id === currentItem.line_id ? { ...item, quantity: nextQuantity, scale_base_kg: scaleLine ? scaleLine.base : 0, discount_amount: roundUi(Number(item.lot_discount_per_unit || 0) * nextQuantity) } : item)
       : [...items, {
         line_id: lineId,
         cart_key: lineId,
@@ -30923,6 +30934,7 @@ function PosBilling({ onOpenOrders = null, productPhotoIndex = null, canManualRa
         default_selling_rate: defaultRate,
         selling_rate: nextDiscounted.sellingRate,
         quantity: nextQuantity,
+        scale_base_kg: 0,
         discount_amount: nextDiscounted.discountAmount,
         lot_discount_id: lotDiscount?.id || null,
         lot_discount_type: lotDiscount?.discount_type || null,
@@ -30932,8 +30944,10 @@ function PosBilling({ onOpenOrders = null, productPhotoIndex = null, canManualRa
       }]
     ));
     if (weighed !== null) {
-      setTakenScaleReading(scale.readingId);
-      setScaleMessage(currentItem
+      takeScaleReading();
+      setScaleMessage(scaleLine && scaleLine.base > 0
+        ? addedWeightMessage(product.product_name, { ok: true, before: scaleLine.base, added: scaleLine.added, quantity: scaleLine.quantity })
+        : currentItem
         ? `${product.product_name}: line set to ${formatKg(weighed)} from the scale.`
         : `${product.product_name}: ${formatKg(weighed)} from the scale.`);
     } else if (effectiveQuantityMode === "SCALE" && isWeighedUnit(saleUnit)) {
@@ -31143,9 +31157,14 @@ function PosBilling({ onOpenOrders = null, productPhotoIndex = null, canManualRa
       return;
     }
     // Said as taken only when the line took it; a refused weight stays on the scale for the next item.
-    if (updateCartItem(target.line_id, "quantity", kg) === true) {
-      setTakenScaleReading(scale.readingId);
-      setScaleMessage(`${target.product_name}: ${formatKg(kg)} from the scale.`);
+    // Crates already lifted off stay on the line: F6 replaces only the pan's part.
+    const f6Line = scaleLineAfterWeight({ existing: target.quantity, base: target.scale_base_kg, kg });
+    if (updateCartItem(target.line_id, "quantity", f6Line.quantity) === true) {
+      takeScaleReading();
+      setCart((items) => items.map((item) => (item.line_id === target.line_id ? { ...item, scale_base_kg: f6Line.base } : item)));
+      setScaleMessage(f6Line.base > 0
+        ? addedWeightMessage(target.product_name, { ok: true, before: f6Line.base, added: f6Line.added, quantity: f6Line.quantity })
+        : `${target.product_name}: ${formatKg(kg)} from the scale.`);
     } else {
       setScaleMessage(`${target.product_name} could not take the weight. Type its quantity.`);
     }
@@ -31165,7 +31184,8 @@ function PosBilling({ onOpenOrders = null, productPhotoIndex = null, canManualRa
     const input = quantityRefs.current[target.line_id];
     const result = addScaleWeight({ unit: target.unit, view: scale, existing: target.quantity, takenReadingId: takenScaleReading });
     if (result.ok && updateCartItem(target.line_id, "quantity", result.quantity) === true) {
-      setTakenScaleReading(scale.readingId);
+      takeScaleReading();
+      setCart((items) => items.map((item) => (item.line_id === target.line_id ? { ...item, scale_base_kg: result.before } : item)));
       setScaleMessage(addedWeightMessage(target.product_name, result));
     } else {
       setScaleMessage(addedWeightMessage(target.product_name, result.ok ? { ok: false, reason: "REFUSED" } : result, scale));

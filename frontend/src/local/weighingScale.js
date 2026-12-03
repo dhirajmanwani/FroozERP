@@ -178,11 +178,35 @@ export const describeScale = (status, steady = null) => {
     kg: reading.kg,
     steady: isSteady,
     readingId: isSteady ? steady.readingId : null,
+    emptiedCount: Number.isInteger(steady?.emptiedCount) ? steady.emptiedCount : 0,
     message: isSteady ? `Scale: ${formatKg(reading.kg)}` : `Scale: ${formatKg(reading.kg)} (settling…)`,
   };
 };
 
-export const createSteadiness = () => ({ kg: null, since: null, steady: false, readingId: 0 });
+/** At or below this the pan counts as empty (a crate lifted off reads 0, or a few grams either way). */
+export const SCALE_EMPTY_KG = 0.02;
+/** How long the pan must stay empty to count as emptied: a crate nudged or lifted for a moment is not. */
+export const SCALE_EMPTY_HOLD_MS = 500;
+
+export const createSteadiness = () => ({ kg: null, since: null, steady: false, readingId: 0, emptySince: null, emptyCounted: false, emptiedCount: 0 });
+
+/**
+ * `emptiedCount` goes up by one each time the pan is emptied and stays empty for
+ * `SCALE_EMPTY_HOLD_MS`. POS keeps the count at which it took a weight: a later weight with a
+ * higher count is a new crate, which is added to the fruit's line; with the same count the pan
+ * was never emptied, so the new weight is the whole lot and replaces the line.
+ */
+const foldEmptiness = (state, kg, nowMs) => {
+  if (kg > SCALE_EMPTY_KG) {
+    return state.emptySince === null && !state.emptyCounted ? state : { ...state, emptySince: null, emptyCounted: false };
+  }
+  if (state.emptyCounted) return state;
+  if (state.emptySince === null) return { ...state, emptySince: nowMs };
+  if (nowMs - state.emptySince >= SCALE_EMPTY_HOLD_MS) {
+    return { ...state, emptyCounted: true, emptiedCount: (state.emptiedCount || 0) + 1 };
+  }
+  return state;
+};
 
 /**
  * One poll of the scale folded into the steadiness state. A reading that holds within
@@ -197,12 +221,13 @@ export const nextSteadiness = (previous, status) => {
     ? parseScaleText(status.text)
     : { status: "none" };
   if (reading.status !== "weight") return { ...state, kg: null, since: null, steady: false };
-  if (state.kg === null || Math.abs(reading.kg - state.kg) > SCALE_SAME_KG) {
-    return { ...state, kg: reading.kg, since: nowMs, steady: false };
+  const folded = foldEmptiness({ emptySince: null, emptyCounted: false, emptiedCount: 0, ...state }, reading.kg, nowMs);
+  if (folded.kg === null || Math.abs(reading.kg - folded.kg) > SCALE_SAME_KG) {
+    return { ...folded, kg: reading.kg, since: nowMs, steady: false };
   }
-  if (state.steady) return state;
-  if (nowMs - state.since >= SCALE_STEADY_MS) return { ...state, steady: true, readingId: state.readingId + 1 };
-  return state;
+  if (folded.steady) return folded;
+  if (nowMs - folded.since >= SCALE_STEADY_MS) return { ...folded, steady: true, readingId: folded.readingId + 1 };
+  return folded;
 };
 
 /** Sold by the kg: the only unit a scale weight is ever put on. */
@@ -264,6 +289,33 @@ export const addedWeightMessage = (productName, result, view = null) => {
     default: return `${name} could not take the weight. Type its quantity.`;
   }
 };
+
+/**
+ * A kg line weighed crate by crate (owner's ask, 3 Dec 2026: 7 kg, then 8 kg, is 15 kg).
+ *
+ * A line is `base` (the crates already lifted off) plus whatever is on the pan now. So:
+ *  - a new crate (`newCrate`: the pan was emptied since the last weight) or F8 (`add`) moves the
+ *    line's quantity into `base` and adds the pan: 7 + 8 = 15;
+ *  - the same pan weighed again (more fruit put on, never emptied) replaces only the pan's part:
+ *    7 + 9 = 16, not 9 and not 7 + 8 + 9.
+ * A `base` that no longer fits the line (a smaller quantity was typed over it) counts as 0, which
+ * is the old rule: the pan is the whole amount.
+ */
+export const scaleLineAfterWeight = ({ existing = 0, base = 0, kg, newCrate = false, add = false } = {}) => {
+  const have = roundKg(Math.max(Number(existing) || 0, 0));
+  const weight = roundKg(Number(kg) || 0);
+  if ((newCrate || add) && have > 0) return { quantity: roundKg(have + weight), base: have, added: weight };
+  const kept = roundKg(Number(base) || 0);
+  const usable = kept > 0 && kept < have ? kept : 0;
+  return { quantity: roundKg(usable + weight), base: usable, added: weight };
+};
+
+/** True when the pan has been emptied since the weight POS last took (see `foldEmptiness`). */
+export const panEmptiedSince = (view, takenEmptiedCount) => (
+  Number.isInteger(takenEmptiedCount)
+  && Number.isInteger(view?.emptiedCount)
+  && view.emptiedCount > takenEmptiedCount
+);
 
 /**
  * The cart line F6 puts the weight on: the line whose quantity box has focus, or else the last

@@ -3,6 +3,8 @@ import test from "node:test";
 import {
   addScaleWeight,
   addedWeightMessage,
+  panEmptiedSince,
+  scaleLineAfterWeight,
   SCALE_SILENT_MS,
   SCALE_STATES,
   SCALE_STEADY_MS,
@@ -217,4 +219,51 @@ test("F8 refuses, in words, anything that is not a steady weight on a kg item", 
   assert.match(addedWeightMessage("Kiwi", { ok: false, reason: "NOT_KG" }), /Kiwi is not sold by the kg/);
   assert.match(addedWeightMessage("Kiwi", { ok: false, reason: "SETTLING" }), /Press F8 again/);
   assert.match(addedWeightMessage("Kiwi", { ok: false, reason: "REFUSED" }), /could not take the weight/);
+});
+
+const pan = (kg, nowMs) => ({ status: "reading", port_name: "COM12", text: `+${kg.toFixed(3).padStart(7, "0")} kg\r\n`, last_data_at_ms: nowMs, now_ms: nowMs });
+const fold = (state, readings) => readings.reduce((current, [kg, at]) => nextSteadiness(current, pan(kg, at)), state);
+
+test("a crate lifted off and the pan left empty counts once; a nudge does not count", () => {
+  let state = fold(createSteadiness(), [[7, 0], [7, 800]]);
+  assert.equal(state.steady, true);
+  assert.equal(state.emptiedCount, 0);
+  // Lifted for 300 ms and put back: not emptied.
+  state = fold(state, [[0, 1000], [0, 1300], [7, 1400], [7, 2300]]);
+  assert.equal(state.emptiedCount, 0);
+  // Taken off, empty for 600 ms: emptied once, however long it then stays empty.
+  state = fold(state, [[0, 3000], [0, 3600], [0, 5000], [0, 9000]]);
+  assert.equal(state.emptiedCount, 1);
+  // A few grams below zero is empty too; the next crate starts a new count.
+  state = fold(state, [[8, 10000], [8, 10800], [-0.01, 11000], [-0.005, 11600]]);
+  assert.equal(state.emptiedCount, 2);
+});
+
+test("7 kg then, after the pan is emptied, 8 kg of the same fruit gives 15 kg", () => {
+  let state = fold(createSteadiness(), [[7, 0], [7, 800]]);
+  const first = describeScale(pan(7, 800), state);
+  assert.equal(first.steady, true);
+  let line = scaleLineAfterWeight({ existing: 0, kg: 7 });
+  assert.deepEqual(line, { quantity: 7, base: 0, added: 7 });
+  const takenEmpties = first.emptiedCount;
+  // Crate off, next crate on: added.
+  state = fold(state, [[0, 2000], [0, 2600], [8, 3000], [8, 3800]]);
+  const second = describeScale(pan(8, 3800), state);
+  assert.equal(panEmptiedSince(second, takenEmpties), true);
+  line = scaleLineAfterWeight({ existing: line.quantity, base: line.base, kg: 8, newCrate: true });
+  assert.deepEqual(line, { quantity: 15, base: 7, added: 8 });
+  // A few more papayas on crate 2, never emptied: only the pan's part changes, 7 + 9 = 16.
+  state = fold(state, [[9, 4000], [9, 4800]]);
+  assert.equal(panEmptiedSince(describeScale(pan(9, 4800), state), second.emptiedCount), false);
+  line = scaleLineAfterWeight({ existing: line.quantity, base: line.base, kg: 9, newCrate: false });
+  assert.deepEqual(line, { quantity: 16, base: 7, added: 9 });
+  assert.equal(panEmptiedSince(second, null), false, "nothing taken yet: no crate to add to");
+});
+
+test("one pan topped up is still replaced, and F8 always adds", () => {
+  assert.equal(scaleLineAfterWeight({ existing: 7, base: 0, kg: 9 }).quantity, 9, "same pan, more fruit: the pan is the whole amount");
+  assert.deepEqual(scaleLineAfterWeight({ existing: 15, base: 7, kg: 8, add: true }), { quantity: 23, base: 15, added: 8 });
+  assert.equal(scaleLineAfterWeight({ existing: 5, base: 7, kg: 2 }).quantity, 2, "a base bigger than the typed line is dropped");
+  assert.equal(scaleLineAfterWeight({ existing: 0, base: 0, kg: 8, newCrate: true }).quantity, 8, "a new line just takes the weight");
+  assert.equal(scaleLineAfterWeight({ existing: 0.1, base: 0, kg: 0.2, add: true }).quantity, 0.3);
 });
