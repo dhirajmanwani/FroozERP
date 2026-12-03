@@ -173,6 +173,7 @@ import { CONNECTION_TONE, connectionNeedsAttention, resolveConnectionStatus } fr
 import { resolveShellStatus } from "./local/shellStatus";
 import { plainServerMessage } from "./local/plainServerMessage";
 import { describeReport } from "./local/reportDescriptions";
+import { WASTE_VIEWS, WASTE_VIEW_HEADERS, wasteReportRows, wasteReportTotals } from "./local/wasteReport";
 import { DAILY_REPORTS, REPORT_DATE_CHIPS, activeReportFilters, findReports, homeCategoryOrder, ledgerBalanceWords, moreFiltersLabel, reportCategoryOf, reportHasMoreFilters } from "./local/reportHome";
 import { labelFor, toneFor } from "./local/displayLabels";
 import { markNumericColumns } from "./local/tableColumns";
@@ -19257,6 +19258,7 @@ function ReportsModule({ accounts = [], loadPackingStock = null, canCancelSales,
   const [selectedReport, setSelectedReport] = useState("");
   const [reportSearch, setReportSearch] = useState("");
   const [showMoreFilters, setShowMoreFilters] = useState(false);
+  const [wasteViewChoice, setWasteViewChoice] = useState("DAY");
   const askNarration = useConfirm();
   /**
    * Open the report category a search asked for.
@@ -19657,7 +19659,8 @@ function ReportsModule({ accounts = [], loadPackingStock = null, canCancelSales,
   const cancelledBillsShowApprover = carriesApprover(cancelledBills);
   const approverCell = (row) => String(row.approved_by_name || "").trim() || "—";
   const purchaseChanges = filterRows(data.purchaseChangeReport);
-  const wasteProductRows = filterRows(data.wasteProductReport);
+  // One Waste report, looked at by day, month or product (local/wasteReport.js).
+  const wasteRows = wasteReportRows(wasteViewChoice, { dayRows: filterRows(data.wasteReport), productRows: filterRows(data.wasteProductReport), dateOf: toDateKey });
   const purchaseHistoryRawRows = filterRows(data.purchaseHistoryReport).filter((row) =>
     row.purchase_status === "CANCELLED" || row.purchase_bill_status === "BILL_COMPLETED"
   );
@@ -20675,40 +20678,22 @@ function ReportsModule({ accounts = [], loadPackingStock = null, canCancelSales,
       headers: ["Reason", "Returns", "Return Value"],
       render: (row) => <tr key={row.return_reason}><td className="primary-cell">{row.return_reason}</td><td>{row.return_count}</td><td>{money(row.return_value)}</td></tr>,
     },
-    dailyWaste: {
-      title: "Daily Waste",
-      rows: filterRows(data.wasteReport),
-      summary: (rows) => [["Waste Cost", money(totalOf(rows, "waste_cost")), true], ["Waste Quantity", number(totalOf(rows, "waste_quantity"))], ["Entries", number(totalOf(rows, "entry_count"))]],
-      headers: ["Date", "Type", "Entries", "Quantity", "Cost"],
-      render: (row) => <tr key={`${row.waste_date}-${row.waste_type}`}><td>{row.waste_date}</td><td>{labelFor("wasteType", row.waste_type)}</td><td>{row.entry_count}</td><td>{number(row.waste_quantity)}</td><td>{money(row.waste_cost)}</td></tr>,
-    },
-    monthlyWaste: {
-      title: "Monthly Waste",
-      rows: filterRows(data.wasteReport),
-      summary: (rows) => [["Waste Cost", money(totalOf(rows, "waste_cost")), true], ["Waste Quantity", number(totalOf(rows, "waste_quantity"))], ["Entries", number(totalOf(rows, "entry_count"))]],
-      headers: ["Date", "Type", "Entries", "Quantity", "Cost"],
-      render: (row) => <tr key={`${row.waste_date}-${row.waste_type}`}><td>{row.waste_date}</td><td>{labelFor("wasteType", row.waste_type)}</td><td>{row.entry_count}</td><td>{number(row.waste_quantity)}</td><td>{money(row.waste_cost)}</td></tr>,
-    },
-    productWiseWaste: {
-      title: "Product Wise Waste",
-      rows: wasteProductRows,
-      summary: (rows) => [["Waste Cost", money(totalOf(rows, "waste_cost")), true], ["Waste Quantity", number(totalOf(rows, "waste_quantity"))], ["Products", rows.length]],
-      headers: ["Product", "Quantity", "Cost"],
-      render: (row) => <tr key={row.product_name}><td className="primary-cell">{row.product_name}<small className="cell-note">{labelFor("unit", row.unit)}</small></td><td>{number(row.waste_quantity)}</td><td>{money(row.waste_cost)}</td></tr>,
-    },
-    mostWastedProducts: {
-      title: "Most Wasted Products",
-      rows: wasteProductRows.slice(0, 10),
-      summary: (rows) => [["Waste Cost", money(totalOf(rows, "waste_cost")), true], ["Waste Quantity", number(totalOf(rows, "waste_quantity"))], ["Products", rows.length]],
-      headers: ["Product", "Quantity", "Cost"],
-      render: (row) => <tr key={row.product_name}><td className="primary-cell">{row.product_name}<small className="cell-note">{labelFor("unit", row.unit)}</small></td><td>{number(row.waste_quantity)}</td><td>{money(row.waste_cost)}</td></tr>,
-    },
-    wasteCost: {
-      title: "Waste Cost Report",
-      rows: filterRows(data.wasteReport),
-      summary: (rows) => [["Waste Cost", money(totalOf(rows, "waste_cost")), true], ["Waste Quantity", number(totalOf(rows, "waste_quantity"))]],
-      headers: ["Date", "Type", "Quantity", "Cost"],
-      render: (row) => <tr key={`${row.waste_date}-${row.waste_type}`}><td>{row.waste_date}</td><td>{labelFor("wasteType", row.waste_type)}</td><td>{number(row.waste_quantity)}</td><td>{money(row.waste_cost)}</td></tr>,
+    wasteReport: {
+      title: "Waste Report",
+      rows: wasteRows,
+      summary: (rows) => {
+        const totals = wasteReportTotals(rows);
+        const known = (value, format) => (value === null ? UNKNOWN_FIGURE : format(value));
+        return [
+          ["Waste Cost", known(totals.cost, money), true],
+          ["Waste Quantity", known(totals.quantity, number)],
+          wasteViewChoice === "PRODUCT" ? ["Products", rows.length] : ["Entries", known(totals.entries, number)],
+        ];
+      },
+      headers: [...WASTE_VIEW_HEADERS[wasteViewChoice]],
+      render: (row, index) => wasteViewChoice === "PRODUCT"
+        ? <tr key={`${row.product_name}-${index}`}><td className="primary-cell">{row.product_name}<small className="cell-note">{labelFor("unit", row.unit)}</small></td><td>{row.waste_quantity === null ? MISSING_VALUE : number(row.waste_quantity)}</td><td>{row.waste_cost === null ? MISSING_VALUE : money(row.waste_cost)}</td></tr>
+        : <tr key={`${row.day || row.month}-${row.waste_type}-${index}`}><td>{wasteViewChoice === "MONTH" ? row.month_label || MISSING_VALUE : row.day ? formatDisplayDate(row.day) : MISSING_VALUE}</td><td>{labelFor("wasteType", row.waste_type)}</td><td>{row.entry_count === null ? MISSING_VALUE : row.entry_count}</td><td>{row.waste_quantity === null ? MISSING_VALUE : number(row.waste_quantity)}</td><td>{row.waste_cost === null ? MISSING_VALUE : money(row.waste_cost)}</td></tr>,
     },
     stockInventory: {
       title: "Stock Inventory",
@@ -20835,7 +20820,7 @@ function ReportsModule({ accounts = [], loadPackingStock = null, canCancelSales,
     { id: "purchase", title: "Purchase Reports", icon: "cart", description: "Every purchase with its items, bill status, payments and changes.", reports: ["purchaseHistory", "pendingPurchaseBills", "purchaseEditCancel"] },
     { id: "accounts", title: "Accounts & Ledger", icon: "users", description: "Customer ledger, supplier ledger, statements, payments and balances.", reports: ["customerLedger", "supplierLedger", "accountStatement", "paymentReport", "paymentModeSummary", "receivableReport", "payableReport"] },
     { id: "returns", title: "Sale Returns", icon: "history", description: "What came back, what it was worth, and why.", reports: ["returnHistory", "returnValue", "returnReason"] },
-    { id: "waste", title: "Waste Management", icon: "alert", description: "Waste by day, month and product, and what it cost.", reports: ["dailyWaste", "monthlyWaste", "productWiseWaste", "mostWastedProducts", "wasteCost"] },
+    { id: "waste", title: "Waste Management", icon: "alert", description: "What was thrown away and what it cost, by day, month or product.", reports: ["wasteReport"] },
     { id: "inventory", title: "Inventory Reports", icon: "layers", description: "Stock on hand, lots, value, corrections and their history.", reports: ["stockInventory"] },
     { id: "financial", title: "Financial Reports", icon: "wallet", description: "Profit and loss, balance sheet, cash book and expense reports.", reports: ["profitLoss", "balanceSheet", "cashBook", "expenseReport"] },
   ];
@@ -20988,6 +20973,14 @@ function ReportsModule({ accounts = [], loadPackingStock = null, canCancelSales,
               </>
             )}
           </>
+        )}
+        {selectedReport === "wasteReport" && (
+          <div aria-label="View by" className="report-date-chips report-view-chips" role="radiogroup">
+            <span className="report-view-label">View by</span>
+            {WASTE_VIEWS.map((view) => (
+              <button aria-checked={wasteViewChoice === view.value} className={wasteViewChoice === view.value ? "purchase-chip is-chosen" : "purchase-chip"} key={view.value} onClick={() => setWasteViewChoice(view.value)} role="radio" type="button">{view.label}</button>
+            ))}
+          </div>
         )}
         <Field label="Search"><input onChange={(event) => setSearch(event.target.value)} onKeyDown={(event) => { if (event.key === "Enter") refreshReports(); }} placeholder="Search this report, then press Enter" value={search} /></Field>
         {showReportButton()}
@@ -21609,6 +21602,7 @@ function ReportsModule({ accounts = [], loadPackingStock = null, canCancelSales,
       // exists to prevent, so it is surfaced beside the range rather than only in a tile.
       if (isOrderReport && orderReportsState.notice) parts.push(orderReportsState.notice);
       if (isDeliveryReport && deliveryReportsState.notice) parts.push(deliveryReportsState.notice);
+      if (selectedReport === "wasteReport") parts.push(`View: ${WASTE_VIEWS.find((view) => view.value === wasteViewChoice)?.label || "By day"}`);
       if (selectedReport === "salesHistory") {
         parts.push(`View: ${salesFilters.viewMode === "CUSTOMER" ? "Customer-wise" : salesFilters.viewMode === "INVOICE" ? "Invoice-wise" : salesFilters.viewMode === "LOT" ? "Lot-wise" : "Item-wise"}`);
         parts.push(`Status: ${labelFor("status", salesFilters.status)}`);

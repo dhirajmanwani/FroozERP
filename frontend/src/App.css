@@ -14552,3 +14552,10 @@ td.wrap-cell {
 .report-section-label {
   margin: var(--space-2, 8px) 0 calc(-1 * var(--space-2, 8px));
 }
+
+.report-view-label {
+  align-self: center;
+  color: var(--ink-muted);
+  font-size: 13px;
+  font-weight: 700;
+}
