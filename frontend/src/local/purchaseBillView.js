@@ -14,6 +14,7 @@
  *     claims a balance it cannot know; it says where later payments are.
  */
 import { formatQuantityWithUnit } from "./stockScreens.js";
+import { rebateFormulaLabel } from "./rebateFormula.js";
 
 const money2 = (value) => Math.round(value * 100) / 100;
 
@@ -36,6 +37,17 @@ const percentWords = (value) => {
   return `${Number(number.toFixed(3))}%`;
 };
 
+/**
+ * "Rebate (× 105 / 107)" when a slab's formula decided it, "Rebate (1.869%)" from the percent, and
+ * plain "Rebate" when there is neither (or the percent is 0).
+ */
+const rebateLabel = (formula, percent) => {
+  const words = rebateFormulaLabel(formula);
+  if (words) return `Rebate (${words})`;
+  const number = Number(percent);
+  return Number.isFinite(number) && number > 0 ? `Rebate (${percentWords(number)})` : "Rebate";
+};
+
 const chargeLineLabel = (line) => {
   const name = text(line?.charge_name) || "Charge";
   const quantity = Number(line?.quantity);
@@ -46,6 +58,21 @@ const chargeLineLabel = (line) => {
  * The charge lines a summary shows, in bill order, zeros left out. `lines` are the priced crate and
  * listed charges (`buildChargesForBill(...).lines`, or a saved bill's `purchase_charges`).
  */
+/**
+ * Paid, Partial or Pending for the bill being entered, compared in whole paise.
+ *
+ * The screen adds up unrounded line figures (a 2% mandi tax on ₹10,490.20 is ₹209.804), so the net
+ * could be ₹10,500.004 while ₹10,500.00 was paid in full, and the bill read "Partial" although the
+ * server saves it as PAID (found 2 Dec 2026). Both sides are rounded to the paisa first, as the
+ * server does.
+ */
+export const purchaseEntryPaymentStatus = (netPayable, paidAmount) => {
+  const net = Math.round(Number(netPayable || 0) * 100);
+  const paid = Math.round(Number(paidAmount || 0) * 100);
+  if (net > 0 && paid >= net) return "Paid";
+  return paid > 0 ? "Partial" : "Pending";
+};
+
 export const purchaseChargeLines = ({ mandiTaxAmount, mandiTaxLabel = "Mandi tax", freight, labour, typedOther, lines = [] } = {}) => {
   const rows = [
     { key: "mandi", label: mandiTaxLabel, amount: readMoney(mandiTaxAmount) },
@@ -88,10 +115,10 @@ export const purchaseEntrySummary = (summary = {}, { chargeLines = [], purchaseT
   const status = summary?.rebateDecision?.status;
   const rebate = status === "CREDIT"
     ? { label: "Rebate", amount: null, note: "Worked out when paid" }
-    : status === "BAD_DATE"
-      ? { label: "Rebate", amount: null, note: "" }
+    : status === "BAD_DATE" || status === "BAD_FORMULA"
+      ? { label: "Rebate", amount: null, note: status === "BAD_FORMULA" ? "Fix the slab's formula in Settings" : "" }
       : {
-        label: Number(summary?.rebatePercent) > 0 ? `Rebate (${percentWords(summary.rebatePercent)})` : "Rebate",
+        label: rebateLabel(summary?.rebateDecision?.formula, summary?.rebatePercent),
         amount: readMoney(summary?.rebateAmount),
         note: "",
       };
@@ -176,7 +203,7 @@ export const purchaseBillView = (bill = {}) => {
     }),
     gross: readMoney(bill?.gross_amount),
     rebate: {
-      label: Number.isFinite(rebatePercent) && rebatePercent > 0 ? `Rebate (${percentWords(rebatePercent)})` : "Rebate",
+      label: rebateLabel(bill?.rebate_formula, rebatePercent),
       amount: readMoney(bill?.rebate_amount),
     },
     net: readMoney(bill?.net_payable),

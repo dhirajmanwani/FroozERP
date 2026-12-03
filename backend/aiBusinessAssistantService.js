@@ -1936,6 +1936,8 @@ const getCollectionSummary = async (pool, branchId, range) => {
     FROM customer_payments
     WHERE payment_date BETWEEN $1 AND $2 AND cancelled IS DISTINCT FROM TRUE
       AND branch_id = $3
+      -- A set-off against the same firm's supplier account collected no money.
+      AND payment_mode IS DISTINCT FROM 'SET_OFF'
     GROUP BY payment_mode
   `, [range.dateFrom, range.dateTo, branch]);
   const rows = [...result.rows, ...customerPayments.rows].map((row) => ({ ...row, amount: roundCurrency(row.amount) }));

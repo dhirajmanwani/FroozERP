@@ -256,3 +256,103 @@ test("coverBillsWithGeneralPayments takes what is owed beyond the outstanding of
   assert.deepEqual(coverBillsWithGeneralPayments(bills, -50).map((b) => b.open_amount), [0, 0, 0], "an overpaid supplier is owed nothing");
   assert.deepEqual(coverBillsWithGeneralPayments(bills, null).map((b) => b.open_amount), [500, 300, 200], "unknown outstanding takes nothing off");
 });
+
+// ---------------------------------------------------------------------------------------------
+// A slab's formula (2 Dec 2026): what is paid, such as amount × 105 / 107. Empty keeps the percent.
+// ---------------------------------------------------------------------------------------------
+
+const FORMULA_RULES = [
+  { id: 1, rule_name: "Same Day", pay_within_days: 0, rebate_percent: "0.000", formula: "amount × 105 / 107", active: true },
+  { id: 2, rule_name: "Within 3 Days", pay_within_days: 3, rebate_percent: "2.000", formula: null, active: true },
+  { id: 3, rule_name: "Within 7 Days", pay_within_days: 7, rebate_percent: "1.000", formula: "", active: true },
+];
+
+test("a formula slab decides the rebate; a slab with no formula keeps its percent exactly", () => {
+  const sameDay = decidePaidNowRebate({
+    rules: FORMULA_RULES, purchaseType: "CASH", arrivalDate: "2026-11-01", paymentDate: "2026-11-01", grossAmount: 10700, paidAmount: 10500,
+  });
+  assert.equal(sameDay.applies, true);
+  assert.equal(sameDay.rule.id, 1, "a 0% slab with a formula is a real slab");
+  assert.equal(sameDay.rebateAmount, 200, "not 214 (2%)");
+  assert.equal(sameDay.netPayable, 10500);
+  assert.equal(sameDay.percent, 1.869, "the effective percent, 3 dp, for display");
+  assert.equal(sameDay.formula, "amount × 105 / 107");
+
+  const threeDays = decidePaidNowRebate({
+    rules: FORMULA_RULES, purchaseType: "CASH", arrivalDate: "2026-11-01", paymentDate: "2026-11-03", grossAmount: 10700, paidAmount: 10486,
+  });
+  assert.equal(threeDays.rebateAmount, 214, "round2(10700 × 2 / 100), as before");
+  assert.equal(threeDays.percent, 2);
+  assert.equal(threeDays.formula, null);
+  const sevenDays = decidePaidNowRebate({
+    rules: FORMULA_RULES, purchaseType: "CASH", arrivalDate: "2026-11-01", paymentDate: "2026-11-07", grossAmount: 10700, paidAmount: 10593,
+  });
+  assert.equal(sevenDays.rebateAmount, 107, "an empty formula box is the percent");
+
+  // Short of what the formula leaves to pay: nothing now.
+  const short = decidePaidNowRebate({
+    rules: FORMULA_RULES, purchaseType: "CASH", arrivalDate: "2026-11-01", paymentDate: "2026-11-01", grossAmount: 10700, paidAmount: 10499,
+  });
+  assert.equal(short.applies, false);
+  assert.equal(short.reason, "NOT_PAID_IN_FULL");
+  assert.equal(short.formula, null);
+});
+
+test("a formula that cannot be worked out is a refusal, never a rebate of 0", () => {
+  const broken = [{ id: 9, rule_name: "Same Day", pay_within_days: 0, rebate_percent: 3, formula: "amount ×× 2", active: true }];
+  const paidNow = decidePaidNowRebate({
+    rules: broken, purchaseType: "CASH", arrivalDate: "2026-11-01", paymentDate: "2026-11-01", grossAmount: 1000, paidAmount: 1000,
+  });
+  assert.equal(paidNow.applies, false);
+  assert.equal(paidNow.reason, "BAD_FORMULA");
+  assert.equal(paidNow.error.code, "REBATE_FORMULA_INVALID");
+  assert.match(paidNow.error.message, /^The rebate formula for "Same Day" cannot be worked out: .*Fix it in Settings/);
+
+  const settle = settleBillRebate({ rules: broken, bill: BILL, paymentDate: "2026-11-01", paymentAmount: 1000 });
+  assert.equal(settle.refusal.code, "REBATE_FORMULA_INVALID");
+  assert.equal(settle.rebateAmount, 0);
+
+  // A formula that gives more than the bill on this bill is refused too (it passed the save check
+  // only because it was saved before the check, or edited in the database).
+  const richer = [{ id: 9, rule_name: "Odd", pay_within_days: 0, rebate_percent: 0, formula: "amount + 5", active: true }];
+  const odd = decidePaidNowRebate({ rules: richer, purchaseType: "CASH", arrivalDate: "2026-11-01", paymentDate: "2026-11-01", grossAmount: 1000, paidAmount: 1000 });
+  assert.equal(odd.reason, "BAD_FORMULA");
+  assert.match(odd.error.message, /gives ₹1,005 to pay/);
+});
+
+test("clearing a credit bill under a formula slab earns the formula's rebate on the whole gross", () => {
+  const bill = { ...BILL, grossAmount: 10700 };
+  const partial = settleBillRebate({ rules: FORMULA_RULES, bill, paymentDate: "2026-11-01", paymentAmount: 5000 });
+  assert.equal(partial.potential, 200);
+  assert.equal(partial.amountToSettle, 10500);
+  assert.equal(partial.settles, false);
+  const clearing = settleBillRebate({ rules: FORMULA_RULES, bill: { ...bill, linkedPaid: 5000 }, paymentDate: "2026-11-01", paymentAmount: 5500 });
+  assert.equal(clearing.settles, true);
+  assert.equal(clearing.rebateAmount, 200);
+  assert.equal(clearing.percent, 1.869);
+  assert.equal(clearing.formula, "amount × 105 / 107");
+});
+
+test("a rule with a formula but no percent is used; one with neither is still skipped", () => {
+  const rules = [
+    { id: 1, rule_name: "Blank", pay_within_days: 0, rebate_percent: null, active: true },
+    { id: 2, rule_name: "Formula only", pay_within_days: 1, rebate_percent: null, formula: "amount / 1.02", active: true },
+  ];
+  assert.equal(pickRebateRule(rules, 0).rule.id, 2, "the blank 0-day rule is skipped, not read as 0%");
+  const result = decidePaidNowRebate({ rules, purchaseType: "CASH", arrivalDate: "2026-11-01", paymentDate: "2026-11-01", grossAmount: 10200, paidAmount: 10000 });
+  assert.equal(result.rebateAmount, 200);
+});
+
+test("the bill's rebate amount is shared across lines as decided, to the paisa", () => {
+  // 100000 at amount × 105 / 107: 1869.16. Its effective percent (1.869) would give 1869.00 and
+  // the lines would not add up to the bill.
+  const lines = [{ grossAmount: 33333.33, quantity: 10 }, { grossAmount: 33333.33, quantity: 7 }, { grossAmount: 33333.34, quantity: 3 }];
+  const shared = applyRebateToLines(lines, { rebateAmount: 1869.16 });
+  const total = Math.round(shared.reduce((sum, line) => sum + line.rebateAmount, 0) * 100) / 100;
+  assert.equal(total, 1869.16);
+  assert.deepEqual(shared.map((line) => line.rebateAmount), [623.05, 623.05, 623.06]);
+  assert.equal(applyRebateToLines([{ grossAmount: 10700, quantity: 1 }], { rebateAmount: 200 })[0].netPayable, 10500);
+  assert.deepEqual(applyRebateToLines(lines, { rebateAmount: 0 }).map((line) => line.rebateAmount), [0, 0, 0]);
+  // A number is still a percent, as every existing caller passes.
+  assert.equal(applyRebateToLines([{ grossAmount: 1000, quantity: 1 }], 2)[0].rebateAmount, 20);
+});

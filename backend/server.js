@@ -98,6 +98,9 @@ const {
 } = require("./saleRateUpdate");
 const discountRules = require("./discounts");
 const purchaseRebate = require("./purchaseRebate");
+const rebateFormula = require("./rebateFormula");
+const purchaseBillJoin = require("./purchaseBillJoin");
+const partyLinkRules = require("./partyLinks");
 const saleReturnRules = require("./saleReturns");
 const {
   REFERENCE_BOOTSTRAP_PROTOCOL,
@@ -2674,6 +2677,9 @@ const initializeDatabase = async () => {
       updated_by INTEGER REFERENCES users(id),
       updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
     );
+    -- A slab's formula for what is PAID, such as 'amount × 105 / 107' (2 Dec 2026, migration 029,
+    -- backend/rebateFormula.js). NULL keeps the slab's percent exactly as before.
+    ALTER TABLE rebate_rules ADD COLUMN IF NOT EXISTS formula TEXT;
 
     CREATE TABLE IF NOT EXISTS sale_rate_history (
       id SERIAL PRIMARY KEY,
@@ -2923,6 +2929,10 @@ const initializeDatabase = async () => {
     ALTER TABLE supplier_payments ADD COLUMN IF NOT EXISTS rebate_percent NUMERIC(6, 3);
     ALTER TABLE supplier_payments ADD COLUMN IF NOT EXISTS rebate_rule_name VARCHAR(120);
     CREATE INDEX IF NOT EXISTS supplier_payments_purchase_idx ON supplier_payments (purchase_id);
+    -- The slab formula that decided the rebate (2 Dec 2026, migration 029), as the app writes it;
+    -- NULL when the slab's percent did. rebate_percent then holds the effective percent.
+    ALTER TABLE supplier_payments ADD COLUMN IF NOT EXISTS rebate_formula TEXT;
+    ALTER TABLE purchases ADD COLUMN IF NOT EXISTS rebate_formula TEXT;
 
     CREATE TABLE IF NOT EXISTS supplier_payment_audit (
       id SERIAL PRIMARY KEY,
@@ -3041,6 +3051,32 @@ const initializeDatabase = async () => {
       edited_by INTEGER REFERENCES users(id),
       edited_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
     );
+
+    -- One firm that is both a customer and a supplier (2 Dec 2026, migration 030). The owner links
+    -- the two in Accounts; nothing links them by name or mobile. An unlink stamps unlinked_at and
+    -- keeps the row. A customer and a supplier can each be in at most one active link. company_id
+    -- is bare, as on suppliers and customers: companies is created by migrations, not at startup.
+    -- A set-off is one customer receipt and one supplier payment, both mode SET_OFF, carrying the
+    -- link and one shared set_off_ref; no money moves, so no cash or bank figure counts them.
+    CREATE TABLE IF NOT EXISTS party_links (
+      id SERIAL PRIMARY KEY,
+      company_id INTEGER NOT NULL,
+      customer_id INTEGER NOT NULL REFERENCES customers(id),
+      supplier_id INTEGER NOT NULL REFERENCES suppliers(id),
+      created_by INTEGER REFERENCES users(id),
+      created_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP,
+      unlinked_at TIMESTAMPTZ,
+      unlinked_by INTEGER REFERENCES users(id)
+    );
+    CREATE UNIQUE INDEX IF NOT EXISTS party_links_active_customer_uidx ON party_links (customer_id) WHERE unlinked_at IS NULL;
+    CREATE UNIQUE INDEX IF NOT EXISTS party_links_active_supplier_uidx ON party_links (supplier_id) WHERE unlinked_at IS NULL;
+    CREATE INDEX IF NOT EXISTS party_links_company_idx ON party_links (company_id);
+    ALTER TABLE customer_payments ADD COLUMN IF NOT EXISTS party_link_id INTEGER REFERENCES party_links(id);
+    ALTER TABLE customer_payments ADD COLUMN IF NOT EXISTS set_off_ref VARCHAR(64);
+    ALTER TABLE supplier_payments ADD COLUMN IF NOT EXISTS party_link_id INTEGER REFERENCES party_links(id);
+    ALTER TABLE supplier_payments ADD COLUMN IF NOT EXISTS set_off_ref VARCHAR(64);
+    CREATE INDEX IF NOT EXISTS customer_payments_set_off_ref_idx ON customer_payments (set_off_ref);
+    CREATE INDEX IF NOT EXISTS supplier_payments_set_off_ref_idx ON supplier_payments (set_off_ref);
 
     CREATE TABLE IF NOT EXISTS sale_items (
       id SERIAL PRIMARY KEY,
@@ -4586,7 +4622,9 @@ const previousDateKey = (dateValue) => {
  * balance. The two figures are answers to two different questions, which is why the caller has to
  * name the question. See `resolveMoneyScope`.
  */
-const getSupplierSummaryRows = async ({ active, search, supplierId, dateTo, branchId, companyId } = {}) => {
+// `db` (optional, the pool by default) lets the set-off read a balance on its own transaction's
+// client, after it has locked the link and both accounts. Customers take it the same way.
+const getSupplierSummaryRows = async ({ active, search, supplierId, dateTo, branchId, companyId, db = null } = {}) => {
   const scope = resolveMoneyScope({ branchId, companyId });
   if (scope.isCompany) await assertCompanyBranchLink();
   // Only this company's suppliers (or ones with no company recorded). In branch scope the company
@@ -4621,7 +4659,7 @@ const getSupplierSummaryRows = async ({ active, search, supplierId, dateTo, bran
     )`);
   }
   const whereClause = filters.length ? `WHERE ${filters.join(" AND ")}` : "";
-  const result = await pool.query(
+  const result = await (db || pool).query(
     `
     WITH purchase_summary AS (
       SELECT
@@ -4883,7 +4921,7 @@ const SALE_CUSTOMER_MATCH_LATERAL_SQL = `JOIN LATERAL (
         LIMIT 1
       ) matched ON TRUE`;
 
-const getCustomerSummaryRows = async ({ active, search, customerId, dateTo, branchId, companyId } = {}) => {
+const getCustomerSummaryRows = async ({ active, search, customerId, dateTo, branchId, companyId, db = null } = {}) => {
   const scope = resolveMoneyScope({ branchId, companyId });
   if (scope.isCompany) await assertCompanyBranchLink();
   // Only this company's customers (or ones with no company recorded), as for suppliers.
@@ -4923,7 +4961,7 @@ const getCustomerSummaryRows = async ({ active, search, customerId, dateTo, bran
         WHERE ob.active IS DISTINCT FROM FALSE
           AND ob.company_id IS NOT DISTINCT FROM (SELECT company_id FROM branches WHERE id = $1)
       ) = 1 THEN COALESCE(c.opening_balance, 0) ELSE 0 END`;
-  const result = await pool.query(
+  const result = await (db || pool).query(
     `
     WITH sale_summary AS (
       SELECT
@@ -5246,6 +5284,8 @@ const getCashBookReport = async ({
       WHERE cp.branch_id = $2
         AND cp.cancelled = FALSE
         AND cp.payment_date <= $1
+        -- A set-off (customer and supplier settled against each other) moves no money.
+        AND cp.payment_mode IS DISTINCT FROM 'SET_OFF'
       UNION ALL
       -- A pending bill completed later is paid on its payment_date, not its arrival date.
       SELECT
@@ -5289,6 +5329,7 @@ const getCashBookReport = async ({
       WHERE sp.branch_id = $2
         AND sp.cancelled = FALSE
         AND sp.payment_date <= $1
+        AND sp.payment_mode IS DISTINCT FROM 'SET_OFF'
       UNION ALL
       SELECT
         e.expense_date AS date,
@@ -5688,7 +5729,7 @@ const getDashboardSummary = async (branchId) => {
     `, [branchId]),
     readDashboardMetric("todaySupplierPayments", `
       SELECT
-        COALESCE((SELECT SUM(payment_amount) FROM supplier_payments WHERE branch_id = $1 AND payment_date = CURRENT_DATE AND cancelled = FALSE), 0)
+        COALESCE((SELECT SUM(payment_amount) FROM supplier_payments WHERE branch_id = $1 AND payment_date = CURRENT_DATE AND cancelled = FALSE AND payment_mode IS DISTINCT FROM 'SET_OFF'), 0)
         + COALESCE((SELECT SUM(paid_amount) FROM purchases WHERE branch_id = $1 AND COALESCE(payment_date, purchase_date) = CURRENT_DATE AND COALESCE(purchase_status, 'ACTIVE') <> 'CANCELLED' AND COALESCE(purchase_bill_status, 'BILL_COMPLETED') = 'BILL_COMPLETED'), 0) AS value
     `, [branchId]),
     readDashboardMetric("supplier_count", "SELECT COALESCE(COUNT(*), 0) AS value FROM suppliers"),
@@ -11576,6 +11617,25 @@ const deliverySettingsHandlers = deliverySettings.createDeliverySettingsHandlers
 app.get("/api/v3/delivery-settings", deliverySettingsHandlers.getHandler);
 app.put("/api/v3/delivery-settings", deliverySettingsHandlers.putHandler);
 
+/**
+ * The `formula` a rebate slab save sent (2 Dec 2026, `rebateFormula.js`).
+ *
+ * `{ sent: false }` when the body has no `formula` key, so an older app's save keeps the slab's
+ * formula rather than wiping it. Blank (null or "") is `{ sent: true, formula: null }`: the slab
+ * goes back to its percent. Anything else must pass `validateRebateFormula` and is stored the way
+ * the app writes it (`amount × 105 / 107`); otherwise `{ error }` with the parser's sentence.
+ */
+const readRebateFormulaInput = (body) => {
+  if (!body || !Object.prototype.hasOwnProperty.call(body, "formula") || body.formula === undefined) {
+    return { sent: false, formula: null };
+  }
+  if (rebateFormula.isBlankRebateFormula(body.formula)) return { sent: true, formula: null };
+  if (typeof body.formula !== "string") return { error: "Type the formula as text, like amount × 105 / 107." };
+  const checked = rebateFormula.validateRebateFormula(body.formula);
+  if (!checked.ok) return { error: checked.error };
+  return { sent: true, formula: checked.normalized };
+};
+
 app.post("/settings/rebate-rules", async (req, res) => {
   try {
     const { rule_name, pay_within_days, rebate_percent, active } = req.body;
@@ -11586,13 +11646,17 @@ app.post("/settings/rebate-rules", async (req, res) => {
     if (!rule_name?.trim() || !Number.isInteger(parsedDays) || parsedPercent === null) {
       return res.status(400).json({ message: "Enter valid rebate rule details" });
     }
+    const formulaInput = readRebateFormulaInput(req.body);
+    if (formulaInput.error) {
+      return res.status(400).json({ code: "INVALID_REBATE_FORMULA", message: formulaInput.error });
+    }
     const result = await pool.query(
       `
-      INSERT INTO rebate_rules (rule_name, pay_within_days, rebate_percent, active, updated_by)
-      VALUES ($1, $2, $3, $4, $5)
+      INSERT INTO rebate_rules (rule_name, pay_within_days, rebate_percent, active, updated_by, formula)
+      VALUES ($1, $2, $3, $4, $5, $6)
       RETURNING *
       `,
-      [rule_name.trim(), parsedDays, parsedPercent, active !== false, manager.id]
+      [rule_name.trim(), parsedDays, parsedPercent, active !== false, manager.id, formulaInput.formula]
     );
     return res.status(201).json(result.rows[0]);
   } catch (error) {
@@ -11612,14 +11676,20 @@ app.put("/settings/rebate-rules/:id", async (req, res) => {
     if (!ruleId || !rule_name?.trim() || !Number.isInteger(parsedDays) || parsedPercent === null) {
       return res.status(400).json({ message: "Enter valid rebate rule details" });
     }
+    const formulaInput = readRebateFormulaInput(req.body);
+    if (formulaInput.error) {
+      return res.status(400).json({ code: "INVALID_REBATE_FORMULA", message: formulaInput.error });
+    }
+    // No `formula` in the body (an older app) keeps the slab's formula as it is.
     const result = await pool.query(
       `
       UPDATE rebate_rules
-      SET rule_name = $1, pay_within_days = $2, rebate_percent = $3, active = $4, updated_by = $5, updated_at = CURRENT_TIMESTAMP
+      SET rule_name = $1, pay_within_days = $2, rebate_percent = $3, active = $4, updated_by = $5, updated_at = CURRENT_TIMESTAMP,
+          formula = CASE WHEN $7::BOOLEAN THEN $8::TEXT ELSE formula END
       WHERE id = $6
       RETURNING *
       `,
-      [rule_name.trim(), parsedDays, parsedPercent, active !== false, manager.id, ruleId]
+      [rule_name.trim(), parsedDays, parsedPercent, active !== false, manager.id, ruleId, formulaInput.sent, formulaInput.formula]
     );
     return result.rows[0] ? res.json(result.rows[0]) : res.status(404).json({ message: "Rebate rule not found" });
   } catch (error) {
@@ -19020,6 +19090,26 @@ app.get("/sale-rate-history", async (req, res) => {
 });
 
 /**
+ * This company's active customer-supplier links (2 Dec 2026, `partyLinks.js`). `companyId` is
+ * required, as for `loadUnifiedAccounts`: a link is a company fact.
+ */
+const loadActivePartyLinks = async ({ companyId, linkId = null, db = null } = {}) => {
+  if (!parsePositiveInteger(companyId)) throw new Error("loadActivePartyLinks requires a companyId");
+  const values = [companyId];
+  const linkFilter = linkId ? `AND id = $${values.push(linkId)}` : "";
+  const result = await (db || pool).query(
+    `
+    SELECT id, company_id, customer_id, supplier_id, created_by, created_at
+    FROM party_links
+    WHERE company_id = $1 AND unlinked_at IS NULL ${linkFilter}
+    ORDER BY id
+    `,
+    values
+  );
+  return result.rows;
+};
+
+/**
  * Customers, suppliers and standalone accounts as one directory, with company-level balances.
  *
  * `accounts` has no `branch_id` — like `customers` and `suppliers` it is company-wide master data —
@@ -19031,11 +19121,32 @@ const loadUnifiedAccounts = async ({ companyId } = {}) => {
   if (!parsePositiveInteger(companyId)) {
     throw new Error("loadUnifiedAccounts requires a companyId");
   }
-  const [customerRows, supplierRows, genericRows] = await Promise.all([
+  const [customerRows, supplierRows, genericRows, linkRows] = await Promise.all([
     getCustomerSummaryRows({ companyId }),
     getSupplierSummaryRows({ companyId }),
     pool.query("SELECT * FROM accounts ORDER BY active DESC, account_name"),
+    loadActivePartyLinks({ companyId }),
   ]);
+  // A customer and a supplier the owner marked as the same firm (2 Dec 2026). Each row keeps its own
+  // gross balance -- every total is still the sum of these -- and also names its partner and the
+  // pair's combined figure. A link whose other half is not in this company's list is not shown.
+  const customerBalance = new Map(customerRows.map((row) => [String(row.id), Number(row.outstanding_balance || 0)]));
+  const supplierBalance = new Map(supplierRows.map((row) => [String(row.id), Number(row.outstanding_balance || 0)]));
+  const linkByCustomer = new Map();
+  const linkBySupplier = new Map();
+  for (const link of linkRows) {
+    const customerKey = String(link.customer_id);
+    const supplierKey = String(link.supplier_id);
+    if (!customerBalance.has(customerKey) || !supplierBalance.has(supplierKey)) continue;
+    const pair = {
+      party_link_id: link.id,
+      party_account_key: `PARTY-${link.id}`,
+      party_net: partyLinkRules.partyNet({ receivable: customerBalance.get(customerKey), payable: supplierBalance.get(supplierKey) }),
+    };
+    linkByCustomer.set(customerKey, { ...pair, linked_account_key: `SUPPLIER-${link.supplier_id}` });
+    linkBySupplier.set(supplierKey, { ...pair, linked_account_key: `CUSTOMER-${link.customer_id}` });
+  }
+  const unlinked = { party_link_id: null, party_account_key: null, linked_account_key: null, party_net: null };
   return [
     ...customerRows.map((account) => ({
       ...account,
@@ -19048,6 +19159,7 @@ const loadUnifiedAccounts = async ({ companyId } = {}) => {
       outstanding_balance: Number(account.outstanding_balance || 0),
       receivable_balance: Number(account.outstanding_balance || 0),
       payable_balance: 0,
+      ...(linkByCustomer.get(String(account.id)) || unlinked),
     })),
     ...supplierRows.map((account) => ({
       ...account,
@@ -19060,6 +19172,7 @@ const loadUnifiedAccounts = async ({ companyId } = {}) => {
       outstanding_balance: Number(account.outstanding_balance || 0),
       receivable_balance: 0,
       payable_balance: Number(account.outstanding_balance || 0),
+      ...(linkBySupplier.get(String(account.id)) || unlinked),
     })),
     ...genericRows.rows.map((account) => ({
       ...account,
@@ -19287,9 +19400,9 @@ const recordSupplierPayment = async ({
       INSERT INTO supplier_payments (
         supplier_id, payment_date, payment_amount, rebate_amount, payment_mode,
         reference_number, remarks, branch_id, created_by,
-        purchase_id, rebate_days, rebate_percent, rebate_rule_name
+        purchase_id, rebate_days, rebate_percent, rebate_rule_name, rebate_formula
       )
-      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
+      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
       RETURNING *
       `,
       [
@@ -19297,6 +19410,8 @@ const recordSupplierPayment = async ({
         referenceNumber, remarks, branchId, actorId,
         bill.id, decision.days, earned ? decision.percent : 0,
         earned ? String(decision.rule.rule_name || "").slice(0, 120) || null : null,
+        // The slab formula that decided it; rebate_percent is then its effective percent.
+        earned ? decision.formula || null : null,
       ]
     );
     await client.query("COMMIT");
@@ -19394,6 +19509,8 @@ const getUnifiedPaymentRows = async ({ accountKey, companyId } = {}) => {
         cp.cancellation_reason,
         cp.edited_at,
         cp.edit_reason,
+        cp.party_link_id,
+        cp.set_off_ref,
         cp.created_at
       FROM customer_payments cp
       JOIN customers c ON c.id = cp.customer_id
@@ -19428,6 +19545,8 @@ const getUnifiedPaymentRows = async ({ accountKey, companyId } = {}) => {
         sp.cancellation_reason,
         sp.edited_at,
         sp.edit_reason,
+        sp.party_link_id,
+        sp.set_off_ref,
         sp.created_at
       FROM supplier_payments sp
       JOIN suppliers s ON s.id = sp.supplier_id
@@ -19767,158 +19886,232 @@ app.get("/accounts/outstanding", async (req, res) => {
   }
 });
 
+/**
+ * One customer's ledger in Accounts, ending on the balance the account list shows. Null when the
+ * customer is not in this company's list. Each row carries `created_at`, which the combined ledger
+ * of a linked firm orders by; the screen ignores it.
+ */
+const loadCustomerAccountLedger = async ({ customerId, companyId }) => {
+  const customers = await getCustomerSummaryRows({ customerId, companyId });
+  if (customers.length === 0) return null;
+  const ledgerResult = await pool.query(
+    `
+    SELECT *
+    FROM (
+      SELECT s.sale_date AS date, 'Sale' AS transaction_type,
+        COALESCE(s.invoice_no, 'Sale #' || s.id) AS invoice_no,
+        s.total_amount AS sale_amount,
+        s.payment_mode,
+        s.total_amount AS debit,
+        COALESCE(pay.total_paid, 0) AS credit,
+        s.total_amount - COALESCE(pay.total_paid, 0) AS delta,
+        COALESCE(s.customer_name, c.customer_name, 'Walk-in Customer') || ' - ' || COALESCE(s.invoice_no, 'Sale #' || s.id) AS remarks,
+        s.created_at
+      FROM sales s
+      ${SALE_CUSTOMER_MATCH_LATERAL_SQL}
+      JOIN customers c ON c.id = matched.customer_id
+      LEFT JOIN (
+        SELECT sale_id, SUM(amount) AS total_paid
+        FROM sale_payments
+        WHERE payment_mode IS DISTINCT FROM 'CREDIT'
+        GROUP BY sale_id
+      ) pay ON pay.sale_id = s.id
+      WHERE matched.customer_id = $1
+        AND s.sale_status <> 'CANCELLED'
+        AND s.branch_id IN (SELECT id FROM branches WHERE company_id = $2)
+      UNION ALL
+      SELECT cp.payment_date AS date,
+        CASE WHEN cp.payment_mode = 'SET_OFF' THEN 'Set-off' ELSE 'Customer Payment' END AS transaction_type,
+        COALESCE(cp.reference_number, '') AS invoice_no,
+        0::NUMERIC AS sale_amount,
+        cp.payment_mode,
+        0 AS debit,
+        cp.payment_amount AS credit,
+        -cp.payment_amount AS delta,
+        COALESCE(cp.remarks, cp.reference_number, 'Customer payment') AS remarks,
+        cp.created_at
+      FROM customer_payments cp
+      WHERE cp.customer_id = $1 AND cp.cancelled = FALSE
+        AND cp.branch_id IN (SELECT id FROM branches WHERE company_id = $2)
+      UNION ALL
+      -- Credit-note returns only, matched through the bill as getCustomerSummaryRows matches
+      -- them, so this ledger ends on the balance the account list shows.
+      SELECT sr.return_date AS date, 'Sale Return' AS transaction_type,
+        COALESCE(sr.return_no, 'RET-' || sr.id) AS invoice_no,
+        0::NUMERIC AS sale_amount,
+        sr.refund_type AS payment_mode,
+        0 AS debit,
+        sr.total_return_amount AS credit,
+        -sr.total_return_amount AS delta,
+        'Return ' || COALESCE(sr.return_no, 'RET-' || sr.id) || ' against ' || COALESCE(s.invoice_no, 'Sale #' || s.id) || ' (' || sr.refund_type || ')' AS remarks,
+        sr.created_at
+      FROM sale_returns sr
+      JOIN sales s ON s.id = sr.sale_id
+      ${SALE_CUSTOMER_MATCH_LATERAL_SQL}
+      WHERE matched.customer_id = $1
+        AND sr.refund_type IN ${saleReturnRules.CUSTOMER_CREDIT_REFUND_TYPES_SQL}
+        AND s.sale_status <> 'CANCELLED'
+        AND s.branch_id IN (SELECT id FROM branches WHERE company_id = $2)
+    ) entries
+    ORDER BY date, created_at
+    `,
+    [customerId, companyId]
+  );
+  let balance = Number(customers[0].opening_balance || 0);
+  const ledger = [];
+  if (balance > 0) {
+    ledger.push({ date: toDateKey(customers[0].created_at), transaction_type: "Opening Balance", debit: balance, credit: 0, balance, remarks: "Opening customer receivable balance" });
+  }
+  for (const row of ledgerResult.rows) {
+    balance = roundCurrency(balance + Number(row.delta || 0));
+    ledger.push({
+      date: toDateKey(row.date),
+      invoice_no: row.invoice_no || "",
+      transaction_type: row.transaction_type,
+      sale_amount: Number(row.sale_amount || 0),
+      payment_mode: row.payment_mode || "",
+      debit: Number(row.debit || 0),
+      credit: Number(row.credit || 0),
+      balance,
+      remarks: row.remarks || "",
+      created_at: row.created_at || null,
+    });
+  }
+  return { account: customers[0], ledger };
+};
+
+/** One supplier's ledger in Accounts; see `loadCustomerAccountLedger`. Null when not found. */
+const loadSupplierAccountLedger = async ({ supplierId, companyId }) => {
+  const supplierPayload = await pool.query("SELECT * FROM suppliers WHERE id = $1", [supplierId]);
+  if (supplierPayload.rows.length === 0) return null;
+  const suppliers = await getSupplierSummaryRows({ supplierId, companyId });
+  const ledgerResult = await pool.query(
+    `
+    SELECT *
+    FROM (
+      SELECT p.purchase_date AS date, 'Purchase' AS transaction_type,
+        COALESCE(NULLIF(p.gross_amount, 0), p.total_amount, 0) AS debit,
+        COALESCE(p.rebate_amount, 0) + COALESCE(p.paid_amount, 0) AS credit,
+        COALESCE(NULLIF(p.gross_amount, 0), p.total_amount, 0) - COALESCE(p.rebate_amount, 0) - COALESCE(p.paid_amount, 0) AS delta,
+        p.supplier_name AS account_name,
+        COALESCE(p.payment_timing, '') AS remarks,
+        '' AS payment_mode,
+        p.created_at
+      FROM purchases p
+      WHERE p.supplier_id = $1
+        AND p.branch_id IN (SELECT id FROM branches WHERE company_id = $2)
+        AND COALESCE(p.purchase_status, 'ACTIVE') <> 'CANCELLED'
+        AND COALESCE(p.purchase_bill_status, 'BILL_COMPLETED') = 'BILL_COMPLETED'
+      UNION ALL
+      SELECT sp.payment_date AS date,
+        CASE
+          WHEN sp.payment_mode = 'SET_OFF' THEN 'Set-off'
+          WHEN sp.rebate_amount > 0 AND sp.payment_amount = 0 THEN 'Rebate'
+          ELSE 'Supplier Payment'
+        END AS transaction_type,
+        0 AS debit,
+        sp.payment_amount + sp.rebate_amount AS credit,
+        -(sp.payment_amount + sp.rebate_amount) AS delta,
+        s.supplier_name AS account_name,
+        COALESCE(sp.remarks, sp.reference_number, '') AS remarks,
+        sp.payment_mode,
+        sp.created_at
+      FROM supplier_payments sp
+      JOIN suppliers s ON s.id = sp.supplier_id
+      WHERE sp.supplier_id = $1 AND sp.cancelled = FALSE
+        AND sp.branch_id IN (SELECT id FROM branches WHERE company_id = $2)
+    ) entries
+    ORDER BY date, created_at
+    `,
+    [supplierId, companyId]
+  );
+  let balance = Number(suppliers[0]?.opening_balance || 0);
+  const ledger = [];
+  if (balance > 0) {
+    ledger.push({ date: toDateKey(suppliers[0].created_at), transaction_type: "Opening Balance", debit: balance, credit: 0, balance, remarks: "Opening supplier payable balance" });
+  }
+  for (const row of ledgerResult.rows) {
+    balance = roundCurrency(balance + Number(row.delta || 0));
+    ledger.push({
+      date: toDateKey(row.date),
+      transaction_type: row.transaction_type,
+      payment_mode: row.payment_mode || "",
+      debit: Number(row.debit || 0),
+      credit: Number(row.credit || 0),
+      balance,
+      remarks: row.remarks || "",
+      created_at: row.created_at || null,
+    });
+  }
+  return { account: suppliers[0] || supplierPayload.rows[0], ledger };
+};
+
+/**
+ * The combined ledger of a linked firm (`PARTY-<linkId>`): the customer's and the supplier's
+ * ledgers merged by date, one running balance, + they owe us (`partyLinks.mergePartyLedgers`).
+ * Null when the link is not an active one of this company, or either half is not in its lists.
+ */
+const loadPartyAccountLedger = async ({ linkId, companyId }) => {
+  const [link] = await loadActivePartyLinks({ companyId, linkId });
+  if (!link) return null;
+  const [customerLedger, supplierLedger] = await Promise.all([
+    loadCustomerAccountLedger({ customerId: link.customer_id, companyId }),
+    loadSupplierAccountLedger({ supplierId: link.supplier_id, companyId }),
+  ]);
+  if (!customerLedger || !supplierLedger) return null;
+  const customer = customerLedger.account;
+  const supplier = supplierLedger.account;
+  // A supplier row from outside this company's list carries no balance; it is not this pair.
+  if (supplier.outstanding_balance === undefined) return null;
+  const receivable = roundCurrency(Number(customer.outstanding_balance || 0));
+  const payable = roundCurrency(Number(supplier.outstanding_balance || 0));
+  return {
+    account: {
+      account_key: `PARTY-${link.id}`,
+      source: "PARTY",
+      source_id: link.id,
+      party_link_id: link.id,
+      account_type: "PARTY",
+      account_name: partyLinkRules.partyDisplayName({ customer, supplier }),
+      customer_account_key: `CUSTOMER-${customer.id}`,
+      supplier_account_key: `SUPPLIER-${supplier.id}`,
+      customer_name: customer.customer_name,
+      supplier_name: supplier.supplier_name,
+      mobile_number: customer.mobile_number || supplier.mobile_number || null,
+      whatsapp_number: customer.whatsapp_number || supplier.whatsapp_number || null,
+      whatsapp_opt_in: customer.whatsapp_opt_in !== false && supplier.whatsapp_opt_in !== false,
+      receivable_balance: receivable,
+      payable_balance: payable,
+      party_net: partyLinkRules.partyNet({ receivable, payable }),
+      set_off_limit: partyLinkRules.setOffLimit({ receivable, payable }),
+    },
+    ledger: partyLinkRules.mergePartyLedgers({
+      customerLedger: customerLedger.ledger,
+      supplierLedger: supplierLedger.ledger,
+    }),
+  };
+};
+
 app.get("/accounts/ledger", async (req, res) => {
   try {
     const accountKey = String(req.query.account_key || "");
+    const partyLinkId = partyLinkRules.parsePartyAccountKey(accountKey);
+    if (partyLinkId) {
+      const payload = await loadPartyAccountLedger({ linkId: partyLinkId, companyId: req.auth.companyId });
+      return res.json(payload || { account: null, ledger: [] });
+    }
     const [source, idValue] = accountKey.split("-");
     const sourceId = parsePositiveInteger(Number(idValue));
     if (!sourceId || !["CUSTOMER", "SUPPLIER", "ACCOUNT"].includes(source)) {
       return res.json({ account: null, ledger: [] });
     }
     if (source === "CUSTOMER") {
-      const customers = await getCustomerSummaryRows({ customerId: sourceId, companyId: req.auth.companyId });
-      if (customers.length === 0) return res.json({ account: null, ledger: [] });
-      const ledgerResult = await pool.query(
-        `
-        SELECT *
-        FROM (
-          SELECT s.sale_date AS date, 'Sale' AS transaction_type,
-            COALESCE(s.invoice_no, 'Sale #' || s.id) AS invoice_no,
-            s.total_amount AS sale_amount,
-            s.payment_mode,
-            s.total_amount AS debit,
-            COALESCE(pay.total_paid, 0) AS credit,
-            s.total_amount - COALESCE(pay.total_paid, 0) AS delta,
-            COALESCE(s.customer_name, c.customer_name, 'Walk-in Customer') || ' - ' || COALESCE(s.invoice_no, 'Sale #' || s.id) AS remarks,
-            s.created_at
-          FROM sales s
-          ${SALE_CUSTOMER_MATCH_LATERAL_SQL}
-          JOIN customers c ON c.id = matched.customer_id
-          LEFT JOIN (
-            SELECT sale_id, SUM(amount) AS total_paid
-            FROM sale_payments
-            WHERE payment_mode IS DISTINCT FROM 'CREDIT'
-            GROUP BY sale_id
-          ) pay ON pay.sale_id = s.id
-          WHERE matched.customer_id = $1
-            AND s.sale_status <> 'CANCELLED'
-            AND s.branch_id IN (SELECT id FROM branches WHERE company_id = $2)
-          UNION ALL
-          SELECT cp.payment_date AS date, 'Customer Payment' AS transaction_type,
-            COALESCE(cp.reference_number, '') AS invoice_no,
-            0::NUMERIC AS sale_amount,
-            cp.payment_mode,
-            0 AS debit,
-            cp.payment_amount AS credit,
-            -cp.payment_amount AS delta,
-            COALESCE(cp.remarks, cp.reference_number, 'Customer payment') AS remarks,
-            cp.created_at
-          FROM customer_payments cp
-          WHERE cp.customer_id = $1 AND cp.cancelled = FALSE
-            AND cp.branch_id IN (SELECT id FROM branches WHERE company_id = $2)
-          UNION ALL
-          -- Credit-note returns only, matched through the bill as getCustomerSummaryRows matches
-          -- them, so this ledger ends on the balance the account list shows.
-          SELECT sr.return_date AS date, 'Sale Return' AS transaction_type,
-            COALESCE(sr.return_no, 'RET-' || sr.id) AS invoice_no,
-            0::NUMERIC AS sale_amount,
-            sr.refund_type AS payment_mode,
-            0 AS debit,
-            sr.total_return_amount AS credit,
-            -sr.total_return_amount AS delta,
-            'Return ' || COALESCE(sr.return_no, 'RET-' || sr.id) || ' against ' || COALESCE(s.invoice_no, 'Sale #' || s.id) || ' (' || sr.refund_type || ')' AS remarks,
-            sr.created_at
-          FROM sale_returns sr
-          JOIN sales s ON s.id = sr.sale_id
-          ${SALE_CUSTOMER_MATCH_LATERAL_SQL}
-          WHERE matched.customer_id = $1
-            AND sr.refund_type IN ${saleReturnRules.CUSTOMER_CREDIT_REFUND_TYPES_SQL}
-            AND s.sale_status <> 'CANCELLED'
-            AND s.branch_id IN (SELECT id FROM branches WHERE company_id = $2)
-        ) entries
-        ORDER BY date, created_at
-        `,
-        [sourceId, req.auth.companyId]
-      );
-      let balance = Number(customers[0].opening_balance || 0);
-      const ledger = [];
-      if (balance > 0) {
-        ledger.push({ date: toDateKey(customers[0].created_at), transaction_type: "Opening Balance", debit: balance, credit: 0, balance, remarks: "Opening customer receivable balance" });
-      }
-      for (const row of ledgerResult.rows) {
-        balance = roundCurrency(balance + Number(row.delta || 0));
-        ledger.push({
-          date: toDateKey(row.date),
-          invoice_no: row.invoice_no || "",
-          transaction_type: row.transaction_type,
-          sale_amount: Number(row.sale_amount || 0),
-          payment_mode: row.payment_mode || "",
-          debit: Number(row.debit || 0),
-          credit: Number(row.credit || 0),
-          balance,
-          remarks: row.remarks || "",
-        });
-      }
-      return res.json({ account: customers[0], ledger });
+      const payload = await loadCustomerAccountLedger({ customerId: sourceId, companyId: req.auth.companyId });
+      return res.json(payload || { account: null, ledger: [] });
     }
     if (source === "SUPPLIER") {
-      const supplierPayload = await pool.query("SELECT * FROM suppliers WHERE id = $1", [sourceId]);
-      if (supplierPayload.rows.length === 0) return res.json({ account: null, ledger: [] });
-      const ledgerPayload = await (async () => {
-        const suppliers = await getSupplierSummaryRows({ supplierId: sourceId, companyId: req.auth.companyId });
-        const ledgerResult = await pool.query(
-          `
-          SELECT *
-          FROM (
-            SELECT p.purchase_date AS date, 'Purchase' AS transaction_type,
-              COALESCE(NULLIF(p.gross_amount, 0), p.total_amount, 0) AS debit,
-              COALESCE(p.rebate_amount, 0) + COALESCE(p.paid_amount, 0) AS credit,
-              COALESCE(NULLIF(p.gross_amount, 0), p.total_amount, 0) - COALESCE(p.rebate_amount, 0) - COALESCE(p.paid_amount, 0) AS delta,
-              p.supplier_name AS account_name,
-              COALESCE(p.payment_timing, '') AS remarks,
-              p.created_at
-            FROM purchases p
-            WHERE p.supplier_id = $1
-              AND p.branch_id IN (SELECT id FROM branches WHERE company_id = $2)
-              AND COALESCE(p.purchase_status, 'ACTIVE') <> 'CANCELLED'
-              AND COALESCE(p.purchase_bill_status, 'BILL_COMPLETED') = 'BILL_COMPLETED'
-            UNION ALL
-            SELECT sp.payment_date AS date,
-              CASE WHEN sp.rebate_amount > 0 AND sp.payment_amount = 0 THEN 'Rebate' ELSE 'Supplier Payment' END AS transaction_type,
-              0 AS debit,
-              sp.payment_amount + sp.rebate_amount AS credit,
-              -(sp.payment_amount + sp.rebate_amount) AS delta,
-              s.supplier_name AS account_name,
-              COALESCE(sp.remarks, sp.reference_number, '') AS remarks,
-              sp.created_at
-            FROM supplier_payments sp
-            JOIN suppliers s ON s.id = sp.supplier_id
-            WHERE sp.supplier_id = $1 AND sp.cancelled = FALSE
-              AND sp.branch_id IN (SELECT id FROM branches WHERE company_id = $2)
-          ) entries
-          ORDER BY date, created_at
-          `,
-          [sourceId, req.auth.companyId]
-        );
-        let balance = Number(suppliers[0]?.opening_balance || 0);
-        const ledger = [];
-        if (balance > 0) {
-          ledger.push({ date: toDateKey(suppliers[0].created_at), transaction_type: "Opening Balance", debit: balance, credit: 0, balance, remarks: "Opening supplier payable balance" });
-        }
-        for (const row of ledgerResult.rows) {
-          balance = roundCurrency(balance + Number(row.delta || 0));
-          ledger.push({
-            date: toDateKey(row.date),
-            transaction_type: row.transaction_type,
-            debit: Number(row.debit || 0),
-            credit: Number(row.credit || 0),
-            balance,
-            remarks: row.remarks || "",
-          });
-        }
-        return { account: suppliers[0] || supplierPayload.rows[0], ledger };
-      })();
-      return res.json(ledgerPayload);
+      const payload = await loadSupplierAccountLedger({ supplierId: sourceId, companyId: req.auth.companyId });
+      return res.json(payload || { account: null, ledger: [] });
     }
     const accountResult = await pool.query("SELECT * FROM accounts WHERE id = $1", [sourceId]);
     const account = accountResult.rows[0];
@@ -19939,6 +20132,312 @@ app.get("/accounts/ledger", async (req, res) => {
     console.error(error);
     return res.status(500).json({ message: "Error Loading Account Ledger" });
   }
+});
+
+/**
+ * Link one customer and one supplier as the same firm (2 Dec 2026, `partyLinks.js`). Owner or Admin
+ * only: the owner chooses, nothing is linked by name or mobile. Both accounts must be this company's
+ * (or carry no company, as the account list shows them), the Walk-in system customer is refused,
+ * and each side may be in one active link only (a partial unique index backs the check).
+ */
+app.post("/accounts/party-links", async (req, res) => {
+  const customerId = parsePositiveInteger(req.body.customer_id);
+  const supplierId = parsePositiveInteger(req.body.supplier_id);
+  if (!customerId || !supplierId) {
+    return res.status(400).json({ code: "PARTY_LINK_ACCOUNTS_REQUIRED", message: "Choose one customer and one supplier." });
+  }
+  const companyId = parsePositiveInteger(req.auth.companyId);
+  if (!companyId) {
+    return res.status(403).json({ code: "COMPANY_SCOPE_REQUIRED", message: "This session has no company, so accounts cannot be linked." });
+  }
+  const manager = await requireRateManager(req.auth.userId).catch(() => null);
+  if (!manager) {
+    return res.status(403).json({ code: "PARTY_LINK_OWNER_ADMIN_ONLY", message: "Only the Owner or an Admin can mark two accounts as the same firm." });
+  }
+  const client = await pool.connect();
+  try {
+    await client.query("BEGIN");
+    const refuse = async (status, body) => {
+      await client.query("ROLLBACK");
+      return res.status(status).json(body);
+    };
+    const customerResult = await client.query(
+      `
+      SELECT id, customer_name, system_account
+      FROM customers
+      WHERE id = $1 AND (company_id IS NULL OR company_id = $2)
+      FOR UPDATE
+      `,
+      [customerId, companyId]
+    );
+    const customer = customerResult.rows[0];
+    if (!customer) return await refuse(404, { code: "CUSTOMER_NOT_FOUND", message: "That customer was not found. Refresh the list and try again." });
+    if (customer.system_account === true) {
+      return await refuse(400, { code: "SYSTEM_ACCOUNT_NOT_LINKABLE", message: "The Walk-in customer cannot be linked to a supplier." });
+    }
+    const supplierResult = await client.query(
+      `
+      SELECT id, supplier_name
+      FROM suppliers
+      WHERE id = $1 AND (company_id IS NULL OR company_id = $2)
+      FOR UPDATE
+      `,
+      [supplierId, companyId]
+    );
+    if (!supplierResult.rows[0]) {
+      return await refuse(404, { code: "SUPPLIER_NOT_FOUND", message: "That supplier was not found. Refresh the list and try again." });
+    }
+    const existing = await client.query(
+      `
+      SELECT id, customer_id, supplier_id
+      FROM party_links
+      WHERE company_id = $1 AND unlinked_at IS NULL AND (customer_id = $2 OR supplier_id = $3)
+      `,
+      [companyId, customerId, supplierId]
+    );
+    if (existing.rows.length > 0) {
+      const sameCustomer = existing.rows.some((row) => Number(row.customer_id) === customerId);
+      return await refuse(409, {
+        code: "PARTY_ALREADY_LINKED",
+        message: sameCustomer
+          ? "This customer is already linked to a supplier. Unlink it first."
+          : "This supplier is already linked to a customer. Unlink it first.",
+      });
+    }
+    const inserted = await client.query(
+      `
+      INSERT INTO party_links (company_id, customer_id, supplier_id, created_by)
+      VALUES ($1, $2, $3, $4)
+      RETURNING *
+      `,
+      [companyId, customerId, supplierId, req.auth.userId]
+    );
+    await client.query("COMMIT");
+    return res.status(201).json({ ...inserted.rows[0], party_account_key: `PARTY-${inserted.rows[0].id}` });
+  } catch (error) {
+    await client.query("ROLLBACK").catch(() => {});
+    if (error.code === "23505") {
+      return res.status(409).json({ code: "PARTY_ALREADY_LINKED", message: "One of these accounts is already linked. Unlink it first." });
+    }
+    console.error(error);
+    return res.status(500).json({ message: "Error Linking Accounts" });
+  } finally {
+    client.release();
+  }
+});
+
+/** Unlink: stamps unlinked_at and keeps the row, and every set-off made under it stays as it is. */
+app.delete("/accounts/party-links/:id", async (req, res) => {
+  try {
+    const linkId = parsePositiveInteger(req.params.id);
+    if (!linkId) return res.status(400).json({ code: "PARTY_LINK_NOT_FOUND", message: "Choose the link again." });
+    const companyId = parsePositiveInteger(req.auth.companyId);
+    if (!companyId) {
+      return res.status(403).json({ code: "COMPANY_SCOPE_REQUIRED", message: "This session has no company, so nothing can be unlinked." });
+    }
+    const manager = await requireRateManager(req.auth.userId);
+    if (!manager) {
+      return res.status(403).json({ code: "PARTY_LINK_OWNER_ADMIN_ONLY", message: "Only the Owner or an Admin can unlink two accounts." });
+    }
+    const result = await pool.query(
+      `
+      UPDATE party_links
+      SET unlinked_at = CURRENT_TIMESTAMP, unlinked_by = $1
+      WHERE id = $2 AND company_id = $3 AND unlinked_at IS NULL
+      RETURNING *
+      `,
+      [req.auth.userId, linkId, companyId]
+    );
+    if (!result.rows[0]) {
+      return res.status(404).json({ code: "PARTY_LINK_NOT_FOUND", message: "This link was not found, or is already unlinked. Refresh the list." });
+    }
+    return res.json({ success: true, link: result.rows[0] });
+  } catch (error) {
+    console.error(error);
+    return res.status(500).json({ message: "Error Unlinking Accounts" });
+  }
+});
+
+/**
+ * Settle a linked firm's two balances against each other (set-off). Owner or Admin only.
+ *
+ * Inside one transaction: the link is locked FOR UPDATE (so two set-offs on one firm queue), then
+ * the customer and the supplier, and only then are both balances read -- on this transaction's
+ * client, after the locks -- and the amount checked against them (`partyLinks.decideSetOff`: more
+ * than zero, and at most the smaller of what they owe us and what we owe them). It records one
+ * customer receipt and one supplier payment of that amount, both mode SET_OFF with no rebate, both
+ * at the signed-in branch, both carrying the link and one shared `set_off_ref`. No money moves, so
+ * no cash, bank or payment-mode figure counts either half; cancelling either cancels both.
+ */
+app.post("/accounts/party-links/:id/settle", async (req, res) => {
+  const linkId = parsePositiveInteger(req.params.id);
+  if (!linkId) return res.status(400).json({ code: "PARTY_LINK_NOT_FOUND", message: "Choose the firm again." });
+  const companyId = parsePositiveInteger(req.auth.companyId);
+  const branchId = parsePositiveInteger(req.auth.branchId);
+  if (!companyId || !branchId) {
+    return res.status(403).json({ code: "SCOPE_REQUIRED", message: "This session has no shop, so nothing can be settled." });
+  }
+  const today = saleReturnRules.indiaBusinessDateKey();
+  const rawDate = req.body.date ?? req.body.payment_date;
+  const settleDate = isBlankField(rawDate) ? today : String(rawDate).trim();
+  if (!isDateInput(settleDate) || settleDate > today) {
+    return res.status(400).json({ code: "INVALID_SET_OFF_DATE", message: "Enter the set-off date (today or earlier)." });
+  }
+  const note = nullableText(req.body.note);
+  const client = await pool.connect();
+  try {
+    const manager = await requireRateManager(req.auth.userId, client);
+    if (!manager) {
+      return res.status(403).json({ code: "SET_OFF_OWNER_ADMIN_ONLY", message: "Only the Owner or an Admin can settle two accounts against each other." });
+    }
+    await client.query("BEGIN");
+    const refuse = async (status, body) => {
+      await client.query("ROLLBACK");
+      return res.status(status).json(body);
+    };
+    const linkResult = await client.query(
+      `
+      SELECT id, customer_id, supplier_id
+      FROM party_links
+      WHERE id = $1 AND company_id = $2 AND unlinked_at IS NULL
+      FOR UPDATE
+      `,
+      [linkId, companyId]
+    );
+    const link = linkResult.rows[0];
+    if (!link) return await refuse(404, { code: "PARTY_LINK_NOT_FOUND", message: "This firm is not linked any more. Refresh the list." });
+    await client.query("SELECT id FROM customers WHERE id = $1 AND (company_id IS NULL OR company_id = $2) FOR UPDATE", [link.customer_id, companyId]);
+    await client.query("SELECT id FROM suppliers WHERE id = $1 AND (company_id IS NULL OR company_id = $2) FOR UPDATE", [link.supplier_id, companyId]);
+    // Re-read now, under the locks: the balances the screen showed may be minutes old.
+    const customerRows = await getCustomerSummaryRows({ customerId: link.customer_id, companyId, db: client });
+    const supplierRows = await getSupplierSummaryRows({ supplierId: link.supplier_id, companyId, db: client });
+    if (!customerRows[0] || !supplierRows[0]) {
+      return await refuse(409, { code: "PARTY_ACCOUNT_MISSING", message: "One of the two accounts is not in this company's list any more. Nothing was settled." });
+    }
+    const decision = partyLinkRules.decideSetOff({
+      amount: req.body.amount,
+      receivable: customerRows[0].outstanding_balance,
+      payable: supplierRows[0].outstanding_balance,
+    });
+    if (!decision.ok) {
+      return await refuse(decision.code === "INVALID_SET_OFF_AMOUNT" ? 400 : 409, {
+        code: decision.code,
+        message: decision.message,
+        set_off_limit: decision.limit,
+      });
+    }
+    const setOffRef = `SETOFF-${link.id}-${crypto.randomUUID()}`;
+    const referenceNumber = `Set-off ${setOffRef.slice(-8).toUpperCase()}`;
+    const customerName = customerRows[0].customer_name;
+    const supplierName = supplierRows[0].supplier_name;
+    const customerPayment = await client.query(
+      `
+      INSERT INTO customer_payments (
+        customer_id, payment_date, payment_amount, payment_mode, reference_number,
+        remarks, branch_id, created_by, party_link_id, set_off_ref
+      )
+      VALUES ($1, $2, $3, 'SET_OFF', $4, $5, $6, $7, $8, $9)
+      RETURNING *
+      `,
+      [
+        link.customer_id, settleDate, decision.amount, referenceNumber,
+        `Set-off against supplier account ${supplierName}${note ? ` | ${note}` : ""}`,
+        branchId, req.auth.userId, link.id, setOffRef,
+      ]
+    );
+    const supplierPayment = await client.query(
+      `
+      INSERT INTO supplier_payments (
+        supplier_id, payment_date, payment_amount, rebate_amount, payment_mode, reference_number,
+        remarks, branch_id, created_by, party_link_id, set_off_ref
+      )
+      VALUES ($1, $2, $3, 0, 'SET_OFF', $4, $5, $6, $7, $8, $9)
+      RETURNING *
+      `,
+      [
+        link.supplier_id, settleDate, decision.amount, referenceNumber,
+        `Set-off against customer account ${customerName}${note ? ` | ${note}` : ""}`,
+        branchId, req.auth.userId, link.id, setOffRef,
+      ]
+    );
+    await client.query("COMMIT");
+    return res.status(201).json({
+      set_off_ref: setOffRef,
+      amount: decision.amount,
+      receivable_after: decision.receivableAfter,
+      payable_after: decision.payableAfter,
+      party_net: decision.net,
+      customer_payment: customerPayment.rows[0],
+      supplier_payment: supplierPayment.rows[0],
+    });
+  } catch (error) {
+    await client.query("ROLLBACK").catch(() => {});
+    console.error(error);
+    return res.status(500).json({ message: "Error Settling Accounts" });
+  } finally {
+    client.release();
+  }
+});
+
+/**
+ * Cancel both halves of a set-off, on the caller's transaction (the routes that cancel a payment
+ * call this when the payment carries a `set_off_ref`, after checking the caller is Owner or Admin).
+ * Each half is locked, cancelled with the same reason, and gets its own CANCEL audit row.
+ */
+const cancelSetOffPair = async (client, { setOffRef, cancelledBy, reason }) => {
+  const why = `${reason} (set-off: both sides cancelled together)`;
+  const customerRows = (await client.query("SELECT * FROM customer_payments WHERE set_off_ref = $1 FOR UPDATE", [setOffRef])).rows;
+  const supplierRows = (await client.query("SELECT * FROM supplier_payments WHERE set_off_ref = $1 FOR UPDATE", [setOffRef])).rows;
+  const cancelled = { customer: [], supplier: [] };
+  for (const oldPayment of customerRows.filter((row) => !row.cancelled)) {
+    const result = await client.query(
+      `
+      UPDATE customer_payments
+      SET cancelled = TRUE, cancelled_by = $1, cancelled_at = CURRENT_TIMESTAMP, cancellation_reason = $2
+      WHERE id = $3
+      RETURNING *
+      `,
+      [cancelledBy, why, oldPayment.id]
+    );
+    await client.query(
+      `
+      INSERT INTO customer_payment_audit (customer_payment_id, action, old_value, new_value, reason, edited_by)
+      VALUES ($1, 'CANCEL', $2::jsonb, $3::jsonb, $4, $5)
+      `,
+      [oldPayment.id, JSON.stringify(oldPayment), JSON.stringify(result.rows[0]), why, cancelledBy]
+    );
+    cancelled.customer.push(result.rows[0]);
+  }
+  for (const oldPayment of supplierRows.filter((row) => !row.cancelled)) {
+    const result = await client.query(
+      `
+      UPDATE supplier_payments
+      SET cancelled = TRUE, cancelled_by = $1, cancelled_at = CURRENT_TIMESTAMP, cancellation_reason = $2
+      WHERE id = $3
+      RETURNING *
+      `,
+      [cancelledBy, why, oldPayment.id]
+    );
+    await client.query(
+      `
+      INSERT INTO supplier_payment_audit (supplier_payment_id, action, old_value, new_value, reason, edited_by)
+      VALUES ($1, 'CANCEL', $2::jsonb, $3::jsonb, $4, $5)
+      `,
+      [oldPayment.id, JSON.stringify(oldPayment), JSON.stringify(result.rows[0]), why, cancelledBy]
+    );
+    cancelled.supplier.push(result.rows[0]);
+  }
+  return cancelled;
+};
+
+/** An edit would leave the two halves of a set-off disagreeing; it is cancelled and redone instead. */
+const SET_OFF_EDIT_REFUSAL = Object.freeze({
+  code: "SET_OFF_LOCKED",
+  message: "This is a set-off between the customer and supplier accounts of one firm, so it cannot be edited. Cancel it (both sides are cancelled together) and settle again.",
+});
+const SET_OFF_CANCEL_REFUSAL = Object.freeze({
+  code: "SET_OFF_OWNER_ADMIN_ONLY",
+  message: "This is a set-off; cancelling it cancels both sides, so only the Owner or an Admin can do it.",
 });
 
 app.get("/accounts/payments", async (req, res) => {
@@ -20137,6 +20636,10 @@ app.put("/accounts/payments/:paymentKey", async (req, res) => {
         await client.query("ROLLBACK");
         return res.status(400).json({ message: "Cancelled customer payments cannot be edited" });
       }
+      if (oldPayment.set_off_ref) {
+        await client.query("ROLLBACK");
+        return res.status(409).json(SET_OFF_EDIT_REFUSAL);
+      }
       const result = await client.query(
         `
         UPDATE customer_payments
@@ -20175,6 +20678,10 @@ app.put("/accounts/payments/:paymentKey", async (req, res) => {
       if (oldPayment.cancelled) {
         await client.query("ROLLBACK");
         return res.status(400).json({ message: "Cancelled supplier payments cannot be edited" });
+      }
+      if (oldPayment.set_off_ref) {
+        await client.query("ROLLBACK");
+        return res.status(409).json(SET_OFF_EDIT_REFUSAL);
       }
       if (oldPayment.purchase_id) {
         const locked = billPaymentEditRefusal(oldPayment, { supplierId: accountId, paymentDate, paymentAmount, body: req.body });
@@ -20277,6 +20784,15 @@ app.post("/accounts/payments/:paymentKey/cancel", async (req, res) => {
         await client.query("ROLLBACK");
         return res.status(400).json({ message: "Customer payment is already cancelled" });
       }
+      if (oldPayment.set_off_ref) {
+        if (!(await requireRateManager(req.auth.userId, client))) {
+          await client.query("ROLLBACK");
+          return res.status(403).json(SET_OFF_CANCEL_REFUSAL);
+        }
+        const pair = await cancelSetOffPair(client, { setOffRef: oldPayment.set_off_ref, cancelledBy, reason });
+        await client.query("COMMIT");
+        return res.json({ success: true, payment: pair.customer[0] || null, set_off_cancelled: pair });
+      }
       const result = await client.query(
         `
         UPDATE customer_payments
@@ -20306,6 +20822,15 @@ app.post("/accounts/payments/:paymentKey/cancel", async (req, res) => {
       if (oldPayment.cancelled) {
         await client.query("ROLLBACK");
         return res.status(400).json({ message: "Supplier payment is already cancelled" });
+      }
+      if (oldPayment.set_off_ref) {
+        if (!(await requireRateManager(req.auth.userId, client))) {
+          await client.query("ROLLBACK");
+          return res.status(403).json(SET_OFF_CANCEL_REFUSAL);
+        }
+        const pair = await cancelSetOffPair(client, { setOffRef: oldPayment.set_off_ref, cancelledBy, reason });
+        await client.query("COMMIT");
+        return res.json({ success: true, payment: pair.supplier[0] || null, set_off_cancelled: pair });
       }
       const result = await client.query(
         `
@@ -22875,13 +23400,16 @@ app.get("/reports/summary", async (req, res) => {
           WHERE s.sale_status <> 'CANCELLED' AND s.sale_date BETWEEN $1 AND $2 AND s.branch_id = $3
             AND sp.payment_mode IS DISTINCT FROM 'CREDIT'
           UNION ALL
+          -- A set-off is not money taken in or paid out in any mode, so it is not in this summary.
           SELECT cp.payment_date AS transaction_date, 'Customer Receipt' AS source, cp.payment_mode, cp.payment_amount AS amount
           FROM customer_payments cp
           WHERE cp.cancelled = FALSE AND cp.payment_date BETWEEN $1 AND $2 AND cp.branch_id = $3
+            AND cp.payment_mode IS DISTINCT FROM 'SET_OFF'
           UNION ALL
           SELECT sp.payment_date AS transaction_date, 'Supplier Payment' AS source, sp.payment_mode, sp.payment_amount AS amount
           FROM supplier_payments sp
           WHERE sp.cancelled = FALSE AND sp.payment_date BETWEEN $1 AND $2 AND sp.branch_id = $3
+            AND sp.payment_mode IS DISTINCT FROM 'SET_OFF'
           UNION ALL
           SELECT e.expense_date AS transaction_date, 'Expense' AS source, e.payment_mode, e.amount
           FROM expenses e
@@ -23356,6 +23884,10 @@ app.put("/supplier-payments/:id", async (req, res) => {
       await client.query("ROLLBACK");
       return res.status(400).json({ message: "Cancelled supplier payments cannot be edited" });
     }
+    if (oldPayment.set_off_ref) {
+      await client.query("ROLLBACK");
+      return res.status(409).json(SET_OFF_EDIT_REFUSAL);
+    }
     // A payment against a bill keeps its supplier, date, amount and rebate (see
     // billPaymentEditRefusal); this older route then rewrites the same values, so only the mode,
     // reference and remarks actually change.
@@ -23432,6 +23964,15 @@ app.post("/supplier-payments/:id/cancel", async (req, res) => {
     if (oldPayment.cancelled) {
       await client.query("ROLLBACK");
       return res.status(400).json({ message: "Supplier payment is already cancelled" });
+    }
+    if (oldPayment.set_off_ref) {
+      if (!(await requireRateManager(req.auth.userId, client))) {
+        await client.query("ROLLBACK");
+        return res.status(403).json(SET_OFF_CANCEL_REFUSAL);
+      }
+      const pair = await cancelSetOffPair(client, { setOffRef: oldPayment.set_off_ref, cancelledBy, reason });
+      await client.query("COMMIT");
+      return res.json({ success: true, payment: pair.supplier[0] || null, set_off_cancelled: pair });
     }
     const result = await client.query(
       `
@@ -23831,9 +24372,11 @@ const rebateRuleColumns = (decision) => {
  * its lot records.
  */
 const applyBillRebateToLines = (lines, decision) => {
+  // The decided rebate amount is shared as it is, so a formula slab's rebate is never re-derived
+  // from its rounded effective percent and the lines add up to the bill to the paisa.
   const shares = purchaseRebate.applyRebateToLines(
     lines.map((line) => ({ grossAmount: line.financials.grossAmount, quantity: line.entry.quantity })),
-    decision.percent
+    { rebateAmount: decision.applies ? decision.rebateAmount : 0 }
   );
   const rule = rebateRuleColumns(decision);
   lines.forEach((line, index) => {
@@ -23842,6 +24385,7 @@ const applyBillRebateToLines = (lines, decision) => {
     line.financials = {
       ...line.financials,
       rebatePercent: decision.percent,
+      rebateFormula: decision.applies ? decision.formula || null : null,
       rebateAmount: share.rebateAmount,
       netPayable: share.netPayable,
       balanceAmount: share.netPayable,
@@ -23872,6 +24416,14 @@ const pricePurchaseCharges = async (client, { requests, companyId }) => {
 /** The bill's charge lines, replacing whatever it had. Returns the rows written. */
 const replacePurchaseCharges = async (client, purchaseId, lines) => {
   await client.query("DELETE FROM purchase_charges WHERE purchase_id = $1", [purchaseId]);
+  return insertPurchaseCharges(client, purchaseId, lines);
+};
+
+/**
+ * Charge lines added to a bill, beside the ones it has: an entry joined to the supplier's bill for
+ * the day brings its own crates. Returns the rows written.
+ */
+const insertPurchaseCharges = async (client, purchaseId, lines) => {
   const written = [];
   for (const line of Array.isArray(lines) ? lines : []) {
     const result = await client.query(
@@ -23950,9 +24502,15 @@ const buildPurchaseFinancials = async (client, entry, { arrivalDate = null } = {
   // One line is the whole bill here; the cart and Complete Bill price each fruit as a credit line
   // (0%) and decide the bill's rebate once on the whole gross afterwards.
   const rebateDecision = await decidePurchaseBillRebate(client, { entry, arrivalDate, grossAmount, paidAmount });
+  // A slab formula that cannot be worked out on this bill is refused, never saved as no rebate.
+  if (rebateDecision.error) return { error: rebateDecision.error.message, code: rebateDecision.error.code };
   const rebateRule = rebateRuleColumns(rebateDecision);
   const rebatePercent = rebateDecision.percent;
-  const [priced] = purchaseRebate.applyRebateToLines([{ grossAmount, quantity: entry.quantity }], rebatePercent);
+  const rebateFormulaText = rebateDecision.applies ? rebateDecision.formula || null : null;
+  const [priced] = purchaseRebate.applyRebateToLines(
+    [{ grossAmount, quantity: entry.quantity }],
+    { rebateAmount: rebateDecision.applies ? rebateDecision.rebateAmount : 0 }
+  );
   const rebateAmount = priced.rebateAmount;
   const netPayable = priced.netPayable;
   if (paidAmount > netPayable) return { error: "Paid amount cannot exceed net payable amount" };
@@ -23970,6 +24528,7 @@ const buildPurchaseFinancials = async (client, entry, { arrivalDate = null } = {
     financials: {
       mandiTaxPercent,
       rebatePercent,
+      rebateFormula: rebateFormulaText,
       basicAmount,
       mandiTaxAmount,
       grossAmount,
@@ -23980,6 +24539,98 @@ const buildPurchaseFinancials = async (client, entry, { arrivalDate = null } = {
       effectiveCostPerUnit,
       paymentStatus,
     },
+  };
+};
+
+/**
+ * The money of a completed bill from its lines: shared by a new bill (`createPurchaseBillHandler`),
+ * an entry joined to the supplier's bill for the day (the same handler), and a bill completed or
+ * corrected line by line (`rewritePurchaseBillLines`). One copy, so the three cannot drift apart.
+ *
+ * `billEntry` carries the bill's charges (freight, labour, other with the crates already folded in)
+ * and its payment (`purchaseType`, `paidAmountInput`, `paymentDate`). `lines` is
+ * `[{ entry, ...anything }]`, in bill order; whatever rides beside `entry` comes back on the line.
+ * Charges are shared across the lines by value (the last line takes the rounding), each line is
+ * priced as a credit line, and the rebate is decided once on the whole gross from `arrivalDate`.
+ *
+ * Writes nothing. Returns `{ completed, totals }` or `{ error: { status, message } }`.
+ */
+const priceCompletedPurchaseBill = async (client, { billEntry, lines, arrivalDate }) => {
+  const itemBasicTotal = lines.reduce((sum, { entry }) => sum + Number(entry.quantity || 0) * Number(entry.purchaseRate || 0), 0);
+  if (itemBasicTotal <= 0) return { error: { status: 400, message: "Completed purchase items require valid purchase rates" } };
+  const completed = [];
+  let usedFreight = 0;
+  let usedLabour = 0;
+  let usedOther = 0;
+  for (let index = 0; index < lines.length; index += 1) {
+    const { entry, ...rest } = lines[index];
+    const itemBasic = Number(entry.quantity || 0) * Number(entry.purchaseRate || 0);
+    const isLast = index === lines.length - 1;
+    const freight = isLast ? roundCurrency(billEntry.freightCharges - usedFreight) : roundCurrency(billEntry.freightCharges * itemBasic / itemBasicTotal);
+    const labour = isLast ? roundCurrency(billEntry.labourCharges - usedLabour) : roundCurrency(billEntry.labourCharges * itemBasic / itemBasicTotal);
+    const other = isLast ? roundCurrency(billEntry.otherCharges - usedOther) : roundCurrency(billEntry.otherCharges * itemBasic / itemBasicTotal);
+    usedFreight = roundCurrency(usedFreight + freight);
+    usedLabour = roundCurrency(usedLabour + labour);
+    usedOther = roundCurrency(usedOther + other);
+    const itemEntry = { ...entry, freightCharges: freight, labourCharges: labour, otherCharges: other, purchaseType: "CREDIT", paidAmountInput: 0 };
+    const calculation = await buildPurchaseFinancials(client, itemEntry);
+    if (calculation.error) return { error: { status: calculation.status || 400, message: calculation.error } };
+    completed.push({ ...rest, ...calculation, entry: itemEntry });
+  }
+
+  const basicTotal = roundCurrency(completed.reduce((sum, line) => sum + Number(line.financials.basicAmount || 0), 0));
+  const mandiTaxTotal = roundCurrency(completed.reduce((sum, line) => sum + Number(line.financials.mandiTaxAmount || 0), 0));
+  const grossTotal = roundCurrency(completed.reduce((sum, line) => sum + Number(line.financials.grossAmount || 0), 0));
+  const paidAmount = billEntry.purchaseType === "CASH" ? Number(billEntry.paidAmountInput || 0) : 0;
+  // The rebate is the bill's, decided once on the whole gross: "Paid now" in full earns the rule
+  // its payment date picks; a credit bill earns it later, from Accounts.
+  const billRebate = await decidePurchaseBillRebate(client, { entry: billEntry, arrivalDate, grossAmount: grossTotal, paidAmount });
+  // A slab formula that cannot be worked out on this bill refuses it; never saved as no rebate.
+  if (billRebate.error) return { error: { status: 400, message: billRebate.error.message, code: billRebate.error.code } };
+  const billRule = applyBillRebateToLines(completed, billRebate);
+  const rebateTotal = roundCurrency(completed.reduce((sum, line) => sum + Number(line.financials.rebateAmount || 0), 0));
+  const netTotal = roundCurrency(completed.reduce((sum, line) => sum + Number(line.financials.netPayable || 0), 0));
+  const totalQuantity = completed.reduce((sum, line) => sum + Number(line.entry.quantity || 0), 0);
+  if (paidAmount > netTotal) return { error: { status: 400, message: "Paid amount cannot exceed net payable amount" } };
+  const balanceAmount = roundCurrency(netTotal - paidAmount);
+  return {
+    completed,
+    totals: {
+      basicTotal,
+      mandiTaxTotal,
+      grossTotal,
+      rebateTotal,
+      netTotal,
+      paidAmount,
+      balanceAmount,
+      paymentStatus: balanceAmount === 0 ? "PAID" : paidAmount > 0 ? "PARTIAL" : "PENDING",
+      mandiTaxPercent: basicTotal > 0 ? roundUnitCost(mandiTaxTotal * 100 / basicTotal) : 0,
+      rebatePercent: billRebate.percent,
+      // The slab formula that decided the rebate (migration 029); null when a percent did.
+      rebateFormula: billRebate.applies ? billRebate.formula || null : null,
+      effectiveCostPerUnit: totalQuantity > 0 ? roundUnitCost(netTotal / totalQuantity) : 0,
+      billRule,
+    },
+  };
+};
+
+/**
+ * A stock arrival's provisional header, from its fruits: the expected rate across them by quantity,
+ * the temporary sale rate when they all share one, and the lot when there is only one. Shared by a
+ * new arrival and an arrival joined to the supplier's arrival for the day.
+ *
+ * `lines` is `[{ quantity, expectedRate, temporarySaleRate, lotName, lotSize }]`.
+ */
+const arrivalProvisionalHeader = (lines) => {
+  const provisionalBasic = roundCurrency(lines.reduce((sum, line) => sum + Number(line.quantity || 0) * Number(line.expectedRate || 0), 0));
+  const totalQuantity = lines.reduce((sum, line) => sum + Number(line.quantity || 0), 0);
+  const saleRates = new Set(lines.map((line) => Number(line.temporarySaleRate || 0)));
+  const single = lines.length === 1 ? lines[0] : null;
+  return {
+    expectedRate: totalQuantity > 0 ? roundUnitCost(provisionalBasic / totalQuantity) : 0,
+    temporarySaleRate: saleRates.size === 1 ? [...saleRates][0] : null,
+    lotName: single ? single.lotName : null,
+    lotSize: single ? single.lotSize : null,
   };
 };
 
@@ -24246,7 +24897,8 @@ app.get("/purchases", async (req, res) => {
         ib.batch_status,
         COALESCE(NULLIF(entered.full_name, ''), entered.username) AS created_by_name,
         charges.purchase_charges,
-        charges.purchase_charges_amount
+        charges.purchase_charges_amount,
+        bill_payments.active_bill_payments
       FROM purchases p
       -- Who saved it, shown in Pending Bills beside each arrival.
       LEFT JOIN users entered ON entered.id = p.created_by
@@ -24290,6 +24942,13 @@ app.get("/purchases", async (req, res) => {
         FROM purchase_charges pc
         WHERE pc.purchase_id = p.id
       ) charges ON TRUE
+      -- Payments recorded against the bill in Accounts: Purchase Entry's "Will be added to bill #X"
+      -- note offers only a bill with none, as the server's one-bill-per-day join does.
+      LEFT JOIN LATERAL (
+        SELECT COUNT(*)::INTEGER AS active_bill_payments
+        FROM supplier_payments sp
+        WHERE sp.purchase_id = p.id AND sp.cancelled IS NOT TRUE
+      ) bill_payments ON TRUE
       WHERE p.branch_id = $1
       ORDER BY p.purchase_date DESC, p.created_at DESC, p.id DESC, pi.id
       LIMIT 250
@@ -24410,9 +25069,9 @@ app.post("/purchase", async (req, res) => {
         payment_timing, effective_cost_per_unit, freight_charges, labour_charges,
         rebate_rule_id, payment_due_days, payment_status, payment_date,
         purchase_type, payment_mode, payment_reference_number, remarks, purchase_bill_status, bill_number, bill_date,
-        purchase_date
+        purchase_date, rebate_formula
       )
-      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, 'BILL_COMPLETED', $28, $29, $30)
+      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, 'BILL_COMPLETED', $28, $29, $30, $31)
       RETURNING *
       `,
       [
@@ -24428,6 +25087,7 @@ app.post("/purchase", async (req, res) => {
         // The arrival date the rebate was counted from, stored as entered (it defaulted to the
         // database's CURRENT_DATE, so a backdated bill was dated the day it was typed in).
         entry.purchaseDate,
+        financials.rebateFormula,
       ]
     );
     const purchase = purchaseResult.rows[0];
@@ -24692,6 +25352,40 @@ const createPurchaseBillHandler = async (req, res) => {
       }
     }
 
+    // One bill per supplier per day (2 Dec 2026, `purchaseBillJoin.js`). The shop, supplier and day
+    // are locked before the bill is looked for, so two staff saving at once cannot make two bills:
+    // the second save waits for the first and then finds the bill it made. Decided here, by the
+    // server; the client cannot opt out. A "Paid now" entry, or a day whose bill is paid, gets a
+    // bill of its own and is told why.
+    const dayEntry = { ...baseEntry, companyId: context?.company_id || null };
+    const sameDayBills = await purchaseBillJoin.lockSupplierDayBills(client, dayEntry);
+    const joinChoice = purchaseBillJoin.choosePurchaseBillToJoin(sameDayBills, dayEntry);
+    let joinBill = joinChoice.bill;
+    let separateBillReason = purchaseBillJoin.separateBillReason({
+      reason: joinChoice.reason,
+      bill: joinChoice.blockingBill,
+      today: toDateKey(new Date()),
+    });
+    let joinedItems = [];
+    let joinedLots = [];
+    let joinedPairs = [];
+    let joinedCharges = [];
+    if (joinBill) {
+      // The bill's own fruits and lots, locked as an edit locks them, paired as `GET /purchases` pairs them.
+      joinedItems = (await client.query("SELECT * FROM purchase_items WHERE purchase_id = $1 ORDER BY id FOR UPDATE", [joinBill.id])).rows;
+      joinedLots = (await client.query("SELECT * FROM inventory_batches WHERE purchase_id = $1 ORDER BY id FOR UPDATE", [joinBill.id])).rows;
+      joinedPairs = pairPurchaseItemsWithLots(joinedItems, joinedLots);
+      if (joinedPairs.length === 0 || joinedPairs.some(({ lot }) => !lot)) {
+        // A bill whose fruits and lots do not pair up is not added to: it is left as it is for
+        // someone to look at, and this entry is a bill of its own.
+        separateBillReason = `Bill #${joinBill.id} from this supplier could not be added to, so this is a new bill.`;
+        joinBill = null;
+        joinedPairs = [];
+      } else {
+        joinedCharges = (await client.query("SELECT * FROM purchase_charges WHERE purchase_id = $1 ORDER BY id", [joinBill.id])).rows;
+      }
+    }
+
     const createdItems = [];
     const createdLots = [];
     let createdCharges = [];
@@ -24737,39 +25431,41 @@ const createPurchaseBillHandler = async (req, res) => {
         productRates.set(entry.productId, entry.temporarySaleRate);
         arrivals.push(arrival);
       }
-      const provisionalBasic = roundCurrency(entries.reduce(
-        (sum, entry) => sum + Number(entry.quantity || 0) * Number(entry.expectedPurchaseRate || 0),
-        0
-      ));
-      const totalQuantity = entries.reduce((sum, entry) => sum + Number(entry.quantity || 0), 0);
-      const aggregateExpectedRate = totalQuantity > 0 ? roundUnitCost(provisionalBasic / totalQuantity) : 0;
-      const singleTemporaryRate = new Set(entries.map((entry) => Number(entry.temporarySaleRate || 0))).size === 1
-        ? Number(entries[0].temporarySaleRate || 0)
-        : null;
-      const singleLotName = entries.length === 1 ? entries[0].lotName : null;
-      const singleLotSize = entries.length === 1 ? entries[0].lotSize : null;
+      const entryArrivalLines = entries.map((entry) => ({
+        quantity: entry.quantity,
+        expectedRate: entry.expectedPurchaseRate,
+        temporarySaleRate: entry.temporarySaleRate,
+        lotName: entry.lotName,
+        lotSize: entry.lotSize,
+      }));
       const supplier = arrivals[0].supplier;
-      const purchaseResult = await client.query(
-        `INSERT INTO purchases (
-           supplier_id, supplier_name, total_amount, branch_id, created_by,
-           basic_amount, gross_amount, net_payable, paid_amount, balance_amount,
-           effective_cost_per_unit, purchase_type, payment_status, purchase_date,
-           remarks, purchase_bill_status, temporary_sale_rate, expected_purchase_rate,
-           bill_number, bill_date, lot_name, lot_size, stock_source,
-           company_id, operational_location_id
-         ) VALUES (
-           $1,$2,0,$3,$4,0,0,0,0,0,$5,'PENDING_BILL','BILL_PENDING',$6,$7,
-           'BILL_PENDING',$8,$9,$10,$11,$12,$13,'PURCHASE',$14,$15
-         ) RETURNING *`,
-        [
-          supplier.id, supplier.supplier_name, baseEntry.branchId, baseEntry.actorId,
-          aggregateExpectedRate, baseEntry.purchaseDate, baseEntry.remarks,
-          singleTemporaryRate, aggregateExpectedRate, baseEntry.billNumber, baseEntry.billDate,
-          singleLotName, singleLotSize, context?.company_id || null,
-          context?.operational_location_id || null,
-        ]
-      );
-      purchase = purchaseResult.rows[0];
+      if (joinBill) {
+        // Joined: the fruits below go on the day's arrival; its header is worked out again after them.
+        purchase = joinBill;
+      } else {
+        const header = arrivalProvisionalHeader(entryArrivalLines);
+        const purchaseResult = await client.query(
+          `INSERT INTO purchases (
+             supplier_id, supplier_name, total_amount, branch_id, created_by,
+             basic_amount, gross_amount, net_payable, paid_amount, balance_amount,
+             effective_cost_per_unit, purchase_type, payment_status, purchase_date,
+             remarks, purchase_bill_status, temporary_sale_rate, expected_purchase_rate,
+             bill_number, bill_date, lot_name, lot_size, stock_source,
+             company_id, operational_location_id
+           ) VALUES (
+             $1,$2,0,$3,$4,0,0,0,0,0,$5,'PENDING_BILL','BILL_PENDING',$6,$7,
+             'BILL_PENDING',$8,$9,$10,$11,$12,$13,'PURCHASE',$14,$15
+           ) RETURNING *`,
+          [
+            supplier.id, supplier.supplier_name, baseEntry.branchId, baseEntry.actorId,
+            header.expectedRate, baseEntry.purchaseDate, baseEntry.remarks,
+            header.temporarySaleRate, header.expectedRate, baseEntry.billNumber, baseEntry.billDate,
+            header.lotName, header.lotSize, context?.company_id || null,
+            context?.operational_location_id || null,
+          ]
+        );
+        purchase = purchaseResult.rows[0];
+      }
 
       for (let index = 0; index < entries.length; index += 1) {
         const entry = entries[index];
@@ -24848,6 +25544,33 @@ const createPurchaseBillHandler = async (req, res) => {
           [productId, arrival?.product?.selling_rate || 0, temporaryRate, manager.id, `Temporary sale rate for pending purchase #${purchase.id}`]
         );
       }
+      if (joinBill) {
+        // The day's arrival now holds its own fruits and this entry's: its provisional header is
+        // worked out from all of them, as a new arrival's is. A bill number it already has is kept.
+        const header = arrivalProvisionalHeader([
+          ...joinedPairs.map(({ item, lot }) => ({
+            quantity: item.quantity,
+            expectedRate: item.purchase_rate,
+            temporarySaleRate: lot.temporary_sale_rate,
+            lotName: lot.lot_name || item.lot_name,
+            lotSize: lot.lot_size || item.lot_size,
+          })),
+          ...entryArrivalLines,
+        ]);
+        purchase = (await client.query(
+          `UPDATE purchases
+           SET expected_purchase_rate = $1, effective_cost_per_unit = $1, temporary_sale_rate = $2,
+               lot_name = $3, lot_size = $4,
+               bill_number = COALESCE(NULLIF(bill_number, ''), $5), bill_date = COALESCE(bill_date, $6),
+               remarks = COALESCE(NULLIF(remarks, ''), $7)
+           WHERE id = $8
+           RETURNING *`,
+          [
+            header.expectedRate, header.temporarySaleRate, header.lotName, header.lotSize,
+            baseEntry.billNumber, baseEntry.billDate, baseEntry.remarks, joinBill.id,
+          ]
+        )).rows[0];
+      }
     } else {
       const itemBasicTotal = entries.reduce(
         (sum, entry) => sum + Number(entry.quantity || 0) * Number(entry.purchaseRate || 0),
@@ -24873,90 +25596,159 @@ const createPurchaseBillHandler = async (req, res) => {
         });
       }
       baseEntry.otherCharges = roundCurrency(Number(baseEntry.otherCharges || 0) + pricedCharges.amount);
-      const completedEntries = [];
-      let usedFreight = 0;
-      let usedLabour = 0;
-      let usedOther = 0;
-      for (let index = 0; index < entries.length; index += 1) {
-        const entry = entries[index];
-        const itemBasic = Number(entry.quantity || 0) * Number(entry.purchaseRate || 0);
-        const isLast = index === entries.length - 1;
-        const freight = isLast ? roundCurrency(baseEntry.freightCharges - usedFreight) : roundCurrency(baseEntry.freightCharges * itemBasic / itemBasicTotal);
-        const labour = isLast ? roundCurrency(baseEntry.labourCharges - usedLabour) : roundCurrency(baseEntry.labourCharges * itemBasic / itemBasicTotal);
-        const other = isLast ? roundCurrency(baseEntry.otherCharges - usedOther) : roundCurrency(baseEntry.otherCharges * itemBasic / itemBasicTotal);
-        usedFreight = roundCurrency(usedFreight + freight);
-        usedLabour = roundCurrency(usedLabour + labour);
-        usedOther = roundCurrency(usedOther + other);
-        const itemEntry = { ...entry, freightCharges: freight, labourCharges: labour, otherCharges: other, purchaseType: "CREDIT", paidAmountInput: 0 };
-        const calculation = await buildPurchaseFinancials(client, itemEntry);
-        if (calculation.error) {
-          await client.query("ROLLBACK");
-          return res.status(calculation.status || 400).json({ message: calculation.error });
+      // Joined: the bill's charges and this entry's add up (its other charges already hold its own
+      // crates), and the whole bill is priced again, its own fruits first and this entry's after,
+      // by the same maths a new bill and an edit use.
+      const billEntryFor = (bill) => (bill
+        ? {
+          ...baseEntry,
+          freightCharges: roundCurrency(Number(bill.freight_charges || 0) + Number(baseEntry.freightCharges || 0)),
+          labourCharges: roundCurrency(Number(bill.labour_charges || 0) + Number(baseEntry.labourCharges || 0)),
+          otherCharges: roundCurrency(Number(bill.other_charges || 0) + Number(baseEntry.otherCharges || 0)),
         }
-        completedEntries.push({ entry: itemEntry, ...calculation });
-      }
-
-      const basicTotal = roundCurrency(completedEntries.reduce((sum, item) => sum + Number(item.financials.basicAmount || 0), 0));
-      const mandiTaxTotal = roundCurrency(completedEntries.reduce((sum, item) => sum + Number(item.financials.mandiTaxAmount || 0), 0));
-      const grossTotal = roundCurrency(completedEntries.reduce((sum, item) => sum + Number(item.financials.grossAmount || 0), 0));
-      const paidAmount = baseEntry.purchaseType === "CASH" ? Number(baseEntry.paidAmountInput || 0) : 0;
-      // The rebate is the bill's, decided once on the whole gross: "Paid now" in full earns the
-      // rule its payment date picks; a credit bill earns it later, from Accounts.
-      const billRebate = await decidePurchaseBillRebate(client, {
-        entry: baseEntry,
+        : baseEntry);
+      const priceBill = (bill, pairs) => priceCompletedPurchaseBill(client, {
+        billEntry: billEntryFor(bill),
+        lines: [
+          ...pairs.map(({ item, lot }) => ({
+            // The bill's own fruit, at its own quantity and rate: only its share of the charges moves.
+            entry: {
+              ...entries[0],
+              productId: item.product_id,
+              productGlobalId: null,
+              quantity: Number(lot.purchase_qty || item.quantity || 0),
+              purchaseRate: Number(item.purchase_rate || 0),
+              unit: item.unit,
+              originType: item.origin_type,
+              lotName: lot.lot_name || item.lot_name,
+              lotSize: lot.lot_size || item.lot_size,
+              remarks: lot.remarks,
+              lineIndex: null,
+              lineGlobalId: null,
+              lotGlobalId: null,
+            },
+            item,
+            lot,
+          })),
+          ...entries.map((entry) => ({ entry })),
+        ],
         arrivalDate: baseEntry.purchaseDate,
-        grossAmount: grossTotal,
-        paidAmount,
       });
-      const billRule = applyBillRebateToLines(completedEntries, billRebate);
-      const rebateTotal = roundCurrency(completedEntries.reduce((sum, item) => sum + Number(item.financials.rebateAmount || 0), 0));
-      const netTotal = roundCurrency(completedEntries.reduce((sum, item) => sum + Number(item.financials.netPayable || 0), 0));
-      const totalQuantity = entries.reduce((sum, entry) => sum + Number(entry.quantity || 0), 0);
-      if (paidAmount > netTotal) {
-        await client.query("ROLLBACK");
-        return res.status(400).json({ message: "Paid amount cannot exceed net payable amount" });
+      let priced = await priceBill(joinBill, joinedPairs);
+      if (priced.error && joinBill) {
+        // The day's bill cannot be priced again as it stands (a fruit on it made inactive since,
+        // say). Pricing writes nothing, so the bill is left exactly as it is and this entry is a
+        // bill of its own; if the entry cannot be priced alone either, that refusal is what is said.
+        separateBillReason = `Bill #${joinBill.id} from this supplier could not be added to (${priced.error.message}), so this is a new bill.`;
+        joinBill = null;
+        joinedPairs = [];
+        priced = await priceBill(null, []);
       }
-      const balanceAmount = roundCurrency(netTotal - paidAmount);
-      const paymentStatus = balanceAmount === 0 ? "PAID" : paidAmount > 0 ? "PARTIAL" : "PENDING";
-      const mandiTaxPercent = basicTotal > 0 ? roundUnitCost(mandiTaxTotal * 100 / basicTotal) : 0;
-      const rebatePercent = billRebate.percent;
-      const effectiveCostPerUnit = totalQuantity > 0 ? roundUnitCost(netTotal / totalQuantity) : 0;
+      if (priced.error) {
+        await client.query("ROLLBACK");
+        return res.status(priced.error.status).json({ ...(priced.error.code ? { code: priced.error.code } : {}), message: priced.error.message });
+      }
+      const billEntry = billEntryFor(joinBill);
+      const { totals } = priced;
+      const repricedLines = priced.completed.filter((line) => line.item);
+      const completedEntries = priced.completed.filter((line) => !line.item);
+      const { billRule } = totals;
       const first = completedEntries[0];
-      const purchaseResult = await client.query(
-        `INSERT INTO purchases (
-           supplier_id, supplier_name, total_amount, branch_id, created_by, basic_amount,
-           mandi_tax_percent, mandi_tax_amount, other_charges, gross_amount,
-           rebate_percent, rebate_amount, net_payable, paid_amount, balance_amount,
-           payment_timing, effective_cost_per_unit, freight_charges, labour_charges,
-           rebate_rule_id, payment_due_days, payment_status, payment_date,
-           purchase_type, payment_mode, payment_reference_number, remarks, purchase_bill_status,
-           bill_number, bill_date, lot_name, lot_size, stock_source, company_id, operational_location_id,
-           purchase_date
-         ) VALUES (
-           $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,
-           $24,$25,$26,$27,'BILL_COMPLETED',$28,$29,$30,$31,'PURCHASE',$32,$33,$34
-         ) RETURNING *`,
-        [
-          first.supplier.id, first.supplier.supplier_name, netTotal, baseEntry.branchId, baseEntry.actorId,
-          basicTotal, mandiTaxPercent, mandiTaxTotal, baseEntry.otherCharges, grossTotal,
-          rebatePercent, rebateTotal, netTotal, paidAmount, balanceAmount,
-          billRule.rule_name, effectiveCostPerUnit, baseEntry.freightCharges, baseEntry.labourCharges,
-          billRule.id, billRule.pay_within_days, paymentStatus,
-          baseEntry.purchaseType === "CREDIT" ? null : baseEntry.paymentDate,
-          baseEntry.purchaseType, baseEntry.purchaseType === "CASH" ? baseEntry.paymentMode : null,
-          baseEntry.purchaseType === "CASH" ? baseEntry.paymentReferenceNumber : null,
-          baseEntry.remarks, baseEntry.billNumber, baseEntry.billDate,
-          entries.length === 1 ? entries[0].lotName : null,
-          entries.length === 1 ? entries[0].lotSize : null,
-          context?.company_id || null, context?.operational_location_id || null,
-          // The arrival date, as entered: the date a later payment's rebate days are counted
-          // from. It was left to the column default (the database's CURRENT_DATE), so a bill
-          // queued offline and replayed days later was dated the day it reached the cloud.
-          baseEntry.purchaseDate,
-        ]
-      );
-      purchase = purchaseResult.rows[0];
-      createdCharges = await replacePurchaseCharges(client, purchase.id, pricedCharges.lines);
+      if (joinBill) {
+        // Still on credit with nothing paid (that is what let it be joined), so no payment field
+        // moves. A bill number or date it already has is kept; else the entry's is taken.
+        purchase = (await client.query(
+          `UPDATE purchases
+           SET total_amount = $1, basic_amount = $2, mandi_tax_percent = $3, mandi_tax_amount = $4,
+               other_charges = $5, gross_amount = $6, rebate_percent = $7, rebate_amount = $8,
+               net_payable = $9, balance_amount = $10, payment_timing = $11,
+               effective_cost_per_unit = $12, freight_charges = $13, labour_charges = $14,
+               rebate_rule_id = $15, payment_due_days = $16, payment_status = $17,
+               bill_number = COALESCE(NULLIF(bill_number, ''), $18), bill_date = COALESCE(bill_date, $19),
+               remarks = COALESCE(NULLIF(remarks, ''), $20), lot_name = NULL, lot_size = NULL,
+               rebate_formula = $22
+           WHERE id = $21
+           RETURNING *`,
+          [
+            totals.netTotal, totals.basicTotal, totals.mandiTaxPercent, totals.mandiTaxTotal,
+            billEntry.otherCharges, totals.grossTotal, totals.rebatePercent, totals.rebateTotal,
+            totals.netTotal, totals.balanceAmount, billRule.rule_name,
+            totals.effectiveCostPerUnit, billEntry.freightCharges, billEntry.labourCharges,
+            billRule.id, billRule.pay_within_days, totals.paymentStatus,
+            baseEntry.billNumber, baseEntry.billDate, baseEntry.remarks, joinBill.id,
+            totals.rebateFormula,
+          ]
+        )).rows[0];
+        // The bill's own fruits take their new share of the charges. Quantity, rate and what is
+        // left in stock do not change, and a sale is costed at the basic rate, so no sale moves.
+        for (const line of repricedLines) {
+          const { entry, item, lot, rebateRule, financials } = line;
+          await client.query(
+            `UPDATE purchase_items
+             SET amount = $1, basic_amount = $2, mandi_tax_amount = $3, other_charges = $4,
+                 rebate_amount = $5, net_payable = $6, effective_cost_per_unit = $7,
+                 freight_charges = $8, labour_charges = $9
+             WHERE id = $10`,
+            [
+              financials.netPayable, financials.basicAmount, financials.mandiTaxAmount, entry.otherCharges,
+              financials.rebateAmount, financials.netPayable, financials.effectiveCostPerUnit,
+              entry.freightCharges, entry.labourCharges, item.id,
+            ]
+          );
+          await client.query(
+            `UPDATE inventory_batches
+             SET effective_cost_per_unit = $1, mandi_tax_amount = $2, freight_charges = $3,
+                 labour_charges = $4, other_charges = $5, gross_amount = $6, rebate_amount = $7,
+                 net_payable = $8, payment_timing = $9, balance_amount = $10
+             WHERE id = $11`,
+            [
+              financials.effectiveCostPerUnit, financials.mandiTaxAmount, entry.freightCharges,
+              entry.labourCharges, entry.otherCharges, financials.grossAmount, financials.rebateAmount,
+              financials.netPayable, rebateRule.rule_name, financials.balanceAmount, lot.id,
+            ]
+          );
+        }
+        // The entry's crates go beside the bill's own lines.
+        createdCharges = [...joinedCharges, ...(await insertPurchaseCharges(client, purchase.id, pricedCharges.lines))];
+      } else {
+        const purchaseResult = await client.query(
+          `INSERT INTO purchases (
+             supplier_id, supplier_name, total_amount, branch_id, created_by, basic_amount,
+             mandi_tax_percent, mandi_tax_amount, other_charges, gross_amount,
+             rebate_percent, rebate_amount, net_payable, paid_amount, balance_amount,
+             payment_timing, effective_cost_per_unit, freight_charges, labour_charges,
+             rebate_rule_id, payment_due_days, payment_status, payment_date,
+             purchase_type, payment_mode, payment_reference_number, remarks, purchase_bill_status,
+             bill_number, bill_date, lot_name, lot_size, stock_source, company_id, operational_location_id,
+             purchase_date, rebate_formula
+           ) VALUES (
+             $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,
+             $24,$25,$26,$27,'BILL_COMPLETED',$28,$29,$30,$31,'PURCHASE',$32,$33,$34,$35
+           ) RETURNING *`,
+          [
+            first.supplier.id, first.supplier.supplier_name, totals.netTotal, baseEntry.branchId, baseEntry.actorId,
+            totals.basicTotal, totals.mandiTaxPercent, totals.mandiTaxTotal, baseEntry.otherCharges, totals.grossTotal,
+            totals.rebatePercent, totals.rebateTotal, totals.netTotal, totals.paidAmount, totals.balanceAmount,
+            billRule.rule_name, totals.effectiveCostPerUnit, baseEntry.freightCharges, baseEntry.labourCharges,
+            billRule.id, billRule.pay_within_days, totals.paymentStatus,
+            baseEntry.purchaseType === "CREDIT" ? null : baseEntry.paymentDate,
+            baseEntry.purchaseType, baseEntry.purchaseType === "CASH" ? baseEntry.paymentMode : null,
+            baseEntry.purchaseType === "CASH" ? baseEntry.paymentReferenceNumber : null,
+            baseEntry.remarks, baseEntry.billNumber, baseEntry.billDate,
+            entries.length === 1 ? entries[0].lotName : null,
+            entries.length === 1 ? entries[0].lotSize : null,
+            context?.company_id || null, context?.operational_location_id || null,
+            // The arrival date, as entered: the date a later payment's rebate days are counted
+            // from. It was left to the column default (the database's CURRENT_DATE), so a bill
+            // queued offline and replayed days later was dated the day it reached the cloud.
+            baseEntry.purchaseDate,
+            // The slab formula that decided the rebate; NULL when a percent did, or none applied.
+            totals.rebateFormula,
+          ]
+        );
+        purchase = purchaseResult.rows[0];
+        createdCharges = await replacePurchaseCharges(client, purchase.id, pricedCharges.lines);
+      }
 
       for (const item of completedEntries) {
         const { entry, product, originType, unit, rebateRule, financials } = item;
@@ -25020,10 +25812,25 @@ const createPurchaseBillHandler = async (req, res) => {
       lots: createdLots,
       charges: createdCharges,
     };
-    await client.query(
-      "INSERT INTO purchase_audit_trail (purchase_id, action, old_value, new_value, reason, edited_by) VALUES ($1,'ADDED_ITEMS',NULL,$2::jsonb,$3,$4)",
-      [purchase.id, JSON.stringify(aggregatePayload), "Purchase aggregate created", baseEntry.actorId]
-    );
+    if (joinBill) {
+      // Who entered what, and the bill as it was before: `edited_by` is the person who saved this
+      // entry, whoever made the bill.
+      await client.query(
+        "INSERT INTO purchase_audit_trail (purchase_id, action, old_value, new_value, reason, edited_by) VALUES ($1,'JOINED_ENTRY',$2::jsonb,$3::jsonb,$4,$5)",
+        [
+          purchase.id,
+          JSON.stringify({ purchase: joinBill, items: joinedItems, batches: joinedLots, charges: joinedCharges }),
+          JSON.stringify({ ...aggregatePayload, entered_by: baseEntry.actorId }),
+          `Entry added to this supplier's bill for ${baseEntry.purchaseDate}`,
+          baseEntry.actorId,
+        ]
+      );
+    } else {
+      await client.query(
+        "INSERT INTO purchase_audit_trail (purchase_id, action, old_value, new_value, reason, edited_by) VALUES ($1,'ADDED_ITEMS',NULL,$2::jsonb,$3,$4)",
+        [purchase.id, JSON.stringify(aggregatePayload), "Purchase aggregate created", baseEntry.actorId]
+      );
+    }
     const purchaseChange = await logSyncChange(client, {
       branchId: context?.branch_id || baseEntry.branchId,
       operationalLocationId: context?.operational_location_id || null,
@@ -25045,6 +25852,11 @@ const createPurchaseBillHandler = async (req, res) => {
       lots: createdLots,
       charges: createdCharges,
       aggregate_change_id: purchaseChange.change_id,
+      // One bill per supplier per day: whether this entry went on that day's open bill (then
+      // `purchase_id` is that bill, and `items` / `lots` are only what this entry added), and, when
+      // a new bill was made although the supplier had one that day, why, in the owner's words.
+      joined_existing_bill: Boolean(joinBill),
+      separate_bill_reason: joinBill ? null : separateBillReason,
       ...serverTimePayload(),
     };
     await completeV3BusinessOperation(client, req, "purchase", purchase.id, responsePayload, 201);
@@ -25305,7 +26117,7 @@ const updatePurchaseHandler = async (req, res) => {
           remarks = $26, purchase_status = 'EDITED', edited_by = $27,
           edited_at = CURRENT_TIMESTAMP, edit_reason = $28,
           purchase_bill_status = 'BILL_COMPLETED', bill_number = $29, bill_date = $30,
-          lot_name = $32, lot_size = $33, stock_source = 'PURCHASE'
+          lot_name = $32, lot_size = $33, stock_source = 'PURCHASE', rebate_formula = $34
       WHERE id = $31
       RETURNING *
       `,
@@ -25321,7 +26133,7 @@ const updatePurchaseHandler = async (req, res) => {
         entry.purchaseType, entry.purchaseType === "CASH" ? entry.paymentMode : null,
         entry.purchaseType === "CASH" ? entry.paymentReferenceNumber : null,
         entry.remarks, manager.id, reason, entry.billNumber, entry.billDate, purchaseId,
-        entry.lotName, entry.lotSize,
+        entry.lotName, entry.lotSize, financials.rebateFormula,
       ]
     );
 
@@ -25663,36 +26475,25 @@ const rewritePurchaseBillLines = async (client, { req, purchaseId, oldPurchase, 
     };
   }
   baseEntry.otherCharges = roundCurrency(Number(baseEntry.otherCharges || 0) + pricedCharges.amount);
+  // Priced by the same maths as a new bill and a joined entry (`priceCompletedPurchaseBill`):
+  // charges shared across the fruits that stay by value, and the bill's rebate decided once on the
+  // whole gross from the stored arrival date (the day the goods came, not the day the bill was
+  // completed). Nothing is written by it.
+  const priced = await priceCompletedPurchaseBill(client, {
+    billEntry: baseEntry,
+    lines: entries,
+    arrivalDate: toDateKey(oldPurchase.purchase_date),
+  });
+  if (priced.error) return refuse(priced.error.status, priced.error.message, priced.error.code);
   const completed = [];
-  let usedFreight = 0;
-  let usedLabour = 0;
-  let usedOther = 0;
-  for (let index = 0; index < entries.length; index += 1) {
-    const { entry, item, lot, oldQuantity } = entries[index];
-    const itemBasic = entry.quantity * entry.purchaseRate;
-    const isLast = index === entries.length - 1;
-    const freight = isLast ? roundCurrency(baseEntry.freightCharges - usedFreight) : roundCurrency(baseEntry.freightCharges * itemBasic / itemBasicTotal);
-    const labour = isLast ? roundCurrency(baseEntry.labourCharges - usedLabour) : roundCurrency(baseEntry.labourCharges * itemBasic / itemBasicTotal);
-    const other = isLast ? roundCurrency(baseEntry.otherCharges - usedOther) : roundCurrency(baseEntry.otherCharges * itemBasic / itemBasicTotal);
-    usedFreight = roundCurrency(usedFreight + freight);
-    usedLabour = roundCurrency(usedLabour + labour);
-    usedOther = roundCurrency(usedOther + other);
-    const itemEntry = { ...entry, freightCharges: freight, labourCharges: labour, otherCharges: other, purchaseType: "CREDIT", paidAmountInput: 0 };
-    const calculation = await buildPurchaseFinancials(client, itemEntry);
-    if (calculation.error) return refuse(calculation.status || 400, calculation.error);
+  for (const line of priced.completed) {
+    const { entry: itemEntry, lot, oldQuantity, product } = line;
     const oldRemaining = Number(lot.remaining_qty || 0);
     const soldQuantity = roundUnitCost(oldQuantity - oldRemaining);
     if (itemEntry.quantity < soldQuantity) {
-      return refuse(409, `Quantity of ${calculation.product.product_name} cannot be less than already sold quantity (${soldQuantity}).`);
+      return refuse(409, `Quantity of ${product.product_name} cannot be less than already sold quantity (${soldQuantity}).`);
     }
-    completed.push({
-      ...calculation,
-      entry: itemEntry,
-      item,
-      lot,
-      oldQuantity,
-      nextRemaining: roundUnitCost(oldRemaining + (itemEntry.quantity - oldQuantity)),
-    });
+    completed.push({ ...line, nextRemaining: roundUnitCost(oldRemaining + (itemEntry.quantity - oldQuantity)) });
   }
 
   // Taken off only once every fruit that stays has been checked, so a refusal changes nothing.
@@ -25707,28 +26508,10 @@ const rewritePurchaseBillLines = async (client, { req, purchaseId, oldPurchase, 
     removedPurchases.push(removed);
   }
 
-  const basicTotal = roundCurrency(completed.reduce((sum, line) => sum + Number(line.financials.basicAmount || 0), 0));
-  const mandiTaxTotal = roundCurrency(completed.reduce((sum, line) => sum + Number(line.financials.mandiTaxAmount || 0), 0));
-  const grossTotal = roundCurrency(completed.reduce((sum, line) => sum + Number(line.financials.grossAmount || 0), 0));
-  const paidAmount = baseEntry.purchaseType === "CASH" ? Number(baseEntry.paidAmountInput || 0) : 0;
-  // The bill's rebate, decided once on the whole gross from the stored arrival date (the day the
-  // goods came, not the day the bill was completed).
-  const billRebate = await decidePurchaseBillRebate(client, {
-    entry: baseEntry,
-    arrivalDate: toDateKey(oldPurchase.purchase_date),
-    grossAmount: grossTotal,
-    paidAmount,
-  });
-  const rebateRule = applyBillRebateToLines(completed, billRebate);
-  const rebateTotal = roundCurrency(completed.reduce((sum, line) => sum + Number(line.financials.rebateAmount || 0), 0));
-  const netTotal = roundCurrency(completed.reduce((sum, line) => sum + Number(line.financials.netPayable || 0), 0));
-  const totalQuantity = completed.reduce((sum, line) => sum + Number(line.entry.quantity || 0), 0);
-  if (paidAmount > netTotal) return refuse(400, "Paid amount cannot exceed net payable amount");
-  const balanceAmount = roundCurrency(netTotal - paidAmount);
-  const paymentStatus = balanceAmount === 0 ? "PAID" : paidAmount > 0 ? "PARTIAL" : "PENDING";
-  const mandiTaxPercent = basicTotal > 0 ? roundUnitCost(mandiTaxTotal * 100 / basicTotal) : 0;
-  const rebatePercent = billRebate.percent;
-  const effectiveCostPerUnit = totalQuantity > 0 ? roundUnitCost(netTotal / totalQuantity) : 0;
+  const {
+    basicTotal, mandiTaxTotal, grossTotal, rebateTotal, netTotal, paidAmount, balanceAmount,
+    paymentStatus, mandiTaxPercent, rebatePercent, effectiveCostPerUnit, billRule: rebateRule,
+  } = priced.totals;
   const { supplier } = completed[0];
   const singleLine = completed.length === 1 ? completed[0].entry : null;
 
@@ -25746,7 +26529,7 @@ const rewritePurchaseBillLines = async (client, { req, purchaseId, oldPurchase, 
         remarks = $26, purchase_status = $34, purchase_bill_status = 'BILL_COMPLETED',
         bill_number = $27, bill_date = $28, edited_by = $29,
         edited_at = CURRENT_TIMESTAMP, edit_reason = $30,
-        lot_name = $32, lot_size = $33, stock_source = 'PURCHASE'
+        lot_name = $32, lot_size = $33, stock_source = 'PURCHASE', rebate_formula = $35
     WHERE id = $31
     RETURNING *
     `,
@@ -25765,6 +26548,7 @@ const rewritePurchaseBillLines = async (client, { req, purchaseId, oldPurchase, 
       reason, purchaseId,
       singleLine ? singleLine.lotName : null, singleLine ? singleLine.lotSize : null,
       editing ? "EDITED" : "ACTIVE",
+      priced.totals.rebateFormula,
     ]
   );
   const charges = await replacePurchaseCharges(client, purchaseId, pricedCharges.lines);
@@ -25983,7 +26767,7 @@ const completePurchaseBillHandler = async (req, res) => {
           remarks = $26, purchase_status = 'ACTIVE', purchase_bill_status = 'BILL_COMPLETED',
           bill_number = $27, bill_date = $28, edited_by = $29,
           edited_at = CURRENT_TIMESTAMP, edit_reason = $30,
-          lot_name = $32, lot_size = $33, stock_source = 'PURCHASE'
+          lot_name = $32, lot_size = $33, stock_source = 'PURCHASE', rebate_formula = $34
       WHERE id = $31
       RETURNING *
       `,
@@ -26000,7 +26784,7 @@ const completePurchaseBillHandler = async (req, res) => {
         entry.purchaseType === "CASH" ? entry.paymentReferenceNumber : null,
         entry.remarks, entry.billNumber, entry.billDate, manager.id,
         cleanText(req.body.reason) || "Pending purchase bill completed", purchaseId,
-        entry.lotName, entry.lotSize,
+        entry.lotName, entry.lotSize, financials.rebateFormula,
       ]
     );
     await client.query(
@@ -29175,6 +29959,8 @@ module.exports = {
   updatePurchaseHandler,
   completePurchaseBillHandler,
   cancelPurchaseHandler,
+  // Exported so `purchaseBillJoin.test.js` can correct a bill made of two joined entries.
+  editPurchaseBillLinesHandler,
   pricePurchaseCharges,
   getSupplierOpenBills,
   recordSupplierPayment,

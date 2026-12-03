@@ -12,7 +12,7 @@
  * every item; one fruit alone comes off through Edit, or `Cancel fruit` on a pending arrival.
  */
 
-import { canonicalInventoryId } from "./stockInventory.js";
+import { canonicalInventoryId, inventoryIdsEqual } from "./stockInventory.js";
 
 const billKey = (row) => canonicalInventoryId(row?.id);
 
@@ -207,14 +207,64 @@ export const purchaseHistoryAmounts = (row, itemCount) => {
  * - `RESET_FORM`: the whole form goes back to a new, empty bill. Always after an edit or a pending
  *   bill's completion: the purchase being edited is finished with. Keeping its id made the next
  *   "Save" quietly send a PUT to the same old purchase instead of creating a new one.
- * - `CLEAR_ITEMS`: a forgotten item was added in amendment mode (a new bill for the chosen date and
- *   supplier); the date and supplier stay picked so another forgotten item can follow.
+ * - `CLEAR_ITEMS`: a forgotten item was added in amendment mode; the date and supplier stay picked
+ *   so another forgotten item can follow. Since 2 Dec 2026 the server adds it to that day's open
+ *   bill from the supplier (`supplierDayBillToJoin` below); a paid bill still gets a new one.
  */
 export const PURCHASE_FORM_AFTER_SAVE = Object.freeze({ RESET_FORM: "RESET_FORM", CLEAR_ITEMS: "CLEAR_ITEMS" });
 
 export const purchaseFormAfterSave = ({ wasEditing = false, amendmentMode = false } = {}) => (
   amendmentMode && !wasEditing ? PURCHASE_FORM_AFTER_SAVE.CLEAR_ITEMS : PURCHASE_FORM_AFTER_SAVE.RESET_FORM
 );
+
+/** What an open bill of each status is stored as: on credit, or an arrival with its bill to follow. */
+const OPEN_BILL_TYPE = Object.freeze({ BILL_COMPLETED: "CREDIT", BILL_PENDING: "PENDING_BILL" });
+const upperText = (value) => String(value ?? "").trim().toUpperCase();
+/** 0 is a real amount here, so a missing or unreadable one is never read as 0. */
+const knownZero = (value) => value !== null && value !== undefined && value !== "" && Number.isFinite(Number(value)) && Number(value) === 0;
+
+/**
+ * The open bill a new purchase entry will be added to, for Purchase Entry's "Will be added to
+ * bill #X" note, or null (one bill per supplier per day, 2 Dec 2026).
+ *
+ * A preview of what the server decides on save (`backend/purchaseBillJoin.js`, which the server
+ * alone applies): the same supplier and date in this shop's list (`GET /purchases` is already this
+ * shop's), not cancelled, the same bill status, on credit with nothing paid and no payment against
+ * it in Accounts, and no different supplier bill number. A "Paid now" entry joins nothing. With
+ * several open bills, the one with the entry's bill number, else the oldest.
+ *
+ * Null when a bill cannot say whether it was paid (`active_bill_payments` missing, as in the rows
+ * this computer lists while offline), so the note never promises what nobody knows.
+ * `dateOf` turns a stored date into a day key (the screen's `toDateKey`).
+ */
+export const supplierDayBillToJoin = (rows = [], {
+  supplierId,
+  purchaseDate,
+  billStatus = "BILL_COMPLETED",
+  purchaseType = "CREDIT",
+  billNumber = "",
+  dateOf = (value) => String(value || "").slice(0, 10),
+} = {}) => {
+  const status = upperText(billStatus) || "BILL_COMPLETED";
+  if (!canonicalInventoryId(supplierId) || !purchaseDate) return null;
+  if (status !== "BILL_PENDING" && !(status === "BILL_COMPLETED" && upperText(purchaseType) === "CREDIT")) return null;
+  const entryNumber = upperText(billNumber);
+  const open = groupPurchaseBills(rows).filter((bill) => (
+    inventoryIdsEqual(bill.supplier_id, supplierId)
+    && bill.purchase_date && dateOf(bill.purchase_date) === purchaseDate
+    && upperText(bill.purchase_status) !== "CANCELLED"
+    && (upperText(bill.purchase_bill_status) || "BILL_COMPLETED") === status
+    && upperText(bill.purchase_type) === OPEN_BILL_TYPE[status]
+    && knownZero(bill.paid_amount)
+    && knownZero(bill.active_bill_payments)
+    && !(upperText(bill.bill_number) && entryNumber && upperText(bill.bill_number) !== entryNumber)
+  ));
+  if (open.length === 0) return null;
+  const numbered = entryNumber ? open.find((bill) => upperText(bill.bill_number) === entryNumber) : null;
+  // The list is newest first, so the oldest open bill is the last one.
+  const chosen = numbered || open[open.length - 1];
+  return { id: chosen.id, bill_number: chosen.bill_number || "" };
+};
 
 /**
  * Supplier bills grouped by supplier, for the Bills screen's Pending and Completed lists.

@@ -56,6 +56,8 @@ const TENANT_TABLES = [
   "packing_types", "packing_stock", "packing_purchases", "packing_movements",
   // Delivery module (22 Nov 2026): each branch's delivery settings.
   "delivery_settings",
+  // One firm as both customer and supplier (2 Dec 2026): the company's links between the two.
+  "party_links",
 ];
 
 const TENANT_TABLE_PATTERN = new RegExp(`\\b(?:from|join|into|update)\\s+"?(?:${TENANT_TABLES.join("|")})"?\\b`, "i");

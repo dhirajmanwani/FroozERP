@@ -108,16 +108,29 @@ export const purchaseEntryHeadings = ({ completing = false, editing = false, pen
   };
 };
 
-/** What Purchase Entry says after a save that worked. Names the supplier, never a bare "Saved". */
-export const purchaseSavedMessage = ({ completing = false, editing = false, pending = false, queuedOffline = false, supplierName = "" } = {}) => {
+/**
+ * What Purchase Entry says after a save that worked. Names the supplier, never a bare "Saved".
+ *
+ * `billJoin` is what the server answered about the supplier's bill for the day (one bill per
+ * supplier per day, 2 Dec 2026): `{ joined, billId, today, reason }`. Joined, it names the bill
+ * the entry went on; not joined although the supplier had a bill that day, it adds the server's
+ * reason in its own words (a paid bill, a different supplier bill number, a "Paid now" entry).
+ */
+export const purchaseSavedMessage = ({ completing = false, editing = false, pending = false, queuedOffline = false, supplierName = "", billJoin = null } = {}) => {
   const supplier = text(supplierName);
   const from = supplier ? ` from ${supplier}` : "";
   const forSupplier = supplier ? ` for ${supplier}` : "";
   if (queuedOffline) return `Purchase${forSupplier} saved on this computer. It is sent to the cloud when the connection is back.`;
   if (completing) return `Bill completed${forSupplier}.`;
   if (editing) return `Purchase${forSupplier} corrected.`;
-  if (pending) return `Stock arrival${from} saved. The bill is waiting in Bills.`;
-  return `Purchase saved${forSupplier}.`;
+  const billId = text(billJoin?.billId);
+  if (billJoin?.joined === true && billId) {
+    const dayBill = `${billJoin.today ? "today's" : "that day's"} bill #${billId}${from}`;
+    return pending ? `Stock arrival added to ${dayBill}. The bill is waiting in Bills.` : `Added to ${dayBill}.`;
+  }
+  const reason = text(billJoin?.reason);
+  const saved = pending ? `Stock arrival${from} saved. The bill is waiting in Bills.` : `Purchase saved${forSupplier}.`;
+  return reason ? `${saved} ${reason}` : saved;
 };
 
 /**

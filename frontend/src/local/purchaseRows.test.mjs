@@ -1,7 +1,52 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
-import { billsBySupplier, completionLinesPayload, completionLinesProblem, groupPurchaseBills, keptLines, lineRemoved, pendingItemRate, purchaseHistoryAmounts, pendingCompletionLines, purchaseItemCounts, purchaseRowNet, toggleLineRemoved } from "./purchaseRows.js";
+import { billsBySupplier, completionLinesPayload, completionLinesProblem, groupPurchaseBills, keptLines, lineRemoved, pendingItemRate, purchaseHistoryAmounts, pendingCompletionLines, purchaseItemCounts, purchaseRowNet, supplierDayBillToJoin, toggleLineRemoved } from "./purchaseRows.js";
+
+// One bill per supplier per day (2 Dec 2026): Purchase Entry's "Will be added to bill #X" note.
+test("the note names the day's open bill from the supplier, as the server will choose it", () => {
+  const open = (extra = {}) => ({
+    id: 41, supplier_id: 40, purchase_date: "2026-12-02", purchase_status: "ACTIVE",
+    purchase_bill_status: "BILL_COMPLETED", purchase_type: "CREDIT", paid_amount: "0.00",
+    active_bill_payments: 0, bill_number: null, ...extra,
+  });
+  const ask = { supplierId: "40", purchaseDate: "2026-12-02" };
+  assert.deepEqual(supplierDayBillToJoin([open(), open()], ask), { id: 41, bill_number: "" }, "two fruits, one bill");
+  assert.equal(supplierDayBillToJoin([open({ supplier_id: 41 })], ask), null);
+  assert.equal(supplierDayBillToJoin([open({ purchase_date: "2026-12-01" })], ask), null);
+  assert.equal(supplierDayBillToJoin([open({ purchase_status: "CANCELLED" })], ask), null);
+  assert.equal(supplierDayBillToJoin([open({ purchase_type: "CASH" })], ask), null, "a Paid now bill is closed");
+  assert.equal(supplierDayBillToJoin([open({ paid_amount: "5.00" })], ask), null);
+  assert.equal(supplierDayBillToJoin([open({ active_bill_payments: 1 })], ask), null, "a payment in Accounts closes it");
+  assert.equal(supplierDayBillToJoin([open({ active_bill_payments: undefined })], ask), null, "an unknown is never promised");
+  assert.equal(supplierDayBillToJoin([open()], { ...ask, purchaseType: "CASH" }), null, "a Paid now entry joins nothing");
+  assert.equal(supplierDayBillToJoin([open()], { ...ask, billStatus: "BILL_PENDING" }), null, "an arrival never joins a bill");
+  assert.deepEqual(
+    supplierDayBillToJoin([open({ purchase_bill_status: "BILL_PENDING", purchase_type: "PENDING_BILL" })], { ...ask, billStatus: "BILL_PENDING" }),
+    { id: 41, bill_number: "" },
+  );
+  assert.equal(supplierDayBillToJoin([open({ bill_number: "N-7" })], { ...ask, billNumber: "N-8" }), null, "two supplier bills stay two");
+  assert.deepEqual(supplierDayBillToJoin([open({ bill_number: "n-7" })], { ...ask, billNumber: "N-7" }), { id: 41, bill_number: "n-7" });
+  // Newest first, as GET /purchases lists them: the oldest open bill, unless one has the entry's number.
+  assert.equal(supplierDayBillToJoin([open({ id: 50 }), open({ id: 44 })], ask).id, 44);
+  assert.equal(supplierDayBillToJoin([open({ id: 50, bill_number: "N-7" }), open({ id: 44 })], { ...ask, billNumber: "N-7" }).id, 50);
+  // Ids are opaque: "040" is not supplier 40.
+  assert.equal(supplierDayBillToJoin([open({ supplier_id: "040" })], ask), null);
+  assert.equal(supplierDayBillToJoin([open()], { ...ask, supplierId: "" }), null);
+  assert.equal(supplierDayBillToJoin([open({ purchase_date: "2026-12-01T18:30:00.000Z" })], { ...ask, dateOf: () => "2026-12-02" }).id, 41, "the screen's own day key");
+});
+
+test("Purchase Entry shows the note only for a new entry, and the save reports the server's answer", () => {
+  const app = readFileSync(new URL("../App.jsx", import.meta.url), "utf8");
+  assert.match(app, /supplierDayBillToJoin\(purchases, \{/);
+  assert.match(app, /!editingPurchaseId && !purchaseCompleting/);
+  assert.match(app, /Will be added to bill #\$\{purchaseJoinPreview\.id\}/);
+  const save = app.slice(app.indexOf("const savePurchase = async"), app.indexOf("const loadInvoice = async"));
+  assert.match(save, /const purchaseResponse = await axios\.post\(/);
+  assert.match(save, /joined: purchaseResponse\?\.data\?\.joined_existing_bill === true/);
+  assert.match(save, /reason: purchaseResponse\?\.data\?\.separate_bill_reason \|\| ""/);
+  assert.match(save, /billJoin: savedBillJoin/);
+});
 
 const rows = [
   { id: 7, supplier_id: 1, product_name: "Apple", quantity: "10", net_payable: "900.00", item_net_payable: "500.00" },

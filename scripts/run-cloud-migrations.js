@@ -129,6 +129,22 @@ const migrationFiles = [
   // start the backend, and once it did every payment list and purchase list would 500. Must run
   // after 015 (charge_types).
   "backend/migrations/cloud/028_purchase_rebate_and_charges.sql",
+  // 029 (2 Dec 2026) adds `rebate_rules.formula` (a slab's formula for what is paid, such as
+  // 'amount × 105 / 107'; NULL keeps its percent) and `purchases.rebate_formula` /
+  // `supplier_payments.rebate_formula` (the formula that decided a rebate). It also declares
+  // `rebate_rules` itself, matching `initializeDatabase()`, since no earlier migration did. All of
+  // it is declared in `initializeDatabase()`, which never runs on a hosted deployment, so without
+  // this file `verifyDeclaredSchema` refuses to start the backend, and once it did every rebate
+  // slab save, purchase save and supplier payment would 500. Must run after 028.
+  "backend/migrations/cloud/029_rebate_rule_formula.sql",
+  // 030 (2 Dec 2026) creates `party_links` (the owner links one customer and one supplier as the
+  // same firm; unlinking stamps unlinked_at, never deletes) and adds `party_link_id` and
+  // `set_off_ref` to customer_payments and supplier_payments (a set-off is one receipt and one
+  // payment, both mode SET_OFF, sharing the reference). All of it is declared in
+  // `initializeDatabase()`, which never runs on a hosted deployment, so without this file
+  // `verifyDeclaredSchema` refuses to start the backend, and once it did the Accounts list would
+  // 500 on the missing table. Needs only baseline tables.
+  "backend/migrations/cloud/030_party_links.sql",
 ];
 
 module.exports = { migrationFiles, deliberatelyNotRun };
