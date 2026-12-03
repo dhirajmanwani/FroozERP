@@ -5,7 +5,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { formatShortcut, navigationRegistry } from "./appNavigation.js";
-import { SHORTCUT_SHEET_STATUS, buildShortcutSheet, isProductSearchKey, isShortcutSheetChord } from "./keyboardShortcuts.js";
+import { SHORTCUT_SHEET_STATUS, buildShortcutSheet, isAddWeightKey, isProductSearchKey, isShortcutSheetChord } from "./keyboardShortcuts.js";
 
 /**
  * The one list of shortcuts a person reads. Half of this proves the list matches the registry the
@@ -90,6 +90,7 @@ test("the keys the list names by hand are still handled in App.jsx", () => {
   for (const key of ["F2", "F3", "F4", "F6"]) {
     assert.match(app, new RegExp(`event\\.key === "${key}"`), `${key} inside POS Billing`);
   }
+  assert.match(app, /effectiveQuantityMode === "SCALE" && isAddWeightKey\(event\)/, "F8 / numpad + inside POS Billing");
 });
 
 test("the ` key goes to the POS product search, only as a bare key and never mid-IME", () => {
@@ -156,4 +157,14 @@ test("the shortcut list names F6 and calls F4 what it does", () => {
   // One checkout since 22 Nov 2026: F4 is Checkout, and printing follows the Auto print setting.
   assert.match(rows, /"keys":"F4","label":"Checkout \(prints too when Auto print is on\)"/);
   assert.doesNotMatch(rows, /Checkout & Print/);
+});
+
+test("F8 or the number pad's + adds a crate's weight; the main keyboard's + and F7 do not", () => {
+  assert.equal(isAddWeightKey({ key: "F8", code: "F8" }), true);
+  assert.equal(isAddWeightKey({ key: "+", code: "NumpadAdd" }), true);
+  assert.equal(isAddWeightKey({ key: "+", code: "Equal", shiftKey: true }), false, "Shift = is typed into boxes");
+  assert.equal(isAddWeightKey({ key: "F7", code: "F7" }), false, "F7 asks about caret browsing in Edge");
+  assert.equal(isAddWeightKey({ key: "F8", code: "F8", ctrlKey: true }), false);
+  assert.equal(isAddWeightKey({ key: "+", code: "NumpadAdd", isComposing: true }), false);
+  assert.equal(isAddWeightKey(null), false);
 });

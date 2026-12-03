@@ -232,6 +232,40 @@ export const scaleLineQuantity = ({ existing = 0, added = 1, fromScale = false }
 };
 
 /**
+ * F8 or numpad + ("+ Add Weight"): the steady weight is added to what the line already has, for one fruit
+ * weighed crate by crate (owner's ask, 3 Dec 2026). F6 and adding an item still *set* the line to
+ * the pan, so a pan that was never emptied is not billed twice. The guard that keeps this one safe
+ * is the reading id: a steady weight already used (by F6, by adding the item, or by an earlier add)
+ * is refused until the scale settles on a new one, so pressing it twice on the same crate adds it
+ * once. `reason` is one of NOT_KG, NOT_LIVE, EMPTY, SETTLING, SAME_READING.
+ */
+export const addScaleWeight = ({ unit, view, existing = 0, takenReadingId = null } = {}) => {
+  if (!isWeighedUnit(unit)) return { ok: false, reason: "NOT_KG" };
+  if (!view || view.state !== SCALE_STATES.LIVE) return { ok: false, reason: "NOT_LIVE" };
+  if (!(typeof view.kg === "number" && view.kg > 0)) return { ok: false, reason: "EMPTY" };
+  if (!view.steady) return { ok: false, reason: "SETTLING" };
+  if (takenReadingId !== null && view.readingId === takenReadingId) return { ok: false, reason: "SAME_READING" };
+  const number = Number(existing);
+  const before = roundKg(Number.isFinite(number) && number > 0 ? number : 0);
+  const added = roundKg(view.kg);
+  return { ok: true, before, added, quantity: roundKg(before + added) };
+};
+
+/** What the counter reads after an add, in words: "Papaya: 3.250 kg + 2.800 kg = 6.050 kg". */
+export const addedWeightMessage = (productName, result, view = null) => {
+  const name = productName || "This item";
+  if (result?.ok) return `${name}: ${formatKg(result.before)} + ${formatKg(result.added)} = ${formatKg(result.quantity)}.`;
+  switch (result?.reason) {
+    case "NOT_KG": return `${name} is not sold by the kg, so it takes no weight. Type its quantity.`;
+    case "NOT_LIVE": return view?.message || "The scale is not sending a weight.";
+    case "EMPTY": return "Nothing on the scale. Put the next crate on it, then press F8.";
+    case "SETTLING": return "The weight is still settling. Press F8 again when it holds.";
+    case "SAME_READING": return `This weight is already on ${name}. Put the next crate on the scale, then press F8.`;
+    default: return `${name} could not take the weight. Type its quantity.`;
+  }
+};
+
+/**
  * The cart line F6 puts the weight on: the line whose quantity box has focus, or else the last
  * line sold by the kg that can take a weight. A fixed combo's line is priced by its combo and takes
  * no typed quantity, so it is never the target; choosing it used to report "1.250 kg from the

@@ -124,7 +124,7 @@ import {
 import { SETTINGS_GROUPS, formatShortcut, navigationRegistry, resolveShortcutTarget } from "./local/appNavigation";
 import { DEFAULT_THEME_MODE, SYSTEM_DARK_QUERY, THEME_MODES, applyThemeMode, describeThemeMode, readThemeMode, resolveTheme, systemPrefersDarkFrom, watchSystemTheme, writeThemePreference } from "./local/themePreference";
 import { buildCommandIndex, highlightSegments, searchCommands } from "./local/commandPalette";
-import { SHORTCUT_SHEET_CHORD, SHORTCUT_SHEET_STATUS, buildShortcutSheet, isProductSearchKey, isShortcutSheetChord } from "./local/keyboardShortcuts";
+import { SHORTCUT_SHEET_CHORD, SHORTCUT_SHEET_STATUS, buildShortcutSheet, isAddWeightKey, isProductSearchKey, isShortcutSheetChord } from "./local/keyboardShortcuts";
 import { WHATSAPP_OPENED, describeChatHandoff, initialWhatsappSelection } from "./local/whatsappHandoff";
 import { SALE_EDIT_CATALOG_SOURCE, buildSaleEditCatalog, failedSaleEditCatalog, saleEditLotChoices, saleEditLotLabel } from "./local/saleEditCatalog";
 import { RETURN_INVOICE_DEFAULT_DAYS, buildSaleReturnDraft, filterReturnInvoices, refundPerUnit, returnInvoiceListParams, saleReturnFingerprint, saleReturnPayload } from "./local/saleReturnDraft";
@@ -405,7 +405,7 @@ import { UNKNOWN_FIGURE, briefingCardFigure, customerDueCard, formatKnownFigure,
 import { UPI_BANK_PAYMENT_MODES, dayBookVoucherLabel, paymentReportTotals, saleGrossAmount, salesHistoryMoneyTotals } from "./local/salesReportTotals";
 import { checkoutFingerprint, heldApprovalFor, resolveCheckoutRef } from "./local/checkoutRetry";
 import { shouldRefreshAfterSync, shouldSyncAfterLocalSale, shouldSyncAfterPurchaseSave } from "./local/syncRefreshPolicy";
-import { SCALE_STATES, createSteadiness, describeScale, findScalePort, formatKg, isWeighedUnit, nextSteadiness, readSavedScalePort, saveScalePort, scaleLineQuantity, scaleQuantityFor, scaleTargetLine } from "./local/weighingScale";
+import { SCALE_STATES, addScaleWeight, addedWeightMessage, createSteadiness, describeScale, findScalePort, formatKg, isWeighedUnit, nextSteadiness, readSavedScalePort, saveScalePort, scaleLineQuantity, scaleQuantityFor, scaleTargetLine } from "./local/weighingScale";
 
 const isDesktopShell = () => Boolean(window.__TAURI_INTERNALS__ || window.__TAURI__);
 // The phone app is a Tauri runtime too, so `isDesktopShell()` is true there as well. What differs on
@@ -26481,7 +26481,7 @@ function PosSettingsSection({ canManage, onReload, posSettings, user }) {
       <div className="form-grid supplier-form-grid">
         <label className="check-field"><input checked={draft.enable_weighing_scale === true} disabled={!canManage} type="checkbox" onChange={(event) => updateDraft("enable_weighing_scale", event.target.checked)} /><span>Use the weighing scale in POS (all counters)</span></label>
       </div>
-      <p className="form-note">In POS, put the fruit on the scale and add the item: its steady weight becomes the quantity (kg items only). F6 reads the weight again into the item being edited.</p>
+      <p className="form-note">In POS, put the fruit on the scale and add the item: its steady weight becomes the quantity (kg items only). F6 reads the weight again into the item being edited. F8 (or the + key on the number pad) adds the next crate's weight to the same item (3.250 + 2.800 = 6.050 kg).</p>
       <div className="button-row">
         <button className="primary-button" disabled={!canManage || posSave.saving} onClick={save}>{posSave.saving ? "Saving…" : "Save POS Settings"}</button>
       </div>
@@ -31153,6 +31153,27 @@ function PosBilling({ onOpenOrders = null, productPhotoIndex = null, canManualRa
     input?.select();
   };
 
+  // F8 / + Add Weight: the next crate's steady weight added to the same item (local/weighingScale.js).
+  // The target is the line F6 would take; a weight already used is refused, so one crate counts once.
+  const addScaleWeightToLine = () => {
+    const focusedLineId = Object.keys(quantityRefs.current).find((lineId) => quantityRefs.current[lineId] && quantityRefs.current[lineId] === document.activeElement);
+    const target = scaleTargetLine(cart, focusedLineId);
+    if (!target) {
+      setScaleMessage(scale.state === SCALE_STATES.LIVE ? `${scale.message}. Add a kg item first; F8 (or the + key on the number pad) adds the next crate to it.` : scale.message);
+      return;
+    }
+    const input = quantityRefs.current[target.line_id];
+    const result = addScaleWeight({ unit: target.unit, view: scale, existing: target.quantity, takenReadingId: takenScaleReading });
+    if (result.ok && updateCartItem(target.line_id, "quantity", result.quantity) === true) {
+      setTakenScaleReading(scale.readingId);
+      setScaleMessage(addedWeightMessage(target.product_name, result));
+    } else {
+      setScaleMessage(addedWeightMessage(target.product_name, result.ok ? { ok: false, reason: "REFUSED" } : result, scale));
+    }
+    input?.focus();
+    input?.select();
+  };
+
   const selectCustomer = (customerId) => {
     const selected = customers.find((item) => String(item.id) === String(customerId));
     if (!selected) {
@@ -31990,6 +32011,10 @@ function PosBilling({ onOpenOrders = null, productPhotoIndex = null, canManualRa
       event.preventDefault();
       readScaleWeight();
     }
+    if (effectiveQuantityMode === "SCALE" && isAddWeightKey(event)) {
+      event.preventDefault();
+      addScaleWeightToLine();
+    }
   };
   // Reassigned every render so the listener, registered once, never runs a stale checkout.
   const shortcutHandlerRef = useRef(handleShortcuts);
@@ -32133,7 +32158,7 @@ function PosBilling({ onOpenOrders = null, productPhotoIndex = null, canManualRa
                   <Icon name="parcel" size={15} /> Orders{openOrderCount > 0 && <span className="pos-orders-count">{openOrderCount}</span>}
                 </button>
               )}
-              <span className="shortcut-hint">` or F2 Search · F3 Barcode · F4 Checkout{effectiveQuantityMode === "SCALE" ? " · F6 Weight" : ""}</span>
+              <span className="shortcut-hint">` or F2 Search · F3 Barcode · F4 Checkout{effectiveQuantityMode === "SCALE" ? " · F6 Weight · F8 or numpad + Add crate" : ""}</span>
             </div>
           </div>
           {/* Only where a weighing scale is switched on in Settings. Without one there is nothing to
@@ -32147,6 +32172,7 @@ function PosBilling({ onOpenOrders = null, productPhotoIndex = null, canManualRa
                 </select>
               </Field>
               <button className="secondary-button" disabled={effectiveQuantityMode !== "SCALE"} onClick={readScaleWeight}>Read Weight (F6)</button>
+              <button className="secondary-button" disabled={effectiveQuantityMode !== "SCALE"} onClick={addScaleWeightToLine} title="Weigh the next crate of the same fruit and add it to that item">+ Add Weight (F8 or numpad +)</button>
               {effectiveQuantityMode === "SCALE" ? (
                 <span className="scale-readout">
                   <span className={SCALE_VIEW_TONE[scale.state] || "inline-error"} role="status">{scale.message}</span>
