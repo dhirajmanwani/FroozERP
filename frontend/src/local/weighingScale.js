@@ -99,10 +99,10 @@ export const plainScaleError = (error, port = "the scale's port") => {
   const raw = typeof error === "string" ? error.trim() : "";
   const text = raw.toLowerCase();
   if (/semaphore timeout|os error 121|timed out/.test(text)) {
-    return `The scale did not answer on ${port}. It may be OFF, too far away, or connected to the phone's iScale app (close that app or turn the phone's Bluetooth off).`;
+    return `The scale did not answer on ${port}. It may be OFF, too far away, or joined to another phone or computer by Bluetooth. If it is ON and near, ${port} may be the wrong one of its two ports: press Find scale in Settings > Weighing Scale.`;
   }
   if (/access is denied|os error 5\b|permission denied|busy/.test(text)) {
-    return `${port} is being used by another program (perhaps the iScale app on this computer). Close it and the scale connects by itself.`;
+    return `${port} is being used by another program on this computer. Close it and the scale connects by itself.`;
   }
   if (/cannot find the file|os error 2\b|no such file|not found|element not found|os error 1168/.test(text)) {
     return `${port} is not on this computer any more. Pair the scale again in Windows Bluetooth settings (PIN 0111), then press Find scale.`;
