@@ -237,7 +237,8 @@ test("Purchase Entry draws the arrival-only plan", () => {
   const app = readFileSync(new URL("../App.jsx", import.meta.url), "utf8");
   assert.match(app, /\["stock_arrival", "Stock Arrival \(bill to follow\)"\]/, "the key can be granted in Settings");
   assert.match(app, /purchaseEntryPlan\(\{ role: user\?\.role, permissions: rolePermissionMap\.get\(user\?\.role\) \}\)/);
-  assert.match(app, /disabled=\{purchasePlan\.arrivalOnly \|\| Boolean\(completionLines\)/, "the entry type is fixed for an arrival-only role");
+  assert.match(app, /const purchaseEntryKindLocked = purchasePlan\.arrivalOnly \|\| Boolean\(completionLines\)/, "the entry type is fixed for an arrival-only role");
+  assert.match(app, /\{!purchaseEntryKindLocked && \(\s*<ChoiceCards choices=\{PURCHASE_ENTRY_KINDS\}/, "and not offered to it");
   assert.match(app, /readOnly=\{purchasePlan\.saleRateFromProduct\}/, "the sale rate is the product's, shown read-only");
 });
 

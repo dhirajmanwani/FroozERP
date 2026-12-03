@@ -13871,8 +13871,130 @@ td.wrap-cell {
   color: var(--ink-muted);
 }
 
-.bill-payment-choice {
-  justify-self: start;
+/* Purchase Entry's choices: each option a quiet card with its name and one line on what it means.
+   The chosen one carries the accent edge and a filled mark; nothing else changes colour. */
+.entry-choice-group {
+  display: grid;
+  gap: 8px;
+  margin-bottom: var(--space-4, 16px);
+}
+
+.bill-section .entry-choice-group {
+  margin-bottom: 0;
+}
+
+.entry-choice-label {
+  color: var(--ink-muted);
+  font-size: 12px;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+}
+
+.entry-choice {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 240px), 1fr));
+  gap: var(--space-3, 12px);
+}
+
+.entry-choice-option {
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+  min-width: 0;
+  margin: 0;
+  padding: 14px 16px;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--radius-md, 10px);
+  background: var(--card);
+  color: var(--ink-body);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+  box-shadow: none;
+  transition: border-color 120ms ease, background-color 120ms ease, box-shadow 120ms ease;
+}
+
+.entry-choice-option:hover {
+  border-color: var(--accent-line-strong);
+  background: var(--accent-wash);
+}
+
+.entry-choice-option:focus-visible {
+  outline: none;
+  box-shadow: 0 0 0 3px var(--focus-ring);
+}
+
+.entry-choice-option.is-chosen {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  box-shadow: inset 0 0 0 1px var(--accent);
+}
+
+.entry-choice-mark {
+  flex: none;
+  width: 18px;
+  height: 18px;
+  margin-top: 1px;
+  border: 2px solid var(--line-control);
+  border-radius: 50%;
+  background: var(--card);
+}
+
+.entry-choice-option.is-chosen .entry-choice-mark {
+  border-color: var(--accent);
+  background: radial-gradient(circle, var(--accent) 0 4px, var(--card) 5px);
+}
+
+.entry-choice-text {
+  display: grid;
+  gap: 3px;
+  min-width: 0;
+}
+
+.entry-choice-text strong {
+  color: var(--ink-strong);
+  font-size: 15px;
+  font-weight: 700;
+  line-height: 1.3;
+}
+
+.entry-choice-text small {
+  color: var(--ink-muted);
+  font-size: 13px;
+  line-height: 1.4;
+  overflow-wrap: break-word;
+}
+
+/* Which bill the entry goes on: one line under the supplier and date. */
+.entry-destination {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 4px 10px;
+  margin-top: var(--space-3, 12px);
+  padding: 10px 14px;
+  border: 1px solid var(--info-line);
+  border-left: 3px solid var(--info);
+  border-radius: var(--radius-sm, 8px);
+  background: var(--info-soft);
+  color: var(--info-ink);
+  font-size: 13px;
+}
+
+.entry-destination strong {
+  font-size: 14px;
+}
+
+.entry-destination.entry-destination-join {
+  border-color: var(--accent-line);
+  border-left-color: var(--accent);
+  background: var(--accent-wash);
+  color: var(--ink-body);
+}
+
+.entry-destination.entry-destination-join strong {
+  color: var(--ink-strong);
 }
 
 .bill-rebate-note {

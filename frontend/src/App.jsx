@@ -279,6 +279,7 @@ import {
   preserveVerifiedLocalCollection,
   preserveVerifiedLocalValue,
 } from "./local/cloudAvailability";
+import { PURCHASE_ENTRY_KINDS, PURCHASE_PAYMENT_CHOICES, purchaseEntryDestination, unsentLocalPurchases, unsentPurchaseKind } from "./local/purchaseEntryChoices";
 import { PURCHASE_FORM_AFTER_SAVE, completionLinesPayload, billsBySupplier, completionLinesProblem, groupPurchaseBills, keptLines, lineRemoved, pendingCompletionLines, pendingItemRate, purchaseHistoryAmounts, purchaseFormAfterSave, purchaseItemCounts, purchaseRowNet, supplierDayBillToJoin, toggleLineRemoved } from "./local/purchaseRows";
 import {
   describeFrostTransportFailure,
@@ -2697,6 +2698,11 @@ function App() {
   const [suppliers, setSuppliers] = useState([]);
   const [customers, setCustomers] = useState([]);
   const [purchases, setPurchases] = useState([]);
+  // This computer's own purchase queue, read whatever the connection (local/purchaseEntryChoices.js):
+  // online the list above is the cloud's alone, and an entry that failed to send must not vanish.
+  const [localPurchaseQueue, setLocalPurchaseQueue] = useState([]);
+  const [unsentRetryBusy, setUnsentRetryBusy] = useState(false);
+  const [unsentNotice, setUnsentNotice] = useState(null);
   const [purchaseSaveBusy, setPurchaseSaveBusy] = useState(false);
   // The stock screens' in-app notices and boxes, in place of the browser's alert, confirm and
   // prompt (local/feedback.js). Each notice is drawn next to the button whose result it reports.
@@ -4989,6 +4995,34 @@ function App() {
       dateOf: toDateKey,
     })
     : null;
+  // The entry type is fixed for an arrival-only user and for a saved purchase that is not pending.
+  const purchaseEntryKindLocked = purchasePlan.arrivalOnly || Boolean(completionLines) || Boolean(editingPurchaseId && purchases.find((purchase) => inventoryIdsEqual(purchase.id, editingPurchaseId))?.purchase_bill_status !== "BILL_PENDING");
+  const supplierNameFor = (supplierId) => activeSuppliers.find((supplier) => inventoryIdsEqual(supplier.id, supplierId) || (supplier.global_id && inventoryIdsEqual(supplier.global_id, supplierId)))?.supplier_name || "";
+  const purchaseBillDestination = purchaseEntryDestination({
+    editing: Boolean(editingPurchaseId) || purchaseCompleting,
+    supplierId: purchaseSupplierId,
+    supplierName: supplierNameFor(purchaseSupplierId),
+    purchaseDate,
+    dateLabel: purchaseDate ? formatDisplayDate(purchaseDate) : "",
+    billStatus: purchaseBillStatus,
+    purchaseType,
+    joinPreview: purchaseJoinPreview,
+  });
+  const unsentPurchases = useMemo(() => unsentLocalPurchases(localPurchaseQueue), [localPurchaseQueue]);
+  // Failed purchases go back in the queue and are sent at once (the cloud is idempotent per entry).
+  const retryUnsentPurchases = async () => {
+    setUnsentRetryBusy(true);
+    setUnsentNotice(null);
+    try {
+      await retrySyncFailures();
+      await runSyncNow({ force: true });
+      await loadPurchases();
+    } catch (error) {
+      setUnsentNotice(errorNotice(getErrorMessage(error, "The purchases could not be sent. They are still safe on this computer.")));
+    } finally {
+      setUnsentRetryBusy(false);
+    }
+  };
   // Field labels carry the chosen product's unit: "Quantity (Kg)", "Purchase rate (₹ per kg)".
   const purchaseUnitName = selectedPurchaseProduct ? unitDisplayName(selectedPurchaseProduct.unit) : MISSING_VALUE;
   const purchaseUnitLabel = (label) => (purchaseUnitName === MISSING_VALUE ? label : `${label} (${purchaseUnitName})`);
@@ -6211,6 +6245,12 @@ function App() {
 
   const loadPurchases = async () => {
     setPurchasesLoad((current) => (current.status === "ready" ? current : { status: "loading", message: "" }));
+    if (isTauriRuntime()) {
+      // Never allowed to fail the list itself; a queue that cannot be read is logged, not shown as empty.
+      listLocalPurchases()
+        .then((rows) => setLocalPurchaseQueue(Array.isArray(rows) ? rows : []))
+        .catch((queueError) => writeDiagnosticLog("WARN", "local-purchase-queue-read-failed", { message: getErrorMessage(queueError, "The purchase queue could not be read") }));
+    }
     try {
       if (isTauriRuntime() && (offlineMode || readConnectivityMode() === CONNECTIVITY_MODES.LOCAL_ONLY)) {
         const snapshot = await loadLocalReferenceSnapshot({ username: user?.username, deviceId: deviceInfo.device_id });
@@ -9496,6 +9536,7 @@ function App() {
         });
         setPurchases(snapshot?.offline_purchases || snapshot?.settings_bundle?.offlinePurchases || []);
         setInventory(snapshot?.inventory_lots || inventory);
+        listLocalPurchases().then((rows) => setLocalPurchaseQueue(Array.isArray(rows) ? rows : [])).catch(() => {});
         resetPurchaseForm();
         await refreshSyncStatus();
         showPurchaseNotice(successNotice(purchaseSavedMessage({ queuedOffline: true, supplierName: savedSupplierName })));
@@ -11824,23 +11865,28 @@ function App() {
 
           {activeView === "purchase" && (
             <section className="settings-layout">
-              {purchases.some((purchase) => purchase.operation_id) && (
-                <ModuleCard eyebrow="Saved while offline" title="Purchases waiting to send" subtitle="Purchases entered on this computer stay listed here until the cloud has them.">
-                  <DataTable headers={["Reference", "Purchase date", "Bill", "Sending", "Detail"]}>
-                    {Array.from(new Map(
-                      purchases
-                        .filter((purchase) => purchase.operation_id)
-                        .map((purchase) => [purchase.operation_id, purchase])
-                    ).values()).map((purchase) => (
-                      <tr key={purchase.operation_id}>
-                        <td className="primary-cell">{purchase.provisional_reference || purchase.offline_purchase_ref}</td>
-                        <td>{formatDisplayDate(purchase.purchase_date)}</td>
-                        <td>{purchase.purchase_bill_status === "BILL_PENDING" ? "Bill pending" : purchase.purchase_type === "CASH" ? "Paid purchase" : "Credit purchase"}</td>
-                        <td><span className={purchase.sync_status === "completed" ? "stock-ok" : purchase.sync_status === "failed" || purchase.sync_status === "conflict" ? "stock-low" : "origin-rate"}>{purchase.sync_status === "syncing" ? "Sending" : purchase.sync_status === "completed" ? "Sent to cloud" : purchase.sync_status === "failed" ? "Not sent, can be retried" : purchase.sync_status === "conflict" ? "Clashes with cloud, needs checking" : "Waiting to send"}</span></td>
-                        <td>{purchase.last_error || (purchase.sync_status === "completed" ? "Sent, and matched to the cloud copy" : "Saved safely on this computer")}</td>
+              {unsentPurchases.length > 0 && (
+                <ModuleCard eyebrow="Saved on this computer" title={unsentPurchases.length === 1 ? "1 purchase not sent yet" : `${unsentPurchases.length} purchases not sent yet`} subtitle="Safe on this computer. Bills, reports and other computers see them once they reach the cloud.">
+                  <DataTable className="unsent-purchase-table" headers={["Supplier", "Date", "Fruit", "Entry", "Status"]}>
+                    {unsentPurchases.map((entry) => (
+                      <tr key={entry.operation_id}>
+                        <td className="primary-cell">{supplierNameFor(entry.supplier_id) || MISSING_VALUE}<small className="cell-note">{entry.reference}</small></td>
+                        <td>{entry.purchase_date ? formatDisplayDate(entry.purchase_date) : MISSING_VALUE}</td>
+                        <td>{entry.fruits.length ? entry.fruits.join(", ") : MISSING_VALUE}</td>
+                        <td>{unsentPurchaseKind(entry)}</td>
+                        <td>
+                          <span className={entry.problem ? "stock-low" : "origin-rate"}>{entry.state_words}</span>
+                          {entry.last_error && <small className="cell-note">{entry.last_error}</small>}
+                        </td>
                       </tr>
                     ))}
                   </DataTable>
+                  {unsentPurchases.some((entry) => entry.problem) && (
+                    <div className="button-row">
+                      <button className="secondary-button" disabled={unsentRetryBusy} onClick={retryUnsentPurchases} type="button">{unsentRetryBusy ? "Sending..." : "Try sending again"}</button>
+                    </div>
+                  )}
+                  <SaveNotice notice={unsentNotice} />
                 </ModuleCard>
               )}
               {/* Hidden while a pending bill is being completed: that is one bill, and this card's
@@ -11916,13 +11962,12 @@ function App() {
                 </ModuleCard>
               )}
               <ModuleCard eyebrow={purchaseHeadings.eyebrow} onChange={() => { if (purchaseItemNotice?.field === "purchase-supplier") clearPurchaseItemNotice(); }} title={purchaseHeadings.title} subtitle={purchaseHeadings.subtitle}>
+                {/* Two plain choices, each saying what it means (local/purchaseEntryChoices.js). Not
+                    offered where there is nothing to choose: an arrival-only user, or a saved bill. */}
+                {!purchaseEntryKindLocked && (
+                  <ChoiceCards choices={PURCHASE_ENTRY_KINDS} label="What are you entering?" onChange={setPurchaseBillStatus} value={purchaseBillStatus} />
+                )}
                 <div className="form-grid supplier-form-grid">
-                  <Field label="Entry type">
-                    <select value={purchaseBillStatus} onChange={(event) => setPurchaseBillStatus(event.target.value)} disabled={purchasePlan.arrivalOnly || Boolean(completionLines) || Boolean(editingPurchaseId && purchases.find((purchase) => inventoryIdsEqual(purchase.id, editingPurchaseId))?.purchase_bill_status !== "BILL_PENDING")}>
-                      <option value="BILL_COMPLETED">Bill in hand</option>
-                      <option value="BILL_PENDING">Stock arrived, bill to follow</option>
-                    </select>
-                  </Field>
                   <Field label={<RequiredLabel>Supplier</RequiredLabel>}>
                     {/* The first box a new purchase needs, so the cursor starts here. */}
                     <select autoFocus={!editingPurchaseId && !purchaseAmendmentMode} id="purchase-supplier" value={purchaseSupplierId} onChange={(event) => setPurchaseSupplierId(event.target.value)}>
@@ -11936,7 +11981,6 @@ function App() {
                   </Field>
                   <Field label={purchaseBillStatus === "BILL_PENDING" ? "Arrival date" : "Purchase date"}>
                     <input type="date" value={purchaseDate} onChange={(event) => setPurchaseDate(event.target.value)} />
-                    {purchaseJoinPreview && <small className="cell-note">{`Will be added to bill #${purchaseJoinPreview.id}, already open for this supplier on this date.`}</small>}
                   </Field>
                   {/* Where the fruit physically landed, which is not always where it was typed in.
                       Bought in bulk into a warehouse, then distributed -- see
@@ -11962,6 +12006,14 @@ function App() {
                     </>
                   )}
                 </div>
+                {/* Which bill this entry goes on, said before saving: a credit entry joins the
+                    supplier's open bill for the day and a paid one never does. */}
+                {purchaseBillDestination && (
+                  <div className={`entry-destination entry-destination-${purchaseBillDestination.kind.toLowerCase()}`} role="status">
+                    <strong>{purchaseBillDestination.title}</strong>
+                    <span>{purchaseBillDestination.text}</span>
+                  </div>
+                )}
                 {/* "Choose the supplier first" is said beside the supplier box it points at. */}
                 {purchaseItemNotice?.field === "purchase-supplier" && <SaveNotice notice={purchaseItemNotice} />}
               </ModuleCard>
@@ -12089,11 +12141,7 @@ function App() {
                           <div className="bill-section-head">
                             <h4 id="bill-payment-heading">Payment</h4>
                           </div>
-                          <div aria-labelledby="bill-payment-heading" className="settings-tabs bill-payment-choice" role="radiogroup">
-                            {[["CREDIT", "Credit (pay later)"], ["CASH", "Paid now"]].map(([value, label]) => (
-                              <button aria-checked={purchaseType === value} className={purchaseType === value ? "tab-active" : ""} key={value} onClick={() => choosePurchaseType(value)} role="radio" type="button">{label}</button>
-                            ))}
-                          </div>
+                          <ChoiceCards choices={PURCHASE_PAYMENT_CHOICES} labelledBy="bill-payment-heading" onChange={choosePurchaseType} value={purchaseType} />
                           {purchaseType === "CASH" && (
                             <div className="bill-field-row bill-field-row-4">
                               <Field label={<RequiredLabel>Payment date</RequiredLabel>}><input id="purchase-payment-date" type="date" value={purchasePaymentDate} onChange={(event) => setPurchasePaymentDate(event.target.value)} /></Field>
@@ -35187,6 +35235,35 @@ function PasswordInput(props) {
         <Icon name={shown ? "eyeOff" : "eye"} size={18} />
       </button>
     </span>
+  );
+}
+
+// A choice between a few options, each with a one-line explanation under its name. A radio group:
+// one tab stop, arrow keys move between options.
+function ChoiceCards({ choices, label, labelledBy, onChange, value }) {
+  const pick = (event, index) => {
+    const step = { ArrowRight: 1, ArrowDown: 1, ArrowLeft: -1, ArrowUp: -1 }[event.key];
+    if (!step) return;
+    event.preventDefault();
+    const next = choices[(index + step + choices.length) % choices.length];
+    onChange(next.value);
+    event.currentTarget.parentElement?.querySelectorAll("[role=radio]")[choices.indexOf(next)]?.focus();
+  };
+  return (
+    <div className="entry-choice-group">
+      {label && <span className="entry-choice-label" id={`${choices[0]?.value}-choice-label`}>{label}</span>}
+      <div aria-labelledby={labelledBy || `${choices[0]?.value}-choice-label`} className="entry-choice" role="radiogroup">
+        {choices.map((choice, index) => {
+          const chosen = value === choice.value;
+          return (
+            <button aria-checked={chosen} className={chosen ? "entry-choice-option is-chosen" : "entry-choice-option"} key={choice.value} onClick={() => onChange(choice.value)} onKeyDown={(event) => pick(event, index)} role="radio" tabIndex={chosen || (!choices.some((entry) => entry.value === value) && index === 0) ? 0 : -1} type="button">
+              <span aria-hidden="true" className="entry-choice-mark" />
+              <span className="entry-choice-text"><strong>{choice.title}</strong><small>{choice.help}</small></span>
+            </button>
+          );
+        })}
+      </div>
+    </div>
   );
 }
 

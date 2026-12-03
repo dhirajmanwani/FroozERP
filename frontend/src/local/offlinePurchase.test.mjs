@@ -23,10 +23,14 @@ test("new offline purchases use a durable protocol-v3 purchase intent", () => {
   assert.match(appSource, /queueLocalPurchase\(\{/);
   assert.match(appSource, /readConnectivityMode\(\) === CONNECTIVITY_MODES\.LOCAL_ONLY/);
   assert.match(appSource, /purchaseSaveInFlightRef\.current/);
-  // Reworded from "Pending Cloud Acknowledgement" / "Cloud Confirmed" to plain words; the queued and
-  // confirmed states must still each have their own label.
-  assert.match(appSource, /: "Waiting to send"\}/);
-  assert.match(appSource, /purchase\.sync_status === "completed" \? "Sent to cloud"/);
+  // Unsent purchases are read from this computer's own queue whatever the connection, so one that
+  // failed to send while online stays on screen (local/purchaseEntryChoices.js, 3 Dec 2026). Sent
+  // ones are left out there; the queued and failed states each keep their own words.
+  assert.match(appSource, /const unsentPurchases = useMemo\(\(\) => unsentLocalPurchases\(localPurchaseQueue\)/);
+  assert.match(appSource, /listLocalPurchases\(\)\s*\.then\(\(rows\) => setLocalPurchaseQueue/);
+  const choicesSource = fs.readFileSync(path.join(here, "purchaseEntryChoices.js"), "utf8");
+  assert.match(choicesSource, /pending: "Waiting to send"/);
+  assert.match(choicesSource, /failed: "Not sent, can be retried"/);
   assert.match(databaseSource, /purchase_queue_local/);
   assert.match(repositorySource, /purchases:\s*\{[\s\S]*queue:/);
   assert.match(migrationSource, /CREATE TABLE IF NOT EXISTS local_purchase_intents/);
@@ -112,11 +116,10 @@ test("purchase rules use cloud in Auto and the local cache in Local Only", () =>
 });
 
 test("multi-line offline purchases render once per operation", () => {
-  assert.match(
-    appSource,
-    /new Map\([\s\S]*filter\(\(purchase\) => purchase\.operation_id\)[\s\S]*\[purchase\.operation_id, purchase\]/
-  );
-  assert.match(appSource, /purchase\.provisional_reference \|\| purchase\.offline_purchase_ref/);
+  // One row per operation_id, its fruits listed together (tested in purchaseEntryChoices.test.mjs).
+  assert.match(appSource, /unsentPurchases\.map\(\(entry\) => \(\s*<tr key=\{entry\.operation_id\}>/);
+  const choicesSource = fs.readFileSync(path.join(here, "purchaseEntryChoices.js"), "utf8");
+  assert.match(choicesSource, /text\(row\?\.provisional_reference\) \|\| text\(row\?\.offline_purchase_ref\)/);
 });
 
 test("desktop identity resolution preserves the explicitly configured device", () => {
