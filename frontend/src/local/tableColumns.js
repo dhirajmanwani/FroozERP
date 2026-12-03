@@ -15,10 +15,10 @@
 
 export const NUMERIC_HEADINGS = Object.freeze([
   "Amount", "Total Amount", "Sale Amount", "Gross Amount", "Net Amount", "Discount Amount", "Return Value",
-  "Rate", "Rate agreed", "Sale Rate", "Average Cost", "Temp Sale Rate", "Expected Rate", "Cost Rate", "Discount Value",
+  "Rate", "Rate agreed", "Sale Rate", "Average Cost", "Temp Sale Rate", "Selling Rate for Now", "Expected Rate", "Cost Rate", "Discount Value",
   "Qty", "Quantity", "Qty Sold", "Return Quantity", "Total Quantity", "Cancelled Qty", "Received", "Remaining",
   "Stock", "Total Stock", "Minimum", "Minimum Stock",
-  "Balance", "Opening", "Debit", "Credit", "Receivable", "Payable", "Outstanding",
+  "Balance", "Opening", "Debit", "Credit", "Sold on credit (Dr)", "Received & returns (Cr)", "Paid & rebates (Dr)", "Bought (Cr)", "Receivable", "Payable", "Outstanding",
   "Gross", "Gross Total", "Net", "Net Total", "Net Purchase", "Paid", "Rebate", "Mandi Tax",
   "Cost", "Revenue", "Sales", "Profit", "Net Profit", "Provisional Profit", "Profit Impact",
   "Item Discount", "Bill Discount Share", "Discount", "Item Disc.", "Bill Disc.",

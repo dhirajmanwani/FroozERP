@@ -43,9 +43,9 @@ test("unknown ids read as empty, never as a guess", () => {
   assert.equal(describeReport(undefined), "");
 });
 
-test("App.jsx: the category cards show the description, not a repeated 'Open report workspace'", () => {
+test("App.jsx: every report link shows its description, not a repeated 'Open report workspace'", () => {
   assert.doesNotMatch(app, /Open report workspace/);
-  assert.match(app, /<span>\{describeReport\(reportId\)\}<\/span>/);
+  assert.match(app, /<span>\{report\.description\}<\/span>/);
 });
 
 test("the audit reports are on the menu, and an arrival names who entered it", () => {

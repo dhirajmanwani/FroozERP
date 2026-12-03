@@ -173,6 +173,7 @@ import { CONNECTION_TONE, connectionNeedsAttention, resolveConnectionStatus } fr
 import { resolveShellStatus } from "./local/shellStatus";
 import { plainServerMessage } from "./local/plainServerMessage";
 import { describeReport } from "./local/reportDescriptions";
+import { DAILY_REPORTS, REPORT_DATE_CHIPS, activeReportFilters, findReports, homeCategoryOrder, ledgerBalanceWords, moreFiltersLabel, reportCategoryOf, reportHasMoreFilters } from "./local/reportHome";
 import { labelFor, toneFor } from "./local/displayLabels";
 import { markNumericColumns } from "./local/tableColumns";
 import { BILL_DISCOUNT_PAYMENT_MODES, DISCOUNT_APPROVAL_ACTION, DISCOUNT_APPROVAL_MODE, DISCOUNT_APPROVAL_NOTE, MANUAL_BILL_DISCOUNT_MODE, activeLotDiscount, applyLotDiscount, billGross, buildDiscountRows, buildLotDiscountPayload, buildSlabPayload, currentLotDiscount, describeBillDiscountPreview, describeDiscountApprovalError, describeDiscountApprovalLine, discountApprovalExempt, describeLotOffer, describeSlab, describeSlabOverlap, describeStartResult, discountableLots, discountableProducts, discountedUnitPrice, findSlabOverlap, formatRupees as formatDiscountRupees, formatShortDate, lotCost, lotCurrentRate, lotDiscountStatusText, lotLabel, lotOfferChoices, lotStock, matchBillSlab, billDiscountRuleName, describeBillApprovalLine, lineGross, describePosDiscountApprovalReason, posDiscountApproval, readBillDiscountTooLarge, readDiscountApprovalRequired, readDiscountConflict, reconcileCartLotDiscounts, slabBase, resolveDiscountApprovalRoute, resolveDiscountAvailability, resolveManualBillDiscount, roundMoney as roundDiscountMoney, slabDisplayName, slabPaymentMode, slabSnapshot, unitWord, validateLotDiscountDraft, validateSlabDraft } from "./local/discounts";
@@ -2298,6 +2299,7 @@ function Icon({ name, size = 18 }) {
     sidebar: <><rect x="3" y="4" width="18" height="16" rx="2" /><path d="M9 4v16" /></>,
     logout: <><path d="M10 17l5-5-5-5M15 12H3M21 19V5a2 2 0 0 0-2-2h-6" /></>,
     search: <><circle cx="11" cy="11" r="7" /><path d="m20 20-3.5-3.5" /></>,
+    filter: <><path d="M3 5h18l-7 8v6l-4 2v-8Z" /></>,
     keyboard: <><rect x="2" y="6" width="20" height="12" rx="2" /><path d="M6 10h.01M10 10h.01M14 10h.01M18 10h.01M8 14h8" /></>,
     "arrow-left": <><path d="M19 12H5" /><path d="m12 19-7-7 7-7" /></>,
     "arrow-right": <><path d="M5 12h14" /><path d="m12 5 7 7-7 7" /></>,
@@ -19253,13 +19255,15 @@ function ReportsModule({ accounts = [], loadPackingStock = null, canCancelSales,
   const [search, setSearch] = useState("");
   const [selectedCategory, setSelectedCategory] = useState("");
   const [selectedReport, setSelectedReport] = useState("");
+  const [reportSearch, setReportSearch] = useState("");
+  const [showMoreFilters, setShowMoreFilters] = useState(false);
   const askNarration = useConfirm();
   /**
    * Open the report category a search asked for.
    *
-   * Simpler than Settings' equivalent because Report Center's categories are the drill-down: there
-   * is no card to scroll to, opening the category *is* arriving. The registry id is
-   * `reports/<category>`, and the part after the slash is the category id this screen already uses.
+   * Every report is listed on the Report Center under its category (3 Dec 2026), so arriving is
+   * scrolling to that category's card. The registry id is `reports/<category>`, and the part after
+   * the slash is the category id.
    */
   useEffect(() => {
     if (!focusSection) return;
@@ -19273,6 +19277,11 @@ function ReportsModule({ accounts = [], loadPackingStock = null, canCancelSales,
     onFocusSectionHandled?.();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [focusSection]);
+  useEffect(() => {
+    if (!selectedCategory || selectedReport) return undefined;
+    const timer = setTimeout(() => document.getElementById(`report-category-${selectedCategory}`)?.scrollIntoView({ block: "start", behavior: "smooth" }), 60);
+    return () => clearTimeout(timer);
+  }, [selectedCategory, selectedReport]);
   const [clubSalesItems, setClubSalesItems] = useState(false);
   const [salesPrintNarration, setSalesPrintNarration] = useState(false);
   const salesPrintNarrationRef = useRef(false);
@@ -19378,6 +19387,20 @@ function ReportsModule({ accounts = [], loadPackingStock = null, canCancelSales,
     } finally {
       setRefreshBusy(false);
     }
+  };
+  // A date chip shows its dates at once (owner, 3 Dec 2026: reports must be simple to use); typed
+  // dates and the search still wait for Show report or Enter. The effect runs after the new range
+  // is in state, so refreshReports reads it.
+  const [applyReportDates, setApplyReportDates] = useState(false);
+  useEffect(() => {
+    if (!applyReportDates) return;
+    setApplyReportDates(false);
+    refreshReports();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [applyReportDates]);
+  const chooseReportDates = (value) => {
+    setRange(value);
+    if (value !== "custom") setApplyReportDates(true);
   };
   const reloadCashBook = async (filters = cashBookFilters) => {
     await onReload(currentCashBookParams({ filters }));
@@ -20486,7 +20509,7 @@ function ReportsModule({ accounts = [], loadPackingStock = null, canCancelSales,
       rows: filterRows(data.discountReport),
       // `discount_amount` is item discounts plus each line's share of the bill discount, so the
       // total counts bill-total (slab) discounts too; they used to be left out of it.
-      summary: (rows) => [["Discount Amount", money(totalOf(rows, "discount_amount")), true], ["Bill Discounts", money(totalOf(rows, "bill_discount_share"))], ["Gross of Discounted Lines", money(totalOf(rows, "gross_amount"))], ["Net of Discounted Lines", money(totalOf(rows, "net_amount"))], ["Profit Impact", money(totalOf(rows, "profit_impact"))]],
+      summary: (rows) => [["Discount Amount", money(totalOf(rows, "discount_amount")), true], ["Bill Discounts", money(totalOf(rows, "bill_discount_share"))], ["Before discount", money(totalOf(rows, "gross_amount"))], ["After discount", money(totalOf(rows, "net_amount"))], ["Profit Impact", money(totalOf(rows, "profit_impact"))]],
       headers: ["Date", "Product", "Lot", "Discount Type", "Discount Value", "Qty Sold", "Gross Amount", "Item Discount", "Bill Discount Share", "Discount Amount", "Net Amount", "Profit Impact"],
       render: (row, index) => {
         // A field the server did not send is unknown, not ₹0.
@@ -20536,7 +20559,7 @@ function ReportsModule({ accounts = [], loadPackingStock = null, canCancelSales,
         ["Net Total", money(rows.filter((row) => row.status_label !== "Cancelled").reduce((sum, row) => sum + Number(row.net_total || 0), 0))],
         ["Balance", money(rows.filter((row) => row.status_label !== "Cancelled").reduce((sum, row) => sum + Number(row.balance_total || 0), 0))],
       ],
-      headers: ["Date", "Supplier", "Narration", "Gross Total", "Net Total", "Status"],
+      headers: ["Date", "Supplier", "Items", "Gross Total", "Net Total", "Status"],
       render: (row) => (
         <tr className="report-row-clickable" key={row.display_key} onClick={() => onOpenPurchaseAmendment?.(row.source_rows?.[0] || row)} tabIndex={0} onKeyDown={activateOnEnter(() => onOpenPurchaseAmendment?.(row.source_rows?.[0] || row))}>
           <td className="primary-cell date-cell">{formatDisplayDate(row.purchase_date)}</td>
@@ -20562,7 +20585,7 @@ function ReportsModule({ accounts = [], loadPackingStock = null, canCancelSales,
       title: "Pending Purchase Bills",
       rows: filterRows(data.pendingPurchaseBillsReport),
       summary: (rows) => [["Pending Bills", purchaseItemCounts(rows).size, true], ["Quantity", number(totalOf(rows, "quantity"))], ["Remaining", number(totalOf(rows, "remaining_qty"))]],
-      headers: ["Purchase", "Date", "Supplier", "Product", "Qty", "Remaining", "Temp Sale Rate", "Expected Rate", "Entered By", "Remarks"],
+      headers: ["Purchase", "Date", "Supplier", "Product", "Qty", "Remaining", "Selling Rate for Now", "Expected Rate", "Entered By", "Remarks"],
       render: (row, index) => <tr key={`${row.id}-${row.batch_no || index}`}><td>#{row.id}</td><td>{row.purchase_date}</td><td>{row.supplier_name}</td><td className="primary-cell">{row.product_name}<small className="cell-note">{labelFor("unit", row.unit)}</small></td><td>{number(row.quantity)}</td><td>{number(row.remaining_qty)}</td><td>{money(row.temporary_sale_rate)}</td><td>{money(pendingItemRate(row))}</td><td>{row.created_by_name || MISSING_VALUE}</td><td>{row.remarks || MISSING_VALUE}</td></tr>,
     },
     stockWithoutBill: {
@@ -20575,19 +20598,21 @@ function ReportsModule({ accounts = [], loadPackingStock = null, canCancelSales,
     customerLedger: {
       title: "Customer Ledger",
       rows: customerLedgerRows,
-      summary: (rows) => [["Debits", money(totalOf(rows, "debit")), true], ["Credits", money(totalOf(rows, "credit"))], ["Rows", rows.length]],
-      headers: ["Date", "Particulars / Narration", "Voucher Type", "Voucher No.", "Debit", "Credit", "Balance"],
-      render: (row, index) => <tr key={`${row.date}-${index}`}><td>{formatDisplayDate(row.date)}</td><td className="primary-cell purchase-items-cell"><span title={row.narration || row.remarks}>{ledgerNarration(row)}</span><small className="cell-note">{row.party_name}</small></td><td>{labelFor("transactionType", row.voucher_type || row.transaction_type)}</td><td>{row.voucher_no || MISSING_VALUE}</td><td>{money(row.debit)}</td><td>{money(row.credit)}</td><td className="balance-cell">{money(Math.abs(Number(row.running_balance || 0)))} {Number(row.running_balance || 0) >= 0 ? "Dr" : "Cr"}</td></tr>,
+      // Debit and credit keep their names for the accountant; each also says, in the owner's words,
+      // what it is (a customer's Dr balance is what they owe the shop).
+      summary: (rows) => [["Sold on credit (Dr)", money(totalOf(rows, "debit")), true], ["Received & returns (Cr)", money(totalOf(rows, "credit"))], ["Entries", rows.length]],
+      headers: ["Date", "Details", "Type", "Ref No.", "Sold on credit (Dr)", "Received & returns (Cr)", "Balance"],
+      render: (row, index) => <tr key={`${row.date}-${index}`}><td>{formatDisplayDate(row.date)}</td><td className="primary-cell purchase-items-cell"><span title={row.narration || row.remarks}>{ledgerNarration(row)}</span><small className="cell-note">{row.party_name}</small></td><td>{labelFor("transactionType", row.voucher_type || row.transaction_type)}</td><td>{row.voucher_no || MISSING_VALUE}</td><td>{money(row.debit)}</td><td>{money(row.credit)}</td><td className="balance-cell">{money(Math.abs(Number(row.running_balance || 0)))} {Number(row.running_balance || 0) >= 0 ? "Dr" : "Cr"}<small className="cell-note">{ledgerBalanceWords("customer", row.running_balance)}</small></td></tr>,
     },
     supplierLedger: {
       title: "Supplier Ledger",
       rows: supplierLedgerRows,
       summary: (rows) => {
         const periodRows = rows.filter((row) => !row.is_opening);
-        return [["Opening b/f", supplierOpeningTile], ["Debits", money(totalOf(periodRows, "debit")), true], ["Credits", money(totalOf(periodRows, "credit"))], ["Rows", periodRows.length]];
+        return [["Opening balance", supplierOpeningTile], ["Paid & rebates (Dr)", money(totalOf(periodRows, "debit")), true], ["Bought (Cr)", money(totalOf(periodRows, "credit"))], ["Entries", periodRows.length]];
       },
-      headers: ["Date", "Particulars / Narration", "Voucher Type", "Voucher No.", "Debit", "Credit", "Balance"],
-      render: (row, index) => <tr key={`${row.date}-${index}`}><td>{formatDisplayDate(row.date)}</td><td className="primary-cell purchase-items-cell"><span title={row.narration || row.remarks}>{ledgerNarration(row)}</span><small className="cell-note">{row.party_name}</small></td><td>{labelFor("transactionType", row.voucher_type || row.transaction_type)}</td><td>{row.voucher_no || MISSING_VALUE}</td><td>{money(row.debit)}</td><td>{money(row.credit)}</td><td className="balance-cell">{row.running_balance === null ? MISSING_VALUE : `${money(Math.abs(Number(row.running_balance || 0)))} ${Number(row.running_balance || 0) >= 0 ? "Cr" : "Dr"}`}</td></tr>,
+      headers: ["Date", "Details", "Type", "Ref No.", "Paid & rebates (Dr)", "Bought (Cr)", "Balance"],
+      render: (row, index) => <tr key={`${row.date}-${index}`}><td>{formatDisplayDate(row.date)}</td><td className="primary-cell purchase-items-cell"><span title={row.narration || row.remarks}>{ledgerNarration(row)}</span><small className="cell-note">{row.party_name}</small></td><td>{labelFor("transactionType", row.voucher_type || row.transaction_type)}</td><td>{row.voucher_no || MISSING_VALUE}</td><td>{money(row.debit)}</td><td>{money(row.credit)}</td><td className="balance-cell">{row.running_balance === null ? MISSING_VALUE : `${money(Math.abs(Number(row.running_balance || 0)))} ${Number(row.running_balance || 0) >= 0 ? "Cr" : "Dr"}`}{row.running_balance !== null && <small className="cell-note">{ledgerBalanceWords("supplier", row.running_balance)}</small>}</td></tr>,
     },
     accountStatement: {
       title: "Account Statement",
@@ -20814,7 +20839,13 @@ function ReportsModule({ accounts = [], loadPackingStock = null, canCancelSales,
     { id: "inventory", title: "Inventory Reports", icon: "layers", description: "Stock on hand, lots, value, corrections and their history.", reports: ["stockInventory"] },
     { id: "financial", title: "Financial Reports", icon: "wallet", description: "Profit and loss, balance sheet, cash book and expense reports.", reports: ["profitLoss", "balanceSheet", "cashBook", "expenseReport"] },
   ];
-  const currentCategory = categories.find((category) => category.id === selectedCategory);
+  const currentCategory = reportCategoryOf(categories, selectedReport);
+  // The report's own filters that are on: "More filters" says how many and stays open while any is,
+  // so an effective filter is never out of sight (local/reportHome.js).
+  const activeExtraFilters = activeReportFilters(selectedReport, { salesFilters, purchaseFilters, accountReportFilters, cashBookFilters, lotFilter: inventoryLotReportFilter });
+  const moreFiltersOpen = showMoreFilters || activeExtraFilters.length > 0;
+  const foundReports = findReports(categories, (id) => reports[id]?.title || "", reportSearch);
+  const openReport = (reportId) => { setSearch(""); setShowMoreFilters(false); setSelectedReport(reportId); };
   const currentReport = reports[selectedReport];
   const reportAvailability = resolveReportAvailability(selectedReport, data, { selfContained: [...Object.values(ORDER_REPORT), ...Object.values(DELIVERY_REPORT)] });
   const profitLossLine = (label, value, options = {}) => {
@@ -20928,308 +20959,316 @@ function ReportsModule({ accounts = [], loadPackingStock = null, canCancelSales,
       {refreshError && <div className="error-banner" role="alert">{refreshError}</div>}
     </div>
   ) : (
-    <div className={selectedReport === "purchaseHistory" ? "ledger-toolbar purchase-history-toolbar" : "ledger-toolbar"}>
-      {selectedReport === "balanceSheet" ? (
-        // The balance sheet is as at one day, so it asks for that day only, and the input always
-        // shows the day in force (a preset range's last day) rather than looking empty (UI-9).
-        <Field label="As at date">
-          <input
-            type="date"
-            value={balanceSheetAsAtInput({ range, customRange, resolve: resolveReportDateRange })}
-            onChange={(event) => {
-              setRange("custom");
-              setCustomRange({ ...customRange, date_from: event.target.value, date_to: event.target.value });
-            }}
-          />
-        </Field>
-      ) : (
-        <>
-          <Field label="Report Range">
-            <select value={range} onChange={(event) => setRange(event.target.value)}>
-              <option value="today">Today</option>
-              <option value="yesterday">Yesterday</option>
-              <option value="week">This Week</option>
-              <option value="month">This Month</option>
-              <option value="custom">Custom Date Range</option>
-            </select>
+    <>
+      <div className="report-quickbar">
+        {selectedReport === "balanceSheet" ? (
+          // The balance sheet is as at one day, so it asks for that day only, and the input always
+          // shows the day in force (a preset range's last day) rather than looking empty (UI-9).
+          <Field label="As at date">
+            <input
+              type="date"
+              value={balanceSheetAsAtInput({ range, customRange, resolve: resolveReportDateRange })}
+              onChange={(event) => {
+                setRange("custom");
+                setCustomRange({ ...customRange, date_from: event.target.value, date_to: event.target.value });
+              }}
+            />
           </Field>
-          {range === "custom" && (
+        ) : (
+          <>
+            <div aria-label="Dates" className="report-date-chips" role="radiogroup">
+              {REPORT_DATE_CHIPS.map((chip) => (
+                <button aria-checked={range === chip.value} className={range === chip.value ? "purchase-chip is-chosen" : "purchase-chip"} key={chip.value} onClick={() => chooseReportDates(chip.value)} role="radio" type="button">{chip.label}</button>
+              ))}
+            </div>
+            {range === "custom" && (
+              <>
+                <Field label="Date From"><input type="date" value={customRange.date_from} onChange={(event) => setCustomRange({ ...customRange, date_from: event.target.value })} /></Field>
+                <Field label="Date To"><input type="date" value={customRange.date_to} onChange={(event) => setCustomRange({ ...customRange, date_to: event.target.value })} /></Field>
+              </>
+            )}
+          </>
+        )}
+        <Field label="Search"><input onChange={(event) => setSearch(event.target.value)} onKeyDown={(event) => { if (event.key === "Enter") refreshReports(); }} placeholder="Search this report, then press Enter" value={search} /></Field>
+        {showReportButton()}
+      </div>
+      {reportHasMoreFilters(selectedReport) && (
+        <button aria-expanded={moreFiltersOpen} className="secondary-button compact-button report-more-toggle" onClick={() => setShowMoreFilters((open) => !open)} type="button">
+          <Icon name="filter" size={15} />
+          {moreFiltersLabel(activeExtraFilters.length)}
+        </button>
+      )}
+      {reportHasMoreFilters(selectedReport) && moreFiltersOpen && (
+        <div className={selectedReport === "purchaseHistory" ? "ledger-toolbar purchase-history-toolbar" : "ledger-toolbar"}>
+          {["customerLedger", "supplierLedger", "accountStatement"].includes(selectedReport) && (
             <>
-              <Field label="Date From"><input type="date" value={customRange.date_from} onChange={(event) => setCustomRange({ ...customRange, date_from: event.target.value })} /></Field>
-              <Field label="Date To"><input type="date" value={customRange.date_to} onChange={(event) => setCustomRange({ ...customRange, date_to: event.target.value })} /></Field>
-            </>
-          )}
-        </>
-      )}
-      <Field label="Search / Filter"><input placeholder="Search this report" value={search} onChange={(event) => setSearch(event.target.value)} /></Field>
-      {["customerLedger", "supplierLedger", "accountStatement"].includes(selectedReport) && (
-        <>
-          <Field label="Account Type">
-            <select value={accountReportFilters.accountType} onChange={(event) => setAccountReportFilters({ ...accountReportFilters, accountType: event.target.value })}>
-              <option value="">All account types</option>
-              <option value="CUSTOMER">Customer</option>
-              <option value="SUPPLIER">Supplier</option>
-              <option value="CASH">Cash</option>
-              <option value="BANK">Bank</option>
-              <option value="EXPENSE">Expense</option>
-              <option value="INCOME">Income</option>
-              <option value="INVENTORY">Inventory</option>
-              <option value="CAPITAL">Capital</option>
-              <option value="LIABILITY">Liability</option>
-              <option value="ASSET">Asset</option>
-              <option value="OTHER">Other</option>
-            </select>
-          </Field>
-          <Field label="Account">
-            <select value={accountReportFilters.accountName} onChange={(event) => setAccountReportFilters({ ...accountReportFilters, accountName: event.target.value })}>
-              <option value="">All accounts</option>
-              {accountNames.map((name) => <option key={name} value={name}>{name}</option>)}
-            </select>
-          </Field>
-          <Field label="Voucher Type">
-            <select value={accountReportFilters.voucherType} onChange={(event) => setAccountReportFilters({ ...accountReportFilters, voucherType: event.target.value })}>
-              <option value="">All vouchers</option>
-              {voucherTypes.map((type) => <option key={type} value={type}>{type}</option>)}
-            </select>
-          </Field>
-          <Field label="Payment Mode">
-            <select value={accountReportFilters.paymentMode} onChange={(event) => setAccountReportFilters({ ...accountReportFilters, paymentMode: event.target.value })}>
-              <option value="">All modes</option>
-              <option value="CASH">Cash</option>
-              <option value="UPI">UPI</option>
-              <option value="CARD">Card</option>
-              <option value="BANK_TRANSFER">Bank Transfer</option>
-              <option value="CREDIT">Credit</option>
-              <option value="OTHER">Other</option>
-              <option value="CHEQUE">Cheque</option>
-            </select>
-          </Field>
-          <label className="check-field report-check-field">
-            <input checked={clubLedgerEntries} type="checkbox" onChange={(event) => setClubLedgerEntries(event.target.checked)} />
-            <span>Club Entries</span>
-          </label>
-          <button className="secondary-button" onClick={clearLedgerFilters}>Clear Ledger Filters</button>
-        </>
-      )}
-      {selectedReport === "cashBook" && (
-        <>
-          <Field label="Book Account">
-            <select value={cashBookFilters.bookAccount} onChange={(event) => {
-              const next = { ...cashBookFilters, bookAccount: event.target.value, paymentMode: "" };
-              setCashBookFilters(next);
-              reloadCashBook(next);
-            }}>
-              <option value="ALL">All Cash + Bank</option>
-              <option value="CASH">Cash</option>
-              <option value="BANK">All Bank / UPI / Card</option>
-              <option value="UPI">UPI</option>
-              <option value="CARD">Card</option>
-              <option value="BANK_TRANSFER">Bank Transfer</option>
-            </select>
-          </Field>
-          <Field label="Payment Mode">
-            <select value={cashBookFilters.paymentMode} onChange={(event) => {
-              const next = { ...cashBookFilters, paymentMode: event.target.value };
-              setCashBookFilters(next);
-              reloadCashBook(next);
-            }} disabled={["UPI", "CARD", "BANK_TRANSFER"].includes(cashBookFilters.bookAccount)}>
-              <option value="">All modes</option>
-              {cashBookFilters.bookAccount === "CASH" ? <option value="CASH">Cash</option> : cashBookFilters.bookAccount === "ALL" ? (
-                <>
+              <Field label="Account Type">
+                <select value={accountReportFilters.accountType} onChange={(event) => setAccountReportFilters({ ...accountReportFilters, accountType: event.target.value })}>
+                  <option value="">All account types</option>
+                  <option value="CUSTOMER">Customer</option>
+                  <option value="SUPPLIER">Supplier</option>
+                  <option value="CASH">Cash</option>
+                  <option value="BANK">Bank</option>
+                  <option value="EXPENSE">Expense</option>
+                  <option value="INCOME">Income</option>
+                  <option value="INVENTORY">Inventory</option>
+                  <option value="CAPITAL">Capital</option>
+                  <option value="LIABILITY">Liability</option>
+                  <option value="ASSET">Asset</option>
+                  <option value="OTHER">Other</option>
+                </select>
+              </Field>
+              <Field label="Account">
+                <select value={accountReportFilters.accountName} onChange={(event) => setAccountReportFilters({ ...accountReportFilters, accountName: event.target.value })}>
+                  <option value="">All accounts</option>
+                  {accountNames.map((name) => <option key={name} value={name}>{name}</option>)}
+                </select>
+              </Field>
+              <Field label="Voucher Type">
+                <select value={accountReportFilters.voucherType} onChange={(event) => setAccountReportFilters({ ...accountReportFilters, voucherType: event.target.value })}>
+                  <option value="">All vouchers</option>
+                  {voucherTypes.map((type) => <option key={type} value={type}>{type}</option>)}
+                </select>
+              </Field>
+              <Field label="Payment Mode">
+                <select value={accountReportFilters.paymentMode} onChange={(event) => setAccountReportFilters({ ...accountReportFilters, paymentMode: event.target.value })}>
+                  <option value="">All modes</option>
                   <option value="CASH">Cash</option>
                   <option value="UPI">UPI</option>
                   <option value="CARD">Card</option>
                   <option value="BANK_TRANSFER">Bank Transfer</option>
-                </>
-              ) : (
-                <>
+                  <option value="CREDIT">Credit</option>
+                  <option value="OTHER">Other</option>
+                  <option value="CHEQUE">Cheque</option>
+                </select>
+              </Field>
+              <label className="check-field report-check-field">
+                <input checked={clubLedgerEntries} type="checkbox" onChange={(event) => setClubLedgerEntries(event.target.checked)} />
+                <span>Club Entries</span>
+              </label>
+              <button className="secondary-button" onClick={clearLedgerFilters}>Clear Ledger Filters</button>
+            </>
+          )}
+          {selectedReport === "cashBook" && (
+            <>
+              <Field label="Book Account">
+                <select value={cashBookFilters.bookAccount} onChange={(event) => {
+                  const next = { ...cashBookFilters, bookAccount: event.target.value, paymentMode: "" };
+                  setCashBookFilters(next);
+                  reloadCashBook(next);
+                }}>
+                  <option value="ALL">All Cash + Bank</option>
+                  <option value="CASH">Cash</option>
+                  <option value="BANK">All Bank / UPI / Card</option>
                   <option value="UPI">UPI</option>
                   <option value="CARD">Card</option>
                   <option value="BANK_TRANSFER">Bank Transfer</option>
-                </>
+                </select>
+              </Field>
+              <Field label="Payment Mode">
+                <select value={cashBookFilters.paymentMode} onChange={(event) => {
+                  const next = { ...cashBookFilters, paymentMode: event.target.value };
+                  setCashBookFilters(next);
+                  reloadCashBook(next);
+                }} disabled={["UPI", "CARD", "BANK_TRANSFER"].includes(cashBookFilters.bookAccount)}>
+                  <option value="">All modes</option>
+                  {cashBookFilters.bookAccount === "CASH" ? <option value="CASH">Cash</option> : cashBookFilters.bookAccount === "ALL" ? (
+                    <>
+                      <option value="CASH">Cash</option>
+                      <option value="UPI">UPI</option>
+                      <option value="CARD">Card</option>
+                      <option value="BANK_TRANSFER">Bank Transfer</option>
+                    </>
+                  ) : (
+                    <>
+                      <option value="UPI">UPI</option>
+                      <option value="CARD">Card</option>
+                      <option value="BANK_TRANSFER">Bank Transfer</option>
+                    </>
+                  )}
+                </select>
+              </Field>
+              <Field label="Account / Party">
+                <select value={cashBookFilters.accountFilter} onChange={(event) => {
+                  const next = { ...cashBookFilters, accountFilter: event.target.value };
+                  setCashBookFilters(next);
+                  reloadCashBook(next);
+                }}>
+                  <option value="">All accounts</option>
+                  <option value="CUSTOMER">Customer</option>
+                  <option value="SUPPLIER">Supplier</option>
+                  <option value="EXPENSE">Expense</option>
+                  <option value="EMPLOYEE">Employee</option>
+                  <option value="OWNER">Owner</option>
+                </select>
+              </Field>
+              <Field label="View Mode">
+                <select value={cashBookViewMode} onChange={(event) => setCashBookViewMode(event.target.value)}>
+                  <option value="SUMMARY">Account Summary</option>
+                  <option value="ENTRY">Entry-wise</option>
+                </select>
+              </Field>
+              <Field label="Group By">
+                <select value={cashBookGroupBy} onChange={(event) => setCashBookGroupBy(event.target.value)}>
+                  <option value="PERIOD">Entire Selected Period</option>
+                  <option value="DATE">Date-wise</option>
+                  <option value="MONTH">Month-wise</option>
+                </select>
+              </Field>
+              <label className="check-field report-check-field">
+                <input checked={showCashBookRemarks} type="checkbox" onChange={(event) => setShowCashBookRemarks(event.target.checked)} />
+                <span>Show Entry Wise Remarks</span>
+              </label>
+              <button className="secondary-button" onClick={() => {
+                const next = { paymentMode: "", accountFilter: "", bookAccount: "ALL" };
+                setCashBookFilters(next);
+                setCashBookViewMode("SUMMARY");
+                setCashBookGroupBy("PERIOD");
+                reloadCashBook(next);
+              }}>Clear Cash Book Filters</button>
+            </>
+          )}
+          {selectedReport === "lotWiseStock" && (
+            <Field label="Lot Visibility">
+              <select value={inventoryLotReportFilter} onChange={(event) => setInventoryLotReportFilter(event.target.value)}>
+                <option value="ACTIVE">Active Stock Only</option>
+                <option value="SOLD_OUT">Include Sold Out Lots</option>
+                <option value="ALL">Include Cancelled/Inactive Lots</option>
+              </select>
+            </Field>
+          )}
+          {selectedReport === "salesHistory" && (
+            <>
+              <Field label="View Mode">
+                <select value={salesFilters.viewMode} onChange={(event) => setSalesFilters({ ...salesFilters, viewMode: event.target.value })}>
+                  <option value="INVOICE">Invoice-wise</option>
+                  <option value="CUSTOMER">Customer-wise</option>
+                  <option value="ITEM">Item-wise</option>
+                  <option value="LOT">Lot-wise</option>
+                </select>
+              </Field>
+              <Field label="Exact Date">
+                <input type="date" value={salesFilters.date} onChange={(event) => setSalesFilters({ ...salesFilters, date: event.target.value })} />
+              </Field>
+              <Field label="Customer">
+                <select value={salesFilters.customerMode} onChange={(event) => setSalesFilters({ ...salesFilters, customerMode: event.target.value, customer: "", selectedCustomers: [] })}>
+                  <option value="ALL">All Customers</option>
+                  <option value="WALK_IN">Walk-in Customer</option>
+                  <option value="SINGLE">Single Registered Customer</option>
+                  <option value="CUSTOM">Custom Customer Selection</option>
+                </select>
+              </Field>
+              {salesFilters.customerMode === "SINGLE" && (
+                <Field label="Select Customer">
+                  <select value={salesFilters.customer} onChange={(event) => setSalesFilters({ ...salesFilters, customer: event.target.value })}>
+                    <option value="">Choose customer</option>
+                    {[...salesFilterOptions.customers.entries()].filter(([key]) => key !== "WALK_IN").map(([key, label]) => <option key={key} value={key}>{label}</option>)}
+                  </select>
+                </Field>
               )}
-            </select>
-          </Field>
-          <Field label="Account / Party">
-            <select value={cashBookFilters.accountFilter} onChange={(event) => {
-              const next = { ...cashBookFilters, accountFilter: event.target.value };
-              setCashBookFilters(next);
-              reloadCashBook(next);
-            }}>
-              <option value="">All accounts</option>
-              <option value="CUSTOMER">Customer</option>
-              <option value="SUPPLIER">Supplier</option>
-              <option value="EXPENSE">Expense</option>
-              <option value="EMPLOYEE">Employee</option>
-              <option value="OWNER">Owner</option>
-            </select>
-          </Field>
-          <Field label="View Mode">
-            <select value={cashBookViewMode} onChange={(event) => setCashBookViewMode(event.target.value)}>
-              <option value="SUMMARY">Account Summary</option>
-              <option value="ENTRY">Entry-wise</option>
-            </select>
-          </Field>
-          <Field label="Group By">
-            <select value={cashBookGroupBy} onChange={(event) => setCashBookGroupBy(event.target.value)}>
-              <option value="PERIOD">Entire Selected Period</option>
-              <option value="DATE">Date-wise</option>
-              <option value="MONTH">Month-wise</option>
-            </select>
-          </Field>
-          <label className="check-field report-check-field">
-            <input checked={showCashBookRemarks} type="checkbox" onChange={(event) => setShowCashBookRemarks(event.target.checked)} />
-            <span>Show Entry Wise Remarks</span>
-          </label>
-          <button className="secondary-button" onClick={() => {
-            const next = { paymentMode: "", accountFilter: "", bookAccount: "ALL" };
-            setCashBookFilters(next);
-            setCashBookViewMode("SUMMARY");
-            setCashBookGroupBy("PERIOD");
-            reloadCashBook(next);
-          }}>Clear Cash Book Filters</button>
-        </>
-      )}
-      {selectedReport === "lotWiseStock" && (
-        <Field label="Lot Visibility">
-          <select value={inventoryLotReportFilter} onChange={(event) => setInventoryLotReportFilter(event.target.value)}>
-            <option value="ACTIVE">Active Stock Only</option>
-            <option value="SOLD_OUT">Include Sold Out Lots</option>
-            <option value="ALL">Include Cancelled/Inactive Lots</option>
-          </select>
-        </Field>
-      )}
-      {selectedReport === "salesHistory" && (
-        <>
-          <Field label="View Mode">
-            <select value={salesFilters.viewMode} onChange={(event) => setSalesFilters({ ...salesFilters, viewMode: event.target.value })}>
-              <option value="INVOICE">Invoice-wise</option>
-              <option value="CUSTOMER">Customer-wise</option>
-              <option value="ITEM">Item-wise</option>
-              <option value="LOT">Lot-wise</option>
-            </select>
-          </Field>
-          <Field label="Exact Date">
-            <input type="date" value={salesFilters.date} onChange={(event) => setSalesFilters({ ...salesFilters, date: event.target.value })} />
-          </Field>
-          <Field label="Customer">
-            <select value={salesFilters.customerMode} onChange={(event) => setSalesFilters({ ...salesFilters, customerMode: event.target.value, customer: "", selectedCustomers: [] })}>
-              <option value="ALL">All Customers</option>
-              <option value="WALK_IN">Walk-in Customer</option>
-              <option value="SINGLE">Single Registered Customer</option>
-              <option value="CUSTOM">Custom Customer Selection</option>
-            </select>
-          </Field>
-          {salesFilters.customerMode === "SINGLE" && (
-            <Field label="Select Customer">
-              <select value={salesFilters.customer} onChange={(event) => setSalesFilters({ ...salesFilters, customer: event.target.value })}>
-                <option value="">Choose customer</option>
-                {[...salesFilterOptions.customers.entries()].filter(([key]) => key !== "WALK_IN").map(([key, label]) => <option key={key} value={key}>{label}</option>)}
-              </select>
-            </Field>
+              {salesFilters.customerMode === "CUSTOM" && (
+                <Field label="Customers">
+                  <select multiple size="3" value={salesFilters.selectedCustomers} onChange={(event) => setSalesFilters({ ...salesFilters, selectedCustomers: [...event.target.selectedOptions].map((option) => option.value) })}>
+                    {[...salesFilterOptions.customers.entries()].map(([key, label]) => <option key={key} value={key}>{label}</option>)}
+                  </select>
+                </Field>
+              )}
+              <Field label="User">
+                <select value={salesFilters.userMode} onChange={(event) => setSalesFilters({ ...salesFilters, userMode: event.target.value, user: "", selectedUsers: [] })}>
+                  <option value="ALL">All Users</option>
+                  <option value="SINGLE">Single User</option>
+                  <option value="CUSTOM">Custom Selection</option>
+                </select>
+              </Field>
+              {salesFilters.userMode === "SINGLE" && (
+                <Field label="Select User">
+                  <select value={salesFilters.user} onChange={(event) => setSalesFilters({ ...salesFilters, user: event.target.value })}>
+                    <option value="">Choose user</option>
+                    {[...salesFilterOptions.users.entries()].map(([key, label]) => <option key={key} value={key}>{label}</option>)}
+                  </select>
+                </Field>
+              )}
+              {salesFilters.userMode === "CUSTOM" && (
+                <Field label="Users">
+                  <select multiple size="3" value={salesFilters.selectedUsers} onChange={(event) => setSalesFilters({ ...salesFilters, selectedUsers: [...event.target.selectedOptions].map((option) => option.value) })}>
+                    {[...salesFilterOptions.users.entries()].map(([key, label]) => <option key={key} value={key}>{label}</option>)}
+                  </select>
+                </Field>
+              )}
+              <Field label="Product">
+                <select value={salesFilters.product} onChange={(event) => setSalesFilters({ ...salesFilters, product: event.target.value })}>
+                  <option value="">All products</option>
+                  {[...salesFilterOptions.products.entries()].map(([key, label]) => <option key={key} value={key}>{label}</option>)}
+                </select>
+              </Field>
+              <Field label="Lot">
+                <select value={salesFilters.lot} onChange={(event) => setSalesFilters({ ...salesFilters, lot: event.target.value })}>
+                  <option value="">All lots</option>
+                  {[...salesFilterOptions.lots.entries()].map(([key, label]) => <option key={key} value={key}>{label}</option>)}
+                </select>
+              </Field>
+              <Field label="Payment Mode">
+                <select value={salesFilters.paymentMode} onChange={(event) => setSalesFilters({ ...salesFilters, paymentMode: event.target.value })}>
+                  <option value="">All modes</option>
+                  {[...salesFilterOptions.paymentModes].sort().map((mode) => <option key={mode} value={mode}>{labelFor("paymentMode", mode)}</option>)}
+                </select>
+              </Field>
+              <Field label="Status">
+                <select value={salesFilters.status} onChange={(event) => setSalesFilters({ ...salesFilters, status: event.target.value })}>
+                  <option value="ACTIVE">Active Bills</option>
+                  <option value="ALL">All Bills</option>
+                  <option value="EDITED">Edited</option>
+                  <option value="CANCELLED">Cancelled</option>
+                </select>
+              </Field>
+              {/* A note, not a checkbox: nothing here can be ticked; it says what the search box does. */}
+              <p className="form-note">{search.trim() ? "Showing only the items that match the search, where a bill has several" : "The search also matches item names inside each bill"}</p>
+              <button className="secondary-button" onClick={() => setSalesFilters({ date: "", status: "ACTIVE", viewMode: "INVOICE", customerMode: "ALL", customer: "", selectedCustomers: [], product: "", lot: "", paymentMode: "", userMode: "ALL", user: "", selectedUsers: [] })}>Clear Sales Filters</button>
+            </>
           )}
-          {salesFilters.customerMode === "CUSTOM" && (
-            <Field label="Customers">
-              <select multiple size="3" value={salesFilters.selectedCustomers} onChange={(event) => setSalesFilters({ ...salesFilters, selectedCustomers: [...event.target.selectedOptions].map((option) => option.value) })}>
-                {[...salesFilterOptions.customers.entries()].map(([key, label]) => <option key={key} value={key}>{label}</option>)}
-              </select>
-            </Field>
+          {selectedReport === "purchaseHistory" && (
+            <>
+              <Field label="Supplier">
+                <select value={purchaseFilters.supplier} onChange={(event) => setPurchaseFilters({ ...purchaseFilters, supplier: event.target.value })}>
+                  <option value="">All suppliers</option>
+                  {purchaseSuppliers.map((row) => <option key={row.supplier_id || row.supplier_name} value={row.supplier_id || ""}>{row.supplier_name}{row.firm_name ? ` - ${row.firm_name}` : ""}</option>)}
+                </select>
+              </Field>
+              <Field label="Product">
+                <select value={purchaseFilters.product} onChange={(event) => setPurchaseFilters({ ...purchaseFilters, product: event.target.value })}>
+                  <option value="">All products</option>
+                  {purchaseProducts.map((row) => <option key={row.product_id || row.product_name} value={row.product_id || ""}>{row.product_name}</option>)}
+                </select>
+              </Field>
+              <Field label="Status">
+                <select value={purchaseFilters.status} onChange={(event) => setPurchaseFilters({ ...purchaseFilters, status: event.target.value })}>
+                  <option value="ACTIVE">Active Bills</option>
+                  <option value="BILL_COMPLETED">Completed Bill</option>
+                  <option value="CANCELLED">Cancelled</option>
+                </select>
+              </Field>
+              <Field label="Payment Type">
+                <select value={purchaseFilters.paymentType} onChange={(event) => setPurchaseFilters({ ...purchaseFilters, paymentType: event.target.value })}>
+                  <option value="">All payment types</option>
+                  <option value="CASH">Cash</option>
+                  <option value="CREDIT">Credit</option>
+                  <option value="PENDING_BILL">Pending Bill</option>
+                </select>
+              </Field>
+              <Field label="Exact Date">
+                <input type="date" value={purchaseFilters.date} onChange={(event) => setPurchaseFilters({ ...purchaseFilters, date: event.target.value })} />
+              </Field>
+              <label className="check-field report-check-field">
+                <input checked={clubPurchaseItems} type="checkbox" onChange={(event) => setClubPurchaseItems(event.target.checked)} />
+                <span>Club Items</span>
+              </label>
+              <button className="secondary-button" onClick={() => setPurchaseFilters({ supplier: "", product: "", status: "ACTIVE", paymentType: "", date: "" })}>Clear Purchase Filters</button>
+            </>
           )}
-          <Field label="User">
-            <select value={salesFilters.userMode} onChange={(event) => setSalesFilters({ ...salesFilters, userMode: event.target.value, user: "", selectedUsers: [] })}>
-              <option value="ALL">All Users</option>
-              <option value="SINGLE">Single User</option>
-              <option value="CUSTOM">Custom Selection</option>
-            </select>
-          </Field>
-          {salesFilters.userMode === "SINGLE" && (
-            <Field label="Select User">
-              <select value={salesFilters.user} onChange={(event) => setSalesFilters({ ...salesFilters, user: event.target.value })}>
-                <option value="">Choose user</option>
-                {[...salesFilterOptions.users.entries()].map(([key, label]) => <option key={key} value={key}>{label}</option>)}
-              </select>
-            </Field>
-          )}
-          {salesFilters.userMode === "CUSTOM" && (
-            <Field label="Users">
-              <select multiple size="3" value={salesFilters.selectedUsers} onChange={(event) => setSalesFilters({ ...salesFilters, selectedUsers: [...event.target.selectedOptions].map((option) => option.value) })}>
-                {[...salesFilterOptions.users.entries()].map(([key, label]) => <option key={key} value={key}>{label}</option>)}
-              </select>
-            </Field>
-          )}
-          <Field label="Product">
-            <select value={salesFilters.product} onChange={(event) => setSalesFilters({ ...salesFilters, product: event.target.value })}>
-              <option value="">All products</option>
-              {[...salesFilterOptions.products.entries()].map(([key, label]) => <option key={key} value={key}>{label}</option>)}
-            </select>
-          </Field>
-          <Field label="Lot">
-            <select value={salesFilters.lot} onChange={(event) => setSalesFilters({ ...salesFilters, lot: event.target.value })}>
-              <option value="">All lots</option>
-              {[...salesFilterOptions.lots.entries()].map(([key, label]) => <option key={key} value={key}>{label}</option>)}
-            </select>
-          </Field>
-          <Field label="Payment Mode">
-            <select value={salesFilters.paymentMode} onChange={(event) => setSalesFilters({ ...salesFilters, paymentMode: event.target.value })}>
-              <option value="">All modes</option>
-              {[...salesFilterOptions.paymentModes].sort().map((mode) => <option key={mode} value={mode}>{labelFor("paymentMode", mode)}</option>)}
-            </select>
-          </Field>
-          <Field label="Status">
-            <select value={salesFilters.status} onChange={(event) => setSalesFilters({ ...salesFilters, status: event.target.value })}>
-              <option value="ACTIVE">Active Bills</option>
-              <option value="ALL">All Bills</option>
-              <option value="EDITED">Edited</option>
-              <option value="CANCELLED">Cancelled</option>
-            </select>
-          </Field>
-          {/* A note, not a checkbox: nothing here can be ticked; it says what the search box does. */}
-          <p className="form-note">{search.trim() ? "Showing only the items that match the search, where a bill has several" : "The search also matches item names inside each bill"}</p>
-          <button className="secondary-button" onClick={() => setSalesFilters({ date: "", status: "ACTIVE", viewMode: "INVOICE", customerMode: "ALL", customer: "", selectedCustomers: [], product: "", lot: "", paymentMode: "", userMode: "ALL", user: "", selectedUsers: [] })}>Clear Sales Filters</button>
-        </>
+        </div>
       )}
-      {selectedReport === "purchaseHistory" && (
-        <>
-          <Field label="Supplier">
-            <select value={purchaseFilters.supplier} onChange={(event) => setPurchaseFilters({ ...purchaseFilters, supplier: event.target.value })}>
-              <option value="">All suppliers</option>
-              {purchaseSuppliers.map((row) => <option key={row.supplier_id || row.supplier_name} value={row.supplier_id || ""}>{row.supplier_name}{row.firm_name ? ` - ${row.firm_name}` : ""}</option>)}
-            </select>
-          </Field>
-          <Field label="Product">
-            <select value={purchaseFilters.product} onChange={(event) => setPurchaseFilters({ ...purchaseFilters, product: event.target.value })}>
-              <option value="">All products</option>
-              {purchaseProducts.map((row) => <option key={row.product_id || row.product_name} value={row.product_id || ""}>{row.product_name}</option>)}
-            </select>
-          </Field>
-          <Field label="Status">
-            <select value={purchaseFilters.status} onChange={(event) => setPurchaseFilters({ ...purchaseFilters, status: event.target.value })}>
-              <option value="ACTIVE">Active Bills</option>
-              <option value="BILL_COMPLETED">Completed Bill</option>
-              <option value="CANCELLED">Cancelled</option>
-            </select>
-          </Field>
-          <Field label="Payment Type">
-            <select value={purchaseFilters.paymentType} onChange={(event) => setPurchaseFilters({ ...purchaseFilters, paymentType: event.target.value })}>
-              <option value="">All payment types</option>
-              <option value="CASH">Cash</option>
-              <option value="CREDIT">Credit</option>
-              <option value="PENDING_BILL">Pending Bill</option>
-            </select>
-          </Field>
-          <Field label="Exact Date">
-            <input type="date" value={purchaseFilters.date} onChange={(event) => setPurchaseFilters({ ...purchaseFilters, date: event.target.value })} />
-          </Field>
-          <label className="check-field report-check-field">
-            <input checked={clubPurchaseItems} type="checkbox" onChange={(event) => setClubPurchaseItems(event.target.checked)} />
-            <span>Club Items</span>
-          </label>
-          <button className="secondary-button" onClick={() => setPurchaseFilters({ supplier: "", product: "", status: "ACTIVE", paymentType: "", date: "" })}>Clear Purchase Filters</button>
-        </>
-      )}
-      {showReportButton()}
       {refreshError && <div className="error-banner" role="alert">{refreshError}</div>}
-    </div>
+    </>
   );
   const balanceDetailColumnValue = (row, column) => {
     const keyMap = {
@@ -21584,11 +21623,17 @@ function ReportsModule({ accounts = [], loadPackingStock = null, canCancelSales,
     return (
       <>
         <section className="settings-layout">
-          <ModuleCard eyebrow={currentCategory?.title || "Reports"} title={currentReport.title} subtitle={describeReport(selectedReport) || "Set the filters, then print or export."}>
-            <div className="button-row">
-              <button className="secondary-button" onClick={() => setSelectedReport("")}>Back to {currentCategory?.title || "Reports"}</button>
-              {selectedReport === "purchaseHistory" && <button className="primary-button" onClick={onOpenBlankPurchaseAmendment}>Add/Edit Purchase</button>}
-            </div>
+          <ModuleCard
+            actions={(
+              <>
+                {selectedReport === "purchaseHistory" && <button className="primary-button compact-button" onClick={onOpenBlankPurchaseAmendment} type="button">Add/Edit Purchase</button>}
+                <button className="secondary-button compact-button" onClick={() => setSelectedReport("")} type="button">All reports</button>
+              </>
+            )}
+            eyebrow={currentCategory?.title || "Reports"}
+            subtitle={describeReport(selectedReport) || "Set the filters, then print or export."}
+            title={currentReport.title}
+          >
             {renderFilters()}
           </ModuleCard>
           <ModuleCard
@@ -21668,30 +21713,14 @@ function ReportsModule({ accounts = [], loadPackingStock = null, canCancelSales,
       </>
     );
   }
-  if (currentCategory) {
-    return (
-      <section className="settings-layout">
-        <ModuleCard eyebrow="Reports" title={currentCategory.title} subtitle={currentCategory.description}>
-          <div className="button-row">
-            <button className="secondary-button" onClick={() => setSelectedCategory("")}>Back to Report Center</button>
-          </div>
-        </ModuleCard>
-        <section className="report-center-grid">
-          {currentCategory.reports.map((reportId) => {
-            const report = reports[reportId];
-            if (!report) return null;
-            return (
-              <button className="report-menu-card" key={reportId} onClick={() => { setSearch(""); setSelectedReport(reportId); }}>
-                <Icon name={currentCategory.icon} size={22} />
-                <strong>{report.title}</strong>
-                <span>{describeReport(reportId)}</span>
-              </button>
-            );
-          })}
-        </section>
-      </section>
-    );
-  }
+  const reportLink = (report, { tile = false } = {}) => (
+    <button className={tile ? "report-menu-card" : "report-link"} key={report.id} onClick={() => openReport(report.id)} type="button">
+      {tile && <Icon name={report.icon} size={22} />}
+      <strong>{report.title}</strong>
+      <span>{report.description}</span>
+    </button>
+  );
+  const dailyReports = DAILY_REPORTS.map((id) => foundReports.find((report) => report.id === id)).filter(Boolean);
   return (
     <section className="settings-layout">
       {/* The range every report opens with. Named here because it is an effective filter: an
@@ -21700,17 +21729,36 @@ function ReportsModule({ accounts = [], loadPackingStock = null, canCancelSales,
         eyebrow="Report Center"
         title="Choose a report"
         subtitle={<>Reports open for <strong>{REPORT_RANGE_LABELS[appliedQuery.range] || "the chosen dates"}</strong>{` (${formatIndianReportDate(appliedQuery.date_from)} to ${formatIndianReportDate(appliedQuery.date_to)}). `}Change the dates inside any report.</>}
-      />
-      <section className="report-center-grid">
-        {categories.map((category) => (
-          <button className="report-category-card" key={category.id} onClick={() => setSelectedCategory(category.id)}>
-            <span className="report-category-icon"><Icon name={category.icon} size={24} /></span>
-            <strong>{category.title}</strong>
-            <span>{category.description}</span>
-            <em>{category.reports.length} {category.reports.length === 1 ? "report" : "reports"}</em>
-          </button>
-        ))}
-      </section>
+      >
+        <label className="icon-input purchase-finder-search report-home-search">
+          <Icon name="search" />
+          <input aria-label="Search reports" autoFocus onChange={(event) => setReportSearch(event.target.value)} placeholder="Sales, udhaar, stock, profit, cash book…" type="search" value={reportSearch} />
+        </label>
+      </ModuleCard>
+      {reportSearch.trim() ? (
+        <ModuleCard eyebrow="Search" title={foundReports.length === 1 ? "1 report" : `${foundReports.length} reports`}>
+          {foundReports.length > 0
+            ? <div className="report-link-list">{foundReports.map((report) => reportLink(report))}</div>
+            : <p className="cart-empty">No report matches. Try another word, like sales, stock or udhaar.</p>}
+        </ModuleCard>
+      ) : (
+        <>
+          <span className="eyebrow report-section-label">Used every day</span>
+          <section aria-label="Used every day" className="report-center-grid report-daily-grid">
+            {dailyReports.map((report) => reportLink(report, { tile: true }))}
+          </section>
+          <span className="eyebrow report-section-label">All reports</span>
+          <section className="report-category-columns">
+            {homeCategoryOrder(categories).map((category) => (
+              <ModuleCard eyebrow={`${category.reports.length} ${category.reports.length === 1 ? "report" : "reports"}`} id={`report-category-${category.id}`} key={category.id} title={category.title}>
+                <div className="report-link-list">
+                  {foundReports.filter((report) => report.categoryId === category.id).map((report) => reportLink(report))}
+                </div>
+              </ModuleCard>
+            ))}
+          </section>
+        </>
+      )}
     </section>
   );
 }
