@@ -87,6 +87,7 @@ export const KEEP = Object.freeze({
   owner_admin_support_contacts: "support contacts shown to staff",
   sale_rate_settings: "sale-rate settings",
   sale_discount_rules: "bill discount rules",
+  product_discount_slabs: "quantity offers per product (product slabs); master data on a kept product",
   mandi_tax_rules: "mandi tax rules",
   rebate_rules: "supplier rebate rules",
   charge_types: "other-charge types",

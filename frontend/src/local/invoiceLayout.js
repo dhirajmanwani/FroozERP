@@ -123,8 +123,10 @@ const lineDiscountFrom = (item, quantity, rate, net) => {
 };
 
 const discountLabelFor = (item, quantity, rate, amount) => {
-  const type = text(item.lot_discount_type).toUpperCase();
-  const value = readAmount(item.lot_discount_value);
+  // A product's quantity offer (local/productSlabs.js) takes the lot discount's place on its line.
+  const slab = text(item.product_slab_type) !== "";
+  const type = text(slab ? item.product_slab_type : item.lot_discount_type).toUpperCase();
+  const value = readAmount(slab ? item.product_slab_value : item.lot_discount_value);
   if (type === "PERCENTAGE" && value !== null && value > 0 && value <= 100 && quantity !== null && rate !== null) {
     // Only claim "10%" when 10% is what was actually taken. A discount typed over by hand keeps
     // the lot's type on the row, and a percentage it no longer matches would be a false label.
@@ -198,6 +200,7 @@ const buildLine = (item, index, { showItemDiscounts }) => {
 
   const notes = [...(item.lot_sizes || [text(item.lot_size)])].filter(Boolean);
   if (text(item.lot_discount_type).toUpperCase() === "SPECIAL_RATE") notes.push("Special price");
+  if (text(item.product_slab_type) !== "") notes.push("Quantity offer");
 
   let discount = null;
   if (hasDiscount && showItemDiscounts) {

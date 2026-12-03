@@ -100,6 +100,7 @@ const discountRules = require("./discounts");
 const purchaseRebate = require("./purchaseRebate");
 const rebateFormula = require("./rebateFormula");
 const purchaseBillJoin = require("./purchaseBillJoin");
+const supplierDayPayment = require("./supplierDayPayment");
 const purchaseSearch = require("./purchaseSearch");
 const { billOwnedLotRefusal, lotHasPurchaseBill } = require("./purchaseLotEdit");
 const partyLinkRules = require("./partyLinks");
@@ -2887,6 +2888,25 @@ const initializeDatabase = async () => {
     CREATE INDEX IF NOT EXISTS lot_discounts_batch_active_idx
       ON lot_discounts (inventory_batch_id, active, start_date, end_date);
 
+    -- Product slabs (3 Dec 2026): money off a fruit by quantity on the bill line, per product
+    -- ("5 kg or more: 10% off"). max_qty NULL is "and above". Active slabs of one product never
+    -- overlap (refused at save, PRODUCT_SLAB_OVERLAP). Cloud migration 032.
+    CREATE TABLE IF NOT EXISTS product_discount_slabs (
+      id SERIAL PRIMARY KEY,
+      product_id INTEGER NOT NULL REFERENCES products(id) ON DELETE CASCADE,
+      min_qty NUMERIC(12, 3) NOT NULL CHECK (min_qty > 0),
+      max_qty NUMERIC(12, 3) CHECK (max_qty IS NULL OR max_qty > min_qty),
+      discount_type VARCHAR(20) NOT NULL CHECK (discount_type IN ('PERCENTAGE', 'PER_UNIT_AMOUNT')),
+      discount_value NUMERIC(12, 2) NOT NULL CHECK (discount_value > 0 AND (discount_type <> 'PERCENTAGE' OR discount_value <= 100)),
+      active BOOLEAN NOT NULL DEFAULT TRUE,
+      created_by INTEGER,
+      updated_by INTEGER,
+      created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+      updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+    );
+    CREATE INDEX IF NOT EXISTS product_discount_slabs_product_idx
+      ON product_discount_slabs (product_id);
+
     CREATE TABLE IF NOT EXISTS lot_discount_audit (
       id SERIAL PRIMARY KEY,
       discount_id INTEGER REFERENCES lot_discounts(id) ON DELETE SET NULL,
@@ -2935,6 +2955,14 @@ const initializeDatabase = async () => {
     -- NULL when the slab's percent did. rebate_percent then holds the effective percent.
     ALTER TABLE supplier_payments ADD COLUMN IF NOT EXISTS rebate_formula TEXT;
     ALTER TABLE purchases ADD COLUMN IF NOT EXISTS rebate_formula TEXT;
+    -- A rebate the owner typed instead of the automatic one (3 Dec 2026, migration 031): TRUE on
+    -- the bill or payment whose rebate_amount was typed. rebate_rule_name is then "Manual rebate".
+    ALTER TABLE purchases ADD COLUMN IF NOT EXISTS rebate_manual BOOLEAN DEFAULT FALSE;
+    ALTER TABLE supplier_payments ADD COLUMN IF NOT EXISTS rebate_manual BOOLEAN DEFAULT FALSE;
+    -- One payment over several bills (3 Dec 2026, migration 031): one row per bill, all sharing
+    -- this id; cancelling one cancels the group. NULL for a payment made on its own.
+    ALTER TABLE supplier_payments ADD COLUMN IF NOT EXISTS payment_group_id TEXT;
+    CREATE INDEX IF NOT EXISTS supplier_payments_group_idx ON supplier_payments (payment_group_id);
 
     CREATE TABLE IF NOT EXISTS supplier_payment_audit (
       id SERIAL PRIMARY KEY,
@@ -4243,6 +4271,12 @@ const initializeDatabase = async () => {
     ALTER TABLE sale_items ADD COLUMN IF NOT EXISTS lot_discount_id INTEGER REFERENCES lot_discounts(id);
     ALTER TABLE sale_items ADD COLUMN IF NOT EXISTS lot_discount_type VARCHAR(30);
     ALTER TABLE sale_items ADD COLUMN IF NOT EXISTS lot_discount_value NUMERIC(14, 2) DEFAULT 0;
+    -- The product slab a line was priced by (3 Dec 2026), as verified when it was billed. No foreign
+    -- key: a slab may be changed or deleted later, and the bill keeps its own copy. Cloud migration 032.
+    ALTER TABLE sale_items ADD COLUMN IF NOT EXISTS product_slab_id INTEGER;
+    ALTER TABLE sale_items ADD COLUMN IF NOT EXISTS product_slab_type VARCHAR(20);
+    ALTER TABLE sale_items ADD COLUMN IF NOT EXISTS product_slab_value NUMERIC(12, 2);
+    ALTER TABLE sale_items ADD COLUMN IF NOT EXISTS product_slab_min_qty NUMERIC(12, 3);
     -- A line sold as part of a combo (backend/combos.js). combo_id is the combo's global id as the
     -- counter sent it, not a foreign key: the line is a record of what was sold, and must survive
     -- the combo being changed or switched off. line_index is cart order, on every line.
@@ -6110,7 +6144,7 @@ const getSettingsBundle = async (auth, deviceId = "") => {
   // back; A-7 also needs the caller's branch to decide *which* staff do, and the only trustworthy
   // source of that is the same verified session.
   const userId = auth?.userId;
-  const [businessResult, saleRateResult, mandiResult, rebateResult, chargeTypesResult, discountResult, roleResult, updateResult, syncResult, syncQueueResult, posResult, paymentResult, whatsappResult, deviceControlResult, manager] = await Promise.all([
+  const [businessResult, saleRateResult, mandiResult, rebateResult, chargeTypesResult, discountResult, productSlabResult, roleResult, updateResult, syncResult, syncQueueResult, posResult, paymentResult, whatsappResult, deviceControlResult, manager] = await Promise.all([
     pool.query("SELECT * FROM business_settings WHERE id = 1"),
     pool.query("SELECT * FROM sale_rate_settings WHERE id = 1"),
     pool.query("SELECT * FROM mandi_tax_rules ORDER BY origin_type"),
@@ -6133,6 +6167,17 @@ const getSettingsBundle = async (auth, deviceId = "") => {
       ORDER BY ct.active DESC, ct.charge_name
     `),
     pool.query("SELECT * FROM sale_discount_rules ORDER BY minimum_bill_amount, maximum_bill_amount NULLS LAST, id"),
+    // The active product slabs of the caller's company (3 Dec 2026), so POS has them offline. The
+    // company is the verified session's; the Discounts screen reads every slab from
+    // `GET /product-discount-slabs?include_inactive=true`.
+    pool.query(`
+      SELECT s.id, s.product_id, p.product_name, p.unit, s.min_qty, s.max_qty, s.discount_type,
+             s.discount_value, s.active, s.updated_at
+      FROM product_discount_slabs s
+      JOIN products p ON p.id = s.product_id
+      WHERE s.active = TRUE AND (p.company_id IS NULL OR p.company_id = $1)
+      ORDER BY s.product_id, s.min_qty, s.id
+    `, [parsePositiveInteger(auth?.companyId)]),
     pool.query("SELECT * FROM role_permission_settings ORDER BY CASE role_name WHEN 'Owner' THEN 1 WHEN 'Admin' THEN 2 WHEN 'Cashier' THEN 3 WHEN 'Purchase Manager' THEN 4 WHEN 'Inventory Manager' THEN 5 ELSE 6 END"),
     pool.query("SELECT * FROM update_center WHERE id = 1"),
     pool.query("SELECT * FROM sync_settings WHERE id = 1"),
@@ -6237,6 +6282,7 @@ const getSettingsBundle = async (auth, deviceId = "") => {
      */
     chargeTypes: chargeTypesResult.rows,
     discountRules: discountResult.rows,
+    productDiscountSlabs: productSlabResult.rows,
     roles: roleResult.rows,
     users: usersResult.rows,
     updateCenter: updateResult.rows[0] || {},
@@ -6412,6 +6458,26 @@ const loadLotDiscountsForLots = async (client, lotIds, branchId) => {
       AND ib.branch_id = $2
     `,
     [ids, parsePositiveInteger(branchId)]
+  );
+  return result.rows;
+};
+
+/**
+ * Every product slab (any status) of the given products. Used to check a sale line's product-slab
+ * claim; `discounts.verifyProductSlabClaim` (checkout, edit) or `productSlabOfRecord` (desktop
+ * sync) decides, by id, type, value, product and quantity. A slab belongs to its product, which the
+ * sale has already found.
+ */
+const loadProductSlabsForProducts = async (client, productIds) => {
+  const ids = [...new Set((productIds || []).map(parsePositiveInteger).filter(Boolean))];
+  if (ids.length === 0) return [];
+  const result = await client.query(
+    `
+    SELECT id, product_id, min_qty, max_qty, discount_type, discount_value, active
+    FROM product_discount_slabs
+    WHERE product_id = ANY($1::INT[])
+    `,
+    [ids]
   );
   return result.rows;
 };
@@ -6638,7 +6704,16 @@ const manualDiscountLinesOf = (invoiceItems) => (invoiceItems || []).filter((ite
   rate: item.sellingRate,
   discountAmount: item.discountAmount,
   lotDiscount: item.lotDiscountOfRecord || null,
+  // The product slab the line was verified (or, on sync, recorded) against: POS's own, like the lot's.
+  productSlab: item.productSlabOfRecord || null,
 }));
+
+/**
+ * One of the four `sale_items.product_slab_*` values a line writes: the verified (or, on sync,
+ * of-record) slab's own id, type, value or starting quantity, or null. Never the claim's text: only
+ * a slab the product really has is stored.
+ */
+const productSlabValueOf = (item, column) => discountRules.productSlabColumns(item?.productSlabOfRecord || null)[column];
 
 /**
  * The owner's rule for a cashier's own item discount, shared by browser checkout
@@ -7364,6 +7439,15 @@ const buildSalePayload = async (
     // could not be found"), so the cloud's sales and cash never held it. The browser checkout
     // stays strict.
     allowInactiveProducts = false,
+    // Product slabs (3 Dec 2026). A desktop bill (sync, AS_BILLED) is accepted as billed:
+    // `productSlabOfRecord` only decides how much of a line's discount was the slab's. An edit checks
+    // the claim like checkout, except that a slab the sale already carried (`priorLotDiscounts`, its
+    // `sale_items` rows) still holds after being switched off, while the quantity is in its range;
+    // an unverified slab is simply not stored, and its money is the editor's own discount.
+    productSlabAsBilled = false,
+    // A line claiming both a lot discount and a product slab: refused (400) on a browser edit; on
+    // sync the bill is already the customer's, so the lot claim is kept and the slab dropped.
+    strictProductSlab = false,
   }
 ) => {
   const parsedItems = (Array.isArray(items) ? items : []).map((item) => ({
@@ -7376,6 +7460,7 @@ const buildSalePayload = async (
     lotDiscountId: parsePositiveInteger(item.lot_discount_id),
     lotDiscountType: item.lot_discount_type ? String(item.lot_discount_type).trim().toUpperCase() : null,
     lotDiscountValue: parseNonNegativeNumber(item.lot_discount_value),
+    productSlabClaim: discountRules.readProductSlabClaim(item),
     // The line's combo fields (null for a plain line) and its cart position, recorded as billed.
     combo: comboRules.readSaleLineCombo(item),
     lineIndex: comboRules.readLineIndex(item.line_index),
@@ -7443,6 +7528,10 @@ const buildSalePayload = async (
     ? await loadLotDiscountsForLots(client, specialRateLots, branchId)
     : [];
   const verificationDay = discountRules.dateKey(billDate) || toDateKey(new Date());
+  const slabClaimProducts = parsedItems.filter((item) => item.productSlabClaim).map((item) => item.productId);
+  const productSlabRows = slabClaimProducts.length > 0
+    ? await loadProductSlabsForProducts(client, slabClaimProducts)
+    : [];
   const invoiceItems = [];
   let grossAmount = 0;
   let itemDiscountAmount = 0;
@@ -7527,6 +7616,30 @@ const buildSalePayload = async (
     // offer gives away at 0 is not a zero-rate line. What it billed is checked as a group and
     // audited by the caller (`checkComboGroups`), never refused here.
     const comboPricedLine = comboRules.isComboPricedLine(requestedItem);
+    // The product slab the line names, checked (see `productSlabAsBilled` above). Null when the
+    // line names none, or one that does not hold.
+    let productSlabOfRecord = null;
+    if (requestedItem.productSlabClaim && !comboPricedLine) {
+      const claimsLotDiscount = Boolean(requestedItem.lotDiscountId || requestedItem.lotDiscountType);
+      if (claimsLotDiscount && strictProductSlab) {
+        return { error: discountRules.productSlabWithLotDiscountRefusal(product.product_name) };
+      }
+      if (!claimsLotDiscount) {
+        productSlabOfRecord = productSlabAsBilled
+          ? discountRules.productSlabOfRecord({
+            claim: requestedItem.productSlabClaim,
+            slabs: productSlabRows,
+            productId: requestedItem.productId,
+          })
+          : discountRules.verifyProductSlabClaim({
+            claim: requestedItem.productSlabClaim,
+            slabs: productSlabRows,
+            productId: requestedItem.productId,
+            quantity: requestedItem.quantity,
+            priorClaims: priorLotDiscounts,
+          });
+      }
+    }
     const manualRateOverride = comboPricedLine
       ? false
       : keptBilledRate
@@ -7589,6 +7702,7 @@ const buildSalePayload = async (
       defaultSellingRate,
       manualRateOverride,
       keptBilledRate,
+      productSlabOfRecord,
       grossAmount: itemGross,
       netAmount: roundCurrency(itemGross - requestedItem.discountAmount),
       costAmount: roundCurrency(itemCost),
@@ -10332,6 +10446,207 @@ app.delete("/settings/discount-rules/:id", async (req, res) => {
   }
 });
 
+/*
+ * Product slabs (owner, 3 Dec 2026): money off a fruit by quantity on the bill line, per product
+ * ("5 kg or more: 10% off", "10 kg or more: ₹5 off per kg"). The rules are `discounts.js`
+ * (`validateProductSlabInput`, `findProductSlabOverlap`, `verifyProductSlabClaim`); the screen and
+ * the till share them through `frontend/src/local/productSlabs.js`.
+ *
+ * Any signed-in user may read them (POS needs them). Owner and Admin change them, like the bill
+ * slabs (`requireRateManager`). Tenancy is the product's: the company is `req.auth.companyId`, the
+ * verified session claim, and a slab of another company's product answers exactly as one that does
+ * not exist (404). Products with no company (older single-company rows) are shared, as on the
+ * sale-rate routes.
+ */
+const PRODUCT_SLAB_ID_TEXT = /^[1-9]\d{0,9}$/;
+/** A slab or product id from a path or body, as the integer the column holds; null when it is not one. */
+const readProductSlabRouteId = (value) => {
+  const text = discountRules.canonicalId(value);
+  return PRODUCT_SLAB_ID_TEXT.test(text) ? Number.parseInt(text, 10) : null;
+};
+/** The caller's company: the verified session claim, never the request. */
+const productSlabCompanyId = (req) => parsePositiveInteger(req.auth?.companyId);
+const productSlabNotFound = (res) => res.status(404).json({ code: "PRODUCT_SLAB_NOT_FOUND", message: "This quantity offer was not found." });
+const PRODUCT_SLAB_SELECT = `
+  SELECT s.id, s.product_id, p.product_name, p.unit, s.min_qty, s.max_qty, s.discount_type,
+         s.discount_value, s.active, s.created_at, s.updated_at
+  FROM product_discount_slabs s
+  JOIN products p ON p.id = s.product_id
+`;
+
+app.get("/product-discount-slabs", async (req, res) => {
+  try {
+    const includeInactive = req.query.include_inactive === "true";
+    const values = [productSlabCompanyId(req)];
+    const filters = ["(p.company_id IS NULL OR p.company_id = $1)"];
+    if (!includeInactive) filters.push("s.active = TRUE");
+    if (req.query.product_id !== undefined) {
+      const productId = readProductSlabRouteId(req.query.product_id);
+      if (!productId) return res.json([]);
+      values.push(productId);
+      filters.push(`s.product_id = $${values.length}`);
+    }
+    const result = await pool.query(
+      `${PRODUCT_SLAB_SELECT} WHERE ${filters.join(" AND ")} ORDER BY p.product_name, s.product_id, s.min_qty, s.id`,
+      values
+    );
+    return res.json(result.rows);
+  } catch (error) {
+    console.error(error);
+    return res.status(500).json({ message: "Error Loading Quantity Offers" });
+  }
+});
+
+/**
+ * Save a product slab: checked by `discounts.validateProductSlabInput` against the product's unit,
+ * and refused with PRODUCT_SLAB_OVERLAP when another active slab of the product shares a quantity.
+ * The table is locked for the check-and-write so two saves cannot each pass the check against the
+ * other's missing row; slab saves are rare.
+ */
+const saveProductDiscountSlab = async (req, res, { slabId, manager }) => {
+  const companyId = parsePositiveInteger(req.auth?.companyId);
+  const client = await pool.connect();
+  let began = false;
+  const finish = async (status, body) => {
+    if (began) await client.query("ROLLBACK").catch(() => {});
+    began = false;
+    return res.status(status).json(body);
+  };
+  try {
+    await client.query("BEGIN");
+    began = true;
+    await client.query("LOCK TABLE product_discount_slabs IN SHARE ROW EXCLUSIVE MODE");
+    let existing = null;
+    if (slabId !== null) {
+      const found = await client.query(
+        `${PRODUCT_SLAB_SELECT} WHERE s.id = $1 AND (p.company_id IS NULL OR p.company_id = $2)`,
+        [slabId, companyId]
+      );
+      existing = found.rows[0] || null;
+      if (!existing) return await finish(404, { code: "PRODUCT_SLAB_NOT_FOUND", message: "This quantity offer was not found." });
+    }
+    const requestedProduct = req.body?.product_id === undefined && existing ? existing.product_id : req.body?.product_id;
+    const productId = readProductSlabRouteId(requestedProduct);
+    if (!productId) return await finish(400, { code: "PRODUCT_SLAB_INVALID", message: "Choose the product the offer is for." });
+    const productResult = await client.query(
+      "SELECT id, product_name, unit FROM products WHERE id = $1 AND (company_id IS NULL OR company_id = $2)",
+      [productId, companyId]
+    );
+    const product = productResult.rows[0];
+    if (!product) return await finish(404, { code: "PRODUCT_NOT_FOUND", message: "This product was not found." });
+
+    const checked = discountRules.validateProductSlabInput(req.body, { unit: product.unit });
+    if (checked.error) return await finish(400, { code: "PRODUCT_SLAB_INVALID", message: checked.error });
+    const slab = { ...checked.slab, product_id: product.id };
+
+    const activeSlabs = await client.query(
+      "SELECT * FROM product_discount_slabs WHERE product_id = $1 AND active = TRUE ORDER BY id",
+      [product.id]
+    );
+    const clash = discountRules.findProductSlabOverlap(slab, activeSlabs.rows, { excludeId: slabId });
+    if (clash) return await finish(409, discountRules.productSlabOverlapRefusal(clash, product.unit));
+
+    const result = slabId === null
+      ? await client.query(
+        `
+        INSERT INTO product_discount_slabs (
+          product_id, min_qty, max_qty, discount_type, discount_value, active, created_by, updated_by
+        )
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $7)
+        RETURNING *
+        `,
+        [slab.product_id, slab.min_qty, slab.max_qty, slab.discount_type, slab.discount_value, slab.active, manager.id]
+      )
+      : await client.query(
+        `
+        UPDATE product_discount_slabs
+        SET
+          product_id = $1,
+          min_qty = $2,
+          max_qty = $3,
+          discount_type = $4,
+          discount_value = $5,
+          active = $6,
+          updated_by = $7,
+          updated_at = CURRENT_TIMESTAMP
+        WHERE id = $8
+        RETURNING *
+        `,
+        [slab.product_id, slab.min_qty, slab.max_qty, slab.discount_type, slab.discount_value, slab.active, manager.id, slabId]
+      );
+    await client.query("COMMIT");
+    began = false;
+    const saved = result.rows[0] || {};
+    return res.status(slabId === null ? 201 : 200).json({
+      id: saved.id,
+      product_id: saved.product_id,
+      product_name: product.product_name,
+      unit: product.unit,
+      min_qty: saved.min_qty,
+      max_qty: saved.max_qty,
+      discount_type: saved.discount_type,
+      discount_value: saved.discount_value,
+      active: saved.active,
+      created_at: saved.created_at,
+      updated_at: saved.updated_at,
+    });
+  } catch (error) {
+    if (began) await client.query("ROLLBACK").catch(() => {});
+    console.error(error);
+    return res.status(500).json({ message: slabId === null ? "Error Adding Quantity Offer" : "Error Updating Quantity Offer" });
+  } finally {
+    client.release();
+  }
+};
+
+app.post("/product-discount-slabs", async (req, res) => {
+  try {
+    const manager = await requireRateManager(req.auth.userId);
+    if (!manager) return res.status(403).json({ message: "Only Owner or Admin can manage quantity offers" });
+    return await saveProductDiscountSlab(req, res, { slabId: null, manager });
+  } catch (error) {
+    console.error(error);
+    return res.status(500).json({ message: "Error Adding Quantity Offer" });
+  }
+});
+
+app.put("/product-discount-slabs/:id", async (req, res) => {
+  try {
+    const manager = await requireRateManager(req.auth.userId);
+    if (!manager) return res.status(403).json({ message: "Only Owner or Admin can manage quantity offers" });
+    const slabId = readProductSlabRouteId(req.params.id);
+    if (!slabId) return productSlabNotFound(res);
+    return await saveProductDiscountSlab(req, res, { slabId, manager });
+  } catch (error) {
+    console.error(error);
+    return res.status(500).json({ message: "Error Updating Quantity Offer" });
+  }
+});
+
+app.delete("/product-discount-slabs/:id", async (req, res) => {
+  try {
+    const manager = await requireRateManager(req.auth.userId);
+    if (!manager) return res.status(403).json({ message: "Only Owner or Admin can manage quantity offers" });
+    const slabId = readProductSlabRouteId(req.params.id);
+    if (!slabId) return productSlabNotFound(res);
+    // A bill keeps its own copy of the slab it was priced by (sale_items.product_slab_*), so
+    // deleting one never changes a bill.
+    const result = await pool.query(
+      `
+      DELETE FROM product_discount_slabs s
+      USING products p
+      WHERE s.id = $1 AND p.id = s.product_id AND (p.company_id IS NULL OR p.company_id = $2)
+      RETURNING s.id
+      `,
+      [slabId, productSlabCompanyId(req)]
+    );
+    return result.rows[0] ? res.json({ success: true }) : productSlabNotFound(res);
+  } catch (error) {
+    console.error(error);
+    return res.status(500).json({ message: "Error Deleting Quantity Offer" });
+  }
+});
+
 app.get("/lot-discounts", async (req, res) => {
   try {
     // Scoped through the lot rather than the discount row: a discount is only meaningful against
@@ -12489,6 +12804,10 @@ const processPosSaleFoundationOperation = async (client, operation, context) => 
       lot_discount_id: item.lot_discount_id || null,
       lot_discount_type: item.lot_discount_type || null,
       lot_discount_value: item.lot_discount_value || 0,
+      // The product slab the counter priced the line by (3 Dec 2026); see `productSlabAsBilled`.
+      product_slab_id: item.product_slab_id ?? null,
+      product_slab_type: item.product_slab_type ?? null,
+      product_slab_value: item.product_slab_value ?? null,
       // A combo's lines carry its fields (combos.js) and every line its cart position. Left off this
       // list, they were dropped here and a combo reached the books as loose fruit at odd rates.
       ...Object.fromEntries(comboRules.SALE_ITEM_COMBO_COLUMNS.map((field) => [field, item[field]])),
@@ -12527,6 +12846,9 @@ const processPosSaleFoundationOperation = async (client, operation, context) => 
     allowManualChargeAmount: true,
     // Switched off since it was billed is not a reason to refuse it: see buildSalePayload.
     allowInactiveProducts: true,
+    // A product slab is accepted as billed; whether the product has (or had) it only decides how
+    // much of the line's discount was the slab's and not the cashier's (the 5% trace below).
+    productSlabAsBilled: true,
   });
   if (salePayload.error) {
     // 404: a product the bill names is not on the server at all. Held as a conflict, judged again
@@ -12689,10 +13011,11 @@ const processPosSaleFoundationOperation = async (client, operation, context) => 
         sale_id, product_id, quantity, selling_rate, amount, discount_amount, net_amount,
         cost_amount, profit, cost_status, default_selling_rate, manual_rate_override,
         lot_discount_id, lot_discount_type, lot_discount_value,
-        combo_line_key, combo_id, combo_name, combo_kind, combo_type, combo_qty, combo_price, line_index
+        combo_line_key, combo_id, combo_name, combo_kind, combo_type, combo_qty, combo_price, line_index,
+        product_slab_id, product_slab_type, product_slab_value, product_slab_min_qty
       )
       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15,
-              $16, $17, $18, $19, $20, $21, $22, $23)
+              $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27)
       RETURNING id
       `,
       [
@@ -12719,6 +13042,10 @@ const processPosSaleFoundationOperation = async (client, operation, context) => 
         comboOf.combo_qty,
         comboOf.combo_price,
         comboOf.line_index,
+        productSlabValueOf(item, "product_slab_id"),
+        productSlabValueOf(item, "product_slab_type"),
+        productSlabValueOf(item, "product_slab_value"),
+        productSlabValueOf(item, "product_slab_min_qty"),
       ]
     );
     const saleItemId = saleItemResult.rows[0].id;
@@ -13011,9 +13338,10 @@ const processPosSaleEditOperation = async (client, operation, context) => {
       INSERT INTO sale_items (
         sale_id, product_id, quantity, selling_rate, amount, discount_amount, net_amount,
         cost_amount, profit, cost_status, default_selling_rate, manual_rate_override,
-        lot_discount_id, lot_discount_type, lot_discount_value, line_index
+        lot_discount_id, lot_discount_type, lot_discount_value, line_index,
+        product_slab_id, product_slab_type, product_slab_value, product_slab_min_qty
       )
-      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)
+      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20)
       RETURNING id
       `,
       [
@@ -13023,6 +13351,10 @@ const processPosSaleEditOperation = async (client, operation, context) => {
         item.lotDiscountId || null, item.lotDiscountType || null, item.lotDiscountValue || 0,
         // An edit never carries a combo (refused above); only the cart position is kept.
         item.lineIndex ?? null,
+        productSlabValueOf(item, "product_slab_id"),
+        productSlabValueOf(item, "product_slab_type"),
+        productSlabValueOf(item, "product_slab_value"),
+        productSlabValueOf(item, "product_slab_min_qty"),
       ]
     );
     const saleItemId = saleItemResult.rows[0].id;
@@ -19261,13 +19593,17 @@ const getSupplierOpenBills = async (db, { supplierId, companyId }) => {
         COALESCE(p.net_payable, 0) AS net_payable,
         COALESCE(linked.linked_paid, 0) AS linked_paid,
         COALESCE(linked.linked_rebate, 0) AS linked_rebate,
+        -- A rebate typed on the bill or on a payment against it is final (3 Dec 2026): a later
+        -- payment adds no automatic rebate on top.
+        (COALESCE(p.rebate_manual, FALSE) OR COALESCE(linked.linked_manual, FALSE)) AS rebate_manual,
         ROUND((
           COALESCE(p.gross_amount, 0) - COALESCE(p.rebate_amount, 0) - COALESCE(p.paid_amount, 0)
           - COALESCE(linked.linked_paid, 0) - COALESCE(linked.linked_rebate, 0)
         )::NUMERIC, 2) AS open_amount
       FROM purchases p
       LEFT JOIN LATERAL (
-        SELECT SUM(sp.payment_amount) AS linked_paid, SUM(sp.rebate_amount) AS linked_rebate
+        SELECT SUM(sp.payment_amount) AS linked_paid, SUM(sp.rebate_amount) AS linked_rebate,
+               BOOL_OR(sp.rebate_manual IS TRUE) AS linked_manual
         FROM supplier_payments sp
         WHERE sp.purchase_id = p.id AND sp.cancelled IS NOT TRUE
       ) linked ON TRUE
@@ -19325,6 +19661,7 @@ const recordSupplierPayment = async ({
   referenceNumber,
   remarks,
   purchaseId,
+  manualRebate = null,
 }) => {
   if (!purchaseId) {
     const result = await pool.query(
@@ -19403,7 +19740,62 @@ const recordSupplierPayment = async ({
       });
     }
     const generalPaid = Number(listed.general_paid || 0);
-    const rules = await getActiveRebateRules(client);
+    if (manualRebate !== null && manualRebate !== undefined) {
+      // A rebate the owner typed (3 Dec 2026): it replaces the automatic one for this payment, and
+      // the payment and the rebate together may not be more than is open on the bill. The route
+      // has checked the typist is the Owner or an Admin (`manualRebatePermissionRefusal`).
+      const manualDecision = purchaseRebate.settleBillManualRebate({
+        bill: {
+          purchaseDate: bill.purchase_date_key,
+          grossAmount: bill.gross_amount,
+          rebateAmount: bill.rebate_amount,
+          paidAmount: bill.paid_amount,
+          linkedPaid: linkedResult.rows[0]?.linked_paid,
+          linkedRebate: linkedResult.rows[0]?.linked_rebate,
+          generalPaid,
+        },
+        paymentDate,
+        paymentAmount,
+        manualRebate,
+      });
+      if (manualDecision.refusal) {
+        return await refuse(manualDecision.refusal.code === "BILL_ALREADY_SETTLED" ? 409 : 400, {
+          code: manualDecision.refusal.code,
+          message: manualDecision.refusal.message,
+          open_amount: manualDecision.open,
+          rebate_amount: roundCurrency(manualRebate),
+          rebate_days: Number.isFinite(manualDecision.days) ? manualDecision.days : null,
+        });
+      }
+      const manualResult = await client.query(
+        `
+        INSERT INTO supplier_payments (
+          supplier_id, payment_date, payment_amount, rebate_amount, payment_mode,
+          reference_number, remarks, branch_id, created_by,
+          purchase_id, rebate_days, rebate_percent, rebate_rule_name, rebate_formula, rebate_manual
+        )
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, NULL, TRUE)
+        RETURNING *
+        `,
+        [
+          supplierId, paymentDate, roundCurrency(paymentAmount), manualDecision.rebateAmount, paymentMode,
+          referenceNumber, remarks, branchId, actorId,
+          bill.id, manualDecision.days, manualDecision.percent, purchaseRebate.MANUAL_REBATE_RULE_NAME,
+        ]
+      );
+      await client.query("COMMIT");
+      return {
+        status: 201,
+        body: {
+          ...manualResult.rows[0],
+          bill_number: bill.bill_number,
+          settles_bill: manualDecision.settles,
+          open_amount_after: roundCurrency(manualDecision.open - roundCurrency(paymentAmount) - manualDecision.rebateAmount),
+        },
+      };
+    }
+    // A typed rebate is final: the bill earns no automatic rebate on top of it.
+    const rules = listed.rebate_manual === true ? [] : await getActiveRebateRules(client);
     const decision = purchaseRebate.settleBillRebate({
       rules,
       bill: {
@@ -19464,6 +19856,266 @@ const recordSupplierPayment = async ({
   } finally {
     client.release();
   }
+};
+
+/**
+ * One payment over several of a supplier's completed bills (3 Dec 2026, `supplierDayPayment.js`):
+ * the owner pays a day's bills from one supplier in one go. Written as one `supplier_payments` row
+ * per bill (its own `purchase_id`, amount and rebate), all sharing a new `payment_group_id` and the
+ * same date, mode, reference and remarks, so every reader of a payment against a bill reads it as
+ * it reads any other.
+ *
+ * The bills are locked FOR UPDATE in id order inside one transaction (as a single-bill payment
+ * locks its bill), and must be this company's and this supplier's, completed, not cancelled and
+ * still open. The amount must be what they all need to clear, within one paisa: a part payment of
+ * a group is refused with the amount to enter (`DAY_PAYMENT_AMOUNT_MISMATCH`). With `manualRebate`
+ * the typed total is shared over the bills by what is open on each; the route has checked the
+ * typist may.
+ *
+ * @returns {Promise<{status: number, body: object}>}
+ */
+const recordSupplierDayPayment = async ({
+  supplierId,
+  companyId,
+  branchId,
+  actorId,
+  paymentDate,
+  paymentAmount,
+  manualRebate = null,
+  paymentMode,
+  referenceNumber,
+  remarks,
+  purchaseIds,
+}) => {
+  const scopedCompanyId = parsePositiveInteger(companyId);
+  if (!scopedCompanyId) {
+    return { status: 403, body: { code: "COMPANY_SCOPE_REQUIRED", message: "This session has no company, so it cannot pay against bills." } };
+  }
+  if (!isDateInput(paymentDate)) {
+    return { status: 400, body: { code: "INVALID_PAYMENT_DATE", message: "Enter the payment date." } };
+  }
+  if (!(Number(paymentAmount) > 0)) {
+    return { status: 400, body: { code: "INVALID_PAYMENT_AMOUNT", message: "Enter the amount paid against the bills." } };
+  }
+  const ids = [...purchaseIds].sort((left, right) => left - right);
+  const client = await pool.connect();
+  try {
+    await client.query("BEGIN");
+    const refuse = async (status, body) => {
+      await client.query("ROLLBACK");
+      return { status, body };
+    };
+    const billResult = await client.query(
+      `
+      SELECT id, supplier_id, bill_number, gross_amount, rebate_amount, paid_amount,
+             purchase_bill_status, purchase_status, TO_CHAR(purchase_date, 'YYYY-MM-DD') AS purchase_date_key
+      FROM purchases
+      WHERE id = ANY($1::INTEGER[])
+        AND supplier_id = $2
+        AND branch_id IN (SELECT id FROM branches WHERE company_id = $3)
+      ORDER BY id
+      FOR UPDATE
+      `,
+      [ids, supplierId, scopedCompanyId]
+    );
+    const byId = new Map(billResult.rows.map((row) => [Number(row.id), row]));
+    for (const id of ids) {
+      const bill = byId.get(id);
+      if (!bill) {
+        return await refuse(404, {
+          code: "BILL_NOT_FOUND",
+          purchase_id: id,
+          message: `Bill #${id} was not found for this supplier. Reload and choose the bills again.`,
+        });
+      }
+      if (bill.purchase_status === "CANCELLED") {
+        return await refuse(409, {
+          code: "BILL_CANCELLED",
+          purchase_id: id,
+          message: `Bill #${id} has been cancelled, so nothing can be paid against it. Leave it out and pay the others.`,
+        });
+      }
+      if (bill.purchase_bill_status !== "BILL_COMPLETED") {
+        return await refuse(409, {
+          code: "BILL_NOT_COMPLETED",
+          purchase_id: id,
+          message: `Bill #${id} is still pending. Complete it in Pending Bills before paying against it.`,
+        });
+      }
+    }
+    const linkedResult = await client.query(
+      `
+      SELECT purchase_id, COALESCE(SUM(payment_amount), 0) AS linked_paid, COALESCE(SUM(rebate_amount), 0) AS linked_rebate
+      FROM supplier_payments
+      WHERE purchase_id = ANY($1::INTEGER[]) AND cancelled IS NOT TRUE
+      GROUP BY purchase_id
+      `,
+      [ids]
+    );
+    const linkedById = new Map(linkedResult.rows.map((row) => [Number(row.purchase_id), row]));
+    const openBills = await getSupplierOpenBills(client, { supplierId, companyId: scopedCompanyId });
+    const bills = [];
+    for (const id of ids) {
+      const listed = openBills.find((row) => Number(row.id) === id);
+      if (!listed) {
+        return await refuse(409, {
+          code: "BILL_ALREADY_SETTLED",
+          purchase_id: id,
+          message: `Bill #${id} is already settled. Leave it out, and pay the other bills.`,
+        });
+      }
+      const bill = byId.get(id);
+      bills.push({
+        id,
+        bill_number: bill.bill_number,
+        purchase_date: bill.purchase_date_key,
+        gross_amount: bill.gross_amount,
+        rebate_amount: bill.rebate_amount,
+        paid_amount: bill.paid_amount,
+        linked_paid: linkedById.get(id)?.linked_paid || 0,
+        linked_rebate: linkedById.get(id)?.linked_rebate || 0,
+        general_paid: Number(listed.general_paid || 0),
+      });
+    }
+    const manual = manualRebate !== null && manualRebate !== undefined;
+    const rules = manual ? [] : await getActiveRebateRules(client);
+    const plan = supplierDayPayment.planDayBills({ rules, bills, paymentDate, manualRebate: manual ? manualRebate : null });
+    if (plan.refusal) {
+      const { status, ...body } = plan.refusal;
+      return await refuse(status, body);
+    }
+    const mismatch = supplierDayPayment.dayPaymentAmountRefusal(plan, paymentAmount);
+    if (mismatch) {
+      const { status, ...body } = mismatch;
+      return await refuse(status, body);
+    }
+    const paymentGroupId = crypto.randomUUID();
+    const payments = [];
+    for (const line of plan.lines) {
+      const result = await client.query(
+        `
+        INSERT INTO supplier_payments (
+          supplier_id, payment_date, payment_amount, rebate_amount, payment_mode,
+          reference_number, remarks, branch_id, created_by,
+          purchase_id, rebate_days, rebate_percent, rebate_rule_name, rebate_formula, rebate_manual,
+          payment_group_id
+        )
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)
+        RETURNING *
+        `,
+        [
+          supplierId, paymentDate, line.amountToSettle, line.rebateAmount, paymentMode,
+          referenceNumber, remarks, branchId, actorId,
+          line.bill.id, Number.isFinite(line.days) ? line.days : null, line.percent, line.ruleName, line.formula,
+          line.manual, paymentGroupId,
+        ]
+      );
+      payments.push({ ...result.rows[0], bill_number: line.bill.bill_number || null });
+    }
+    await client.query("COMMIT");
+    return {
+      status: 201,
+      body: {
+        payment_group_id: paymentGroupId,
+        payments,
+        bills: plan.lines.map((line) => ({
+          ...supplierDayPayment.dayBillRow(line),
+          amount_paid: line.amountToSettle,
+          settles_bill: true,
+          open_amount_after: 0,
+        })),
+        total_paid: plan.amountToSettle,
+        total_rebate: plan.rebateTotal,
+      },
+    };
+  } catch (error) {
+    await client.query("ROLLBACK").catch(() => {});
+    throw error;
+  } finally {
+    client.release();
+  }
+};
+
+/**
+ * Cancel every row of a payment made over several bills (3 Dec 2026): the owner typed one payment,
+ * so cancelling any part of it cancels all of it, each row stamped and audited as a single cancel
+ * is. Rows already cancelled are left as they are. Returns the rows it cancelled.
+ */
+const cancelSupplierPaymentGroup = async (client, { groupId, cancelledBy, reason }) => {
+  const rows = (await client.query(
+    "SELECT * FROM supplier_payments WHERE payment_group_id = $1 ORDER BY id FOR UPDATE",
+    [groupId]
+  )).rows;
+  const cancelled = [];
+  for (const row of rows) {
+    if (row.cancelled) continue;
+    const updated = (await client.query(
+      `
+      UPDATE supplier_payments
+      SET cancelled = TRUE, cancelled_by = $1, cancelled_at = CURRENT_TIMESTAMP, cancellation_reason = $2
+      WHERE id = $3
+      RETURNING *
+      `,
+      [cancelledBy, reason, row.id]
+    )).rows[0];
+    await client.query(
+      `
+      INSERT INTO supplier_payment_audit (supplier_payment_id, action, old_value, new_value, reason, edited_by)
+      VALUES ($1, 'CANCEL', $2::jsonb, $3::jsonb, $4, $5)
+      `,
+      [row.id, JSON.stringify(row), JSON.stringify(updated), reason, cancelledBy]
+    );
+    cancelled.push(updated);
+  }
+  return cancelled;
+};
+
+/**
+ * The bill or bills a supplier payment request names, and its typed rebate (3 Dec 2026). Shared by
+ * `POST /accounts/payments` and `POST /supplier-payments`, so the two take them the same way.
+ *
+ *   - `purchase_id`: one bill, exactly as before;
+ *   - `purchase_ids`: several bills paid together (one id is paid as a single bill);
+ *   - `manual_rebate`: a typed rebate for a payment against a bill; empty is the automatic rebate.
+ *     Without a bill it is refused: a payment without a bill has its own Rebate box.
+ *
+ * @returns {{purchaseId: number|null, purchaseIds: number[]|null, manualRebate: number|null} |
+ *   {error: {status: number, body: object}}}
+ */
+const readSupplierPaymentBills = (body = {}) => {
+  const hasIds = Array.isArray(body.purchase_ids) && body.purchase_ids.length > 0;
+  const hasId = !isBlankField(body.purchase_id);
+  if (body.purchase_ids !== undefined && body.purchase_ids !== null && !Array.isArray(body.purchase_ids)) {
+    return { error: { status: 400, body: { code: "DAY_PAYMENT_BILLS_INVALID", message: "Choose the bills to pay again." } } };
+  }
+  if (hasIds && hasId) {
+    return { error: { status: 400, body: { code: "DAY_PAYMENT_BILLS_INVALID", message: "Choose one bill, or several bills to pay together, not both." } } };
+  }
+  let purchaseId = null;
+  let purchaseIds = null;
+  if (hasIds) {
+    const read = supplierDayPayment.readPurchaseIds(body.purchase_ids);
+    if (read.error) return { error: { status: 400, body: read.error } };
+    if (read.ids.length === 1) [purchaseId] = read.ids;
+    else purchaseIds = read.ids;
+  } else if (hasId) {
+    purchaseId = parsePositiveInteger(Number(body.purchase_id));
+    if (!purchaseId) return { error: { status: 400, body: { code: "BILL_NOT_FOUND", message: "Choose the bill again." } } };
+  }
+  const manual = purchaseRebate.readManualRebate(body.manual_rebate);
+  if (manual.error) return { error: { status: 400, body: manual.error } };
+  if (manual.given && !purchaseId && !purchaseIds) {
+    return {
+      error: {
+        status: 400,
+        body: {
+          code: "MANUAL_REBATE_NEEDS_BILL",
+          message: "A typed rebate goes with a payment against a bill. For a payment without a bill, enter the rebate in its Rebate box.",
+        },
+      },
+    };
+  }
+  return { purchaseId, purchaseIds, manualRebate: manual.given ? manual.amount : null };
 };
 
 /**
@@ -19535,6 +20187,8 @@ const getUnifiedPaymentRows = async ({ accountKey, companyId } = {}) => {
         NULL::INTEGER AS rebate_days,
         NULL::NUMERIC AS rebate_percent,
         NULL::TEXT AS rebate_rule_name,
+        FALSE AS rebate_manual,
+        NULL::TEXT AS payment_group_id,
         cp.payment_mode,
         cp.reference_number,
         cp.remarks,
@@ -19571,6 +20225,9 @@ const getUnifiedPaymentRows = async ({ accountKey, companyId } = {}) => {
         sp.rebate_days,
         sp.rebate_percent,
         sp.rebate_rule_name,
+        -- A typed rebate, and one payment over several bills (3 Dec 2026, migration 031).
+        COALESCE(sp.rebate_manual, FALSE) AS rebate_manual,
+        sp.payment_group_id,
         sp.payment_mode,
         sp.reference_number,
         sp.remarks,
@@ -20530,6 +21187,82 @@ app.get("/accounts/supplier-open-bills", async (req, res) => {
   }
 });
 
+/**
+ * A supplier's open completed bills from one purchase day, and what paying them together on
+ * `payment_date` needs (3 Dec 2026, "pay a whole day's bills in one payment"). Query:
+ * `account_key` (`SUPPLIER-<id>`), `date` (the purchase day, YYYY-MM-DD), `payment_date`
+ * (YYYY-MM-DD; empty is today in India), and optionally `manual_rebate` (a typed total rebate, to
+ * preview its split; empty is the automatic rebate).
+ *
+ * Answers `{ supplier_id, purchase_date, payment_date, rebate_manual, bills: [...], bill_count,
+ * open_total, amount_to_settle, rebate_total }`, each bill with `id`, `bill_number`,
+ * `purchase_date`, `gross_amount`, `open_amount`, `amount_to_settle`, `rebate_amount`,
+ * `rebate_days`, `rebate_percent`, `rebate_rule_name`, `rebate_formula`, `rebate_manual`. The ids go
+ * to `POST /accounts/payments` as `purchase_ids` with `amount` = `amount_to_settle`. Reads only;
+ * the payment decides again under its locks.
+ */
+app.get("/accounts/supplier-day-bills", async (req, res) => {
+  try {
+    const manager = await getPermissionUser(req.auth.userId, "supplier_payments", ["Owner", "Admin"]);
+    if (!manager) {
+      return res.status(403).json({
+        code: "ACCOUNT_PAYMENT_PERMISSION_REQUIRED",
+        message: "You do not have permission to pay suppliers.",
+      });
+    }
+    const [source, idValue] = String(req.query.account_key || "").split("-");
+    const supplierId = parsePositiveInteger(Number(idValue));
+    if (source !== "SUPPLIER" || !supplierId) {
+      return res.status(400).json({ code: "SUPPLIER_ACCOUNT_REQUIRED", message: "Choose a supplier account." });
+    }
+    const companyId = parsePositiveInteger(req.auth.companyId);
+    if (!companyId) {
+      return res.status(403).json({ code: "COMPANY_SCOPE_REQUIRED", message: "This session has no company, so its bills cannot be listed." });
+    }
+    const purchaseDate = String(req.query.date || "").trim();
+    if (!isDateInput(purchaseDate)) {
+      return res.status(400).json({ code: "INVALID_PURCHASE_DATE", message: "Choose the day of the bills." });
+    }
+    const paymentDate = isBlankField(req.query.payment_date) ? saleReturnRules.indiaBusinessDateKey() : String(req.query.payment_date).trim();
+    if (!isDateInput(paymentDate)) {
+      return res.status(400).json({ code: "INVALID_PAYMENT_DATE", message: "Enter the payment date." });
+    }
+    const manual = purchaseRebate.readManualRebate(req.query.manual_rebate);
+    if (manual.error) return res.status(400).json(manual.error);
+    const bills = (await getSupplierOpenBills(pool, { supplierId, companyId }))
+      .filter((bill) => bill.purchase_date === purchaseDate);
+    const empty = {
+      supplier_id: supplierId,
+      purchase_date: purchaseDate,
+      payment_date: paymentDate,
+      rebate_manual: manual.given,
+      bills: [],
+      bill_count: 0,
+      open_total: 0,
+      amount_to_settle: 0,
+      rebate_total: 0,
+    };
+    if (bills.length === 0) return res.json(empty);
+    const rules = manual.given ? [] : await getActiveRebateRules(pool);
+    const plan = supplierDayPayment.planDayBills({ rules, bills, paymentDate, manualRebate: manual.given ? manual.amount : null });
+    if (plan.refusal) {
+      const { status, ...body } = plan.refusal;
+      return res.status(status).json(body);
+    }
+    return res.json({
+      ...empty,
+      bills: plan.lines.map(supplierDayPayment.dayBillRow),
+      bill_count: plan.lines.length,
+      open_total: plan.openTotal,
+      amount_to_settle: plan.amountToSettle,
+      rebate_total: plan.rebateTotal,
+    });
+  } catch (error) {
+    console.error(error);
+    return res.status(500).json({ message: "Error Loading Supplier Bills" });
+  }
+});
+
 app.post("/accounts/payments", async (req, res) => {
   try {
     const accountKey = String(req.body.account_key || "");
@@ -20584,20 +21317,40 @@ app.post("/accounts/payments", async (req, res) => {
     }
     if (["PAY_SUPPLIER", "SUPPLIER_REBATE"].includes(action) && source === "SUPPLIER") {
       // Against one bill (30 Nov 2026): the server decides the rebate from the bill, and a rebate
-      // sent with it is ignored. Without a bill, exactly as before.
-      const againstBill = !isBlankField(req.body.purchase_id);
-      const purchaseId = againstBill ? parsePositiveInteger(Number(req.body.purchase_id)) : null;
-      if (againstBill && !purchaseId) {
-        return res.status(400).json({ code: "BILL_NOT_FOUND", message: "Choose the bill again." });
-      }
-      if (purchaseId && action !== "PAY_SUPPLIER") {
+      // sent with it is ignored. Against several bills (`purchase_ids`, 3 Dec 2026): one payment
+      // that clears them all. `manual_rebate` with either: a rebate the owner typed instead.
+      // Without a bill, exactly as before.
+      const named = readSupplierPaymentBills(req.body);
+      if (named.error) return res.status(named.error.status).json(named.error.body);
+      const { purchaseId, purchaseIds, manualRebate } = named;
+      if ((purchaseId || purchaseIds) && action !== "PAY_SUPPLIER") {
         return res.status(400).json({
           code: "BILL_REBATE_IS_AUTOMATIC",
           message: "The rebate on a bill is worked out from its payment. Record a payment against the bill instead.",
         });
       }
+      if (manualRebate !== null) {
+        const manualRefusal = await manualRebatePermissionRefusal(req.auth.userId);
+        if (manualRefusal) return res.status(manualRefusal.status).json(manualRefusal.body);
+      }
       const supplierPaymentAmount = action === "SUPPLIER_REBATE" ? 0 : amount;
       const supplierRebateAmount = action === "SUPPLIER_REBATE" ? amount : Number(rebateAmount || 0);
+      if (purchaseIds) {
+        const recordedGroup = await recordSupplierDayPayment({
+          supplierId: sourceId,
+          companyId: req.auth.companyId,
+          branchId: req.auth.branchId,
+          actorId: req.auth.userId,
+          paymentDate: isBlankField(req.body.payment_date) ? saleReturnRules.indiaBusinessDateKey() : String(req.body.payment_date).trim(),
+          paymentAmount: supplierPaymentAmount,
+          manualRebate,
+          paymentMode,
+          referenceNumber: nullableText(req.body.reference_number),
+          remarks: nullableText(req.body.remarks),
+          purchaseIds,
+        });
+        return res.status(recordedGroup.status).json(recordedGroup.body);
+      }
       if (!purchaseId && supplierPaymentAmount + supplierRebateAmount <= 0) {
         return res.status(400).json({ message: "Enter payment amount or rebate amount" });
       }
@@ -20615,6 +21368,7 @@ app.post("/accounts/payments", async (req, res) => {
         referenceNumber: nullableText(req.body.reference_number),
         remarks: nullableText(req.body.remarks),
         purchaseId,
+        manualRebate,
       });
       return res.status(recorded.status).json(recorded.body);
     }
@@ -20865,6 +21619,17 @@ app.post("/accounts/payments/:paymentKey/cancel", async (req, res) => {
         const pair = await cancelSetOffPair(client, { setOffRef: oldPayment.set_off_ref, cancelledBy, reason });
         await client.query("COMMIT");
         return res.json({ success: true, payment: pair.supplier[0] || null, set_off_cancelled: pair });
+      }
+      if (oldPayment.payment_group_id) {
+        // One payment over several bills (3 Dec 2026): cancelling any row cancels all of it.
+        const group = await cancelSupplierPaymentGroup(client, { groupId: oldPayment.payment_group_id, cancelledBy, reason });
+        await client.query("COMMIT");
+        return res.json({
+          success: true,
+          payment: group.find((row) => Number(row.id) === Number(paymentId)) || null,
+          payment_group_id: oldPayment.payment_group_id,
+          group_cancelled: group,
+        });
       }
       const result = await client.query(
         `
@@ -23216,6 +23981,10 @@ app.get("/reports/summary", async (req, res) => {
                 'lot_discount_id', si.lot_discount_id,
                 'lot_discount_type', si.lot_discount_type,
                 'lot_discount_value', COALESCE(si.lot_discount_value, 0),
+                'product_slab_id', si.product_slab_id,
+                'product_slab_type', si.product_slab_type,
+                'product_slab_value', si.product_slab_value,
+                'product_slab_min_qty', si.product_slab_min_qty,
                 'combo_line_key', si.combo_line_key,
                 'combo_id', si.combo_id,
                 'combo_name', si.combo_name,
@@ -23857,11 +24626,30 @@ app.post("/supplier-payments", async (req, res) => {
     }
 
     // The same recording as POST /accounts/payments, so a payment against a bill earns its rebate
-    // the same way whichever route it came by.
-    const againstBill = !isBlankField(req.body.purchase_id);
-    const purchaseId = againstBill ? parsePositiveInteger(Number(req.body.purchase_id)) : null;
-    if (againstBill && !purchaseId) {
-      return res.status(400).json({ code: "BILL_NOT_FOUND", message: "Choose the bill again." });
+    // the same way whichever route it came by; likewise several bills paid together and a typed
+    // rebate (3 Dec 2026).
+    const named = readSupplierPaymentBills(req.body);
+    if (named.error) return res.status(named.error.status).json(named.error.body);
+    const { purchaseId, purchaseIds, manualRebate } = named;
+    if (manualRebate !== null) {
+      const manualRefusal = await manualRebatePermissionRefusal(req.auth.userId);
+      if (manualRefusal) return res.status(manualRefusal.status).json(manualRefusal.body);
+    }
+    if (purchaseIds) {
+      const recordedGroup = await recordSupplierDayPayment({
+        supplierId,
+        companyId: req.auth.companyId,
+        branchId,
+        actorId: createdBy,
+        paymentDate: isBlankField(req.body.payment_date) ? saleReturnRules.indiaBusinessDateKey() : String(req.body.payment_date).trim(),
+        paymentAmount,
+        manualRebate,
+        paymentMode,
+        referenceNumber: nullableText(req.body.reference_number),
+        remarks: nullableText(req.body.remarks),
+        purchaseIds,
+      });
+      return res.status(recordedGroup.status).json(recordedGroup.body);
     }
     const recorded = await recordSupplierPayment({
       supplierId,
@@ -23875,6 +24663,7 @@ app.post("/supplier-payments", async (req, res) => {
       referenceNumber: nullableText(req.body.reference_number),
       remarks: nullableText(req.body.remarks),
       purchaseId,
+      manualRebate,
     });
     return res.status(recorded.status).json(recorded.body);
   } catch (error) {
@@ -24007,6 +24796,17 @@ app.post("/supplier-payments/:id/cancel", async (req, res) => {
       const pair = await cancelSetOffPair(client, { setOffRef: oldPayment.set_off_ref, cancelledBy, reason });
       await client.query("COMMIT");
       return res.json({ success: true, payment: pair.supplier[0] || null, set_off_cancelled: pair });
+    }
+    if (oldPayment.payment_group_id) {
+      // One payment over several bills (3 Dec 2026): cancelling any row cancels all of it.
+      const group = await cancelSupplierPaymentGroup(client, { groupId: oldPayment.payment_group_id, cancelledBy, reason });
+      await client.query("COMMIT");
+      return res.json({
+        success: true,
+        payment: group.find((row) => Number(row.id) === Number(paymentId)) || null,
+        payment_group_id: oldPayment.payment_group_id,
+        group_cancelled: group,
+      });
     }
     const result = await client.query(
       `
@@ -24217,6 +25017,10 @@ app.get("/supplier-ledger", async (req, res) => {
  * entirely was attributed to user 1, who in a single-owner shop is the Owner.
  */
 const readPurchaseEntryPayload = (body, actorUserId) => {
+  // The rebate box (3 Dec 2026): empty or absent is the automatic rebate; a typed amount replaces
+  // it. `manualRebateSent` tells an edit from an older app (no key: a stored typed rebate is kept)
+  // from one that emptied the box (back to automatic).
+  const manualRebate = purchaseRebate.readManualRebate(body.manual_rebate_amount);
   const purchaseType = String(body.purchase_type || "CREDIT").trim().toUpperCase();
   const purchaseBillStatus = String(body.purchase_bill_status || "BILL_COMPLETED").trim().toUpperCase();
   const paymentDateText = body.payment_date === null || body.payment_date === undefined ? "" : String(body.payment_date).trim();
@@ -24276,6 +25080,9 @@ const readPurchaseEntryPayload = (body, actorUserId) => {
     destinationLocationId: parsePositiveInteger(body.destination_operational_location_id),
     actorId: parsePositiveInteger(actorUserId),
     remarks: nullableText(body.remarks),
+    manualRebateAmount: manualRebate.given ? manualRebate.amount : null,
+    manualRebateSent: body.manual_rebate_amount !== undefined,
+    manualRebateError: manualRebate.error,
   };
 };
 
@@ -24368,6 +25175,12 @@ const getActiveRebateRules = async (client) =>
  * it sent one, plays no part. See `purchaseRebate.js`.
  */
 const decidePurchaseBillRebate = async (client, { entry, arrivalDate, grossAmount, paidAmount }) => {
+  // A rebate the owner typed (3 Dec 2026) replaces the automatic one on any bill, "Paid now" or
+  // credit, whatever the days. Only the bill-level decision carries it: each fruit is priced as a
+  // credit line first (`priceCompletedPurchaseBill` clears it there).
+  if (entry.manualRebateAmount !== null && entry.manualRebateAmount !== undefined) {
+    return purchaseRebate.decideManualBillRebate({ grossAmount, manualAmount: entry.manualRebateAmount });
+  }
   const isCash = entry.purchaseType === "CASH";
   // A credit line never needs the rules: no round trip for the per-fruit lines of a cart.
   const rules = isCash ? await getActiveRebateRules(client) : [];
@@ -24382,12 +25195,33 @@ const decidePurchaseBillRebate = async (client, { entry, arrivalDate, grossAmoun
 };
 
 /**
+ * Who may type a rebate instead of the automatic one (3 Dec 2026): the Owner or an Admin, as for
+ * the rebate slabs themselves. Kept in this one helper so it can be widened later (to a permission
+ * key, say) in one place. `userId` is `req.auth.userId`, never a body field.
+ *
+ * @returns {Promise<null | {status: number, body: {code: string, message: string}}>}
+ */
+const manualRebatePermissionRefusal = async (userId, client = pool) => {
+  if (await requireRateManager(userId, client)) return null;
+  return {
+    status: 403,
+    body: {
+      code: "MANUAL_REBATE_NOT_ALLOWED",
+      message: "Only the Owner or an Admin can type a rebate. Leave the rebate box empty for the automatic rebate.",
+    },
+  };
+};
+
+/**
  * What a decision writes into the bill's and the lots' rule columns, in the shape the write sites
  * already read (`rebateRule.id`, `.rule_name`, `.pay_within_days`). With no rebate there is no
  * rule: NULL id and due days. A credit bill, or a "Paid now" bill paid short, can still earn its
  * rebate when it is cleared from Accounts, and says so in `payment_timing`.
  */
 const rebateRuleColumns = (decision) => {
+  if (decision?.applies && decision.manual) {
+    return { id: null, rule_name: purchaseRebate.MANUAL_REBATE_RULE_NAME, pay_within_days: null };
+  }
   if (decision?.applies && decision.rule) {
     return {
       id: decision.rule.id,
@@ -24563,6 +25397,7 @@ const buildPurchaseFinancials = async (client, entry, { arrivalDate = null } = {
       mandiTaxPercent,
       rebatePercent,
       rebateFormula: rebateFormulaText,
+      rebateManual: Boolean(rebateDecision.applies && rebateDecision.manual),
       basicAmount,
       mandiTaxAmount,
       grossAmount,
@@ -24606,7 +25441,11 @@ const priceCompletedPurchaseBill = async (client, { billEntry, lines, arrivalDat
     usedFreight = roundCurrency(usedFreight + freight);
     usedLabour = roundCurrency(usedLabour + labour);
     usedOther = roundCurrency(usedOther + other);
-    const itemEntry = { ...entry, freightCharges: freight, labourCharges: labour, otherCharges: other, purchaseType: "CREDIT", paidAmountInput: 0 };
+    // Each fruit at 0% as a credit line; a typed rebate is the bill's, shared out below.
+    const itemEntry = {
+      ...entry, freightCharges: freight, labourCharges: labour, otherCharges: other, purchaseType: "CREDIT", paidAmountInput: 0,
+      manualRebateAmount: null,
+    };
     const calculation = await buildPurchaseFinancials(client, itemEntry);
     if (calculation.error) return { error: { status: calculation.status || 400, message: calculation.error } };
     completed.push({ ...rest, ...calculation, entry: itemEntry });
@@ -24642,6 +25481,8 @@ const priceCompletedPurchaseBill = async (client, { billEntry, lines, arrivalDat
       rebatePercent: billRebate.percent,
       // The slab formula that decided the rebate (migration 029); null when a percent did.
       rebateFormula: billRebate.applies ? billRebate.formula || null : null,
+      // A rebate the owner typed (migration 031), kept on the bill so an edit can keep it.
+      rebateManual: Boolean(billRebate.applies && billRebate.manual),
       effectiveCostPerUnit: totalQuantity > 0 ? roundUnitCost(netTotal / totalQuantity) : 0,
       billRule,
     },
@@ -25014,6 +25855,14 @@ app.post("/purchase", async (req, res) => {
 
   try {
     const entry = readPurchaseEntryPayload(req.body, req.auth.userId);
+    // This older one-fruit route never had a rebate box; a typed rebate is a purchase-bill feature
+    // (`POST /api/v3/purchase-bills`), checked for its permission there. Refused, never dropped.
+    if (entry.manualRebateAmount !== null || entry.manualRebateError) {
+      return res.status(400).json({
+        code: "MANUAL_REBATE_NOT_SUPPORTED",
+        message: "A typed rebate is saved from Purchase Entry. Update the app, or leave the rebate box empty.",
+      });
+    }
     const validationMessage = validatePurchaseEntry(entry);
     if (validationMessage) return res.status(400).json({ message: validationMessage });
 
@@ -25262,6 +26111,19 @@ const createPurchaseBillHandler = async (req, res) => {
     }
     if (baseEntry.purchaseType === "CASH" && baseEntry.purchaseBillStatus === "BILL_COMPLETED" && baseEntry.paymentDateInvalid) {
       return res.status(400).json({ message: "Enter the payment date" });
+    }
+    // A typed rebate (3 Dec 2026): an unreadable one is refused, never read as automatic; an arrival
+    // has no bill to carry one yet; and only the Owner or an Admin may type one.
+    if (baseEntry.manualRebateError) return res.status(400).json(baseEntry.manualRebateError);
+    if (baseEntry.manualRebateAmount !== null) {
+      if (baseEntry.purchaseBillStatus === "BILL_PENDING") {
+        return res.status(400).json({
+          code: "MANUAL_REBATE_NEEDS_BILL",
+          message: "A rebate is entered when the bill is completed. Leave the rebate box empty on a stock arrival.",
+        });
+      }
+      const manualRefusal = await manualRebatePermissionRefusal(req.auth.userId, client);
+      if (manualRefusal) return res.status(manualRefusal.status).json(manualRefusal.body);
     }
     // Crates are billed with the bill. An arrival has no bill yet, and a charge sent with one would
     // be on no bill at all, so it is refused rather than dropped.
@@ -25646,12 +26508,19 @@ const createPurchaseBillHandler = async (req, res) => {
       // Joined: the bill's charges and this entry's add up (its other charges already hold its own
       // crates), and the whole bill is priced again, its own fruits first and this entry's after,
       // by the same maths a new bill and an edit use.
+      //
+      // A rebate typed on the day's bill (3 Dec 2026) stays on the joined bill as it was typed; a
+      // rebate typed with this entry is the joined bill's new rebate (the owner typed it looking at
+      // the bill it joins). Neither is added to the other: one typed rebate, never two.
       const billEntryFor = (bill) => (bill
         ? {
           ...baseEntry,
           freightCharges: roundCurrency(Number(bill.freight_charges || 0) + Number(baseEntry.freightCharges || 0)),
           labourCharges: roundCurrency(Number(bill.labour_charges || 0) + Number(baseEntry.labourCharges || 0)),
           otherCharges: roundCurrency(Number(bill.other_charges || 0) + Number(baseEntry.otherCharges || 0)),
+          manualRebateAmount: baseEntry.manualRebateAmount !== null
+            ? baseEntry.manualRebateAmount
+            : bill.rebate_manual === true ? roundCurrency(Number(bill.rebate_amount || 0)) : null,
         }
         : baseEntry);
       const priceBill = (bill, pairs) => priceCompletedPurchaseBill(client, {
@@ -25713,7 +26582,7 @@ const createPurchaseBillHandler = async (req, res) => {
                rebate_rule_id = $15, payment_due_days = $16, payment_status = $17,
                bill_number = COALESCE(NULLIF(bill_number, ''), $18), bill_date = COALESCE(bill_date, $19),
                remarks = COALESCE(NULLIF(remarks, ''), $20), lot_name = NULL, lot_size = NULL,
-               rebate_formula = $22
+               rebate_formula = $22, rebate_manual = $23
            WHERE id = $21
            RETURNING *`,
           [
@@ -25723,7 +26592,7 @@ const createPurchaseBillHandler = async (req, res) => {
             totals.effectiveCostPerUnit, billEntry.freightCharges, billEntry.labourCharges,
             billRule.id, billRule.pay_within_days, totals.paymentStatus,
             baseEntry.billNumber, baseEntry.billDate, baseEntry.remarks, joinBill.id,
-            totals.rebateFormula,
+            totals.rebateFormula, totals.rebateManual,
           ]
         )).rows[0];
         // The bill's own fruits take their new share of the charges. Quantity, rate and what is
@@ -25767,10 +26636,10 @@ const createPurchaseBillHandler = async (req, res) => {
              rebate_rule_id, payment_due_days, payment_status, payment_date,
              purchase_type, payment_mode, payment_reference_number, remarks, purchase_bill_status,
              bill_number, bill_date, lot_name, lot_size, stock_source, company_id, operational_location_id,
-             purchase_date, rebate_formula
+             purchase_date, rebate_formula, rebate_manual
            ) VALUES (
              $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,
-             $24,$25,$26,$27,'BILL_COMPLETED',$28,$29,$30,$31,'PURCHASE',$32,$33,$34,$35
+             $24,$25,$26,$27,'BILL_COMPLETED',$28,$29,$30,$31,'PURCHASE',$32,$33,$34,$35,$36
            ) RETURNING *`,
           [
             first.supplier.id, first.supplier.supplier_name, totals.netTotal, baseEntry.branchId, baseEntry.actorId,
@@ -25791,6 +26660,8 @@ const createPurchaseBillHandler = async (req, res) => {
             baseEntry.purchaseDate,
             // The slab formula that decided the rebate; NULL when a percent did, or none applied.
             totals.rebateFormula,
+            // TRUE when the owner typed the rebate (migration 031).
+            totals.rebateManual,
           ]
         );
         purchase = purchaseResult.rows[0];
@@ -25933,6 +26804,13 @@ const updatePurchaseHandler = async (req, res) => {
     if (!purchaseId) return res.status(400).json({ message: "Invalid purchase" });
     if (!reason) return res.status(400).json({ message: "Edit reason is required" });
     if (validationMessage) return res.status(400).json({ message: validationMessage });
+    if (entry.manualRebateError) return res.status(400).json(entry.manualRebateError);
+    if (entry.purchaseBillStatus === "BILL_PENDING" && entry.manualRebateAmount !== null) {
+      return res.status(400).json({
+        code: "MANUAL_REBATE_NEEDS_BILL",
+        message: "A rebate is entered when the bill is completed. Leave the rebate box empty on a stock arrival.",
+      });
+    }
 
     await client.query("BEGIN");
     const replay = await beginV3BusinessOperation(client, req, "purchase");
@@ -26141,11 +27019,24 @@ const updatePurchaseHandler = async (req, res) => {
       entry.otherCharges = roundCurrency(Number(entry.otherCharges || 0) + Number(stored.rows[0]?.amount || 0));
     }
 
+    // A typed rebate (3 Dec 2026). Not sent at all (an older app): a rebate the owner typed on this
+    // bill is kept as typed, never recomputed away. Sent empty: back to the automatic rebate.
+    if (!entry.manualRebateSent && oldPurchase.rebate_manual === true) {
+      entry.manualRebateAmount = roundCurrency(Number(oldPurchase.rebate_amount || 0));
+    }
+    if (entry.manualRebateAmount !== null) {
+      const manualRefusal = await manualRebatePermissionRefusal(req.auth.userId, client);
+      if (manualRefusal) {
+        await client.query("ROLLBACK");
+        return res.status(manualRefusal.status).json(manualRefusal.body);
+      }
+    }
+
     // The rebate counts from the stored arrival date, which an edit does not change.
     const calculation = await buildPurchaseFinancials(client, entry, { arrivalDate: toDateKey(oldPurchase.purchase_date) });
     if (calculation.error) {
       await client.query("ROLLBACK");
-      return res.status(calculation.status || 400).json({ message: calculation.error });
+      return res.status(calculation.status || 400).json({ ...(calculation.code ? { code: calculation.code } : {}), message: calculation.error });
     }
     const { supplier, product, originType, rebateRule, financials } = calculation;
     const oldSnapshot = { purchase: oldPurchase, item: oldItem, batch };
@@ -26164,7 +27055,8 @@ const updatePurchaseHandler = async (req, res) => {
           remarks = $26, purchase_status = 'EDITED', edited_by = $27,
           edited_at = CURRENT_TIMESTAMP, edit_reason = $28,
           purchase_bill_status = 'BILL_COMPLETED', bill_number = $29, bill_date = $30,
-          lot_name = $32, lot_size = $33, stock_source = 'PURCHASE', rebate_formula = $34
+          lot_name = $32, lot_size = $33, stock_source = 'PURCHASE', rebate_formula = $34,
+          rebate_manual = $35
       WHERE id = $31
       RETURNING *
       `,
@@ -26180,7 +27072,7 @@ const updatePurchaseHandler = async (req, res) => {
         entry.purchaseType, entry.purchaseType === "CASH" ? entry.paymentMode : null,
         entry.purchaseType === "CASH" ? entry.paymentReferenceNumber : null,
         entry.remarks, manager.id, reason, entry.billNumber, entry.billDate, purchaseId,
-        entry.lotName, entry.lotSize, financials.rebateFormula,
+        entry.lotName, entry.lotSize, financials.rebateFormula, financials.rebateManual,
       ]
     );
 
@@ -26459,6 +27351,17 @@ const rewritePurchaseBillLines = async (client, { req, purchaseId, oldPurchase, 
   if (!reason) return refuse(400, "Edit reason is required");
   const billWord = editing ? "bill" : "arrival";
   const baseEntry = readPurchaseEntryPayload({ ...req.body, purchase_bill_status: "BILL_COMPLETED" }, req.auth.userId);
+  // A typed rebate (3 Dec 2026): refused when unreadable. Editing, a request without the key (an
+  // older app) keeps a rebate the owner typed on this bill; an empty box goes back to automatic.
+  // `manager` is already the Owner or an Admin; the helper is asked anyway so the rule is one place.
+  if (baseEntry.manualRebateError) return refuse(400, baseEntry.manualRebateError.message, baseEntry.manualRebateError.code);
+  if (editing && !baseEntry.manualRebateSent && oldPurchase.rebate_manual === true) {
+    baseEntry.manualRebateAmount = roundCurrency(Number(oldPurchase.rebate_amount || 0));
+  }
+  if (baseEntry.manualRebateAmount !== null) {
+    const manualRefusal = await manualRebatePermissionRefusal(req.auth.userId, client);
+    if (manualRefusal) return { error: manualRefusal };
+  }
   const items = (await client.query("SELECT * FROM purchase_items WHERE purchase_id = $1 ORDER BY id FOR UPDATE", [purchaseId])).rows;
   const lots = (await client.query("SELECT * FROM inventory_batches WHERE purchase_id = $1 ORDER BY id FOR UPDATE", [purchaseId])).rows;
   if (items.length === 0) return refuse(404, "Linked pending inventory batch not found");
@@ -26576,7 +27479,8 @@ const rewritePurchaseBillLines = async (client, { req, purchaseId, oldPurchase, 
         remarks = $26, purchase_status = $34, purchase_bill_status = 'BILL_COMPLETED',
         bill_number = $27, bill_date = $28, edited_by = $29,
         edited_at = CURRENT_TIMESTAMP, edit_reason = $30,
-        lot_name = $32, lot_size = $33, stock_source = 'PURCHASE', rebate_formula = $35
+        lot_name = $32, lot_size = $33, stock_source = 'PURCHASE', rebate_formula = $35,
+        rebate_manual = $36
     WHERE id = $31
     RETURNING *
     `,
@@ -26596,6 +27500,7 @@ const rewritePurchaseBillLines = async (client, { req, purchaseId, oldPurchase, 
       singleLine ? singleLine.lotName : null, singleLine ? singleLine.lotSize : null,
       editing ? "EDITED" : "ACTIVE",
       priced.totals.rebateFormula,
+      priced.totals.rebateManual,
     ]
   );
   const charges = await replacePurchaseCharges(client, purchaseId, pricedCharges.lines);
@@ -26706,6 +27611,8 @@ const completePurchaseBillHandler = async (req, res) => {
     const validationMessage = completionLines ? "" : validatePurchaseEntry(entry);
     if (!purchaseId) return res.status(400).json({ message: "Invalid purchase" });
     if (validationMessage) return res.status(400).json({ message: validationMessage });
+    // A typed rebate (3 Dec 2026); only the Owner or an Admin completes a bill, so it is allowed.
+    if (entry.manualRebateError) return res.status(400).json(entry.manualRebateError);
 
     await client.query("BEGIN");
     const replay = await beginV3BusinessOperation(client, req, "purchase");
@@ -26792,11 +27699,18 @@ const completePurchaseBillHandler = async (req, res) => {
       });
     }
     entry.otherCharges = roundCurrency(Number(entry.otherCharges || 0) + pricedCharges.amount);
+    if (entry.manualRebateAmount !== null) {
+      const manualRefusal = await manualRebatePermissionRefusal(req.auth.userId, client);
+      if (manualRefusal) {
+        await client.query("ROLLBACK");
+        return res.status(manualRefusal.status).json(manualRefusal.body);
+      }
+    }
     // From the stored arrival date: the day the goods came, not the day the bill was completed.
     const calculation = await buildPurchaseFinancials(client, entry, { arrivalDate: toDateKey(oldPurchase.purchase_date) });
     if (calculation.error) {
       await client.query("ROLLBACK");
-      return res.status(calculation.status || 400).json({ message: calculation.error });
+      return res.status(calculation.status || 400).json({ ...(calculation.code ? { code: calculation.code } : {}), message: calculation.error });
     }
     const { supplier, rebateRule, financials } = calculation;
     const oldSnapshot = { purchase: oldPurchase, item: oldItem, batch };
@@ -26814,7 +27728,8 @@ const completePurchaseBillHandler = async (req, res) => {
           remarks = $26, purchase_status = 'ACTIVE', purchase_bill_status = 'BILL_COMPLETED',
           bill_number = $27, bill_date = $28, edited_by = $29,
           edited_at = CURRENT_TIMESTAMP, edit_reason = $30,
-          lot_name = $32, lot_size = $33, stock_source = 'PURCHASE', rebate_formula = $34
+          lot_name = $32, lot_size = $33, stock_source = 'PURCHASE', rebate_formula = $34,
+          rebate_manual = $35
       WHERE id = $31
       RETURNING *
       `,
@@ -26831,7 +27746,7 @@ const completePurchaseBillHandler = async (req, res) => {
         entry.purchaseType === "CASH" ? entry.paymentReferenceNumber : null,
         entry.remarks, entry.billNumber, entry.billDate, manager.id,
         cleanText(req.body.reason) || "Pending purchase bill completed", purchaseId,
-        entry.lotName, entry.lotSize, financials.rebateFormula,
+        entry.lotName, entry.lotSize, financials.rebateFormula, financials.rebateManual,
       ]
     );
     await client.query(
@@ -27237,6 +28152,330 @@ const cancelPurchaseHandler = async (req, res) => {
 app.post("/purchase/:id/cancel", cancelPurchaseHandler);
 app.post("/api/v3/purchases/:id/cancel", rateLimitSyncRequest, v3WriteAdapter(cancelPurchaseHandler));
 
+/**
+ * Join a supplier's same-day bills that are already split into one (3 Dec 2026). The owner had to
+ * pay two same-day bills from one supplier separately: they were made before one-bill-per-day
+ * (`purchaseBillJoin.js`), or while a bill was briefly paid. `POST /api/v3/purchases/join-day`,
+ * Owner or Admin. Body: `supplier_id`, `purchase_date` (YYYY-MM-DD), optionally `purchase_ids` (the
+ * bills to join; default every bill of that supplier and day at this shop) and `reason`.
+ *
+ * The target is the oldest open bill; every other bill must pass the rules a new entry would
+ * against it (`planDayBillJoin`): same shop, supplier and day, same kind (completed or arrival),
+ * open (on credit, nothing paid, no payment against it in Accounts), no different supplier bill
+ * number. A bill that fails is left out and named with the reason in `left_out`; with nothing left
+ * to join, `NOTHING_TO_JOIN` (409) and nothing is changed.
+ *
+ * In one transaction, under the shop+supplier+day lock a new entry takes: every fruit, stock lot
+ * and charge line of the joined bills moves to the target (`purchase_id`), nothing is deleted. A
+ * completed bill's freight, labour and other charges add up on the target and the whole bill is
+ * priced again by `priceCompletedPurchaseBill`, its own fruits first, as a joined entry is; a
+ * typed rebate on any of the bills stays as the total of what was typed. An arrival's provisional
+ * header is worked out again from every fruit. Each joined bill is then cancelled with the reason
+ * "Joined into bill #<target>", its figures kept as they were for the record (every money reader
+ * leaves a cancelled bill out, so nothing is counted twice and nothing is lost), and both sides get
+ * an audit row (`JOINED_BILLS` on the target, `JOINED_INTO` on each joined bill).
+ *
+ * Stock does not move: the lots stay where they are, only their bill changes, and cloud migration
+ * 011's trigger publishes each changed lot to the counters as any lot edit is.
+ */
+const joinDayBillsHandler = async (req, res) => {
+  const client = await pool.connect();
+  try {
+    const supplierId = parsePositiveInteger(req.body.supplier_id);
+    const purchaseDate = String(req.body.purchase_date || "").trim();
+    const reason = cleanText(req.body.reason) || "Same-day bills from this supplier joined into one bill";
+    if (!supplierId) return res.status(400).json({ code: "SUPPLIER_REQUIRED", message: "Choose the supplier whose bills are to be joined." });
+    if (!isDateInput(purchaseDate)) return res.status(400).json({ code: "INVALID_PURCHASE_DATE", message: "Choose the day of the bills to join." });
+    let requestedIds = null;
+    if (Array.isArray(req.body.purchase_ids) && req.body.purchase_ids.length > 0) {
+      const read = supplierDayPayment.readPurchaseIds(req.body.purchase_ids);
+      if (read.error) return res.status(400).json({ code: "JOIN_BILLS_INVALID", message: "Choose the bills to join again." });
+      requestedIds = read.ids;
+    } else if (req.body.purchase_ids !== undefined && req.body.purchase_ids !== null && !Array.isArray(req.body.purchase_ids)) {
+      return res.status(400).json({ code: "JOIN_BILLS_INVALID", message: "Choose the bills to join again." });
+    }
+
+    await client.query("BEGIN");
+    const replay = await beginV3BusinessOperation(client, req, "purchase");
+    if (replay) return sendV3Replay(client, res, replay);
+    const manager = await requireRateManager(req.auth.userId, client);
+    if (!manager) {
+      await client.query("ROLLBACK");
+      return res.status(403).json({ code: "PURCHASE_JOIN_NOT_ALLOWED", message: "Only the Owner or an Admin can join bills." });
+    }
+    const context = req.v3OperationalContext;
+    const branchId = parsePositiveInteger(req.body.branch_id) || parsePositiveInteger(req.auth.branchId);
+    if (!branchId) {
+      await client.query("ROLLBACK");
+      return res.status(400).json({ message: "Select branch before joining bills" });
+    }
+    // The same lock and the same bills a new entry for this shop, supplier and day takes, so a save
+    // or a payment arriving meanwhile waits and then sees the joined bill.
+    const dayBills = await purchaseBillJoin.lockSupplierDayBills(client, {
+      companyId: context?.company_id || null,
+      branchId,
+      supplierId,
+      purchaseDate,
+    });
+    const leftOut = [];
+    const leaveOut = (bill, why, target = null) => leftOut.push({
+      id: bill.id,
+      bill_number: bill.bill_number || null,
+      reason: why,
+      message: purchaseBillJoin.dayJoinLeftOutMessage({ reason: why, bill, target }),
+    });
+    let candidates = dayBills;
+    if (requestedIds) {
+      candidates = dayBills.filter((bill) => requestedIds.includes(Number(bill.id)));
+      for (const id of requestedIds) {
+        if (!dayBills.some((bill) => Number(bill.id) === id)) leaveOut({ id }, purchaseBillJoin.SEPARATE_BILL.NOT_SAME_SUPPLIER_DAY);
+      }
+    }
+    const plan = purchaseBillJoin.planDayBillJoin(candidates);
+    for (const { bill, reason: why } of plan.leftOut) leaveOut(bill, why, plan.target);
+    const nothingToJoin = async () => {
+      await client.query("ROLLBACK");
+      return res.status(409).json({
+        code: "NOTHING_TO_JOIN",
+        message: `There is nothing to join: this supplier has fewer than two open bills of the same kind ${purchaseBillJoin.dayWords(purchaseDate, toDateKey(new Date()))} at this shop.`,
+        left_out: leftOut,
+      });
+    };
+    if (!plan.target || plan.absorbed.length === 0) return await nothingToJoin();
+
+    const linesOf = async (bill) => {
+      const items = (await client.query("SELECT * FROM purchase_items WHERE purchase_id = $1 ORDER BY id FOR UPDATE", [bill.id])).rows;
+      const lots = (await client.query("SELECT * FROM inventory_batches WHERE purchase_id = $1 ORDER BY id FOR UPDATE", [bill.id])).rows;
+      const charges = (await client.query("SELECT * FROM purchase_charges WHERE purchase_id = $1 ORDER BY id FOR UPDATE", [bill.id])).rows;
+      const pairs = pairPurchaseItemsWithLots(items, lots);
+      const paired = pairs.length > 0 && pairs.every(({ lot }) => lot) && lots.length === items.length;
+      return { bill, items, lots, charges, pairs, paired };
+    };
+    const target = await linesOf(plan.target);
+    if (!target.paired) {
+      await client.query("ROLLBACK");
+      return res.status(409).json({
+        code: "PURCHASE_JOIN_LINES_UNPAIRED",
+        message: `Bill #${plan.target.id}'s fruits and stock lots do not match up, so nothing was joined. Ask for it to be checked.`,
+        left_out: leftOut,
+      });
+    }
+    const absorbed = [];
+    for (const bill of plan.absorbed) {
+      const lines = await linesOf(bill);
+      if (lines.paired) absorbed.push(lines);
+      else leaveOut(bill, "LINES_UNPAIRED", plan.target);
+    }
+    if (absorbed.length === 0) return await nothingToJoin();
+
+    const targetBill = plan.target;
+    const allBills = [targetBill, ...absorbed.map(({ bill }) => bill)];
+    const allPairs = [...target.pairs, ...absorbed.flatMap(({ pairs }) => pairs)];
+    const absorbedIds = absorbed.map(({ bill }) => Number(bill.id));
+    const firstText = (key) => allBills.map((bill) => cleanText(bill[key])).find(Boolean) || null;
+    const billNumber = firstText("bill_number");
+    const billDate = allBills.map((bill) => bill.bill_date).find((value) => value) || null;
+    const pending = (String(targetBill.purchase_bill_status || "").toUpperCase() || "BILL_COMPLETED") === "BILL_PENDING";
+
+    let purchase;
+    const movedItems = [];
+    const movedLots = [];
+    if (pending) {
+      // An arrival carries no money yet: only its provisional header, from every fruit.
+      const header = arrivalProvisionalHeader(allPairs.map(({ item, lot }) => ({
+        quantity: item.quantity,
+        expectedRate: item.purchase_rate,
+        temporarySaleRate: lot.temporary_sale_rate,
+        lotName: lot.lot_name || item.lot_name,
+        lotSize: lot.lot_size || item.lot_size,
+      })));
+      purchase = (await client.query(
+        `UPDATE purchases
+         SET expected_purchase_rate = $1, effective_cost_per_unit = $1, temporary_sale_rate = $2,
+             lot_name = $3, lot_size = $4,
+             bill_number = COALESCE(NULLIF(bill_number, ''), $5), bill_date = COALESCE(bill_date, $6),
+             edited_by = $7, edited_at = CURRENT_TIMESTAMP, edit_reason = $8
+         WHERE id = $9
+         RETURNING *`,
+        [header.expectedRate, header.temporarySaleRate, header.lotName, header.lotSize, billNumber, billDate, manager.id, reason, targetBill.id]
+      )).rows[0];
+      for (const { item, lot } of allPairs) {
+        movedItems.push((await client.query("UPDATE purchase_items SET purchase_id = $1 WHERE id = $2 RETURNING *", [targetBill.id, item.id])).rows[0]);
+        movedLots.push((await client.query("UPDATE inventory_batches SET purchase_id = $1 WHERE id = $2 RETURNING *", [targetBill.id, lot.id])).rows[0]);
+      }
+    } else {
+      const sum = (key) => roundCurrency(allBills.reduce((total, bill) => total + Number(bill[key] || 0), 0));
+      // A rebate typed on any of the bills (migration 031) was typed for that bill's goods: the
+      // joined bill carries their total. Without one, the automatic rebate (a credit bill: none).
+      const typed = allBills.filter((bill) => bill.rebate_manual === true);
+      const entryBody = {
+        supplier_id: supplierId,
+        branch_id: targetBill.branch_id,
+        purchase_bill_status: "BILL_COMPLETED",
+        purchase_type: "CREDIT",
+        purchase_date: purchaseDate,
+        paid_amount: 0,
+        payment_date: null,
+        bill_number: billNumber,
+      };
+      const billEntry = {
+        ...readPurchaseEntryPayload({
+          ...entryBody,
+          freight_charges: sum("freight_charges"),
+          labour_charges: sum("labour_charges"),
+          other_charges: sum("other_charges"),
+        }, req.auth.userId),
+        manualRebateAmount: typed.length > 0 ? roundCurrency(typed.reduce((total, bill) => total + Number(bill.rebate_amount || 0), 0)) : null,
+      };
+      const priced = await priceCompletedPurchaseBill(client, {
+        billEntry,
+        lines: allPairs.map(({ item, lot }) => ({
+          // Each fruit at its own quantity and rate: only its share of the charges moves.
+          entry: readPurchaseEntryPayload({
+            ...entryBody,
+            freight_charges: 0,
+            labour_charges: 0,
+            other_charges: 0,
+            product_id: item.product_id,
+            quantity: Number(lot.purchase_qty || item.quantity || 0),
+            purchase_rate: Number(item.purchase_rate || 0),
+            unit: item.unit,
+            origin_type: item.origin_type,
+            lot_name: lot.lot_name || item.lot_name,
+            lot_size: lot.lot_size || item.lot_size,
+            remarks: lot.remarks,
+          }, req.auth.userId),
+          item,
+          lot,
+        })),
+        arrivalDate: purchaseDate,
+      });
+      if (priced.error) {
+        await client.query("ROLLBACK");
+        return res.status(priced.error.status || 400).json({
+          code: priced.error.code || "PURCHASE_JOIN_PRICE_FAILED",
+          message: `The bills could not be joined, so nothing was changed: ${priced.error.message}`,
+          left_out: leftOut,
+        });
+      }
+      const { totals } = priced;
+      const { billRule } = totals;
+      purchase = (await client.query(
+        `UPDATE purchases
+         SET total_amount = $1, basic_amount = $2, mandi_tax_percent = $3, mandi_tax_amount = $4,
+             other_charges = $5, gross_amount = $6, rebate_percent = $7, rebate_amount = $8,
+             net_payable = $9, balance_amount = $10, payment_timing = $11,
+             effective_cost_per_unit = $12, freight_charges = $13, labour_charges = $14,
+             rebate_rule_id = $15, payment_due_days = $16, payment_status = $17,
+             bill_number = COALESCE(NULLIF(bill_number, ''), $18), bill_date = COALESCE(bill_date, $19),
+             lot_name = NULL, lot_size = NULL, rebate_formula = $20, rebate_manual = $21,
+             edited_by = $22, edited_at = CURRENT_TIMESTAMP, edit_reason = $23
+         WHERE id = $24
+         RETURNING *`,
+        [
+          totals.netTotal, totals.basicTotal, totals.mandiTaxPercent, totals.mandiTaxTotal,
+          billEntry.otherCharges, totals.grossTotal, totals.rebatePercent, totals.rebateTotal,
+          totals.netTotal, totals.balanceAmount, billRule.rule_name,
+          totals.effectiveCostPerUnit, billEntry.freightCharges, billEntry.labourCharges,
+          billRule.id, billRule.pay_within_days, totals.paymentStatus,
+          billNumber, billDate, totals.rebateFormula, totals.rebateManual,
+          manager.id, reason, targetBill.id,
+        ]
+      )).rows[0];
+      for (const line of priced.completed) {
+        const { entry, item, lot, rebateRule, financials } = line;
+        movedItems.push((await client.query(
+          `UPDATE purchase_items
+           SET purchase_id = $1, amount = $2, basic_amount = $3, mandi_tax_amount = $4, other_charges = $5,
+               rebate_amount = $6, net_payable = $7, effective_cost_per_unit = $8,
+               freight_charges = $9, labour_charges = $10
+           WHERE id = $11
+           RETURNING *`,
+          [
+            targetBill.id, financials.netPayable, financials.basicAmount, financials.mandiTaxAmount, entry.otherCharges,
+            financials.rebateAmount, financials.netPayable, financials.effectiveCostPerUnit,
+            entry.freightCharges, entry.labourCharges, item.id,
+          ]
+        )).rows[0]);
+        movedLots.push((await client.query(
+          `UPDATE inventory_batches
+           SET purchase_id = $1, effective_cost_per_unit = $2, mandi_tax_amount = $3, freight_charges = $4,
+               labour_charges = $5, other_charges = $6, gross_amount = $7, rebate_amount = $8,
+               net_payable = $9, payment_timing = $10, balance_amount = $11
+           WHERE id = $12
+           RETURNING *`,
+          [
+            targetBill.id, financials.effectiveCostPerUnit, financials.mandiTaxAmount, entry.freightCharges,
+            entry.labourCharges, entry.otherCharges, financials.grossAmount, financials.rebateAmount,
+            financials.netPayable, rebateRule.rule_name, financials.balanceAmount, lot.id,
+          ]
+        )).rows[0]);
+      }
+    }
+    // Crate and other charge lines follow their goods; their amounts are already in the summed charges.
+    await client.query("UPDATE purchase_charges SET purchase_id = $1 WHERE purchase_id = ANY($2::INTEGER[])", [targetBill.id, absorbedIds]);
+    const charges = (await client.query("SELECT * FROM purchase_charges WHERE purchase_id = $1 ORDER BY id", [targetBill.id])).rows;
+
+    const cancellationReason = `Joined into bill #${targetBill.id}`;
+    const joined = [];
+    for (const { bill, items, lots, charges: billCharges } of absorbed) {
+      // Cancelled as a cancel does it (figures kept, nothing owed), never deleted.
+      const cancelled = (await client.query(
+        `UPDATE purchases
+         SET purchase_status = 'CANCELLED', cancelled_by = $1, cancelled_at = CURRENT_TIMESTAMP,
+             cancellation_reason = $2, balance_amount = 0, payment_status = 'CANCELLED'
+         WHERE id = $3
+         RETURNING *`,
+        [manager.id, cancellationReason, bill.id]
+      )).rows[0];
+      await client.query(
+        "INSERT INTO purchase_audit_trail (purchase_id, action, old_value, new_value, reason, edited_by) VALUES ($1, 'JOINED_INTO', $2::jsonb, $3::jsonb, $4, $5)",
+        [
+          bill.id,
+          JSON.stringify({ purchase: bill, items, batches: lots, charges: billCharges }),
+          JSON.stringify({ purchase: cancelled, joined_into: targetBill.id }),
+          `${cancellationReason}: ${reason}`,
+          manager.id,
+        ]
+      );
+      joined.push(cancelled);
+    }
+    await client.query(
+      "INSERT INTO purchase_audit_trail (purchase_id, action, old_value, new_value, reason, edited_by) VALUES ($1, 'JOINED_BILLS', $2::jsonb, $3::jsonb, $4, $5)",
+      [
+        targetBill.id,
+        JSON.stringify({ purchase: targetBill, items: target.items, batches: target.lots, charges: target.charges }),
+        JSON.stringify({ purchase, items: movedItems, batches: movedLots, charges, joined_bill_ids: absorbedIds }),
+        reason,
+        manager.id,
+      ]
+    );
+    const responsePayload = {
+      success: true,
+      message: `${absorbed.length + 1} bills joined into bill #${targetBill.id}`,
+      purchase_id: targetBill.id,
+      purchase,
+      items: movedItems,
+      lots: movedLots,
+      charges,
+      joined_bill_ids: absorbedIds,
+      joined_bills: joined,
+      left_out: leftOut,
+      ...serverTimePayload(),
+    };
+    await completeV3BusinessOperation(client, req, "purchase", targetBill.id, responsePayload);
+    await client.query("COMMIT");
+    return res.json(responsePayload);
+  } catch (error) {
+    await client.query("ROLLBACK");
+    console.error(error);
+    return res.status(500).json({ message: "Error Joining Bills" });
+  } finally {
+    client.release();
+  }
+};
+app.post("/api/v3/purchases/join-day", rateLimitSyncRequest, v3WriteAdapter(joinDayBillsHandler));
+
 const createSaleHandler = async (req, res) => {
   const client = await pool.connect();
 
@@ -27321,6 +28560,7 @@ const createSaleHandler = async (req, res) => {
       lotDiscountId: parsePositiveInteger(item.lot_discount_id),
       lotDiscountType: item.lot_discount_type ? String(item.lot_discount_type).trim().toUpperCase() : null,
       lotDiscountValue: parseNonNegativeNumber(item.lot_discount_value),
+      productSlabClaim: discountRules.readProductSlabClaim(item),
       hasRequestedRate: item.selling_rate !== undefined && item.selling_rate !== null && String(item.selling_rate).trim() !== "",
       requestedRate: item.selling_rate !== undefined && item.selling_rate !== null && String(item.selling_rate).trim() !== ""
         ? parseNonNegativeNumber(item.selling_rate)
@@ -27444,6 +28684,13 @@ const createSaleHandler = async (req, res) => {
       // the bill date, in this branch, with the same id, type and value. A POS that has not
       // picked up a stopped or changed discount is told so, and reloads; the claim used to be
       // taken on the line's word, so any rate labelled SPECIAL_RATE skipped the override check.
+      // A line takes a lot discount or a product slab, never both (3 Dec 2026): refused before
+      // either is looked up, so the answer does not depend on which of the two has changed.
+      if (requestedItem.productSlabClaim && (requestedItem.lotDiscountId || requestedItem.lotDiscountType)) {
+        await client.query("ROLLBACK");
+        const { status, ...refusal } = discountRules.productSlabWithLotDiscountRefusal(product.product_name);
+        return res.status(status).json(refusal);
+      }
       let verifiedLotDiscount = null;
       if (requestedItem.lotDiscountId || requestedItem.lotDiscountType) {
         const lotDiscounts = requestedItem.inventoryBatchId
@@ -27457,6 +28704,23 @@ const createSaleHandler = async (req, res) => {
           day: transactionDate,
         });
         if (!verifiedLotDiscount) {
+          await client.query("ROLLBACK");
+          const { status, ...refusal } = discountRules.discountChangedRefusal(product.product_name);
+          return res.status(status).json(refusal);
+        }
+      }
+      // A product slab (3 Dec 2026) is given only when the product has that slab, switched on, with
+      // the same id, type and value, and this line's quantity in its range. A POS with older slabs
+      // is told so, and reloads.
+      let verifiedProductSlab = null;
+      if (requestedItem.productSlabClaim) {
+        verifiedProductSlab = discountRules.verifyProductSlabClaim({
+          claim: requestedItem.productSlabClaim,
+          slabs: await loadProductSlabsForProducts(client, [requestedItem.productId]),
+          productId: requestedItem.productId,
+          quantity: requestedItem.quantity,
+        });
+        if (!verifiedProductSlab) {
           await client.query("ROLLBACK");
           const { status, ...refusal } = discountRules.discountChangedRefusal(product.product_name);
           return res.status(status).json(refusal);
@@ -27565,6 +28829,8 @@ const createSaleHandler = async (req, res) => {
         // The lot discount this line was verified against above: the part of its discount that is
         // the lot's, not the cashier's, for the 5% rule below.
         lotDiscountOfRecord: verifiedLotDiscount,
+        // Likewise the product slab: POS's own, not the cashier's; stored on the line.
+        productSlabOfRecord: verifiedProductSlab,
         inventoryBatchId: requestedItem.inventoryBatchId || allocations[0]?.inventoryBatchId || null,
         lotName: allocations[0]?.lotName || null,
         lotSize: allocations[0]?.lotSize || null,
@@ -27789,9 +29055,10 @@ const createSaleHandler = async (req, res) => {
         INSERT INTO sale_items (
           sale_id, product_id, quantity, selling_rate, amount, discount_amount, net_amount,
           cost_amount, profit, cost_status, default_selling_rate, manual_rate_override,
-          lot_discount_id, lot_discount_type, lot_discount_value, line_index
+          lot_discount_id, lot_discount_type, lot_discount_value, line_index,
+          product_slab_id, product_slab_type, product_slab_value, product_slab_min_qty
         )
-        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20)
         RETURNING id
         `,
         [
@@ -27803,6 +29070,10 @@ const createSaleHandler = async (req, res) => {
           item.lotDiscountValue || 0,
           // This path refuses combos (COMBO_COUNTER_ONLY); only the cart position is kept.
           item.lineIndex ?? null,
+          productSlabValueOf(item, "product_slab_id"),
+        productSlabValueOf(item, "product_slab_type"),
+        productSlabValueOf(item, "product_slab_value"),
+        productSlabValueOf(item, "product_slab_min_qty"),
         ]
       );
       const saleItemId = saleItemResult.rows[0].id;
@@ -27911,6 +29182,7 @@ const createSaleHandler = async (req, res) => {
           lot_discount_id: item.lotDiscountId || null,
           lot_discount_type: item.lotDiscountType || null,
           lot_discount_value: item.lotDiscountValue || 0,
+          ...discountRules.productSlabColumns(item.productSlabOfRecord),
           // Every read returns the combo fields; a browser bill never has a combo, so they are null.
           ...comboRules.comboFieldsOf(item),
         })),
@@ -29060,6 +30332,8 @@ const updateSaleHandler = async (req, res) => {
       // The bill's own counter, like its branch: the edited lines draw from the stock the bill was
       // made from. The editor's counter found no lot for a bill made on another one.
       operationalLocationId: currentSale.operational_location_id || null,
+      // A browser edit is refused when a line claims both a lot discount and a product slab.
+      strictProductSlab: true,
     });
     if (salePayload.error) {
       await client.query("ROLLBACK");
@@ -29139,9 +30413,10 @@ const updateSaleHandler = async (req, res) => {
         INSERT INTO sale_items (
           sale_id, product_id, quantity, selling_rate, amount, discount_amount, net_amount,
           cost_amount, profit, cost_status, default_selling_rate, manual_rate_override,
-          lot_discount_id, lot_discount_type, lot_discount_value, line_index
+          lot_discount_id, lot_discount_type, lot_discount_value, line_index,
+          product_slab_id, product_slab_type, product_slab_value, product_slab_min_qty
         )
-        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20)
         RETURNING id
         `,
         [
@@ -29151,6 +30426,10 @@ const updateSaleHandler = async (req, res) => {
           item.lotDiscountId || null, item.lotDiscountType || null, item.lotDiscountValue || 0,
           // An edit never carries a combo (refused above); only the cart position is kept.
           item.lineIndex ?? null,
+          productSlabValueOf(item, "product_slab_id"),
+        productSlabValueOf(item, "product_slab_type"),
+        productSlabValueOf(item, "product_slab_value"),
+        productSlabValueOf(item, "product_slab_min_qty"),
         ]
       );
       const saleItemId = saleItemResult.rows[0].id;
@@ -29619,6 +30898,7 @@ app.get("/sales/:id", async (req, res) => {
           ROUND((COALESCE(si.profit, 0) * CASE WHEN si.quantity > 0 THEN COALESCE(sba.quantity, si.quantity) / si.quantity ELSE 1 END)::NUMERIC, 2) AS profit,
           si.cost_status, si.default_selling_rate, si.manual_rate_override,
           si.lot_discount_id, si.lot_discount_type, si.lot_discount_value,
+          si.product_slab_id, si.product_slab_type, si.product_slab_value, si.product_slab_min_qty,
           si.combo_line_key, si.combo_id, si.combo_name, si.combo_kind, si.combo_type,
           si.combo_qty, si.combo_price, si.line_index
         FROM sale_items si
@@ -30011,4 +31291,7 @@ module.exports = {
   pricePurchaseCharges,
   getSupplierOpenBills,
   recordSupplierPayment,
+  // Exported so `supplierDayBills.test.js` can join a day's split bills against PGlite.
+  joinDayBillsHandler,
+  recordSupplierDayPayment,
 };

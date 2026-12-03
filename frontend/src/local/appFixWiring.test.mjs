@@ -56,7 +56,7 @@ test("the stock value tile sums the same rows as the table", () => {
 });
 
 test("the bill-discount form can switch a slab on and off", () => {
-  const slab = body("function DiscountSettings(");
+  const slab = body("function BillTotalDiscountPanel(");
   assert.match(slab, /checked=\{draft\.active !== false\} type="checkbox" onChange=\{\(event\) => setDraft\(\{ \.\.\.draft, active: event\.target\.checked \}\)\}/);
 });
 

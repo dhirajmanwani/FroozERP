@@ -69,6 +69,10 @@ const INDIRECT_ACTORS = [
     "const userId = req.auth.userId;",
     "`cancelProductHandler`, which named its local `userId` before A-4b existed",
   ],
+  [
+    "if (await requireRateManager(userId, client)) return null;",
+    "inside `manualRebatePermissionRefusal` (3 Dec 2026), the one place that decides who may type a\n     rebate; every caller passes `req.auth.userId`",
+  ],
 ];
 
 /**
@@ -109,8 +113,13 @@ const INDIRECT_ACTORS = [
  *   either side through the three payment-cancel routes (`POST /accounts/payments/:paymentKey/cancel`
  *   on its customer and its supplier branch, `POST /supplier-payments/:id/cancel`), since that
  *   cancels both halves. Owner/Admin, each reading `req.auth.userId`.
+ * 69 -> 70 on 3 Dec 2026: joining a supplier's same-day bills that are already split
+ *   (`POST /api/v3/purchases/join-day`). Owner/Admin, as editing and cancelling a bill are.
+ * 70 -> 73 on 3 Dec 2026: product slabs, a product's quantity offers (`POST /product-discount-slabs`,
+ *   `PUT /product-discount-slabs/:id`, `DELETE /product-discount-slabs/:id`). Owner/Admin, as the
+ *   bill slabs (`/settings/discount-rules`) are.
  */
-const SESSION_DERIVED_RATE_MANAGER_CALLS = 69;
+const SESSION_DERIVED_RATE_MANAGER_CALLS = 73;
 
 /** Every `requireRateManager(` occurrence in the file, session-derived or listed above. */
 const TOTAL_RATE_MANAGER_CALLS = SESSION_DERIVED_RATE_MANAGER_CALLS + INDIRECT_ACTORS.length;
@@ -177,7 +186,8 @@ test("the purchase payload carries the actor rather than reading it", () => {
 
   const calls = backendCode.match(/readPurchaseEntryPayload\(/g) || [];
   // 7 since 4 Oct 2026: completing a several-fruit pending arrival reads the header and each fruit.
-  assert.equal(calls.length, 7, "a caller was added or removed; each one must pass the session actor");
+  // 9 since 3 Dec 2026: joining a day's split bills reads the joined bill's header and each fruit.
+  assert.equal(calls.length, 9, "a caller was added or removed; each one must pass the session actor");
   assert.equal(
     countOf(/readPurchaseEntryPayload\(req\.body, req\.auth\.userId\)/g)
       + countOf(/\}, req\.auth\.userId\)/g),
@@ -255,6 +265,7 @@ test("the substitution check does not cover updated_by, which is why the actor h
 const ACTOR_ROUTES = [
   "DELETE /api/v3/product-categories/:id",
   "DELETE /product-categories/:id",
+  "DELETE /product-discount-slabs/:id",
   "DELETE /settings/discount-rules/:id",
   "DELETE /settings/mandi-tax-rules/:id",
   "DELETE /settings/rebate-rules/:id",
@@ -297,6 +308,7 @@ const ACTOR_ROUTES = [
   "POST /lots/:lotId/adjust-stock",
   "POST /lots/transfer-stock",
   "POST /product-categories",
+  "POST /product-discount-slabs",
   "POST /products",
   "POST /products/:id/cancel",
   "POST /purchase",
@@ -328,6 +340,7 @@ const ACTOR_ROUTES = [
   "PUT /lot-discounts/:id",
   "PUT /lots/:lotId",
   "PUT /product-categories/:id",
+  "PUT /product-discount-slabs/:id",
   "PUT /products/:id",
   "PUT /purchase/:id",
   "PUT /sales/:id",

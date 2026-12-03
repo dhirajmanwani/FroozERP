@@ -152,7 +152,9 @@ const modules = [
     label: "Discounts",
     icon: "wallet",
     shortcut: "C",
-    keywords: ["offer", "lot discount", "special price", "price off", "concession"],
+    // The bill-total slabs moved here from Settings on 3 Dec 2026 (owner: "discount ka module he, vo
+    // usi me jana chahiye"), beside the new per-product quantity offers.
+    keywords: ["offer", "lot discount", "special price", "price off", "concession", "bill discount", "bill total", "slab", "quantity offer", "product slab", "buy more"],
     sections: [],
   },
   {
@@ -279,7 +281,6 @@ const modules = [
       { group: "business", id: "settings/delivery", label: "Delivery", eyebrow: "Delivery Settings", keywords: ["rapido", "uber", "rider", "pickup", "areas", "delivery charge", "whatsapp template", "late"] },
       { group: "business", id: "settings/supplier-rebate", label: "Payment-Speed Rebate Slabs", eyebrow: "Supplier Rebate Settings", keywords: ["rebate", "early payment", "discount days", "slab"] },
       { group: "business", id: "settings/sale-rate-suggestions", label: "Sale Rate Suggestions", eyebrow: "Sale Rate Settings", keywords: ["margin", "rounding", "suggested rate"] },
-      { group: "business", id: "settings/bill-discount-slabs", label: "Discount on bill total", eyebrow: "Bill discounts", keywords: ["slab", "bill discount", "bill-level discount slabs", "automatic discount", "bill total", "payment mode"] },
       { group: "people", id: "settings/permission-matrix", label: "Permission Matrix", eyebrow: "Role Management", keywords: ["roles", "access", "permissions", "cashier", "admin"] },
       { group: "people", id: "settings/users", label: "Users", eyebrow: "User Management", keywords: ["staff", "add user", "reset password", "deactivate", "user administration"] },
       { group: "system", id: "settings/updates", label: "FroozERP Updates", eyebrow: "Software Updates", keywords: ["update", "version", "installer", "upgrade"] },

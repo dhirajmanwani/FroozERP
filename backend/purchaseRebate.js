@@ -412,8 +412,175 @@ const coverBillsWithGeneralPayments = (bills = [], outstanding) => {
   });
 };
 
+/**
+ * A rebate typed by the owner (3 Dec 2026). The owner: "rebate dete time ... bar de do jisme me
+ * manually b daal saku ... automatic rebate if the bar of the rebate is empty or else I can type the
+ * rebate." An empty box keeps every rule above exactly as it was; a typed amount in rupees replaces
+ * the automatic rebate for that bill or that payment.
+ *
+ * Mirrored in `frontend/src/local/purchaseRebate.js` (same names, same numbers).
+ */
+const MANUAL_REBATE_RULE_NAME = "Manual rebate";
+
+/** True for an empty rebate box: missing, null, or only spaces. */
+const isBlankManualRebate = (value) => value === undefined || value === null || String(value).trim() === "";
+
+/**
+ * Read the rebate box.
+ *
+ * @returns {{given: boolean, amount: number|null, error: null | {code: string, message: string}}}
+ *   `given` false for an empty box (the automatic rebate). Anything that is not a number of rupees
+ *   0 or more is an error, never read as 0 or as "automatic": a typed "abc" or "-5" is refused.
+ */
+const readManualRebate = (value) => {
+  if (isBlankManualRebate(value)) return { given: false, amount: null, error: null };
+  const textValue = String(value).trim().replace(/,/g, "").replace(/^₹\s*/, "");
+  const parsed = /^\d+(\.\d+)?$|^\.\d+$/.test(textValue) ? Number(textValue) : Number.NaN;
+  if (!Number.isFinite(parsed) || parsed < 0) {
+    return {
+      given: false,
+      amount: null,
+      error: {
+        code: "INVALID_MANUAL_REBATE",
+        message: "Enter the rebate in rupees, such as 150, or leave the rebate box empty for the automatic rebate.",
+      },
+    };
+  }
+  return { given: true, amount: round2(parsed), error: null };
+};
+
+/**
+ * The rebate on a bill when the owner typed it, in the shape `decidePaidNowRebate` returns, so the
+ * same writers take it. It applies whatever the bill's payment ("Paid now" or credit) and whatever
+ * the days: the owner typed it on purpose. The percent is the effective one (rebate / gross, 3 dp),
+ * there is no formula, and the rule is "Manual rebate" with no rule id.
+ *
+ * A rebate above the bill's gross is refused (`MANUAL_REBATE_TOO_HIGH`).
+ */
+const decideManualBillRebate = ({ grossAmount, manualAmount } = {}) => {
+  const gross = round2(finiteOr(grossAmount, 0));
+  const amount = round2(finiteOr(manualAmount, Number.NaN));
+  const rule = { id: null, rule_name: MANUAL_REBATE_RULE_NAME, pay_within_days: undefined, manual: true };
+  if (!Number.isFinite(amount) || amount < 0) {
+    return {
+      days: Number.NaN, rule: null, percent: 0, formula: null, rebateAmount: 0, netPayable: gross,
+      applies: false, manual: true, reason: "BAD_MANUAL_REBATE",
+      error: {
+        code: "INVALID_MANUAL_REBATE",
+        message: "Enter the rebate in rupees, such as 150, or leave the rebate box empty for the automatic rebate.",
+      },
+    };
+  }
+  if (amount > gross + MONEY_TOLERANCE) {
+    return {
+      days: Number.NaN, rule: null, percent: 0, formula: null, rebateAmount: 0, netPayable: gross,
+      applies: false, manual: true, reason: "MANUAL_REBATE_TOO_HIGH",
+      error: {
+        code: "MANUAL_REBATE_TOO_HIGH",
+        message: `The rebate of ${formatRupees(amount)} is more than this bill of ${formatRupees(gross)}. Enter a smaller rebate, or leave the box empty for the automatic rebate.`,
+      },
+    };
+  }
+  return {
+    days: Number.NaN,
+    rule,
+    percent: gross > 0 ? round3(amount * 100 / gross) : 0,
+    formula: null,
+    rebateAmount: amount,
+    netPayable: round2(gross - amount),
+    applies: true,
+    manual: true,
+    reason: null,
+    error: null,
+  };
+};
+
+/**
+ * A payment against one bill with a typed rebate. The automatic rule is not used: the typed rebate
+ * is what the bill gets with this payment, and the payment and the rebate together may not be more
+ * than is open on the bill (`open`, the same open amount `settleBillRebate` works out). A typed
+ * rebate may come with a part payment; the bill is settled when the two cover what is open.
+ *
+ * @returns {{open: number, days: number, percent: number, rebateAmount: number, settles: boolean,
+ *            refusal: null | {code: string, message: string}}}
+ */
+const settleBillManualRebate = ({ bill = {}, paymentDate, paymentAmount, manualRebate } = {}) => {
+  const gross = round2(finiteOr(field(bill, "grossAmount", "gross_amount"), 0));
+  const open = round2(
+    gross
+    - round2(finiteOr(field(bill, "rebateAmount", "rebate_amount"), 0))
+    - round2(finiteOr(field(bill, "paidAmount", "paid_amount"), 0))
+    - round2(finiteOr(field(bill, "linkedPaid", "linked_paid"), 0))
+    - round2(finiteOr(field(bill, "linkedRebate", "linked_rebate"), 0))
+    - round2(finiteOr(field(bill, "generalPaid", "general_paid"), 0))
+  );
+  const days = rebateDays(field(bill, "purchaseDate", "purchase_date"), paymentDate);
+  const payment = finiteOr(paymentAmount, Number.NaN);
+  const rebate = round2(finiteOr(manualRebate, Number.NaN));
+  const base = { open, days, percent: 0, rebateAmount: 0, settles: false, refusal: null };
+  if (!Number.isFinite(days)) {
+    return { ...base, refusal: { code: "INVALID_PAYMENT_DATE", message: "Enter the payment date." } };
+  }
+  if (open <= MONEY_TOLERANCE) {
+    return {
+      ...base,
+      refusal: {
+        code: "BILL_ALREADY_SETTLED",
+        message: "This bill is already settled. Record the payment without choosing a bill, or choose another bill.",
+      },
+    };
+  }
+  if (!Number.isFinite(rebate) || rebate < 0) {
+    return {
+      ...base,
+      refusal: {
+        code: "INVALID_MANUAL_REBATE",
+        message: "Enter the rebate in rupees, such as 150, or leave the rebate box empty for the automatic rebate.",
+      },
+    };
+  }
+  if (!Number.isFinite(payment) || payment < 0) {
+    return { ...base, refusal: { code: "INVALID_PAYMENT_AMOUNT", message: "Enter the amount paid." } };
+  }
+  if (round2(payment + rebate) > open + MONEY_TOLERANCE) {
+    return {
+      ...base,
+      refusal: {
+        code: "PAYMENT_EXCEEDS_BILL",
+        message: `This bill has only ${formatRupees(open)} open, and ${formatRupees(payment)} paid with a ${formatRupees(rebate)} rebate is more than that. `
+          + `Pay ${formatRupees(Math.max(0, round2(open - rebate)))} with this rebate, or record the rest without choosing a bill.`,
+      },
+    };
+  }
+  return {
+    ...base,
+    percent: gross > 0 ? round3(rebate * 100 / gross) : 0,
+    rebateAmount: rebate,
+    settles: round2(payment + rebate) + MONEY_TOLERANCE >= open,
+  };
+};
+
+/**
+ * Share `total` over `amounts` in proportion to them, each share rounded to the paisa and the last
+ * taking the remainder, so the shares add up to `total` exactly. With nothing to share by (every
+ * amount 0), the whole total is on the last.
+ */
+const splitByAmounts = (total, amounts = []) => {
+  const list = (Array.isArray(amounts) ? amounts : []).map((value) => Math.max(0, round2(finiteOr(value, 0))));
+  const whole = round2(finiteOr(total, 0));
+  const sum = round2(list.reduce((acc, value) => acc + value, 0));
+  let used = 0;
+  return list.map((value, index) => {
+    const isLast = index === list.length - 1;
+    const share = isLast ? round2(whole - used) : sum > 0 ? round2(whole * value / sum) : 0;
+    used = round2(used + share);
+    return share;
+  });
+};
+
 module.exports = {
   MONEY_TOLERANCE,
+  MANUAL_REBATE_RULE_NAME,
   rebateDays,
   pickRebateRule,
   ruleRebate,
@@ -422,4 +589,9 @@ module.exports = {
   applyRebateToLines,
   coverBillsWithGeneralPayments,
   formatRupees,
+  isBlankManualRebate,
+  readManualRebate,
+  decideManualBillRebate,
+  settleBillManualRebate,
+  splitByAmounts,
 };

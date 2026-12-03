@@ -325,7 +325,7 @@ test("an edit keeps a special price the sale already carried, even if the discou
 const PRODUCT_ID = 11;
 const LOT_ID = 900;
 
-const saleClient = ({ lotDiscounts = [], slabs = [TEN_PERCENT], slabsOn = true } = {}) => {
+const saleClient = ({ lotDiscounts = [], slabs = [TEN_PERCENT], slabsOn = true, productSlabs = [] } = {}) => {
   const statements = [];
   return {
     statements,
@@ -334,6 +334,7 @@ const saleClient = ({ lotDiscounts = [], slabs = [TEN_PERCENT], slabsOn = true }
       const sql = String(typeof text === "object" && text ? text.text : text || "").replace(/\s+/g, " ").trim();
       statements.push({ sql, values: values || [] });
       if (/FROM customers WHERE id = \$1/i.test(sql)) return { rows: [{ id: 5, customer_name: "Walk-in", system_account: true, active: true }] };
+      if (/FROM product_discount_slabs/i.test(sql)) return { rows: productSlabs.filter((row) => (values?.[0] || []).map(String).includes(String(row.product_id))) };
       if (/FROM products WHERE id = ANY/i.test(sql)) return { rows: [{ id: PRODUCT_ID, product_name: "Alphonso", selling_rate: "100.00", unit: "KG" }] };
       if (/FROM lot_discounts/i.test(sql)) return { rows: lotDiscounts };
       if (/^SELECT[\s\S]*FROM inventory_batches/i.test(sql)) {
@@ -823,7 +824,7 @@ test("rule: 5.00% of a line is free, anything past a paisa over it needs approva
   assert.equal(manualDiscountLine({ quantity: 10, rate: 100, discountAmount: 50.1 }).needsApproval, true, "5.01% needs approval");
   assert.equal(manualDiscountLine({ quantity: 10, rate: 100, discountAmount: 50.02 }).needsApproval, true);
   assert.deepEqual(manualDiscountLine({ quantity: 10, rate: 100, discountAmount: 50.1 }), {
-    lotPart: 0, manualPart: 50.1, base: 1000, freeLimit: 50, needsApproval: true, unreadable: false,
+    lotPart: 0, slabPart: 0, autoPart: 0, manualPart: 50.1, base: 1000, freeLimit: 50, needsApproval: true, unreadable: false,
   });
   // A 3-decimal quantity: 1.25 kg x ₹99.99 = ₹124.99 (2 dp); 5% = ₹6.25.
   assert.equal(manualDiscountLine({ quantity: 1.25, rate: 99.99, discountAmount: 6.26 }).needsApproval, false);
@@ -843,7 +844,7 @@ test("rule: the lot's own discount is not the cashier's, and is not counted as m
   const tenPercent = { discount_type: "PERCENTAGE", discount_value: "10.00" };
   // ₹400 line, lot gives ₹40; base ₹360, 5% = ₹18.
   assert.deepEqual(manualDiscountLine({ quantity: 4, rate: 100, discountAmount: 40, lotDiscount: tenPercent }), {
-    lotPart: 40, manualPart: 0, base: 360, freeLimit: 18, needsApproval: false, unreadable: false,
+    lotPart: 40, slabPart: 0, autoPart: 40, manualPart: 0, base: 360, freeLimit: 18, needsApproval: false, unreadable: false,
   });
   assert.equal(manualDiscountLine({ quantity: 4, rate: 100, discountAmount: 58, lotDiscount: tenPercent }).needsApproval, false, "₹18 on top is 5% of what is left");
   assert.equal(manualDiscountLine({ quantity: 4, rate: 100, discountAmount: 58.02, lotDiscount: tenPercent }).needsApproval, true);
@@ -857,7 +858,7 @@ test("rule: a special-price line is measured at the special price, with no lot p
   const special = { discount_type: "SPECIAL_RATE", discount_value: "80.00" };
   // 4 x ₹80 = ₹320; 5% = ₹16.
   assert.deepEqual(manualDiscountLine({ quantity: 4, rate: 80, discountAmount: 16, lotDiscount: special }), {
-    lotPart: 0, manualPart: 16, base: 320, freeLimit: 16, needsApproval: false, unreadable: false,
+    lotPart: 0, slabPart: 0, autoPart: 0, manualPart: 16, base: 320, freeLimit: 16, needsApproval: false, unreadable: false,
   });
   assert.equal(manualDiscountLine({ quantity: 4, rate: 80, discountAmount: 16.02, lotDiscount: special }).needsApproval, true, "not 5% of the ₹400 list price");
 });
@@ -1658,6 +1659,9 @@ test("Discount Report: bill-discount share in its own column and the total; a tw
         combo_type VARCHAR(10), combo_qty NUMERIC(14,3), combo_price NUMERIC(14,2), line_index INTEGER
       );
       CREATE TABLE sale_batch_allocations (id SERIAL PRIMARY KEY, sale_item_id INTEGER, inventory_batch_id INTEGER, quantity NUMERIC(14,3));
+      -- The product-slab columns (cloud migration 032), appended so the positional inserts stay valid.
+      ALTER TABLE sale_items ADD COLUMN product_slab_id INTEGER, ADD COLUMN product_slab_type VARCHAR(20),
+        ADD COLUMN product_slab_value NUMERIC(12,2), ADD COLUMN product_slab_min_qty NUMERIC(12,3);
 
       INSERT INTO products VALUES (1, 'Apple', 'KG'), (2, 'Mango', 'KG');
       INSERT INTO inventory_batches VALUES (10, 'L1', 'B10', 20), (11, 'L2', 'B11', 20), (12, 'L3', 'B12', 20);
@@ -1734,6 +1738,9 @@ test("Discount Report: a combo's lines (FIXED or CUSTOM) are not discounts, and 
         combo_type VARCHAR(10), combo_qty NUMERIC(14,3), combo_price NUMERIC(14,2), line_index INTEGER
       );
       CREATE TABLE sale_batch_allocations (id SERIAL PRIMARY KEY, sale_item_id INTEGER, inventory_batch_id INTEGER, quantity NUMERIC(14,3));
+      -- The product-slab columns (cloud migration 032), appended so the positional inserts stay valid.
+      ALTER TABLE sale_items ADD COLUMN product_slab_id INTEGER, ADD COLUMN product_slab_type VARCHAR(20),
+        ADD COLUMN product_slab_value NUMERIC(12,2), ADD COLUMN product_slab_min_qty NUMERIC(12,3);
       INSERT INTO products VALUES (1, 'Apple', 'KG'), (2, 'Mango', 'KG'), (3, 'Kiwi', 'PCS');
       INSERT INTO inventory_batches VALUES (10, 'L1', 'B10', 20), (11, 'L2', 'B11', 20), (12, 'L3', 'B12', 20);
 
@@ -1788,4 +1795,553 @@ test("checkout: the bill-date check reads the India day, never the process clock
   const handler = SOURCE.slice(SOURCE.indexOf("const createSaleHandler"), SOURCE.indexOf("const isBackdatedBill = transactionDate < todayDate;"));
   assert.match(handler, /const todayDate = saleReturnRules\.indiaBusinessDateKey\(\);/);
   assert.doesNotMatch(handler, /const todayDate = toDateKey\(new Date\(\)\)/);
+});
+
+// ---------------------------------------------------------------------------------------------
+// Product slabs (owner, 3 Dec 2026): money off a fruit by quantity on the bill line
+// ---------------------------------------------------------------------------------------------
+
+const productSlab = (overrides = {}) => ({
+  id: 21, product_id: PRODUCT_ID, min_qty: "5.000", max_qty: null, discount_type: "PERCENTAGE",
+  discount_value: "10.00", active: true, ...overrides,
+});
+
+test("product slab rule: per unit at the line's rate, 2 dp; ₹ off never more than the rate", () => {
+  assert.equal(rules.productSlabPerUnit({ discount_type: "PERCENTAGE", discount_value: "10.00" }, 99.99), 10);
+  assert.equal(rules.productSlabPerUnit({ discount_type: "PERCENTAGE", discount_value: 12.5 }, 85), 10.63);
+  assert.equal(rules.productSlabPerUnit({ discount_type: "PER_UNIT_AMOUNT", discount_value: 5 }, 80), 5);
+  assert.equal(rules.productSlabPerUnit({ discount_type: "PER_UNIT_AMOUNT", discount_value: 500 }, 80), 80);
+  assert.equal(rules.productSlabPerUnit({ discount_type: "PERCENTAGE", discount_value: 150 }, 80), 80, "a percentage is capped at 100");
+  assert.equal(rules.productSlabPerUnit({ discount_type: "FIXED_AMOUNT", discount_value: 5 }, 80), null, "a lot-discount type is not a slab type");
+  assert.equal(rules.productSlabPerUnit({ discount_type: "PERCENTAGE", discount_value: 0 }, 80), null);
+  assert.equal(rules.productSlabPerUnit({ discount_type: "PERCENTAGE", discount_value: 10 }, 0), null);
+  assert.equal(rules.productSlabPart({ discount_type: "PER_UNIT_AMOUNT", discount_value: 5 }, 80, 5.5), 27.5);
+  assert.equal(rules.productSlabPart(null, 80, 5.5), 0);
+});
+
+test("product slab rule: a slab fits its own product, switched on, inside its range (ends included, 3 dp)", () => {
+  const fiveToTen = productSlab({ max_qty: "10.000" });
+  assert.equal(rules.productSlabMatches(fiveToTen, PRODUCT_ID, 5), true);
+  assert.equal(rules.productSlabMatches(fiveToTen, PRODUCT_ID, 10), true);
+  assert.equal(rules.productSlabMatches(fiveToTen, PRODUCT_ID, 4.999), false);
+  assert.equal(rules.productSlabMatches(fiveToTen, PRODUCT_ID, 10.001), false);
+  assert.equal(rules.productSlabMatches(fiveToTen, PRODUCT_ID, 4.9999), true, "4.9999 kg reads as 5.000");
+  assert.equal(rules.productSlabMatches(productSlab({ max_qty: "0" }), PRODUCT_ID, 500), true, "a maximum of 0 is 'and above'");
+  assert.equal(rules.productSlabMatches({ ...fiveToTen, active: false }, PRODUCT_ID, 6), false);
+  assert.equal(rules.productSlabMatches(fiveToTen, 12, 6), false);
+  assert.equal(rules.productSlabMatches(fiveToTen, `0${PRODUCT_ID}`, 6), false, "'011' is not product 11");
+  assert.equal(rules.productSlabMatches(fiveToTen, String(PRODUCT_ID), 6), true, "ids compare as text");
+});
+
+test("product slab rule: of the slabs that fit, the most off the line wins; a tie goes to the newer id", () => {
+  const percent = productSlab({ id: 21, discount_type: "PERCENTAGE", discount_value: "10.00" });
+  const rupees = productSlab({ id: 22, min_qty: "8.000", discount_type: "PER_UNIT_AMOUNT", discount_value: "12.00" });
+  assert.equal(rules.matchProductSlab([percent, rupees], { productId: PRODUCT_ID, quantity: 6, rate: 100 }).slab, percent, "only the 10% fits 6 kg");
+  const both = rules.matchProductSlab([percent, rupees], { productId: PRODUCT_ID, quantity: 8, rate: 100 });
+  assert.equal(both.slab, rupees);
+  assert.deepEqual([both.perUnit, both.amount], [12, 96]);
+  const tie = rules.matchProductSlab([percent, productSlab({ id: 9, discount_type: "PER_UNIT_AMOUNT", discount_value: "10.00" })], { productId: PRODUCT_ID, quantity: 6, rate: 100 });
+  assert.equal(tie.slab.id, 21, "21 is newer than 9 (numeric order, not text)");
+  assert.deepEqual(rules.matchProductSlab([], { productId: PRODUCT_ID, quantity: 6, rate: 100 }), { slab: null, perUnit: 0, amount: 0 });
+});
+
+test("product slab claim: checkout holds only a switched-on slab with the same id, type, value, product and a fitting quantity", () => {
+  const row = productSlab({ max_qty: "10.000" });
+  const claim = { id: 21, type: "PERCENTAGE", value: 10 };
+  const base = { slabs: [row], productId: PRODUCT_ID, quantity: 6 };
+  assert.equal(rules.verifyProductSlabClaim({ ...base, claim }), row);
+  assert.equal(rules.verifyProductSlabClaim({ ...base, claim: { ...claim, id: "21" } }), row);
+  assert.equal(rules.verifyProductSlabClaim({ ...base, claim: { ...claim, id: "021" } }), null, "'021' is not slab 21");
+  assert.equal(rules.verifyProductSlabClaim({ ...base, claim: { ...claim, value: 12 } }), null, "value changed");
+  assert.equal(rules.verifyProductSlabClaim({ ...base, claim: { ...claim, type: "PER_UNIT_AMOUNT" } }), null, "type changed");
+  assert.equal(rules.verifyProductSlabClaim({ ...base, productId: 12, claim }), null, "another fruit");
+  assert.equal(rules.verifyProductSlabClaim({ ...base, quantity: 4, claim }), null, "below the range");
+  assert.equal(rules.verifyProductSlabClaim({ ...base, quantity: 11, claim }), null, "above the range");
+  assert.equal(rules.verifyProductSlabClaim({ ...base, slabs: [{ ...row, active: false }], claim }), null, "switched off");
+  assert.equal(rules.verifyProductSlabClaim({ ...base, slabs: [], claim }), null, "deleted");
+  assert.equal(rules.verifyProductSlabClaim({ ...base, claim: { id: null, type: "PERCENTAGE", value: 10 } }), null);
+});
+
+test("product slab claim: an edit keeps a slab the sale already carried, switched off since, while the quantity fits", () => {
+  const off = productSlab({ active: false, max_qty: "10.000" });
+  const claim = { id: 21, type: "PERCENTAGE", value: 10 };
+  const priorClaims = [{ id: 7001, product_id: PRODUCT_ID, product_slab_id: 21, product_slab_type: "PERCENTAGE", product_slab_value: "10.00" }];
+  assert.equal(rules.verifyProductSlabClaim({ claim, slabs: [off], productId: PRODUCT_ID, quantity: 6, priorClaims }), off);
+  assert.equal(rules.verifyProductSlabClaim({ claim, slabs: [off], productId: PRODUCT_ID, quantity: 4, priorClaims }), null, "the quantity must still fit");
+  const wrongPrior = [{ id: 21, product_id: PRODUCT_ID, product_slab_id: 99, product_slab_type: "PERCENTAGE", product_slab_value: "10.00" }];
+  assert.equal(rules.verifyProductSlabClaim({ claim, slabs: [off], productId: PRODUCT_ID, quantity: 6, priorClaims: wrongPrior }), null, "a sale item's own id is not its slab id");
+});
+
+test("product slab of record (sync): same id, type, value and product, whatever its status or range today", () => {
+  const off = productSlab({ active: false, max_qty: "10.000" });
+  const claim = { id: 21, type: "PERCENTAGE", value: 10 };
+  assert.equal(rules.productSlabOfRecord({ claim, slabs: [off], productId: PRODUCT_ID }), off);
+  assert.equal(rules.productSlabOfRecord({ claim: { ...claim, value: 20 }, slabs: [off], productId: PRODUCT_ID }), null);
+  assert.equal(rules.productSlabOfRecord({ claim, slabs: [off], productId: 12 }), null);
+  assert.equal(rules.productSlabOfRecord({ claim: { ...claim, id: "021" }, slabs: [off], productId: PRODUCT_ID }), null);
+  assert.deepEqual(rules.productSlabColumns(off), { product_slab_id: 21, product_slab_type: "PERCENTAGE", product_slab_value: 10, product_slab_min_qty: 5 });
+  assert.deepEqual(rules.productSlabColumns(null), { product_slab_id: null, product_slab_type: null, product_slab_value: null, product_slab_min_qty: null });
+});
+
+test("product slab: the 5% rule sets the slab's part aside, like a lot discount's", () => {
+  const tenPercent = { discount_type: "PERCENTAGE", discount_value: "10.00" };
+  // 6 kg x ₹100 = ₹600; slab ₹60; base ₹540; 5% = ₹27.
+  assert.deepEqual(manualDiscountLine({ quantity: 6, rate: 100, discountAmount: 60, productSlab: tenPercent }), {
+    lotPart: 0, slabPart: 60, autoPart: 60, manualPart: 0, base: 540, freeLimit: 27, needsApproval: false, unreadable: false,
+  });
+  assert.equal(manualDiscountLine({ quantity: 6, rate: 100, discountAmount: 87, productSlab: tenPercent }).needsApproval, false);
+  assert.equal(manualDiscountLine({ quantity: 6, rate: 100, discountAmount: 87.02, productSlab: tenPercent }).needsApproval, true);
+  assert.equal(manualDiscountLine({ quantity: 6, rate: 100, discountAmount: 60 }).needsApproval, true, "without the slab, ₹60 is 10% of the line");
+  const bill = assessBillManualDiscount({ lines: [{ quantity: 6, rate: 100, discountAmount: 60, productSlab: tenPercent }], manualBill: 27 });
+  assert.equal(bill.needsApproval, false, "₹27 on the bill is 5% of the ₹540 left after the slab");
+  assert.equal(bill.bill.base, 540);
+  const trace = rules.manualDiscountTrace(assessManualDiscounts([{ quantity: 6, rate: 100, discountAmount: 100, productSlab: tenPercent }]));
+  assert.deepEqual(trace.lines.map((line) => [line.lot_part, line.slab_part, line.manual_part]), [[0, 60, 40]]);
+});
+
+test("product slab input: quantities, type and value are checked as the Discounts screen checks them", () => {
+  const ok = rules.validateProductSlabInput({ min_qty: 5, max_qty: "", discount_type: "percentage", discount_value: "10" }, { unit: "KG" });
+  assert.deepEqual(ok, { slab: { min_qty: 5, max_qty: null, discount_type: "PERCENTAGE", discount_value: 10, active: true } });
+  assert.deepEqual(rules.validateProductSlabInput({ min_qty: 2.5, max_qty: 10.125, discount_type: "PER_UNIT_AMOUNT", discount_value: 4.5, active: false }, { unit: "KG" }).slab,
+    { min_qty: 2.5, max_qty: 10.125, discount_type: "PER_UNIT_AMOUNT", discount_value: 4.5, active: false });
+  const refused = (body, unit = "KG") => rules.validateProductSlabInput(body, { unit }).error;
+  const good = { min_qty: 5, discount_type: "PERCENTAGE", discount_value: 10 };
+  assert.match(refused({ ...good, min_qty: "" }), /starts at/);
+  assert.match(refused({ ...good, min_qty: 0 }), /more than 0/);
+  assert.match(refused({ ...good, min_qty: 1.2345 }), /3 decimals/);
+  assert.match(refused({ ...good, min_qty: 2.5 }, "PIECE"), /whole number/);
+  assert.match(refused({ ...good, max_qty: 12.5 }, "DOZEN"), /whole number/);
+  assert.match(refused({ ...good, max_qty: 5 }), /more than the starting one/);
+  assert.match(refused({ ...good, max_qty: 0 }), /more than 0/);
+  assert.match(refused({ ...good, discount_type: "FIXED_AMOUNT" }), /Choose % off/);
+  assert.match(refused({ ...good, discount_value: 0 }), /more than 0/);
+  assert.match(refused({ ...good, discount_value: "" }), /more than 0/);
+  assert.match(refused({ ...good, discount_value: 100.5 }), /cannot be more than 100%/);
+  assert.equal(refused({ ...good, discount_value: 100 }), undefined);
+  assert.equal(refused({ ...good, min_qty: 12, max_qty: 24 }, "PIECE"), undefined);
+});
+
+test("product slab overlap: two active slabs of one product may not share a quantity", () => {
+  const fiveToTen = productSlab({ id: 1, max_qty: "10.000" });
+  assert.equal(rules.productSlabsOverlap(fiveToTen, productSlab({ id: 2, min_qty: "10.000" })), true, "ends are included");
+  assert.equal(rules.productSlabsOverlap(fiveToTen, productSlab({ id: 2, min_qty: "10.001" })), false);
+  assert.equal(rules.productSlabsOverlap(productSlab({ id: 2, min_qty: 1, max_qty: null }), fiveToTen), true, "no maximum is 'and above'");
+  assert.equal(rules.productSlabsOverlap(fiveToTen, productSlab({ id: 2, product_id: 12 })), false, "another product");
+  assert.equal(rules.productSlabsOverlap(fiveToTen, productSlab({ id: 2, active: false })), false);
+  assert.equal(rules.findProductSlabOverlap(fiveToTen, [fiveToTen], { excludeId: "1" }), null, "a slab does not overlap itself");
+  assert.deepEqual(rules.productSlabOverlapRefusal(fiveToTen, "KG"), { code: "PRODUCT_SLAB_OVERLAP", message: "Overlaps '5 to 10 kg'. Change the range.", slab: fiveToTen });
+  assert.equal(rules.describeProductSlabRange(productSlab({ min_qty: "12.000" }), "PIECE"), "12 pieces or more");
+  assert.equal(rules.describeProductSlabRange(productSlab({ min_qty: "1.000" }), "BOX"), "1 box or more");
+});
+
+test("product slab: the same numbers as the counter (frontend/src/local/productSlabs.js and discounts.js)", async (t) => {
+  const { pathToFileURL } = require("node:url");
+  const slabModule = path.join(__dirname, "..", "frontend", "src", "local", "productSlabs.js");
+  const discountModule = path.join(__dirname, "..", "frontend", "src", "local", "discounts.js");
+  if (!fs.existsSync(slabModule) || !fs.existsSync(discountModule)) {
+    t.skip("the frontend twin is not present");
+    return;
+  }
+  const front = await import(pathToFileURL(slabModule).href);
+  const frontDiscounts = await import(pathToFileURL(discountModule).href);
+  const slabs = [
+    productSlab({ id: 1, min_qty: "2.000", max_qty: "4.999", discount_type: "PERCENTAGE", discount_value: "5.00" }),
+    productSlab({ id: 2, min_qty: "5.000", max_qty: "9.999", discount_type: "PER_UNIT_AMOUNT", discount_value: "7.50" }),
+    productSlab({ id: 10, min_qty: "5.000", max_qty: null, discount_type: "PERCENTAGE", discount_value: "8.25" }),
+    productSlab({ id: 3, min_qty: "10.000", max_qty: null, discount_type: "PER_UNIT_AMOUNT", discount_value: "500.00" }),
+    productSlab({ id: 4, min_qty: "1.000", discount_type: "PERCENTAGE", discount_value: "50.00", active: false }),
+    productSlab({ id: 5, product_id: 12, min_qty: "1.000", discount_type: "PERCENTAGE", discount_value: "90.00" }),
+  ];
+  let compared = 0;
+  for (const rate of [0, 1, 33.33, 60, 99.99, 149.5]) {
+    for (const quantity of [0, 1.5, 2, 4.999, 4.9995, 5, 7.125, 9.999, 10, 12.345, 40]) {
+      const server = rules.matchProductSlab(slabs, { productId: PRODUCT_ID, quantity, rate });
+      const counter = front.matchProductSlab(slabs, { productId: PRODUCT_ID, quantity, rate });
+      assert.deepEqual(
+        [server.slab?.id ?? null, server.perUnit, server.amount],
+        [counter.slab?.id ?? null, counter.perUnit, counter.amount],
+        `match at ${quantity} x ₹${rate}`,
+      );
+      if (server.slab) {
+        for (const extra of [0, 1, 2.5, 50]) {
+          const discount = Math.round((server.amount + extra) * 100) / 100;
+          const backLine = manualDiscountLine({ quantity, rate, discountAmount: discount, productSlab: server.slab });
+          const frontLine = frontDiscounts.lineManualDiscount({
+            quantity, selling_rate: rate, discount_amount: discount,
+            product_slab_id: server.slab.id, product_slab_type: server.slab.discount_type, product_slab_value: server.slab.discount_value,
+          });
+          assert.deepEqual(
+            [backLine.autoPart, backLine.manualPart, backLine.base, backLine.freeLimit, backLine.needsApproval],
+            [frontLine.lotPart, frontLine.manualPart, frontLine.base, frontLine.freeLimit, frontLine.needsApproval],
+            `5% rule at ${quantity} x ₹${rate}, ₹${discount} off`,
+          );
+          compared += 1;
+        }
+      }
+    }
+  }
+  assert.ok(compared > 50, `compared ${compared} lines`);
+  for (const [draft, unit] of [
+    [{ min_qty: "5", max_qty: "", discount_type: "PERCENTAGE", discount_value: "10" }, "KG"],
+    [{ min_qty: "2.5", max_qty: "", discount_type: "PERCENTAGE", discount_value: "10" }, "PIECE"],
+    [{ min_qty: "5", max_qty: "5", discount_type: "PER_UNIT_AMOUNT", discount_value: "3" }, "KG"],
+    [{ min_qty: "5", max_qty: "", discount_type: "PERCENTAGE", discount_value: "101" }, "KG"],
+    [{ min_qty: "0", max_qty: "", discount_type: "PERCENTAGE", discount_value: "1" }, "KG"],
+    [{ min_qty: "1", max_qty: "", discount_type: "BOGUS", discount_value: "1" }, "KG"],
+    [{ min_qty: "1", max_qty: "6", discount_type: "PER_UNIT_AMOUNT", discount_value: "0" }, "BOX"],
+  ]) {
+    const server = rules.validateProductSlabInput(front.buildProductSlabPayload(draft), { unit }).error;
+    const counter = Object.values(front.validateProductSlabDraft(draft, { unit }));
+    if (counter.length === 0) assert.equal(server, undefined, JSON.stringify(draft));
+    else assert.ok(counter.includes(server), `${JSON.stringify(draft)}: server said ${server}, counter ${counter.join(" | ")}`);
+  }
+  for (const [left, right] of [
+    [productSlab({ id: 1, max_qty: "10.000" }), productSlab({ id: 2, min_qty: "10.000" })],
+    [productSlab({ id: 1, max_qty: "10.000" }), productSlab({ id: 2, min_qty: "10.001" })],
+    [productSlab({ id: 1, max_qty: "0" }), productSlab({ id: 2, min_qty: "900" })],
+  ]) {
+    assert.equal(rules.productSlabsOverlap(left, right), front.productSlabsOverlap(left, right));
+  }
+});
+
+// --- Routes ---------------------------------------------------------------------------------
+
+const SLAB_PRODUCTS = [
+  { id: PRODUCT_ID, product_name: "Alphonso", unit: "KG", company_id: 1 },
+  { id: 12, product_name: "Banana", unit: "DOZEN", company_id: 1 },
+  { id: 40, product_name: "Other shop's apple", unit: "KG", company_id: 2 },
+];
+
+const productSlabStore = (existing = []) => (sql, values) => {
+  const inCompany = (product) => product && (product.company_id === null || product.company_id === values[1]);
+  if (/^SELECT id, product_name, unit FROM products WHERE id = \$1/.test(sql)) {
+    return rows(SLAB_PRODUCTS.filter((product) => product.id === values[0] && inCompany(product)));
+  }
+  if (/FROM product_discount_slabs s JOIN products p ON p\.id = s\.product_id WHERE s\.id = \$1/.test(sql)) {
+    return rows(existing.filter((slab) => String(slab.id) === String(values[0]) && inCompany(SLAB_PRODUCTS.find((product) => product.id === slab.product_id))));
+  }
+  if (/^SELECT \* FROM product_discount_slabs WHERE product_id = \$1 AND active = TRUE/.test(sql)) {
+    return rows(existing.filter((slab) => String(slab.product_id) === String(values[0]) && slab.active !== false));
+  }
+  if (/^INSERT INTO product_discount_slabs/.test(sql)) {
+    return rows([{ id: 99, product_id: values[0], min_qty: values[1], max_qty: values[2], discount_type: values[3], discount_value: values[4], active: values[5] }]);
+  }
+  if (/^UPDATE product_discount_slabs/.test(sql)) {
+    return rows([{ id: values[7], product_id: values[0], min_qty: values[1], max_qty: values[2], discount_type: values[3], discount_value: values[4], active: values[5] }]);
+  }
+  if (/^DELETE FROM product_discount_slabs/.test(sql)) {
+    return rows(existing.filter((slab) => String(slab.id) === String(values[0]) && inCompany(SLAB_PRODUCTS.find((product) => product.id === slab.product_id))).map((slab) => ({ id: slab.id })));
+  }
+  return undefined;
+};
+
+test("POST /product-discount-slabs: a clean slab is saved under a table lock, actor from the session", async () => {
+  const { response, statements } = await call("POST", "/product-discount-slabs", {
+    body: { product_id: PRODUCT_ID, min_qty: 5, max_qty: null, discount_type: "PERCENTAGE", discount_value: 10, active: true, created_by: 999 },
+    answer: productSlabStore([productSlab({ id: 1, min_qty: "1.000", max_qty: "4.999" })]),
+  });
+  assert.equal(response.status, 201, JSON.stringify(response.body));
+  assert.equal(find(statements, /^LOCK TABLE product_discount_slabs IN SHARE ROW EXCLUSIVE MODE$/).length, 1);
+  const [insert] = find(statements, /^INSERT INTO product_discount_slabs/);
+  assert.deepEqual(insert.values, [PRODUCT_ID, 5, null, "PERCENTAGE", 10, true, OWNER_ID]);
+  assert.equal(response.body.product_name, "Alphonso");
+  assert.equal(response.body.unit, "KG");
+  assert.equal(find(statements, /^COMMIT$/).length, 1);
+});
+
+test("POST /product-discount-slabs: an overlapping range is 409 PRODUCT_SLAB_OVERLAP with the clash", async () => {
+  const clash = productSlab({ id: 4, min_qty: "5.000", max_qty: "10.000" });
+  const { response, statements } = await call("POST", "/product-discount-slabs", {
+    body: { product_id: PRODUCT_ID, min_qty: 8, discount_type: "PER_UNIT_AMOUNT", discount_value: 5 },
+    answer: productSlabStore([clash]),
+  });
+  assert.equal(response.status, 409);
+  assert.equal(response.body.code, "PRODUCT_SLAB_OVERLAP");
+  assert.equal(response.body.message, "Overlaps '5 to 10 kg'. Change the range.");
+  assert.equal(response.body.slab.id, 4);
+  assert.equal(writes(statements).length, 0);
+  assert.equal(find(statements, /^ROLLBACK$/).length, 1);
+  // Switched off, it overlaps nothing.
+  const off = await call("POST", "/product-discount-slabs", {
+    body: { product_id: PRODUCT_ID, min_qty: 8, discount_type: "PER_UNIT_AMOUNT", discount_value: 5, active: false },
+    answer: productSlabStore([clash]),
+  });
+  assert.equal(off.response.status, 201, JSON.stringify(off.response.body));
+});
+
+test("POST /product-discount-slabs: bad input is 400 PRODUCT_SLAB_INVALID and nothing is written", async () => {
+  for (const [label, body] of [
+    ["150%", { product_id: PRODUCT_ID, min_qty: 5, discount_type: "PERCENTAGE", discount_value: 150 }],
+    ["no quantity", { product_id: PRODUCT_ID, min_qty: "", discount_type: "PERCENTAGE", discount_value: 10 }],
+    ["half a dozen", { product_id: 12, min_qty: 0.5, discount_type: "PERCENTAGE", discount_value: 10 }],
+    ["max not above min", { product_id: PRODUCT_ID, min_qty: 5, max_qty: 5, discount_type: "PERCENTAGE", discount_value: 10 }],
+    ["lot type", { product_id: PRODUCT_ID, min_qty: 5, discount_type: "SPECIAL_RATE", discount_value: 10 }],
+    ["no product", { min_qty: 5, discount_type: "PERCENTAGE", discount_value: 10 }],
+    ["'011'", { product_id: "011", min_qty: 5, discount_type: "PERCENTAGE", discount_value: 10 }],
+  ]) {
+    const { response, statements } = await call("POST", "/product-discount-slabs", { body, answer: productSlabStore() });
+    assert.equal(response.status, 400, label);
+    assert.equal(response.body.code, "PRODUCT_SLAB_INVALID", label);
+    assert.equal(writes(statements).length, 0, label);
+  }
+});
+
+test("product slab writes: another company's product or slab is 404; a Cashier is 403", async () => {
+  const other = await call("POST", "/product-discount-slabs", {
+    body: { product_id: 40, min_qty: 5, discount_type: "PERCENTAGE", discount_value: 10 },
+    answer: productSlabStore(),
+  });
+  assert.equal(other.response.status, 404);
+  assert.equal(writes(other.statements).length, 0);
+  const [lookup] = find(other.statements, /^SELECT id, product_name, unit FROM products/);
+  assert.deepEqual(lookup.values, [40, 1], "the company is the session's");
+
+  const theirs = [productSlab({ id: 70, product_id: 40 })];
+  const put = await call("PUT", "/product-discount-slabs/70", {
+    body: { product_id: 40, min_qty: 5, discount_type: "PERCENTAGE", discount_value: 10 },
+    answer: productSlabStore(theirs),
+  });
+  assert.equal(put.response.status, 404);
+  assert.equal(writes(put.statements).length, 0);
+  const del = await call("DELETE", "/product-discount-slabs/70", { answer: productSlabStore(theirs) });
+  assert.equal(del.response.status, 404);
+
+  const cashier = await call("POST", "/product-discount-slabs", {
+    role: "Cashier",
+    body: { product_id: PRODUCT_ID, min_qty: 5, discount_type: "PERCENTAGE", discount_value: 10 },
+    answer: productSlabStore(),
+  });
+  assert.equal(cashier.response.status, 403);
+  assert.equal(writes(cashier.statements).length, 0);
+  const cashierDelete = await call("DELETE", "/product-discount-slabs/21", { role: "Cashier", answer: productSlabStore([productSlab()]) });
+  assert.equal(cashierDelete.response.status, 403);
+  assert.equal(writes(cashierDelete.statements).length, 0);
+});
+
+test("PUT /product-discount-slabs/:id: a slab does not overlap itself; DELETE removes only the caller's", async () => {
+  const own = productSlab({ id: 21, max_qty: "10.000" });
+  const { response, statements } = await call("PUT", "/product-discount-slabs/21", {
+    body: { product_id: PRODUCT_ID, min_qty: 5, max_qty: 12, discount_type: "PERCENTAGE", discount_value: 12 },
+    answer: productSlabStore([own]),
+  });
+  assert.equal(response.status, 200, JSON.stringify(response.body));
+  const [update] = find(statements, /^UPDATE product_discount_slabs/);
+  assert.deepEqual(update.values, [PRODUCT_ID, 5, 12, "PERCENTAGE", 12, true, OWNER_ID, 21]);
+  const missing = await call("PUT", "/product-discount-slabs/abc", { body: {}, answer: productSlabStore([own]) });
+  assert.equal(missing.response.status, 404);
+  const del = await call("DELETE", "/product-discount-slabs/21", { answer: productSlabStore([own]) });
+  assert.equal(del.response.status, 200);
+  const [statement] = find(del.statements, /^DELETE FROM product_discount_slabs/);
+  assert.match(statement.sql, /p\.company_id IS NULL OR p\.company_id = \$2/);
+  assert.deepEqual(statement.values, [21, 1]);
+});
+
+test("GET /product-discount-slabs: the caller's company, with the product's name and unit; active only unless asked", async () => {
+  const listed = [{ id: 21, product_id: PRODUCT_ID, product_name: "Alphonso", unit: "KG", min_qty: "5.000", max_qty: null, discount_type: "PERCENTAGE", discount_value: "10.00", active: true }];
+  const answer = (sql) => (/FROM product_discount_slabs s JOIN products p/.test(sql) ? rows(listed) : undefined);
+  const { response, statements } = await call("GET", "/product-discount-slabs", { answer });
+  assert.equal(response.status, 200);
+  assert.deepEqual(response.body, listed);
+  const [query] = find(statements, /FROM product_discount_slabs s JOIN products p/);
+  assert.match(query.sql, /p\.company_id IS NULL OR p\.company_id = \$1/);
+  assert.match(query.sql, /s\.active = TRUE/);
+  assert.deepEqual(query.values, [1]);
+  const all = await call("GET", "/product-discount-slabs?include_inactive=true", { answer, role: "Cashier" });
+  assert.equal(all.response.status, 200, "any signed-in user may read them");
+  assert.doesNotMatch(find(all.statements, /FROM product_discount_slabs s JOIN products p/)[0].sql, /s\.active = TRUE/);
+});
+
+test("/settings carries the company's active product slabs beside discountRules, for POS offline", () => {
+  const bundle = SOURCE.slice(SOURCE.indexOf("const getSettingsBundle"), SOURCE.indexOf("discountRules: discountResult.rows,") + 200);
+  assert.match(bundle, /FROM product_discount_slabs s\s+JOIN products p ON p\.id = s\.product_id\s+WHERE s\.active = TRUE AND \(p\.company_id IS NULL OR p\.company_id = \$1\)/);
+  assert.match(bundle, /\[parsePositiveInteger\(auth\?\.companyId\)\]/);
+  assert.match(bundle, /discountRules: discountResult\.rows,\s+productDiscountSlabs: productSlabResult\.rows,/);
+});
+
+// --- Checkout ---------------------------------------------------------------------------------
+
+// 6 kg at ₹100 = ₹600; the 5 kg+ slab gives 10% = ₹60.
+const slabLine = (overrides = {}) => ({
+  product_id: PRODUCT_ID, inventory_batch_id: LOT_ID, quantity: 6, discount_amount: 60,
+  product_slab_id: 21, product_slab_type: "PERCENTAGE", product_slab_value: 10, ...overrides,
+});
+
+test("checkout: a verified product slab bills, and the line stores the slab's own fields", async () => {
+  const { response, statements } = await checkout({ items: [slabLine()], payments: paid(540) }, { productSlabs: [productSlab({ min_qty: "5.000" })] });
+  assert.equal(response.status, 201, response.text);
+  const item = columnsOf(find(statements, /^INSERT INTO sale_items/)[0]);
+  assert.equal(item.product_slab_id, 21);
+  assert.equal(item.product_slab_type, "PERCENTAGE");
+  assert.equal(item.product_slab_value, 10);
+  assert.equal(item.product_slab_min_qty, 5);
+  assert.equal(item.manual_rate_override, false);
+  assert.equal(Number(item.discount_amount), 60);
+  const [lookup] = find(statements, /FROM product_discount_slabs/);
+  assert.deepEqual(lookup.values, [[PRODUCT_ID]]);
+  assert.equal(response.body.sale.items[0].product_slab_id, 21);
+});
+
+test("checkout: a line with no slab claim stores nulls and looks nothing up", async () => {
+  const { response, statements } = await checkout({ items: [plainLine(0)], payments: paid(1000) });
+  assert.equal(response.status, 201, response.text);
+  assert.equal(find(statements, /FROM product_discount_slabs/).length, 0);
+  const item = columnsOf(find(statements, /^INSERT INTO sale_items/)[0]);
+  assert.deepEqual([item.product_slab_id, item.product_slab_type, item.product_slab_value, item.product_slab_min_qty], [null, null, null, null]);
+});
+
+test("checkout: a switched-off, changed, gone or out-of-range slab is DISCOUNT_CHANGED, and nothing is written", async () => {
+  for (const [label, slabs, line] of [
+    ["switched off", [productSlab({ active: false })], slabLine()],
+    ["value changed", [productSlab({ discount_value: "12.00" })], slabLine()],
+    ["gone", [], slabLine()],
+    ["another fruit's", [productSlab({ product_id: 12 })], slabLine()],
+    ["below its range", [productSlab()], slabLine({ quantity: 4, discount_amount: 40 })],
+  ]) {
+    const { response, statements } = await checkout({ items: [line], payments: paid(540) }, { productSlabs: slabs });
+    assert.equal(response.status, 409, label);
+    assert.equal(response.body.code, "DISCOUNT_CHANGED", label);
+    assert.equal(find(statements, /^INSERT INTO sales/).length, 0, label);
+  }
+});
+
+test("checkout: a line claiming a lot discount and a product slab is 400 PRODUCT_SLAB_WITH_LOT_DISCOUNT", async () => {
+  const line = slabLine({ lot_discount_id: 56, lot_discount_type: "PERCENTAGE", lot_discount_value: 10 });
+  const { response, statements } = await checkout(
+    { items: [line], payments: paid(540) },
+    { productSlabs: [productSlab()], lotDiscounts: [lotDiscountRow({ id: 56, discount_type: "PERCENTAGE", discount_value: "10.00" })] },
+  );
+  assert.equal(response.status, 400);
+  assert.equal(response.body.code, "PRODUCT_SLAB_WITH_LOT_DISCOUNT");
+  assert.equal(find(statements, /^INSERT INTO sales/).length, 0);
+  assert.equal(find(statements, /FROM lot_discounts|FROM product_discount_slabs/).length, 0, "refused before either is looked up");
+  const staleLot = await checkout({ items: [line], payments: paid(540) }, { productSlabs: [productSlab()], lotDiscounts: [] });
+  assert.equal(staleLot.response.body.code, "PRODUCT_SLAB_WITH_LOT_DISCOUNT", "not DISCOUNT_CHANGED because the lot's is gone");
+});
+
+test("checkout: the slab is not the cashier's; only what is on top of it is held to 5%", async () => {
+  const slabs = { productSlabs: [productSlab()] };
+  // Slab ₹60 off ₹600; ₹27 on top is 5% of ₹540.
+  const ok = await checkout({ items: [slabLine({ discount_amount: 87 })], payments: paid(513) }, slabs, discountStore());
+  assert.equal(ok.response.status, 201, ok.response.text);
+  assert.equal(find(ok.statements, ACTOR_SQL).length, 0, "no line over 5%, nobody is looked up");
+  const over = await checkout({ items: [slabLine({ discount_amount: 87.1 })], payments: paid(512.9) }, slabs, discountStore());
+  assert.equal(over.response.status, 403);
+  assert.equal(over.response.body.code, "DISCOUNT_APPROVAL_REQUIRED");
+});
+
+// --- Sync and edit (buildSalePayload) ---------------------------------------------------------
+
+test("edit: a slab the sale carried holds after being switched off, while the quantity fits; else it is not stored", async () => {
+  const priorLotDiscounts = [{ id: 7001, product_id: PRODUCT_ID, product_slab_id: 21, product_slab_type: "PERCENTAGE", product_slab_value: "10.00" }];
+  const off = [productSlab({ active: false, max_qty: "10.000" })];
+  const kept = await recordedBill(saleClient({ productSlabs: off }), { items: [slabLine()], payments: paid(540), priorLotDiscounts });
+  assert.equal(kept.error, undefined, JSON.stringify(kept.error));
+  assert.equal(kept.invoiceItems[0].productSlabOfRecord.id, 21);
+  const tooMuch = await recordedBill(saleClient({ productSlabs: off }), { items: [slabLine({ quantity: 12, discount_amount: 120 })], payments: paid(1080), priorLotDiscounts });
+  assert.equal(tooMuch.error, undefined, "an edit is not refused for it");
+  assert.equal(tooMuch.invoiceItems[0].productSlabOfRecord, null, "the ₹120 is the editor's own discount now");
+  const notCarried = await recordedBill(saleClient({ productSlabs: off }), { items: [slabLine()], payments: paid(540) });
+  assert.equal(notCarried.invoiceItems[0].productSlabOfRecord, null);
+});
+
+test("edit in the browser: a line claiming both a lot discount and a slab is refused; sync keeps the lot's and drops the slab", async () => {
+  const line = slabLine({ lot_discount_id: 56, lot_discount_type: "PERCENTAGE", lot_discount_value: 10 });
+  const strict = await recordedBill(saleClient({ productSlabs: [productSlab()] }), { items: [line], payments: paid(540), strictProductSlab: true });
+  assert.equal(strict.error.status, 400);
+  assert.equal(strict.error.code, "PRODUCT_SLAB_WITH_LOT_DISCOUNT");
+  const synced = await recordedBill(saleClient({ productSlabs: [productSlab()] }), { items: [line], payments: paid(540), productSlabAsBilled: true, allowRateOverride: true });
+  assert.equal(synced.error, undefined, "the sync path never refuses a bill the customer already has");
+  assert.equal(synced.invoiceItems[0].productSlabOfRecord, null);
+  assert.equal(synced.invoiceItems[0].lotDiscountId, 56);
+});
+
+test("sync: a desktop bill's slab is taken as billed; of record when the product has or had it", async () => {
+  const off = [productSlab({ active: false, max_qty: "5.500" })];
+  const result = await recordedBill(saleClient({ productSlabs: off }), { items: [slabLine()], payments: paid(540), productSlabAsBilled: true, allowRateOverride: true });
+  assert.equal(result.error, undefined, JSON.stringify(result.error));
+  assert.equal(result.invoiceItems[0].productSlabOfRecord.id, 21, "switched off and out of range since: still the slab's money");
+  const unknown = await recordedBill(saleClient({ productSlabs: [] }), { items: [slabLine()], payments: paid(540), productSlabAsBilled: true, allowRateOverride: true });
+  assert.equal(unknown.error, undefined);
+  assert.equal(unknown.invoiceItems[0].productSlabOfRecord, null, "a slab the product never had is the cashier's discount");
+  assert.equal(unknown.totalAmount, 540, "accepted as billed");
+});
+
+test("sync, edit and checkout all write and read the slab columns", () => {
+  const inserts = [...SOURCE.matchAll(/INSERT INTO sale_items \(([\s\S]*?)\)\s*VALUES/g)].map((match) => match[1]);
+  assert.equal(inserts.length, 4);
+  for (const columns of inserts) {
+    assert.match(columns, /product_slab_id, product_slab_type, product_slab_value, product_slab_min_qty/);
+  }
+  assert.match(SOURCE, /'product_slab_min_qty', si\.product_slab_min_qty,/);
+  assert.match(SOURCE, /si\.product_slab_id, si\.product_slab_type, si\.product_slab_value, si\.product_slab_min_qty,/);
+  assert.match(SOURCE, /productSlabAsBilled: true,/);
+  assert.match(SOURCE, /strictProductSlab: true,/);
+});
+
+// --- Discount Report --------------------------------------------------------------------------
+
+test("Discount Report: product slab money is its own kind, not a cashier's discount", async () => {
+  const { PGlite } = require("@electric-sql/pglite");
+  const db = new PGlite();
+  try {
+    await db.exec(`
+      CREATE TABLE products (id INTEGER PRIMARY KEY, product_name TEXT, unit TEXT);
+      CREATE TABLE inventory_batches (id INTEGER PRIMARY KEY, lot_name TEXT, batch_no TEXT, lot_size NUMERIC);
+      CREATE TABLE sales (
+        id INTEGER PRIMARY KEY, sale_date DATE, invoice_no TEXT, payment_mode TEXT, branch_id INTEGER,
+        sale_status TEXT, invoice_discount_amount NUMERIC(14,2), discount_rule_name TEXT
+      );
+      CREATE TABLE sale_items (
+        id INTEGER PRIMARY KEY, sale_id INTEGER, product_id INTEGER, quantity NUMERIC(14,3),
+        selling_rate NUMERIC(14,2), default_selling_rate NUMERIC(14,2), amount NUMERIC(14,2),
+        discount_amount NUMERIC(14,2), net_amount NUMERIC(14,2), profit NUMERIC(14,2),
+        lot_discount_id INTEGER, lot_discount_type TEXT, lot_discount_value NUMERIC(14,2),
+        combo_line_key VARCHAR(80), combo_id VARCHAR(80), combo_name VARCHAR(120), combo_kind VARCHAR(20),
+        combo_type VARCHAR(10), combo_qty NUMERIC(14,3), combo_price NUMERIC(14,2), line_index INTEGER,
+        product_slab_id INTEGER, product_slab_type VARCHAR(20), product_slab_value NUMERIC(12,2), product_slab_min_qty NUMERIC(12,3)
+      );
+      CREATE TABLE sale_batch_allocations (id SERIAL PRIMARY KEY, sale_item_id INTEGER, inventory_batch_id INTEGER, quantity NUMERIC(14,3));
+      INSERT INTO products VALUES (1, 'Apple', 'KG'), (2, 'Mango', 'KG'), (3, 'Kiwi', 'PIECE');
+      INSERT INTO inventory_batches VALUES (10, 'L1', 'B10', 20), (11, 'L2', 'B11', 20), (12, 'L3', 'B12', 20);
+
+      -- One bill, no bill discount:
+      --   Apple 6 kg @100, 10% slab (₹60) + ₹27 the cashier gave on top, drawn 4 + 2 from two lots.
+      --   Mango 10 kg @80, ₹5/kg slab (₹50).
+      --   Kiwi 4 @25 with a lot discount of 10% (₹10): a lot discount, as before.
+      --   Apple again on another bill: ₹5 a cashier gave, no slab.
+      INSERT INTO sales VALUES (1, '2026-12-03', 'FZ-1', 'CASH', 2, 'COMPLETED', 0, NULL);
+      INSERT INTO sales VALUES (2, '2026-12-03', 'FZ-2', 'CASH', 2, 'COMPLETED', 0, NULL);
+      INSERT INTO sale_items VALUES
+        (101, 1, 1, 6, 100, 100, 600, 87, 513, 100, NULL, NULL, 0, NULL, NULL, NULL, NULL, NULL, NULL, NULL, 0, 21, 'PERCENTAGE', 10, 5),
+        (102, 1, 2, 10, 80, 80, 800, 50, 750, 90, NULL, NULL, 0, NULL, NULL, NULL, NULL, NULL, NULL, NULL, 1, 22, 'PER_UNIT_AMOUNT', 5, 10),
+        (103, 1, 3, 4, 25, 25, 100, 10, 90, 20, 56, 'PERCENTAGE', 10, NULL, NULL, NULL, NULL, NULL, NULL, NULL, 2, NULL, NULL, NULL, NULL),
+        (201, 2, 1, 1, 100, 100, 100, 5, 95, 15, NULL, NULL, 0, NULL, NULL, NULL, NULL, NULL, NULL, NULL, 0, NULL, NULL, NULL, NULL);
+      INSERT INTO sale_batch_allocations (sale_item_id, inventory_batch_id, quantity)
+        VALUES (101, 10, 4), (101, 11, 2), (102, 12, 10), (103, 12, 4), (201, 10, 1);
+    `);
+    const result = await db.query(rules.DISCOUNT_REPORT_SQL, ["2026-12-01", "2026-12-31", 2]);
+    const got = result.rows.map((row) => ({
+      invoice: row.invoice_no,
+      product: row.product_name,
+      lot: row.lot_name,
+      kind: row.discount_kind,
+      label: row.discount_kind_label,
+      type: row.discount_type,
+      value: row.discount_value === null ? null : Number(row.discount_value),
+      item: Number(row.item_discount_amount),
+      slab: Number(row.product_slab_amount),
+      discount: Number(row.discount_amount),
+    })).sort((a, b) => `${a.invoice}${a.product}${a.lot}`.localeCompare(`${b.invoice}${b.product}${b.lot}`));
+    assert.deepEqual(got, [
+      { invoice: "FZ-1", product: "Apple", lot: "L1", kind: "PRODUCT_SLAB", label: "Product slab", type: "PERCENTAGE", value: 10, item: 58, slab: 40, discount: 58 },
+      { invoice: "FZ-1", product: "Apple", lot: "L2", kind: "PRODUCT_SLAB", label: "Product slab", type: "PERCENTAGE", value: 10, item: 29, slab: 20, discount: 29 },
+      { invoice: "FZ-1", product: "Kiwi", lot: "L3", kind: "LOT_DISCOUNT", label: "Lot discount", type: "PERCENTAGE", value: 10, item: 10, slab: 0, discount: 10 },
+      { invoice: "FZ-1", product: "Mango", lot: "L3", kind: "PRODUCT_SLAB", label: "Product slab", type: "PER_UNIT_AMOUNT", value: 5, item: 50, slab: 50, discount: 50 },
+      { invoice: "FZ-2", product: "Apple", lot: "L1", kind: null, label: null, type: null, value: null, item: 5, slab: 0, discount: 5 },
+    ]);
+    const slabTotal = got.reduce((sum, row) => sum + row.slab, 0);
+    assert.equal(slabTotal, 110, "₹60 + ₹50 of slab money; the ₹27 on top of the Apple slab stays the cashier's");
+  } finally {
+    await db.close();
+  }
 });
