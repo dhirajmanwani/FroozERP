@@ -126,6 +126,7 @@ import { DEFAULT_THEME_MODE, SYSTEM_DARK_QUERY, THEME_MODES, applyThemeMode, des
 import { buildCommandIndex, highlightSegments, searchCommands } from "./local/commandPalette";
 import { SHORTCUT_SHEET_CHORD, SHORTCUT_SHEET_STATUS, buildShortcutSheet, isProductSearchKey, isShortcutSheetChord } from "./local/keyboardShortcuts";
 import { WHATSAPP_OPENED, describeChatHandoff, initialWhatsappSelection } from "./local/whatsappHandoff";
+import { SALE_EDIT_CATALOG_SOURCE, buildSaleEditCatalog, failedSaleEditCatalog, saleEditLotChoices, saleEditLotLabel } from "./local/saleEditCatalog";
 import { RETURN_INVOICE_DEFAULT_DAYS, buildSaleReturnDraft, filterReturnInvoices, refundPerUnit, returnInvoiceListParams, saleReturnFingerprint, saleReturnPayload } from "./local/saleReturnDraft";
 import { CHECKOUT_GATE, cartEntryFits, cartLineProblem, chargeRefusalProblem, checkoutDateReasonDialog, checkoutGateDialog, checkoutGateRefusal, describeMandiTaxPanel, describeSavedBillRefreshFailure, editLineAmount, editedBillDateTime, lotLeftAfterCart, lotTapQuantity, resolveDateOverrideReason, resolvePosBillDateTime, saleEditTotals } from "./local/posCheckout";
 import { billDateHint, counterQuantityWithUnit, invoiceCloseLabel, lotShortMessage, orderSavedText, ordersNeedCheckingText, posRateLabel, posTileStockLine, returnInvoiceOptionLabel, returnItemsText, shouldShowLotFilters } from "./local/counterScreens";
@@ -3058,6 +3059,9 @@ function App() {
   const [editingSale, setEditingSale] = useState(null);
   const [saleEditLoading, setSaleEditLoading] = useState(false);
   const [saleEditError, setSaleEditError] = useState("");
+  // The products and lots the open edit is checked against, read from the bill's own side
+  // (local/saleEditCatalog.js): a cloud bill's ids never match this computer's SQLite ids.
+  const [saleEditCatalog, setSaleEditCatalog] = useState(null);
   // A bill that could not be opened, printed or cancelled, said in a window like the edit refusal
   // below instead of a browser alert: { title, message }.
   const [saleActionProblem, setSaleActionProblem] = useState(null);
@@ -9620,23 +9624,45 @@ function App() {
   const loadSaleForEdit = async (saleId) => {
     setSaleEditLoading(true);
     setSaleEditError("");
+    setSaleEditCatalog(null);
     try {
       if (isTauriRuntime() && (offlineMode || String(saleId || "").startsWith("invoice-") || String(saleId || "").startsWith("pos-invoice-"))) {
-        const snapshot = await loadLocalPosSale(saleId);
+        const [snapshot, reference] = await Promise.all([
+          loadLocalPosSale(saleId),
+          loadLocalReferenceSnapshot({ username: user?.username, deviceId: deviceInfo.device_id })
+            .then((value) => ({ ok: true, value }), (error) => ({ ok: false, error })),
+        ]);
         const localSale = localSnapshotToInvoice(snapshot);
         // A combo bill cannot be edited (the server and this computer refuse it too): say so here.
         if (saleHasCombos(localSale)) {
           setSaleEditError(COMBO_EDIT_REFUSAL);
           return;
         }
+        setSaleEditCatalog(reference.ok && reference.value
+          ? buildSaleEditCatalog({ source: SALE_EDIT_CATALOG_SOURCE.LOCAL, products: reference.value.products, lots: reference.value.inventory_lots })
+          : failedSaleEditCatalog({ source: SALE_EDIT_CATALOG_SOURCE.LOCAL, error: reference.error || new Error("this computer's stock list is not ready") }));
         setEditingSale(localSale);
         return;
       }
-      const response = await axios.get(`${API_URL}/sales/${saleId}`);
+      // The lots and products of a cloud bill come from the cloud too, read with the bill.
+      const [response, lotsResult, productsResult] = await Promise.all([
+        axios.get(`${API_URL}/sales/${saleId}`),
+        axios.get(`${API_URL}/inventory`, { params: { include_cancelled: true } }).then((value) => ({ ok: true, value }), (error) => ({ ok: false, error })),
+        axios.get(`${API_URL}/products`).then((value) => ({ ok: true, value }), (error) => ({ ok: false, error })),
+      ]);
       if (saleHasCombos(response.data)) {
         setSaleEditError(COMBO_EDIT_REFUSAL);
         return;
       }
+      const cloudLots = lotsResult.ok && Array.isArray(lotsResult.value?.data) ? lotsResult.value.data : null;
+      const cloudProducts = productsResult.ok && Array.isArray(productsResult.value?.data) ? productsResult.value.data : null;
+      setSaleEditCatalog(cloudLots && cloudProducts
+        ? buildSaleEditCatalog({ source: SALE_EDIT_CATALOG_SOURCE.CLOUD, products: cloudProducts, lots: cloudLots })
+        : failedSaleEditCatalog({
+          source: SALE_EDIT_CATALOG_SOURCE.CLOUD,
+          error: (!lotsResult.ok && lotsResult.error) || (!productsResult.ok && productsResult.error) || new Error("the server sent an unexpected list"),
+          products: cloudProducts || [],
+        }));
       setEditingSale(response.data);
     } catch (error) {
       // Said once, in the edit window below; the alert that repeated it is gone.
@@ -10222,30 +10248,8 @@ function App() {
       setSaleActionProblem({ title: "This bill can't be edited", message: "The bill has no number to open it by. Open it again from the sales list." });
       return;
     }
-    const localEligible = isTauriRuntime() && (
-      offlineMode ||
-      sale.sync_status ||
-      sale.offline_invoice_ref ||
-      sale.localSale ||
-      saleId.startsWith("invoice-") ||
-      saleId.startsWith("pos-invoice-")
-    );
+    // Products and lots are read by loadSaleForEdit, from the same side as the bill.
     const preloadTasks = [];
-    if (!products.length) preloadTasks.push(loadProducts());
-    if (!inventory.length && !localEligible) {
-      preloadTasks.push(
-        axios.get(`${API_URL}/inventory`, { params: { include_cancelled: true } })
-          .then((response) => setInventory((current) => preserveVerifiedLocalCollection(response.data, current)))
-      );
-    }
-    if (!inventory.length && localEligible) {
-      preloadTasks.push(
-        loadLocalReferenceSnapshot({ username: user?.username, deviceId: deviceInfo.device_id })
-          .then((snapshot) => {
-            if (snapshot) setInventory(snapshot.inventory_lots || []);
-          })
-      );
-    }
     if (!customers.length) preloadTasks.push(loadCustomerData());
     if (preloadTasks.length) await Promise.all(preloadTasks);
     await loadSaleForEdit(saleId);
@@ -12730,8 +12734,9 @@ function App() {
               }
               await Promise.all([loadSalesHistory(), loadDashboardData(), loadReports()]);
             }}
-            products={products.filter((product) => product.active !== false)}
-            inventory={inventory}
+            products={(saleEditCatalog?.products || []).filter((product) => product.active !== false)}
+            inventory={saleEditCatalog?.lots || []}
+            lotsProblem={saleEditCatalog?.status === "error" ? saleEditCatalog.message : saleEditCatalog ? "" : "The lots are still loading. Close this window and open the bill again."}
             canSaleDateEdit={hasRolePermission("sale_date_edit")}
             customers={customers.filter((customer) => customer.active !== false)}
             paymentSettings={settingsData.paymentSettings}
@@ -33123,7 +33128,7 @@ function SaleCancelModal({ approvalRoute, draft, onChange, onClose, onConfirm })
   );
 }
 
-function SaleEditModal({ canSaleDateEdit = false, chargeTypes = [], connectivityMode, customers = [], deviceInfo, inventory = [], invoice, offlineMode = false, onAddCustomer, onClose, onNotify = () => {}, onSaved, paymentSettings = {}, products, user }) {
+function SaleEditModal({ canSaleDateEdit = false, chargeTypes = [], connectivityMode, customers = [], deviceInfo, inventory = [], invoice, lotsProblem = "", offlineMode = false, onAddCustomer, onClose, onNotify = () => {}, onSaved, paymentSettings = {}, products, user }) {
   const activeCustomers = customers.filter((entry) => entry.active !== false);
   const walkInCustomer = activeCustomers.find((entry) => entry.system_account === true && String(entry.customer_name || "").toLowerCase().includes("walk-in")) || null;
   const customerFromAccount = (account) => account ? ({
@@ -33166,6 +33171,8 @@ function SaleEditModal({ canSaleDateEdit = false, chargeTypes = [], connectivity
     product_name: item.product_name,
     unit: item.unit,
     inventory_batch_id: item.inventory_batch_id || "",
+    // The lot this line was billed from, kept apart from the one chosen now, for "(on this bill)".
+    bill_lot_id: item.inventory_batch_id || "",
     lot_name: item.lot_name || "",
     lot_size: item.lot_size || "",
     quantity: item.quantity,
@@ -33217,11 +33224,8 @@ function SaleEditModal({ canSaleDateEdit = false, chargeTypes = [], connectivity
     ["CARD", "Card Amount"],
     ["BANK_TRANSFER", "Bank Transfer Amount"],
   ];
-  const activeLotsForProduct = (productId) => inventory.filter((lot) =>
-    inventoryIdsEqual(lot.product_id, productId) &&
-    Number(lot.remaining_qty ?? lot.balance_qty ?? 0) > 0 &&
-    !["CANCELLED", "INACTIVE"].includes(String(lot.batch_status || "ACTIVE").toUpperCase())
-  );
+  // Open lots with stock left. `inventory` is read from the bill's own side (local/saleEditCatalog.js).
+  const activeLotsForProduct = (productId) => saleEditLotChoices(inventory, productId).choices.map((choice) => choice.lot);
   // Added up line by line to the paisa, as POS adds up a new bill (local/posCheckout.js): opening an
   // edit and saving it unchanged must not move Net Payable.
   const { gross, itemDiscount } = saleEditTotals(items);
@@ -33311,7 +33315,7 @@ function SaleEditModal({ canSaleDateEdit = false, chargeTypes = [], connectivity
     updateItem(index, "selling_rate", Number(selectedLot.temporary_sale_rate || selectedLot.sale_rate || 0) > 0 ? Number(selectedLot.temporary_sale_rate || selectedLot.sale_rate || 0) : product.selling_rate);
   };
   const changeItemLot = (index, lotId) => {
-    const lot = inventory.find((entry) => String(entry.id) === String(lotId));
+    const lot = lotId ? inventory.find((entry) => inventoryIdsEqual(entry.id, lotId)) : null;
     if (!lot) {
       updateItem(index, "inventory_batch_id", "");
       updateItem(index, "lot_name", "");
@@ -33618,27 +33622,35 @@ function SaleEditModal({ canSaleDateEdit = false, chargeTypes = [], connectivity
               {availableProducts.map((product) => <option key={product.id} value={product.id}>{product.product_name}</option>)}
             </select>
           </div>
+          {lotsProblem && <div className="error-banner" role="alert">{lotsProblem}</div>}
           <DataTable headers={["Product", "Lot / Size", "Qty", "Rate", "Discount", "Net", ""]}>
             {items.map((item, index) => (
               <tr key={`${item.product_id}-${item.inventory_batch_id || "fifo"}-${index}`}>
                 <td className="primary-cell">
                   <select className="settings-table-input" value={item.product_id} onChange={(event) => changeItemProduct(index, event.target.value)}>
+                    {/* The line's own fruit is always an option: missing from the list, the box showed the first product instead. */}
+                    {!products.some((product) => inventoryIdsEqual(product.id, item.product_id)) && (
+                      <option value={item.product_id}>{item.product_name || `Product #${item.product_id}`}</option>
+                    )}
                     {products.map((product) => <option key={product.id} value={product.id}>{product.product_name}</option>)}
                   </select>
                   <small className="cell-note">{item.unit}</small>
                 </td>
                 <td>
-                  <select className="settings-table-input" value={item.inventory_batch_id || ""} onChange={(event) => changeItemLot(index, event.target.value)}>
-                    <option value="">Oldest lot first</option>
-                    {activeLotsForProduct(item.product_id).map((lot) => (
-                      <option key={lot.id} value={lot.id}>
-                        {(lot.lot_name || lot.batch_no || `Lot #${lot.id}`)}{lot.lot_size ? ` / ${lot.lot_size}` : ""} - Avl {Number(lot.remaining_qty ?? lot.balance_qty ?? 0).toLocaleString("en-IN", { maximumFractionDigits: 3 })}
-                      </option>
-                    ))}
-                    {item.inventory_batch_id && !activeLotsForProduct(item.product_id).some((lot) => String(lot.id) === String(item.inventory_batch_id)) && (
-                      <option value={item.inventory_batch_id}>{[item.lot_name, item.lot_size].filter(Boolean).join(" / ") || `Lot #${item.inventory_batch_id}`} - original lot</option>
-                    )}
-                  </select>
+                  {(() => {
+                    const lotChoices = saleEditLotChoices(inventory, item.product_id, { currentLotId: item.inventory_batch_id, billLotId: item.bill_lot_id });
+                    return (
+                      <select aria-label={`Lot of ${item.product_name || "this item"}`} className="settings-table-input" value={item.inventory_batch_id || ""} onChange={(event) => changeItemLot(index, event.target.value)}>
+                        <option value="">Oldest lot first</option>
+                        {lotChoices.choices.map((choice) => (
+                          <option key={choice.lot.id} value={choice.lot.id}>{saleEditLotLabel(choice)}</option>
+                        ))}
+                        {lotChoices.currentMissing && (
+                          <option value={item.inventory_batch_id}>{[item.lot_name, item.lot_size].filter(Boolean).join(" / ") || `Lot #${item.inventory_batch_id}`}{inventoryIdsEqual(item.inventory_batch_id, item.bill_lot_id) ? " (on this bill)" : ""}</option>
+                        )}
+                      </select>
+                    );
+                  })()}
                 </td>
                 <td><input className="table-input" min="0.001" step="0.001" type="number" value={item.quantity} onChange={(event) => updateItem(index, "quantity", event.target.value)} /></td>
                 <td><input className="settings-table-input" disabled={!canChangeRate} min="0.01" step="0.01" type="number" value={item.selling_rate} onChange={(event) => updateItem(index, "selling_rate", event.target.value)} /></td>
