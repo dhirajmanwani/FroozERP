@@ -40,7 +40,9 @@ test("Purchase Entry shows the note only for a new entry, and the save reports t
   const app = readFileSync(new URL("../App.jsx", import.meta.url), "utf8");
   assert.match(app, /supplierDayBillToJoin\(purchases, \{/);
   assert.match(app, /!editingPurchaseId && !purchaseCompleting/);
-  assert.match(app, /Will be added to bill #\$\{purchaseJoinPreview\.id\}/);
+  // Said as "Goes on bill #X" in the line under the supplier and date (local/purchaseEntryChoices.js).
+  assert.match(app, /joinPreview: purchaseJoinPreview,/);
+  assert.match(app, /editing: Boolean\(editingPurchaseId\) \|\| purchaseCompleting,/);
   const save = app.slice(app.indexOf("const savePurchase = async"), app.indexOf("const loadInvoice = async"));
   assert.match(save, /const purchaseResponse = await axios\.post\(/);
   assert.match(save, /joined: purchaseResponse\?\.data\?\.joined_existing_bill === true/);
