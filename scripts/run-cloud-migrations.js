@@ -145,6 +145,20 @@ const migrationFiles = [
   // `verifyDeclaredSchema` refuses to start the backend, and once it did the Accounts list would
   // 500 on the missing table. Needs only baseline tables.
   "backend/migrations/cloud/030_party_links.sql",
+  // 031 (3 Dec 2026) adds `purchases.rebate_manual` and `supplier_payments.rebate_manual` (a rebate
+  // the Owner or an Admin typed instead of the automatic one) and `supplier_payments.payment_group_id`
+  // (one payment over several bills: one row per bill sharing the id). All of it is declared in
+  // `initializeDatabase()`, which never runs on a hosted deployment, so without this file
+  // `verifyDeclaredSchema` refuses to start the backend, and once it did every purchase save and
+  // supplier payment would 500 on the missing column. Must run after 028.
+  "backend/migrations/cloud/031_day_payment_and_manual_rebate.sql",
+  // 032 (3 Dec 2026) creates `product_discount_slabs` (money off a fruit by quantity on the bill
+  // line, per product) and adds `sale_items.product_slab_id/type/value/min_qty` (the slab a line
+  // was priced by, as verified when billed; no foreign key, the bill keeps its own copy). All of it
+  // is declared in `initializeDatabase()`, which never runs on a hosted deployment, so without this
+  // file `verifyDeclaredSchema` refuses to start the backend, and once it did every bill would 500
+  // on the missing columns. Needs only baseline tables.
+  "backend/migrations/cloud/032_product_discount_slabs.sql",
 ];
 
 module.exports = { migrationFiles, deliberatelyNotRun };

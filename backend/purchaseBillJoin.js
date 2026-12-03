@@ -245,9 +245,101 @@ const lockSupplierDayBills = async (client, entry = {}) => {
   return result.rows.map((row) => ({ ...row, purchase_date: row.purchase_day || row.purchase_date }));
 };
 
+/**
+ * Joining a supplier's same-day bills that are already split (3 Dec 2026, `POST
+ * /api/v3/purchases/join-day`). Before the one-bill-per-day rule, two staff made two bills; the
+ * owner then had to pay them separately.
+ *
+ * The bills are the rows `lockSupplierDayBills` returns (one shop, one supplier, one day, not
+ * cancelled). The target is the oldest open bill; every other bill must pass the same rules a new
+ * entry would against it (`billJoinRefusal`), with the bill number carried forward: once a bill
+ * with a supplier bill number is taken, another number stays apart. A completed bill and a stock
+ * arrival are never joined together; the kind whose oldest open bill has something to join is
+ * joined, oldest first.
+ *
+ * @returns {{target: object|null, absorbed: object[], leftOut: {bill: object, reason: string}[]}}
+ */
+const billAsEntry = (bill, billNumber) => {
+  const status = upper(bill.purchase_bill_status) || "BILL_COMPLETED";
+  return {
+    companyId: bill.company_id,
+    branchId: bill.branch_id,
+    supplierId: bill.supplier_id,
+    purchaseDate: bill.purchase_date,
+    purchaseBillStatus: status,
+    purchaseType: OPEN_BILL_TYPE[status] || "",
+    billNumber,
+  };
+};
+
+const planDayBillJoin = (bills = []) => {
+  const sorted = (Array.isArray(bills) ? bills : []).slice().sort((left, right) => Number(left.id) - Number(right.id));
+  const statusOf = (bill) => upper(bill.purchase_bill_status) || "BILL_COMPLETED";
+  const plans = ["BILL_COMPLETED", "BILL_PENDING"].map((status) => {
+    const ofStatus = sorted.filter((bill) => statusOf(bill) === status);
+    const target = ofStatus.find((bill) => billJoinRefusal(bill, billAsEntry(bill, text(bill.bill_number))) === null);
+    if (!target) return null;
+    let number = text(target.bill_number);
+    const absorbed = [];
+    const reasons = new Map();
+    for (const bill of ofStatus) {
+      if (bill === target) continue;
+      const refusal = billJoinRefusal(bill, billAsEntry(target, number));
+      if (refusal === null) {
+        absorbed.push(bill);
+        if (!number && text(bill.bill_number)) number = text(bill.bill_number);
+      } else {
+        reasons.set(bill, refusal);
+      }
+    }
+    return { target, absorbed, reasons };
+  }).filter(Boolean);
+  const byTarget = (left, right) => Number(left.target.id) - Number(right.target.id);
+  const chosen = plans.filter((plan) => plan.absorbed.length > 0).sort(byTarget)[0] || plans.sort(byTarget)[0] || null;
+  if (!chosen) {
+    return {
+      target: null,
+      absorbed: [],
+      leftOut: sorted.map((bill) => ({ bill, reason: billJoinRefusal(bill, billAsEntry(bill, text(bill.bill_number))) || SEPARATE_BILL.PAID })),
+    };
+  }
+  const leftOut = sorted
+    .filter((bill) => bill !== chosen.target && !chosen.absorbed.includes(bill))
+    .map((bill) => ({
+      bill,
+      reason: statusOf(bill) !== statusOf(chosen.target) ? SEPARATE_BILL.STATUS_DIFFERS : chosen.reasons.get(bill) || SEPARATE_BILL.PAID,
+    }));
+  return { target: chosen.target, absorbed: chosen.absorbed, leftOut };
+};
+
+/** Why a bill was left out of a day's join, in the owner's words. */
+const dayJoinLeftOutMessage = ({ reason, bill, target } = {}) => {
+  const label = `Bill #${text(bill?.id)}`;
+  const into = target ? ` bill #${text(target.id)}` : " the day's bill";
+  switch (reason) {
+    case SEPARATE_BILL.STATUS_DIFFERS:
+      return upper(bill?.purchase_bill_status) === "BILL_PENDING"
+        ? `${label} is a stock arrival still waiting for its bill, so it was not joined to${into}. Complete it in Bills first.`
+        : `${label} is a completed bill, so it was not joined to the stock arrival${into}.`;
+    case SEPARATE_BILL.PAID:
+      return `${label} already has money paid on it, so it stays a separate bill.`;
+    case SEPARATE_BILL.BILL_NUMBER_DIFFERS:
+      return `${label} has a different supplier bill number (${text(bill?.bill_number)}), so it stays a separate bill.`;
+    case SEPARATE_BILL.CANCELLED:
+      return `${label} is cancelled.`;
+    case "LINES_UNPAIRED":
+      return `${label}'s fruits and stock lots do not match up, so it was left as it is.`;
+    case SEPARATE_BILL.NOT_SAME_SUPPLIER_DAY:
+    default:
+      return `${label} is not an open bill from this supplier on this day at this shop.`;
+  }
+};
+
 module.exports = {
   OPEN_BILL_TYPE,
   SEPARATE_BILL,
+  planDayBillJoin,
+  dayJoinLeftOutMessage,
   entryCanJoin,
   billJoinRefusal,
   choosePurchaseBillToJoin,

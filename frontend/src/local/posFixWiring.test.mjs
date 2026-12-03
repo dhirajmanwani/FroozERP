@@ -55,7 +55,7 @@ test("POS-5: a charge that could not be priced stops checkout and disables the c
 });
 
 test("POS-6: choosing Walk-in mid-bill keeps the bill's charges", () => {
-  const select = slice("const selectCustomer = (customerId) => {", "const newSyncId = ");
+  const select = slice("const selectCustomer = (customerId) => {", "const packingEnabled = ");
   assert.doesNotMatch(select, /setChargeSelections/);
 });
 

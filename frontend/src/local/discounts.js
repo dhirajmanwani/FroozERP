@@ -731,6 +731,36 @@ export const lineLotDiscountPart = (line) => {
   return roundMoney(perUnit * quantity);
 };
 
+/** Product slab kinds (owner, 3 Dec 2026): % off, or ₹ off each unit (per kg). */
+export const PRODUCT_SLAB_TYPES = Object.freeze(["PERCENTAGE", "PER_UNIT_AMOUNT"]);
+
+/**
+ * What a product slab takes off one unit at `rate`, 2 dp: PERCENTAGE round2(rate × v / 100),
+ * PER_UNIT_AMOUNT round2(min(v, rate)). Null when the rate or value cannot be used. The same
+ * rule as `productSlabPerUnit` in backend/discounts.js.
+ */
+export const productSlabPerUnit = (slab, rate) => {
+  const price = finiteOrNull(rate);
+  const value = finiteOrNull(slab?.discount_value);
+  const type = text(slab?.discount_type).toUpperCase();
+  if (price === null || price <= 0 || value === null || value <= 0) return null;
+  if (type === "PERCENTAGE") return roundMoney((price * Math.min(value, 100)) / 100);
+  if (type === "PER_UNIT_AMOUNT") return roundMoney(Math.min(value, price));
+  return null;
+};
+
+/**
+ * What a cart line's product slab takes off the line, 2 dp, at the line's own rate and quantity:
+ * the backend's `productSlabPart`. 0 when the line claims no slab or nothing can be read.
+ */
+export const lineProductSlabPart = (line) => {
+  if (canonicalInventoryId(line?.product_slab_id) === "" && text(line?.product_slab_type) === "") return 0;
+  const quantity = finiteOrNull(line?.quantity);
+  const perUnit = productSlabPerUnit({ discount_type: line?.product_slab_type, discount_value: line?.product_slab_value }, line?.selling_rate);
+  if (perUnit === null || quantity === null || quantity <= 0) return 0;
+  return roundMoney(perUnit * quantity);
+};
+
 /**
  * One line against the 5% rule -- `manualDiscountLine` in backend/discounts.js, to the paisa.
  * `percent` is the typed discount as a share of the line after its lot discount, or null when that
@@ -761,7 +791,9 @@ export const lineManualDiscount = (line) => {
       unreadable: true,
     };
   }
-  const lotPart = lineLotDiscountPart(line);
+  // What POS gave by itself -- the lot's discount or the product's slab, never both -- is not the
+  // cashier's, and is not what the 5% is measured on.
+  const lotPart = roundMoney(lineLotDiscountPart(line) + lineProductSlabPart(line));
   const base = roundMoney(roundMoney(quantity * rate) - lotPart);
   const manualPart = Math.max(0, roundMoney(discount - lotPart));
   const freeLimit = Math.max(0, roundMoney((base * MANUAL_DISCOUNT_FREE_PERCENT) / 100));

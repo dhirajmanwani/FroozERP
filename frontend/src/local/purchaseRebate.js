@@ -402,3 +402,127 @@ export const rebateExplanation = (decision, { money = defaultMoney } = {}) => {
       return { text: "Rebate not worked out.", isError: true };
   }
 };
+
+/**
+ * A rebate typed by the owner (3 Dec 2026): "automatic rebate if the bar of the rebate is empty or
+ * else I can type the rebate." Mirrors the manual-rebate functions of `backend/purchaseRebate.js`
+ * (same names, same numbers, same codes); the server decides what is saved and only the Owner or an
+ * Admin may send a typed rebate (`MANUAL_REBATE_NOT_ALLOWED`).
+ */
+export const MANUAL_REBATE_RULE_NAME = "Manual rebate";
+
+const MANUAL_REBATE_HELP = "Enter the rebate in rupees, such as 150, or leave the rebate box empty for the automatic rebate.";
+
+const roundPercentOf = (part, whole) => (whole > 0 ? roundPercent(part * 100 / whole) : 0);
+
+/** True for an empty rebate box: missing, null, or only spaces. */
+export const isBlankManualRebate = (value) => value === undefined || value === null || String(value).trim() === "";
+
+/**
+ * Read the rebate box: `{ given: false }` when empty (the automatic rebate), the typed rupees when
+ * it holds a number 0 or more, and an error (never "automatic", never 0) for anything else.
+ *
+ * @returns {{given: boolean, amount: number|null, error: null | {code: string, message: string}}}
+ */
+export const readManualRebate = (value) => {
+  if (isBlankManualRebate(value)) return { given: false, amount: null, error: null };
+  const textValue = String(value).trim().replace(/,/g, "").replace(/^₹\s*/, "");
+  const parsed = /^\d+(\.\d+)?$|^\.\d+$/.test(textValue) ? Number(textValue) : Number.NaN;
+  if (!Number.isFinite(parsed) || parsed < 0) {
+    return { given: false, amount: null, error: { code: "INVALID_MANUAL_REBATE", message: MANUAL_REBATE_HELP } };
+  }
+  return { given: true, amount: roundMoney(parsed), error: null };
+};
+
+/**
+ * The typed rebate on a bill being saved in Purchase Entry: it applies on "Paid now" and on credit,
+ * whatever the days. Above the bill's gross it is refused (`MANUAL_REBATE_TOO_HIGH`).
+ *
+ * @returns {{applies: boolean, manual: true, rebateAmount: number, netPayable: number, percent: number,
+ *   error: null | {code: string, message: string}}}
+ */
+export const decideManualBillRebate = ({ grossAmount, manualAmount, money = defaultMoney } = {}) => {
+  const gross = roundMoney(grossAmount);
+  const amount = finiteOrNaN(manualAmount);
+  const refused = (code, message) => ({ applies: false, manual: true, rebateAmount: 0, netPayable: gross, percent: 0, error: { code, message } });
+  if (!Number.isFinite(amount) || amount < 0) return refused("INVALID_MANUAL_REBATE", MANUAL_REBATE_HELP);
+  const rebate = roundMoney(amount);
+  if (rebate > gross + MONEY_TOLERANCE) {
+    return refused(
+      "MANUAL_REBATE_TOO_HIGH",
+      `The rebate of ${money(rebate)} is more than this bill of ${money(gross)}. Enter a smaller rebate, or leave the box empty for the automatic rebate.`,
+    );
+  }
+  return { applies: true, manual: true, rebateAmount: rebate, netPayable: roundMoney(gross - rebate), percent: roundPercentOf(rebate, gross), error: null };
+};
+
+/**
+ * A payment in Accounts against one bill with a typed rebate. The payment and the rebate together
+ * may not be more than is open on the bill (open as in `settleBillRebate`); the bill is settled
+ * when they cover it.
+ *
+ * @returns {{open: number, days: number, percent: number, rebateAmount: number, settles: boolean,
+ *   refusal: null | {code: string, message: string}}}
+ */
+export const settleBillManualRebate = ({ bill, paymentDate, paymentAmount, manualRebate, money = defaultMoney } = {}) => {
+  const gross = roundMoney(bill?.gross_amount);
+  const open = roundMoney(
+    gross
+      - roundMoney(bill?.rebate_amount)
+      - roundMoney(bill?.paid_amount)
+      - roundMoney(bill?.linked_paid)
+      - roundMoney(bill?.linked_rebate)
+      - roundMoney(bill?.general_paid),
+  );
+  const days = rebateDays(bill?.purchase_date, paymentDate);
+  const payment = finiteOrNaN(paymentAmount);
+  const rebate = finiteOrNaN(manualRebate);
+  const base = { open, days, percent: 0, rebateAmount: 0, settles: false, refusal: null };
+  if (!Number.isFinite(days)) return { ...base, refusal: { code: "INVALID_PAYMENT_DATE", message: "Enter the payment date." } };
+  if (open <= MONEY_TOLERANCE) {
+    return {
+      ...base,
+      refusal: {
+        code: "BILL_ALREADY_SETTLED",
+        message: "This bill is already settled. Record the payment without choosing a bill, or choose another bill.",
+      },
+    };
+  }
+  if (!Number.isFinite(rebate) || rebate < 0) return { ...base, refusal: { code: "INVALID_MANUAL_REBATE", message: MANUAL_REBATE_HELP } };
+  if (!Number.isFinite(payment) || payment < 0) return { ...base, refusal: { code: "INVALID_PAYMENT_AMOUNT", message: "Enter the amount paid." } };
+  const typed = roundMoney(rebate);
+  if (roundMoney(payment + typed) > open + MONEY_TOLERANCE) {
+    return {
+      ...base,
+      refusal: {
+        code: "PAYMENT_EXCEEDS_BILL",
+        message: `This bill has only ${money(open)} open, and ${money(payment)} paid with a ${money(typed)} rebate is more than that. `
+          + `Pay ${money(Math.max(0, roundMoney(open - typed)))} with this rebate, or record the rest without choosing a bill.`,
+      },
+    };
+  }
+  return {
+    ...base,
+    percent: roundPercentOf(typed, gross),
+    rebateAmount: typed,
+    settles: roundMoney(payment + typed) + MONEY_TOLERANCE >= open,
+  };
+};
+
+/**
+ * Share `total` over `amounts` in proportion to them, each share to the paisa and the last taking
+ * the remainder, so the shares add up to `total` exactly. How a typed rebate for several bills paid
+ * together is shared (by what is open on each).
+ */
+export const splitByAmounts = (total, amounts = []) => {
+  const list = (Array.isArray(amounts) ? amounts : []).map((value) => Math.max(0, roundMoney(value)));
+  const whole = roundMoney(total);
+  const sum = roundMoney(list.reduce((acc, value) => acc + value, 0));
+  let used = 0;
+  return list.map((value, index) => {
+    const isLast = index === list.length - 1;
+    const share = isLast ? roundMoney(whole - used) : sum > 0 ? roundMoney(whole * value / sum) : 0;
+    used = roundMoney(used + share);
+    return share;
+  });
+};

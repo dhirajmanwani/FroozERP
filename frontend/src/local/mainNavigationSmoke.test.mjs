@@ -21,7 +21,13 @@ test("every main navigation module has a render path and refresh path", () => {
     const component = appSource.match(new RegExp(`activeView === \\"${view}\\"[^\\n]*\\n\\s*<([A-Z]\\w+)`))?.[1];
     const componentStart = component ? appSource.indexOf(`function ${component}(`) : -1;
     const componentBody = componentStart >= 0 ? appSource.slice(componentStart, appSource.indexOf("\nfunction ", componentStart + 10)) : "";
-    const loadsOnMount = /useEffect\(\(\) => \{\n\s*if \(unavailableReason\) return;\n\s*load\w+\(\);/.test(componentBody);
+    const bodyOf = (name) => {
+      const start = appSource.indexOf(`function ${name}(`);
+      return start >= 0 ? appSource.slice(start, appSource.indexOf("\nfunction ", start + 10)) : "";
+    };
+    // A screen made of tabs (Discounts, 3 Dec 2026) loads in the panels it renders.
+    const panels = [...componentBody.matchAll(/<(\w+Panel)\b/g)].map(([, name]) => bodyOf(name));
+    const loadsOnMount = [componentBody, ...panels].some((body) => /useEffect\(\(\) => \{\n\s*if \(unavailableReason\) return;\n\s*load\w+\(\);/.test(body));
     assert.ok(dispatched || selfLoading || loadsOnMount, `${view} has no refresh path`);
   }
 });

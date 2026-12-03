@@ -200,6 +200,8 @@ export const DISCOUNT_TYPE_LABELS = freeze({
   FIXED_AMOUNT: "Rupees off per unit",
   PERCENTAGE: "Percent off",
   SPECIAL_RATE: "Fixed price",
+  // A product's quantity offer (3 Dec 2026): ₹ off each kg or piece.
+  PER_UNIT_AMOUNT: "Rupees off per unit",
 });
 
 /** A lot discount's state by date (`lotDiscountStatus` in local/discounts.js). */

@@ -558,7 +558,8 @@ test("no Settings section component was dropped in the move", () => {
   const components = [
     "AppearanceAccessibilitySettings", "BusinessSettingsSection", "PosSettingsSection",
     "PaymentSettingsSection", "WhatsAppSettingsSection", "MandiTaxSettings", "RebateSettings",
-    "SaleRateSettingsSection", "DiscountSettings", "PermissionSettings", "UserManagementSection",
+    // The bill-total discount card moved to the Discounts module on 3 Dec 2026 (still rendered there).
+    "SaleRateSettingsSection", "BillTotalDiscountPanel", "PermissionSettings", "UserManagementSection",
     "DeviceControlSettingsSection", "OperationalScopeManagement", "UpdateCenterSection",
     "SyncSettingsSection", "BackupSettings", "SystemInfoSection",
   ];

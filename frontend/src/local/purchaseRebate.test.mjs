@@ -1,13 +1,20 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { createRequire } from "node:module";
+import { existsSync } from "node:fs";
 import {
+  MANUAL_REBATE_RULE_NAME,
+  decideManualBillRebate,
   decidePaidNowRebate,
   isRebateDate,
   paidNowAmountDue,
   pickRebateRule,
   rebateDays,
   rebateExplanation,
+  readManualRebate,
+  settleBillManualRebate,
   settleBillRebate,
+  splitByAmounts,
 } from "./purchaseRebate.js";
 
 // The seeded slabs (server.js initializeDatabase), with NUMERIC text as Postgres sends it.
@@ -256,14 +263,16 @@ test("Purchase Entry and Pay Supplier use these rules, and the rebate dropdown i
   // Both summaries decide the rebate the same way.
   assert.equal(app.match(/decidePaidNowRebate\(\{\s*rules: purchaseRules\.rebateRules,/g)?.length, 2);
   // "Paid now" defaults to the bill after the automatic rebate, from the gross.
-  assert.match(app, /setPurchasePaidAmount\(paidNowDefault\(paidNowAmountDue\(\{/);
+  // A typed rebate (Owner/Admin, 3 Dec 2026) takes the place of the automatic one there.
+  assert.match(app, /setPurchasePaidAmount\(paidNowDefault\(typed && !typed\.error\s*\? typed\.netPayable\s*: paidNowAmountDue\(\{/);
   // A charge that cannot price itself stops the save.
   assert.match(app, /purchaseChargesProblem\(purchaseChargesPriced\)/);
   // Pay Supplier: the bill's rebate is the server's; a failed bill list is an error, not empty.
   const accountsStart = app.indexOf("function AccountsModule(");
   const accounts = app.slice(accountsStart, app.indexOf("\nfunction ", accountsStart + 1));
-  assert.match(accounts, /settleBillRebate\(\{ rules: rebateRules, bill: selectedBill/);
-  assert.match(accounts, /rebate_amount: !isSupplierPayment \? 0 : selectedBill \? 0 :/);
+  assert.match(accounts, /settleBillRebate\(\{ rules: billRebateRules\(selectedBill\), bill: selectedBill/);
+  assert.match(accounts, /const billRebateRules = \(bill\) => \(bill\?\.rebate_manual === true \? \[\] : rebateRules\);/);
+  assert.match(accounts, /rebate_amount: !isSupplierPayment \? 0 : selectedBill \|\| dayChoice \? 0 :/);
   assert.match(accounts, /openBills\.status === "error"/);
   assert.match(accounts, /accounts\/supplier-open-bills/);
 });
@@ -335,4 +344,83 @@ test("what the supplier's general payments already covered on a bill is not open
   assert.equal(preview.amountToSettle, 1460);
   assert.equal(preview.settles, true);
   assert.equal(preview.rebateAmount, 40);
+});
+
+// A typed rebate (3 Dec 2026): "automatic rebate if the bar of the rebate is empty or else I can
+// type the rebate." The same numbers and codes as backend/purchaseRebate.js, which saves them.
+
+test("the rebate box: empty is automatic, a number is the rebate, anything else is an error", () => {
+  for (const blank of [undefined, null, "", "   "]) assert.deepEqual(readManualRebate(blank), { given: false, amount: null, error: null });
+  assert.deepEqual(readManualRebate("150"), { given: true, amount: 150, error: null });
+  assert.deepEqual(readManualRebate(" ₹1,250.505 "), { given: true, amount: 1250.51, error: null });
+  assert.deepEqual(readManualRebate(0), { given: true, amount: 0, error: null }, "a typed 0 is a rebate of nothing, chosen");
+  for (const bad of ["abc", "-5", -5, "1e3", "12abc", Number.NaN]) {
+    const read = readManualRebate(bad);
+    assert.equal(read.given, false);
+    assert.equal(read.error.code, "INVALID_MANUAL_REBATE", String(bad));
+  }
+  assert.equal(MANUAL_REBATE_RULE_NAME, "Manual rebate");
+});
+
+test("a typed rebate on a bill applies whatever the payment, and never above the bill", () => {
+  const typed = decideManualBillRebate({ grossAmount: 1124, manualAmount: 100 });
+  assert.equal(typed.applies, true);
+  assert.equal(typed.rebateAmount, 100);
+  assert.equal(typed.netPayable, 1024);
+  assert.equal(typed.percent, 8.897);
+  const tooHigh = decideManualBillRebate({ grossAmount: 1124, manualAmount: 1124.01, money });
+  assert.equal(tooHigh.applies, false);
+  assert.equal(tooHigh.error.code, "MANUAL_REBATE_TOO_HIGH");
+  assert.equal(tooHigh.rebateAmount, 0);
+});
+
+test("a payment with a typed rebate: payment and rebate together never more than is open", () => {
+  const bill = { purchase_date: "2026-11-01", gross_amount: 1124, rebate_amount: 0, paid_amount: 0, linked_paid: 500, linked_rebate: 0, general_paid: 0 };
+  const clears = settleBillManualRebate({ bill, paymentDate: "2026-11-20", paymentAmount: 600, manualRebate: 24 });
+  assert.deepEqual([clears.open, clears.days, clears.rebateAmount, clears.settles, clears.refusal], [624, 19, 24, true, null]);
+  const part = settleBillManualRebate({ bill, paymentDate: "2026-11-20", paymentAmount: 100, manualRebate: 24 });
+  assert.equal(part.settles, false);
+  assert.equal(part.rebateAmount, 24);
+  const over = settleBillManualRebate({ bill, paymentDate: "2026-11-20", paymentAmount: 601, manualRebate: 24 });
+  assert.equal(over.refusal.code, "PAYMENT_EXCEEDS_BILL");
+  assert.equal(settleBillManualRebate({ bill, paymentDate: "", paymentAmount: 1, manualRebate: 1 }).refusal.code, "INVALID_PAYMENT_DATE");
+});
+
+test("a typed rebate over several bills is shared by what is open, the last taking the paisa", () => {
+  assert.deepEqual(splitByAmounts(100, [1000, 2000]), [33.33, 66.67]);
+  assert.deepEqual(splitByAmounts(10, [1, 1, 1]), [3.33, 3.33, 3.34]);
+  assert.deepEqual(splitByAmounts(5, [0, 0]), [0, 5]);
+});
+
+const backendRebatePath = new URL("../../../backend/purchaseRebate.js", import.meta.url);
+const backendRebate = existsSync(backendRebatePath) ? createRequire(import.meta.url)(backendRebatePath.pathname) : null;
+
+test("typed rebates agree with backend/purchaseRebate.js to the paisa", { skip: backendRebate ? false : "backend/purchaseRebate.js not present" }, () => {
+  for (const value of [undefined, "", " 12.345 ", "₹1,000", "0", "abc", "-1", 77]) {
+    const ours = readManualRebate(value);
+    const theirs = backendRebate.readManualRebate(value);
+    assert.deepEqual([ours.given, ours.amount, ours.error?.code || null], [theirs.given, theirs.amount, theirs.error?.code || null], String(value));
+  }
+  for (const [gross, typed] of [[1124, 100], [10700, 214.5], [500, 500], [500, 500.01], [0, 0], [333.33, 33.333]]) {
+    const ours = decideManualBillRebate({ grossAmount: gross, manualAmount: typed });
+    const theirs = backendRebate.decideManualBillRebate({ grossAmount: gross, manualAmount: typed });
+    assert.deepEqual(
+      [ours.applies, ours.rebateAmount, ours.netPayable, ours.percent, ours.error?.code || null],
+      [theirs.applies, theirs.rebateAmount, theirs.netPayable, theirs.percent, theirs.error?.code || null],
+      `${gross} / ${typed}`,
+    );
+  }
+  const bill = { purchase_date: "2026-11-01", gross_amount: "1124.00", rebate_amount: "0", paid_amount: "0", linked_paid: "500", linked_rebate: "0", general_paid: 0 };
+  for (const [payment, typed, date] of [[600, 24, "2026-11-03"], [100, 24, "2026-11-03"], [601, 24, "2026-11-03"], [1, 1, ""], [0, 624, "2026-11-01"]]) {
+    const ours = settleBillManualRebate({ bill, paymentDate: date, paymentAmount: payment, manualRebate: typed });
+    const theirs = backendRebate.settleBillManualRebate({ bill, paymentDate: date, paymentAmount: payment, manualRebate: typed });
+    assert.deepEqual(
+      [ours.open, ours.rebateAmount, ours.percent, ours.settles, ours.refusal?.code || null],
+      [theirs.open, theirs.rebateAmount, theirs.percent, theirs.settles, theirs.refusal?.code || null],
+      `${payment} / ${typed} / ${date}`,
+    );
+  }
+  for (const [total, amounts] of [[100, [1000, 2000]], [10, [1, 1, 1]], [5, [0, 0]], [99.99, [123.45, 678.9, 0.01]]]) {
+    assert.deepEqual(splitByAmounts(total, amounts), backendRebate.splitByAmounts(total, amounts));
+  }
 });

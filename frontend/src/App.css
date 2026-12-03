@@ -14610,3 +14610,140 @@ td.wrap-cell {
   color: var(--danger-ink);
   font-weight: 650;
 }
+
+/* "+" beside a bill line's quantity, and the row it opens under the line (local/cartLineAdd.js). */
+/* The table is fixed-layout, so the header cell sets the width: room for the box and the "+". */
+.cart-table th.cart-qty-head {
+  width: calc(104px * var(--font-scale, 1));
+}
+
+/* ...and the lot badge gives back what the "+" took, so the product name keeps its words whole. */
+.cart-table th:nth-child(2) {
+  width: 12%;
+}
+
+.pos-qty-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.pos-qty-row .table-input {
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.pos-qty-add {
+  flex: 0 0 auto;
+  display: grid;
+  place-items: center;
+  width: calc(28px * var(--font-scale, 1));
+  height: calc(28px * var(--font-scale, 1));
+  padding: 0;
+  border: 1px solid var(--line-strong, var(--line));
+  border-radius: 999px;
+  background: var(--card);
+  color: var(--accent);
+  cursor: pointer;
+}
+
+.pos-qty-add:hover,
+.pos-qty-add[aria-expanded="true"] {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+}
+
+.cart-table tr.pos-qty-add-row > td {
+  padding-top: 0;
+  background: var(--accent-wash, var(--veil));
+}
+
+.pos-qty-add-box {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  padding: 8px 0 2px;
+}
+
+.pos-qty-add-box label {
+  color: var(--ink-strong);
+  font-weight: 700;
+}
+
+.cart-table .pos-qty-add-box .table-input {
+  width: calc(96px * var(--font-scale, 1));
+  max-width: none;
+  flex: 0 0 auto;
+}
+
+.pos-qty-add-unit {
+  color: var(--ink-muted);
+  font-weight: 650;
+}
+
+.pos-qty-add-box .cell-note {
+  flex-basis: 100%;
+  text-align: right;
+}
+
+/* Discounts: the line under the three tabs sits clear of them (3 Dec 2026). */
+.discount-kind-tabs + .discount-kind-note {
+  margin-top: 10px;
+}
+
+/* All purchases: a supplier's same-day bills that can become one (3 Dec 2026). */
+.purchase-join-box {
+  display: grid;
+  gap: 6px;
+  margin: 4px 0 14px;
+  padding: 12px 14px;
+  border: 1px solid var(--accent-line);
+  border-radius: var(--radius-md);
+  background: var(--accent-wash);
+}
+.purchase-join-box ul {
+  display: grid;
+  gap: 6px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.purchase-join-box li {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
+  overflow-wrap: anywhere;
+}
+
+.purchase-join-box .purchase-join-more {
+  justify-self: start;
+}
+
+/* At Large and Extra Large text the cart is at least 920px wide (it scrolls sideways in its card),
+   so its figure columns grow with the text: "Discount" and a total like ₹1,250.00 stay on one line. */
+:root[data-app-font-size="large"] .cart-table th:nth-child(3),
+:root[data-app-font-size="extra-large"] .cart-table th:nth-child(3) {
+  width: calc(76px * var(--font-scale, 1));
+}
+:root[data-app-font-size="large"] .cart-table th.cart-discount-head,
+:root[data-app-font-size="extra-large"] .cart-table th.cart-discount-head {
+  width: calc(96px * var(--font-scale, 1));
+}
+:root[data-app-font-size="large"] .cart-table th:nth-last-child(2),
+:root[data-app-font-size="extra-large"] .cart-table th:nth-last-child(2) {
+  width: calc(100px * var(--font-scale, 1));
+}
+:root[data-app-font-size="large"] .cart-table td:nth-last-child(2),
+:root[data-app-font-size="extra-large"] .cart-table td:nth-last-child(2) {
+  white-space: nowrap;
+}
+
+/* A field beside one with a note under it (Accounts → Payments: the supplier's totals, the day's
+   bills) kept its box stretched to the taller row. Labels and boxes now line up at the top. */
+.form-grid > label {
+  align-content: start;
+}

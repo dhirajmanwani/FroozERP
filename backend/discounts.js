@@ -654,6 +654,269 @@ const lotDiscountOfRecord = ({ claim, discounts, lotId, productId }) => {
 };
 
 // ---------------------------------------------------------------------------------------------
+// Product slabs (owner, 3 Dec 2026)
+// ---------------------------------------------------------------------------------------------
+
+/**
+ * Money off a fruit when the customer takes more of it, set per product by quantity on the bill
+ * line ("5 kg or more: 10% off", "10 kg or more: ₹5 off per kg"). POS gives it by itself, with no
+ * approval, and it is never counted against the cashier's 5%. The bill-total slab still applies on
+ * top. A line takes a product slab or a lot discount, never both (POS gives the bigger one).
+ *
+ * The same rules, to the paisa, are `frontend/src/local/productSlabs.js` and
+ * `productSlabPerUnit`/`lineProductSlabPart` in `frontend/src/local/discounts.js`.
+ */
+const PRODUCT_SLAB_TYPES = Object.freeze(["PERCENTAGE", "PER_UNIT_AMOUNT"]);
+
+/** A quantity at 3 dp, half away from zero; 0 when it cannot be read. */
+const roundQuantity = (value) => {
+  const number = Number(value);
+  return Number.isFinite(number) ? Math.round((number + Number.EPSILON) * 1000) / 1000 : 0;
+};
+
+/** The upper end of a slab, or null for "and above" (null, blank and 0 all mean no limit). */
+const productSlabMaximum = (slab) => {
+  const maximum = finiteOrNull(slab?.max_qty);
+  return maximum === null || maximum === 0 ? null : roundQuantity(maximum);
+};
+
+const productSlabMinimum = (slab) => roundQuantity(finiteOrNull(slab?.min_qty) ?? 0);
+
+/** Is `quantity` inside the slab's range (ends included, 3 dp)? Says nothing about active or product. */
+const productSlabQuantityFits = (slab, quantity) => {
+  const qty = finiteOrNull(quantity);
+  if (qty === null || qty <= 0) return false;
+  const amount = roundQuantity(qty);
+  const minimum = productSlabMinimum(slab);
+  const maximum = productSlabMaximum(slab);
+  return minimum > 0 && minimum <= amount && (maximum === null || amount <= maximum);
+};
+
+/**
+ * What a product slab takes off one unit at `rate`, 2 dp: PERCENTAGE round2(rate × v / 100),
+ * PER_UNIT_AMOUNT round2(min(v, rate)). Null when the rate or value cannot be used.
+ */
+const productSlabPerUnit = (slab, rate) => {
+  const price = finiteOrNull(rate);
+  const value = finiteOrNull(slab?.discount_value);
+  const type = String(slab?.discount_type ?? "").trim().toUpperCase();
+  if (price === null || price <= 0 || value === null || value <= 0) return null;
+  if (type === "PERCENTAGE") return roundMoney((price * Math.min(value, 100)) / 100);
+  if (type === "PER_UNIT_AMOUNT") return roundMoney(Math.min(value, price));
+  return null;
+};
+
+/** Does this slab fit a line of this product and quantity? A switched-off slab never does. */
+const productSlabMatches = (slab, productId, quantity) => {
+  if (!slab || slab.active === false || !idsEqual(slab.product_id, productId)) return false;
+  return productSlabQuantityFits(slab, quantity);
+};
+
+/**
+ * The slab POS gives on a line: of those that fit, the one taking the most off the line at `rate`;
+ * a tie goes to the newest id. `{ slab, perUnit, amount }`, or `{ slab: null, perUnit: 0, amount: 0 }`.
+ */
+const matchProductSlab = (slabs, { productId, quantity, rate } = {}) => {
+  let best = null;
+  for (const slab of Array.isArray(slabs) ? slabs : []) {
+    if (!productSlabMatches(slab, productId, quantity)) continue;
+    const perUnit = productSlabPerUnit(slab, rate);
+    if (perUnit === null) continue;
+    const amount = roundMoney(perUnit * (finiteOrNull(quantity) ?? 0));
+    if (!best || amount > best.amount || (amount === best.amount && compareIds(slab.id, best.slab.id) > 0)) {
+      best = { slab, perUnit, amount };
+    }
+  }
+  return best || { slab: null, perUnit: 0, amount: 0 };
+};
+
+/**
+ * What a line's product slab takes off the line, 2 dp, at the line's own rate and quantity
+ * (`lineProductSlabPart` in the frontend). 0 for no slab, or one that cannot be priced.
+ */
+const productSlabPart = (productSlab, rate, quantity) => {
+  if (!productSlab) return 0;
+  const qty = finiteOrNull(quantity);
+  const perUnit = productSlabPerUnit(productSlab, rate);
+  if (perUnit === null || qty === null || qty <= 0) return 0;
+  return roundMoney(perUnit * qty);
+};
+
+/**
+ * A line's slab claim, read: `{ id, type, value }` with the id as opaque text, or null when the
+ * line claims none. A claim with an id is still a claim when its type or value are unreadable, so
+ * it is refused rather than ignored.
+ */
+const readProductSlabClaim = (item) => {
+  const id = canonicalId(item?.product_slab_id);
+  const typeText = String(item?.product_slab_type ?? "").trim().toUpperCase();
+  if (id === "" && typeText === "") return null;
+  return { id, type: typeText, value: finiteOrNull(item?.product_slab_value) };
+};
+
+const productSlabClaimShape = (claim) => {
+  if (!claim || canonicalId(claim.id) === "") return null;
+  const type = String(claim.type || "").trim().toUpperCase();
+  const value = finiteOrNull(claim.value);
+  if (!PRODUCT_SLAB_TYPES.includes(type) || value === null || value <= 0) return null;
+  return { id: canonicalId(claim.id), type, value: roundMoney(value) };
+};
+
+const productSlabSameShape = (shape, id, type, value) => (
+  idsEqual(id, shape.id)
+  && String(type ?? "").trim().toUpperCase() === shape.type
+  && finiteOrNull(value) !== null
+  && roundMoney(value) === shape.value
+);
+
+/**
+ * Whether a sale line's product-slab claim is a slab the product really has.
+ *
+ * `claim` is `{ id, type, value }` from the line; `slabs` are `product_discount_slabs` rows. A claim
+ * holds when a row has the same id, type and value (as money), is this product's, and `quantity`
+ * is inside its range -- and the row is active, or, for an edit, the sale being edited already
+ * carried that same slab (`priorClaims`, its `sale_items` rows), since a slab switched off since
+ * the sale does not make the sale wrong. The quantity must fit either way. Returns the row, or null.
+ */
+const verifyProductSlabClaim = ({ claim, slabs, productId, quantity, priorClaims = [] }) => {
+  const shape = productSlabClaimShape(claim);
+  if (!shape) return null;
+  const carried = (row) => (Array.isArray(priorClaims) ? priorClaims : []).some((prior) => (
+    productSlabSameShape(shape, prior?.product_slab_id, prior?.product_slab_type, prior?.product_slab_value)
+    && (prior?.product_id === undefined || prior?.product_id === null || idsEqual(prior.product_id, row.product_id))
+  ));
+  for (const row of Array.isArray(slabs) ? slabs : []) {
+    if (!row || !productSlabSameShape(shape, row.id, row.discount_type, row.discount_value)) continue;
+    if (productId !== undefined && productId !== null && !idsEqual(row.product_id, productId)) continue;
+    if (!productSlabQuantityFits(row, quantity)) continue;
+    if (row.active !== false) return row;
+    if (carried(row)) return row;
+  }
+  return null;
+};
+
+/**
+ * The product slab a recorded bill line names, if the product really has (or had) one of that
+ * shape: same id, type, value and product, whatever its status or range today. Used only on a
+ * desktop bill's sync, to tell the slab's part of a line's discount apart from the cashier's own;
+ * the bill is accepted as billed either way. Returns the row, or null.
+ */
+const productSlabOfRecord = ({ claim, slabs, productId }) => {
+  const shape = productSlabClaimShape(claim);
+  if (!shape) return null;
+  for (const row of Array.isArray(slabs) ? slabs : []) {
+    if (!row || !productSlabSameShape(shape, row.id, row.discount_type, row.discount_value)) continue;
+    if (productId !== undefined && productId !== null && !idsEqual(row.product_id, productId)) continue;
+    return row;
+  }
+  return null;
+};
+
+/** The columns a verified slab writes on `sale_items`, or all null when the line has none. */
+const productSlabColumns = (slab) => (slab
+  ? {
+    product_slab_id: slab.id ?? null,
+    product_slab_type: String(slab.discount_type ?? "").trim().toUpperCase() || null,
+    product_slab_value: finiteOrNull(slab.discount_value) === null ? null : roundMoney(slab.discount_value),
+    product_slab_min_qty: finiteOrNull(slab.min_qty) === null ? null : roundQuantity(slab.min_qty),
+  }
+  : { product_slab_id: null, product_slab_type: null, product_slab_value: null, product_slab_min_qty: null });
+
+const PRODUCT_SLAB_UNIT_WORDS = Object.freeze({ KG: "kg", PIECE: "piece", BOX: "box", DOZEN: "dozen" });
+const PRODUCT_SLAB_PLURALS = Object.freeze({ piece: "pieces", box: "boxes", dozen: "dozen", unit: "units" });
+const productSlabUnitWord = (unit) => {
+  const code = String(unit ?? "").trim().toUpperCase();
+  if (!code) return "unit";
+  return PRODUCT_SLAB_UNIT_WORDS[code] || code.toLowerCase();
+};
+
+/** "5 kg or more", "5 to 10 kg", "12 pieces or more" -- as the Discounts screen says it. */
+const describeProductSlabRange = (slab, unit) => {
+  const word = productSlabUnitWord(unit);
+  const plural = PRODUCT_SLAB_PLURALS[word] || word;
+  const minimum = finiteOrNull(slab?.min_qty);
+  const shown = (value) => (value === null ? "—" : String(roundQuantity(value)));
+  const maximum = productSlabMaximum(slab);
+  if (maximum === null) return `${shown(minimum)} ${minimum === 1 ? word : plural} or more`;
+  return `${shown(minimum)} to ${shown(maximum)} ${plural}`;
+};
+
+const hasAtMostDecimals = (number, places) => {
+  const scale = 10 ** places;
+  return Math.abs(number * scale - Math.round(number * scale)) < 1e-6;
+};
+
+/**
+ * A product slab from a request body, checked like `validateProductSlabDraft` in the frontend.
+ * `unit` is the product's: quantities are whole for anything not sold by the kg. Returns
+ * `{ slab }` (min_qty/max_qty at 3 dp, value at 2 dp) or `{ error }`. The product itself is the
+ * route's to find.
+ */
+const validateProductSlabInput = (body, { unit = "" } = {}) => {
+  const input = body || {};
+  const weighed = String(unit ?? "").trim().toUpperCase() === "KG";
+  const minimum = finiteOrNull(input.min_qty);
+  if (isBlank(input.min_qty)) return { error: `Type the quantity the offer starts at, like ${weighed ? "5 kg" : "12"}.` };
+  if (minimum === null || minimum <= 0 || !hasAtMostDecimals(minimum, 3)) return { error: "The starting quantity must be more than 0, up to 3 decimals." };
+  if (!weighed && !Number.isInteger(minimum)) return { error: "This item is sold whole: the starting quantity is a whole number." };
+  let maximum = null;
+  if (!isBlank(input.max_qty)) {
+    maximum = finiteOrNull(input.max_qty);
+    if (maximum === null || maximum <= 0 || !hasAtMostDecimals(maximum, 3)) return { error: "The upper quantity must be more than 0, or left empty for \"and more\"." };
+    if (!weighed && !Number.isInteger(maximum)) return { error: "This item is sold whole: the upper quantity is a whole number." };
+    if (roundQuantity(maximum) <= roundQuantity(minimum)) return { error: "The upper quantity must be more than the starting one." };
+  }
+  const type = String(input.discount_type ?? "").trim().toUpperCase();
+  if (!PRODUCT_SLAB_TYPES.includes(type)) return { error: "Choose % off or ₹ off per unit." };
+  const value = finiteOrNull(input.discount_value);
+  if (value === null || value <= 0 || roundMoney(value) <= 0) return { error: "Type the discount, more than 0." };
+  if (type === "PERCENTAGE" && value > 100) return { error: "A percentage cannot be more than 100%." };
+  return {
+    slab: {
+      min_qty: roundQuantity(minimum),
+      max_qty: maximum === null ? null : roundQuantity(maximum),
+      discount_type: type,
+      discount_value: roundMoney(value),
+      active: input.active !== false,
+    },
+  };
+};
+
+/** Two active slabs of one product overlap when some quantity would fit both (ends included). */
+const productSlabsOverlap = (left, right) => {
+  if (!left || !right || left.active === false || right.active === false) return false;
+  if (!idsEqual(left.product_id, right.product_id)) return false;
+  const leftMax = productSlabMaximum(left) ?? Number.POSITIVE_INFINITY;
+  const rightMax = productSlabMaximum(right) ?? Number.POSITIVE_INFINITY;
+  return productSlabMinimum(left) <= rightMax && productSlabMinimum(right) <= leftMax;
+};
+
+/** The active slab a candidate clashes with, or null. `excludeId` is the slab being edited. */
+const findProductSlabOverlap = (candidate, slabs, { excludeId = null } = {}) => {
+  if (!candidate || candidate.active === false) return null;
+  for (const slab of Array.isArray(slabs) ? slabs : []) {
+    if (!slab || slab.active === false) continue;
+    if (excludeId !== null && idsEqual(slab.id, excludeId)) continue;
+    if (productSlabsOverlap(candidate, slab)) return slab;
+  }
+  return null;
+};
+
+/** The 409 body for a slab that overlaps another of the same product. */
+const productSlabOverlapRefusal = (clash, unit) => ({
+  code: "PRODUCT_SLAB_OVERLAP",
+  message: `Overlaps '${describeProductSlabRange(clash, unit)}'. Change the range.`,
+  slab: clash || null,
+});
+
+/** A line that claims both a lot discount and a product slab: POS gives one or the other. */
+const productSlabWithLotDiscountRefusal = (productName) => ({
+  status: 400,
+  code: "PRODUCT_SLAB_WITH_LOT_DISCOUNT",
+  message: `${productName || "An item"} has both a lot discount and a quantity offer. A line gets one or the other - check the bill and try again.`,
+});
+
+// ---------------------------------------------------------------------------------------------
 // A cashier's own item discount (owner's rule, 30 Sep 2026)
 // ---------------------------------------------------------------------------------------------
 
@@ -685,28 +948,35 @@ const lotDiscountPart = (lotDiscount, rate, quantity) => {
  * One line against the 5% rule.
  *
  *   lotPart    = the line's lot discount (0 for none and for SPECIAL_RATE)
- *   manualPart = max(0, round2(discount_amount - lotPart))           -- the cashier's own
- *   base       = round2(round2(qty x rate) - lotPart)                 -- rate is the special price
+ *   slabPart   = the line's product slab (0 for none) -- `productSlabPart`, at this rate
+ *   autoPart   = round2(lotPart + slabPart)                          -- what POS gave by itself
+ *   manualPart = max(0, round2(discount_amount - autoPart))          -- the cashier's own
+ *   base       = round2(round2(qty x rate) - autoPart)                -- rate is the special price
  *                                                                        on a SPECIAL_RATE line
  *   freeLimit  = round2(base x 5 / 100)
  *   needsApproval when manualPart > round2(freeLimit + 0.01)
  *
+ * `productSlab` is the verified (or, on sync, of-record) slab row; without it the line is measured
+ * exactly as before slabs existed. A line has a lot discount or a product slab, never both.
+ *
  * A line whose quantity or rate cannot be read is not waved through as "no discount": if it carries
  * any discount at all it needs approval (`unreadable: true`).
  */
-const manualDiscountLine = ({ quantity, rate, discountAmount, lotDiscount = null } = {}) => {
+const manualDiscountLine = ({ quantity, rate, discountAmount, lotDiscount = null, productSlab = null } = {}) => {
   const qty = finiteOrNull(quantity);
   const price = finiteOrNull(rate);
   const discount = isBlank(discountAmount) ? 0 : finiteOrNull(discountAmount);
   if (qty === null || price === null || discount === null) {
-    return { lotPart: 0, manualPart: discount ?? 0, base: null, freeLimit: 0, needsApproval: discount === null || discount > 0, unreadable: true };
+    return { lotPart: 0, slabPart: 0, autoPart: 0, manualPart: discount ?? 0, base: null, freeLimit: 0, needsApproval: discount === null || discount > 0, unreadable: true };
   }
   const lotPart = lotDiscountPart(lotDiscount, price, qty);
-  const manualPart = Math.max(0, roundMoney(discount - lotPart));
-  const base = roundMoney(roundMoney(qty * price) - lotPart);
+  const slabPart = productSlabPart(productSlab, price, qty);
+  const autoPart = roundMoney(lotPart + slabPart);
+  const manualPart = Math.max(0, roundMoney(discount - autoPart));
+  const base = roundMoney(roundMoney(qty * price) - autoPart);
   const freeLimit = Math.max(0, roundMoney((base * MANUAL_DISCOUNT_FREE_PERCENT) / 100));
   const needsApproval = manualPart > roundMoney(freeLimit + MANUAL_DISCOUNT_TOLERANCE);
-  return { lotPart, manualPart, base, freeLimit, needsApproval, unreadable: false };
+  return { lotPart, slabPart, autoPart, manualPart, base, freeLimit, needsApproval, unreadable: false };
 };
 
 /**
@@ -798,6 +1068,7 @@ const manualDiscountTrace = (assessment) => ({
     rate: finiteOrNull(line.rate),
     discount_amount: finiteOrNull(line.discountAmount),
     lot_part: line.lotPart,
+    slab_part: line.slabPart ?? 0,
     manual_part: line.manualPart,
     free_limit: line.freeLimit,
     unreadable: line.unreadable === true,
@@ -833,8 +1104,11 @@ const discountChangedRefusal = (productName) => ({
  * (PGlite) and not a regex.
  *
  * Columns: sale_date, invoice_no, payment_mode, bill_discount_rule_name, product_name, unit,
- * lot_name, lot_size, discount_type, discount_value (the lot discount), quantity_sold,
- * gross_amount, item_discount_amount (line + special-rate difference), bill_discount_share,
+ * lot_name, lot_size, discount_type, discount_value (the lot discount, or the product slab's on a
+ * line priced by one), discount_kind ('LOT_DISCOUNT', 'PRODUCT_SLAB', or null for none of them),
+ * discount_kind_label ('Lot discount', 'Product slab', or null), quantity_sold, gross_amount,
+ * item_discount_amount (line + special-rate difference), product_slab_amount (the part of the item
+ * discount the product slab gave: POS's own, not a cashier's), bill_discount_share,
  * discount_amount (= item + bill share), net_amount (= gross - discount), profit_impact.
  */
 const DISCOUNT_REPORT_SQL = `
@@ -873,6 +1147,31 @@ const DISCOUNT_REPORT_SQL = `
       ib.lot_size,
       si.lot_discount_type,
       si.lot_discount_value,
+      -- A line takes a lot discount or a product slab, never both (3 Dec 2026).
+      CASE
+        WHEN si.product_slab_type IS NOT NULL THEN 'PRODUCT_SLAB'
+        WHEN si.lot_discount_type IS NOT NULL THEN 'LOT_DISCOUNT'
+        ELSE NULL
+      END AS discount_kind,
+      COALESCE(si.lot_discount_type, si.product_slab_type) AS offer_type,
+      CASE WHEN si.lot_discount_type IS NOT NULL THEN si.lot_discount_value ELSE si.product_slab_value END AS offer_value,
+      -- What the product slab took off the line, as POS priced it (backend/discounts.js
+      -- productSlabPart): per unit at the line's rate, 2 dp, times the quantity, 2 dp. Never more
+      -- than the line's discount, so the cashier's part beside it cannot go below 0.
+      CASE
+        WHEN si.product_slab_type IS NULL OR COALESCE(si.selling_rate, 0) <= 0 OR COALESCE(si.product_slab_value, 0) <= 0 THEN 0
+        ELSE LEAST(
+          COALESCE(si.discount_amount, 0),
+          ROUND(
+            si.quantity * CASE
+              WHEN si.product_slab_type = 'PERCENTAGE' THEN ROUND(si.selling_rate * LEAST(si.product_slab_value, 100) / 100, 2)
+              WHEN si.product_slab_type = 'PER_UNIT_AMOUNT' THEN ROUND(LEAST(si.product_slab_value, si.selling_rate), 2)
+              ELSE 0
+            END,
+            2
+          )
+        )
+      END AS line_slab_discount,
       CASE WHEN si.quantity > 0 THEN COALESCE(sba.quantity, si.quantity) / si.quantity ELSE 1 END AS lot_share,
       si.quantity,
       CASE
@@ -903,6 +1202,7 @@ const DISCOUNT_REPORT_SQL = `
       AND (
         COALESCE(si.discount_amount, 0) > 0
         OR si.lot_discount_id IS NOT NULL
+        OR si.product_slab_id IS NOT NULL
         OR rs.invoice_discount_amount > 0
       )
   )
@@ -915,11 +1215,14 @@ const DISCOUNT_REPORT_SQL = `
     unit,
     lot_name,
     lot_size,
-    lot_discount_type AS discount_type,
-    lot_discount_value AS discount_value,
+    offer_type AS discount_type,
+    offer_value AS discount_value,
+    discount_kind,
+    CASE discount_kind WHEN 'PRODUCT_SLAB' THEN 'Product slab' WHEN 'LOT_DISCOUNT' THEN 'Lot discount' ELSE NULL END AS discount_kind_label,
     ROUND(SUM(quantity * lot_share)::NUMERIC, 3) AS quantity_sold,
     ROUND(SUM(line_gross * lot_share)::NUMERIC, 2) AS gross_amount,
     ROUND(SUM(line_item_discount * lot_share)::NUMERIC, 2) AS item_discount_amount,
+    ROUND(SUM(line_slab_discount * lot_share)::NUMERIC, 2) AS product_slab_amount,
     ROUND(SUM(line_bill_discount * lot_share)::NUMERIC, 2) AS bill_discount_share,
     ROUND(SUM((line_item_discount + line_bill_discount) * lot_share)::NUMERIC, 2) AS discount_amount,
     ROUND(SUM((line_net - line_bill_discount) * lot_share)::NUMERIC, 2) AS net_amount,
@@ -927,7 +1230,7 @@ const DISCOUNT_REPORT_SQL = `
   FROM report_lines
   GROUP BY
     sale_date, invoice_no, payment_mode, discount_rule_name, product_name, unit,
-    lot_name, lot_size, lot_discount_type, lot_discount_value
+    lot_name, lot_size, offer_type, offer_value, discount_kind
   ORDER BY sale_date DESC, product_name, lot_name
 `;
 
@@ -941,6 +1244,7 @@ module.exports = {
   MANUAL_DISCOUNT_EXEMPT_ROLES,
   MANUAL_DISCOUNT_FREE_PERCENT,
   MANUAL_DISCOUNT_TOLERANCE,
+  PRODUCT_SLAB_TYPES,
   SLAB_PAYMENT_MODES,
   SLAB_TYPES,
   activeLotDiscount,
@@ -986,4 +1290,21 @@ module.exports = {
   validateLotDiscountInput,
   validateSlabInput,
   verifyLotDiscountClaim,
+  // Product slabs (3 Dec 2026)
+  describeProductSlabRange,
+  findProductSlabOverlap,
+  matchProductSlab,
+  productSlabColumns,
+  productSlabMatches,
+  productSlabOfRecord,
+  productSlabOverlapRefusal,
+  productSlabPart,
+  productSlabPerUnit,
+  productSlabQuantityFits,
+  productSlabWithLotDiscountRefusal,
+  productSlabsOverlap,
+  readProductSlabClaim,
+  roundQuantity,
+  validateProductSlabInput,
+  verifyProductSlabClaim,
 };

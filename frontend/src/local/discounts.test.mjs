@@ -454,7 +454,7 @@ const functionBody = (name) => {
 };
 
 test("the Discounts screens ask in the page, never with a browser box, and send no identity", () => {
-  for (const name of ["DiscountManagementModule", "DiscountSettings"]) {
+  for (const name of ["LotDiscountsPanel", "BillTotalDiscountPanel", "ProductSlabsPanel"]) {
     const body = functionBody(name);
     assert.doesNotMatch(body, /window\.(prompt|confirm)\(/, `${name} uses a browser prompt`);
     assert.doesNotMatch(body, /\balert\(/, `${name} uses alert()`);

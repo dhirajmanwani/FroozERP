@@ -187,7 +187,8 @@ import { resolveApiMode } from "./local/apiModeResolution";
 import { CLOUD_CALL_REFUSAL_CODES, createCloudCallGuard, createCloudCallRefusalError, evaluateCloudCall } from "./local/cloudCallGuard";
 import { UNKNOWN_COUNTER_SCOPE, counterMaySell, resolveCounterScope } from "./local/locationScope";
 import { applyChargesToTotals, buildChargesForBill } from "./local/otherCharges";
-import { decidePaidNowRebate, paidNowAmountDue, rebateExplanation, settleBillRebate } from "./local/purchaseRebate";
+import { decideManualBillRebate, decidePaidNowRebate, paidNowAmountDue, readManualRebate, rebateExplanation, settleBillManualRebate, settleBillRebate } from "./local/purchaseRebate";
+import { dayBillChoices, dayOfChoice, dayPaymentFields, dayPaymentReceipt, describeDayPreview, describeJoinResult, isDayChoice, joinableDayGroups, readRebateBox } from "./local/supplierDayPay";
 import { rebateFormulaPreview } from "./local/rebateFormula";
 import { purchaseBillView, purchaseEntryPaymentStatus, purchaseEntrySummary } from "./local/purchaseBillView";
 import { showSignInExitButton } from "./local/exitControls";
@@ -410,6 +411,8 @@ import { UNKNOWN_FIGURE, briefingCardFigure, customerDueCard, formatKnownFigure,
 import { UPI_BANK_PAYMENT_MODES, dayBookVoucherLabel, paymentReportTotals, saleGrossAmount, salesHistoryMoneyTotals } from "./local/salesReportTotals";
 import { checkoutFingerprint, heldApprovalFor, resolveCheckoutRef } from "./local/checkoutRetry";
 import { shouldRefreshAfterSync, shouldSyncAfterLocalSale, shouldSyncAfterPurchaseSave } from "./local/syncRefreshPolicy";
+import { lineAddQuantity, lineAddStart } from "./local/cartLineAdd";
+import { EMPTY_PRODUCT_SLAB_DRAFT, bestLineAutoPrice, buildProductSlabPayload, describeLineProductSlab, describeProductSlab, describeProductSlabOffer, describeProductSlabRange, findProductSlabOverlap, groupProductSlabs, lineOwnDiscount, matchProductSlab, productSlabClaim, productSlabDraftFrom, reconcileCartProductSlabs, repriceLineQuantity, validateProductSlabDraft } from "./local/productSlabs";
 import { SCALE_STATES, addScaleWeight, addedWeightMessage, createSteadiness, panEmptiedSince, scaleLineAfterWeight, describeScale, findScalePort, formatKg, isWeighedUnit, nextSteadiness, readSavedScalePort, saveScalePort, scaleLineQuantity, scaleQuantityFor, scaleTargetLine } from "./local/weighingScale";
 
 const isDesktopShell = () => Boolean(window.__TAURI_INTERNALS__ || window.__TAURI__);
@@ -2690,6 +2693,8 @@ function App() {
     brandIdentityStore.set(resolveBrandIdentity(business));
   }, [settingsData.businessSettings]);
   const [discountRules, setDiscountRules] = useState([]);
+  // Per-product quantity offers (local/productSlabs.js), active ones, for POS.
+  const [productDiscountSlabs, setProductDiscountSlabs] = useState([]);
   const [lotDiscounts, setLotDiscounts] = useState([]);
   const [customerPendingBills, setCustomerPendingBills] = useState({ summary: [], invoices: [] });
   // Kept so a failed read is shown as a failure on Pending Bills, not as an empty credit list.
@@ -2995,6 +3000,9 @@ function App() {
   const [purchaseLabourCharges, setPurchaseLabourCharges] = useState("");
   const [purchaseOtherCharges, setPurchaseOtherCharges] = useState("");
   const [purchasePaidAmount, setPurchasePaidAmount] = useState("");
+  // The rebate box on a bill (owner, 3 Dec 2026): empty = the automatic rebate; a number = that
+  // rebate, whatever the rules say. Owner or Admin only (the server refuses anyone else).
+  const [purchaseManualRebate, setPurchaseManualRebate] = useState("");
   const [purchaseBillStatus, setPurchaseBillStatus] = useState("BILL_COMPLETED");
   const [purchaseDate, setPurchaseDate] = useState(toDateKey(new Date()));
   const [temporarySaleRate, setTemporarySaleRate] = useState("");
@@ -3926,6 +3934,7 @@ function App() {
         setLocalDbStatus(localStatus);
         const bundle = snapshot?.settings_bundle;
         if (bundle && Array.isArray(bundle.lotDiscounts)) setLotDiscounts(bundle.lotDiscounts);
+        if (bundle && Array.isArray(bundle.productDiscountSlabs)) setProductDiscountSlabs(bundle.productDiscountSlabs.filter((slab) => slab.active !== false));
         if (bundle && Array.isArray(bundle.discountRules)) {
           setDiscountRules(bundle.discountRules.filter((rule) => rule.active !== false));
           setSettingsData((current) => ({
@@ -4789,6 +4798,16 @@ function App() {
     [chargeTypes, purchaseChargeRows]
   );
 
+  // The typed rebate's decision for a bill of `grossAmount`, or null for the automatic one. A box
+  // that is not a number is an error (never 0, never "automatic").
+  const canTypePurchaseRebate = ["Owner", "Admin"].includes(user?.role);
+  const typedPurchaseRebate = (grossAmount) => {
+    if (!canTypePurchaseRebate) return null;
+    const typed = readManualRebate(purchaseManualRebate);
+    if (typed.error) return { manual: true, applies: false, rebateAmount: 0, percent: 0, netPayable: grossAmount, error: typed.error };
+    return typed.given ? decideManualBillRebate({ grossAmount, manualAmount: typed.amount, money: (value) => currency.format(value) }) : null;
+  };
+
   const purchaseSummary = useMemo(() => {
     const quantity = Number(purchaseQuantity || 0);
     const rate = Number(purchaseRateInput || 0);
@@ -4827,7 +4846,7 @@ function App() {
     const mandiTaxAmount = basicAmount * mandiTaxPercent / 100;
     const grossAmount = basicAmount + mandiTaxAmount + freightCharges + labourCharges + otherCharges;
     // Picked by days from arrival to payment, never chosen (local/purchaseRebate.js).
-    const rebateDecision = decidePaidNowRebate({
+    const rebateDecision = typedPurchaseRebate(grossAmount) || decidePaidNowRebate({
       rules: purchaseRules.rebateRules,
       purchaseType,
       arrivalDate: purchaseDate,
@@ -4858,7 +4877,8 @@ function App() {
       costPerUnit: costPerUnitSummary([{ quantity, unit: selectedPurchaseProduct?.unit }], netPayable),
       paymentStatus: purchaseEntryPaymentStatus(netPayable, paidAmount),
     };
-  }, [expectedPurchaseRate, purchaseBillStatus, purchaseChargesPriced, purchaseDate, purchaseFreightCharges, purchaseLabourCharges, purchaseOtherCharges, purchasePaidAmount, purchasePaymentDate, purchaseQuantity, purchaseRateInput, purchaseRules, purchaseType, selectedPurchaseProduct]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- typedPurchaseRebate reads purchaseManualRebate and the role
+  }, [expectedPurchaseRate, purchaseBillStatus, purchaseChargesPriced, purchaseDate, purchaseFreightCharges, purchaseLabourCharges, purchaseManualRebate, purchaseOtherCharges, purchasePaidAmount, purchasePaymentDate, purchaseQuantity, purchaseRateInput, purchaseRules, purchaseType, selectedPurchaseProduct, user?.role]);
 
   const purchaseCartSummary = useMemo(() => {
     const items = completionLines ? keptLines(completionLines).map((line) => ({
@@ -4919,7 +4939,7 @@ function App() {
     const chargeLinesTotal = Number(purchaseChargesPriced.otherChargesAmount || 0);
     const otherCharges = typedOther + chargeLinesTotal;
     const grossAmount = basicAmount + mandiTaxAmount + freightCharges + labourCharges + otherCharges;
-    const rebateDecision = decidePaidNowRebate({
+    const rebateDecision = typedPurchaseRebate(grossAmount) || decidePaidNowRebate({
       rules: purchaseRules.rebateRules,
       purchaseType,
       arrivalDate: purchaseDate,
@@ -4953,13 +4973,18 @@ function App() {
       costPerUnit: costPerUnitSummary(items, netPayable),
       paymentStatus: purchaseEntryPaymentStatus(netPayable, paidAmount),
     };
-  }, [completionLines, editingPurchaseId, expectedPurchaseRate, purchaseBillStatus, purchaseCart, purchaseChargesPriced, purchaseDate, purchaseFreightCharges, purchaseLabourCharges, purchaseOtherCharges, purchasePaidAmount, purchasePaymentDate, purchaseQuantity, purchaseRateInput, purchaseRules, purchaseType, selectedPurchaseProduct]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- typedPurchaseRebate reads purchaseManualRebate and the role
+  }, [completionLines, editingPurchaseId, expectedPurchaseRate, purchaseBillStatus, purchaseCart, purchaseChargesPriced, purchaseDate, purchaseFreightCharges, purchaseLabourCharges, purchaseManualRebate, purchaseOtherCharges, purchasePaidAmount, purchasePaymentDate, purchaseQuantity, purchaseRateInput, purchaseRules, purchaseType, selectedPurchaseProduct, user?.role]);
 
   // The rebate line under the payment fields (local/purchaseRebate.js).
   const purchaseRebateDecision = (editingPurchaseId && !completionLines ? purchaseSummary : purchaseCartSummary).rebateDecision;
-  const purchaseRebateNote = purchaseRebateDecision
-    ? rebateExplanation(purchaseRebateDecision, { money: (value) => currency.format(value) })
-    : null;
+  const purchaseRebateNote = purchaseRebateDecision?.manual
+    ? (purchaseRebateDecision.error
+      ? { text: purchaseRebateDecision.error.message, isError: true }
+      : { text: `Your rebate ${currency.format(purchaseRebateDecision.rebateAmount)} (${purchaseRebateDecision.percent}%) is used instead of the automatic one.`, isError: false })
+    : purchaseRebateDecision
+      ? rebateExplanation(purchaseRebateDecision, { money: (value) => currency.format(value) })
+      : null;
 
   // Credit or Paid now. "Paid now" starts at the whole bill, mandi tax and charges included, less the
   // rebate the payment date earns. Worked out from the gross here: the summary's own net is still the
@@ -4969,12 +4994,16 @@ function App() {
     if (value === "CASH" && !String(purchasePaidAmount || "").trim()) {
       const paymentDay = purchasePaymentDate || toDateKey(new Date());
       if (!purchasePaymentDate) setPurchasePaymentDate(paymentDay);
-      setPurchasePaidAmount(paidNowDefault(paidNowAmountDue({
-        rules: purchaseRules.rebateRules,
-        arrivalDate: purchaseDate,
-        paymentDate: paymentDay,
-        grossAmount: (editingPurchaseId && !completionLines ? purchaseSummary : purchaseCartSummary).grossAmount,
-      })));
+      const billGrossAmount = (editingPurchaseId && !completionLines ? purchaseSummary : purchaseCartSummary).grossAmount;
+      const typed = typedPurchaseRebate(billGrossAmount);
+      setPurchasePaidAmount(paidNowDefault(typed && !typed.error
+        ? typed.netPayable
+        : paidNowAmountDue({
+          rules: purchaseRules.rebateRules,
+          arrivalDate: purchaseDate,
+          paymentDate: paymentDay,
+          grossAmount: billGrossAmount,
+        })));
     }
   };
 
@@ -5095,6 +5124,8 @@ function App() {
     setSettingsRules(nextPurchaseRules);
     setPurchaseRules(nextPurchaseRules);
     setDiscountRules((bundle.discountRules || []).filter((rule) => rule.active !== false));
+    // A bundle from before product slabs has no list: the till then gives none, as before.
+    setProductDiscountSlabs((Array.isArray(bundle.productDiscountSlabs) ? bundle.productDiscountSlabs : []).filter((slab) => slab.active !== false));
     setChargeTypes(readChargeTypes(bundle));
     setLotDiscounts(bundle.lotDiscounts || []);
     setProductDuplicateWarning(bundle.productDuplicateWarning || "");
@@ -5379,6 +5410,7 @@ function App() {
         paymentSettings: settingsPayload.paymentSettings || {},
         deviceControlSettings: settingsPayload.deviceControlSettings || {},
         discountRules: settingsPayload.discountRules || [],
+        productDiscountSlabs: settingsPayload.productDiscountSlabs || [],
         roles: settingsPayload.roles || [],
         users: settingsPayload.users || [],
         updateCenter: settingsPayload.updateCenter || {},
@@ -6327,6 +6359,7 @@ function App() {
       rebateRules: data.rebateRules || [],
     });
     setDiscountRules((data.discountRules || []).filter((rule) => rule.active !== false));
+    setProductDiscountSlabs((Array.isArray(data.productDiscountSlabs) ? data.productDiscountSlabs : []).filter((slab) => slab.active !== false));
     setChargeTypes(readChargeTypes(data));
     setSaleDesiredMargin(String(parseTargetMargin(nextSaleRateSettings.desired_margin_percent, 25)));
   };
@@ -6356,6 +6389,8 @@ function App() {
     if (lots.status === "fulfilled" && Array.isArray(lots.value.data)) setLotDiscounts(lots.value.data);
     if (rules.status === "fulfilled" && Array.isArray(rules.value.data)) setDiscountRules(rules.value.data.filter((rule) => rule.active !== false));
     const saleRateSettings = settings.status === "fulfilled" ? settings.value.data?.saleRateSettings : null;
+    const freshSlabs = settings.status === "fulfilled" ? settings.value.data?.productDiscountSlabs : null;
+    if (Array.isArray(freshSlabs)) setProductDiscountSlabs(freshSlabs.filter((slab) => slab.active !== false));
     if (saleRateSettings && typeof saleRateSettings === "object") {
       setSettingsData((current) => ({ ...current, saleRateSettings: { ...current.saleRateSettings, ...saleRateSettings } }));
     }
@@ -9266,6 +9301,7 @@ function App() {
     setPurchasePaymentMode("CASH");
     setPurchasePaymentReference("");
     setPurchasePaymentDate(toDateKey(new Date()));
+    setPurchaseManualRebate("");
     setPurchaseChargeRows([]);
     setPurchaseRemarks("");
     setPurchaseItemRemarks("");
@@ -9425,6 +9461,7 @@ function App() {
     const billMoneyProblem = () => {
       const chargesProblem = purchaseChargesProblem(purchaseChargesPriced);
       if (chargesProblem) return problem(chargesProblem);
+      if (purchaseRebateDecision?.manual && purchaseRebateDecision.error) return problem(purchaseRebateDecision.error.message, "purchase-rebate");
       if (purchaseType === "CASH" && Number(purchasePaidAmount || 0) <= 0) return problem("Enter the amount paid.", "purchase-paid");
       if (purchaseType === "CASH" && !/^\d{4}-\d{2}-\d{2}$/.test(String(purchasePaymentDate || ""))) {
         return problem("Choose the payment date.", "purchase-payment-date");
@@ -9533,6 +9570,11 @@ function App() {
         paid_amount: purchaseType === "CASH" ? purchasePaidAmount : 0,
         // No rebate rule is sent: the server picks the rule from purchase_date and payment_date.
         payment_date: purchaseType === "CASH" ? purchasePaymentDate : null,
+        // A typed rebate replaces the automatic one. On an edit an empty box is sent as "" (back to
+        // automatic); a new entry sends the key only when something is typed.
+        ...(canTypePurchaseRebate && purchaseBillStatus === "BILL_COMPLETED" && (String(purchaseManualRebate).trim() !== "" || editingPurchaseId)
+          ? { manual_rebate_amount: String(purchaseManualRebate).trim() }
+          : {}),
         purchase_type: purchaseType,
         payment_mode: purchaseType === "CASH" ? purchasePaymentMode : null,
         payment_reference_number: purchaseType === "CASH" ? purchasePaymentReference : null,
@@ -10065,6 +10107,8 @@ function App() {
     setPurchaseOtherCharges(String(typedOtherCharges(purchase)));
     setPurchaseChargeRows(purchaseChargeSelections(purchase.purchase_charges));
     setPurchasePaidAmount(String(purchase.paid_amount || ""));
+    // A rebate typed on this bill comes back in its box; an automatic one leaves the box empty.
+    setPurchaseManualRebate(purchase.rebate_manual === true ? String(Number(purchase.rebate_amount || 0)) : "");
     setPurchaseType(purchase.purchase_type || "CREDIT");
     setPurchasePaymentMode(purchase.payment_mode || "CASH");
     setPurchasePaymentReference(purchase.payment_reference_number || "");
@@ -10125,6 +10169,7 @@ function App() {
     setPurchaseChargeRows([]);
     setPurchasePaidAmount("");
     setPurchasePaymentDate(toDateKey(new Date()));
+    setPurchaseManualRebate("");
     setPurchaseRemarks(purchase.remarks || "");
     setPurchaseCart([]);
     resetPurchaseItemFields();
@@ -10151,6 +10196,7 @@ function App() {
     setPurchaseChargeRows([]);
     setPurchasePaidAmount("");
     setPurchasePaymentDate(toDateKey(new Date()));
+    setPurchaseManualRebate("");
     setPurchaseRemarks("");
     setPurchaseCart([]);
     resetPurchaseItemFields();
@@ -10205,6 +10251,7 @@ function App() {
     // Paid today unless changed; the rebate counts days from the arrival (purchase_date), never
     // from this bill date.
     setPurchasePaymentDate(toDateKey(new Date()));
+    setPurchaseManualRebate("");
     setPurchaseBillDate(toDateKey(new Date()));
   };
 
@@ -10219,6 +10266,28 @@ function App() {
         message: notice.text,
         source: "Purchases",
       });
+    }
+  };
+
+  // All purchases → "Join N bills of this day" (owner, 3 Dec 2026): a supplier's same-day bills made
+  // separately become one, so one payment clears them. The server keeps the oldest open bill and
+  // marks the others "Joined into bill #…"; nothing is deleted and stock does not move.
+  const joinDayBills = async (group) => {
+    clearPurchaseActionNotice();
+    const ok = await confirmDialog({
+      title: `Join ${group.count} bills of ${formatDisplayDate(group.day)}${group.supplierName ? ` from ${group.supplierName}` : ""}?`,
+      message: "They become one bill, so one payment clears them. The other bills stay in the history, marked joined. Stock does not change.",
+      confirmLabel: "Join bills",
+      cancelLabel: "Keep separate",
+    });
+    if (!ok) return;
+    try {
+      const joinWrite = createOperationalWrite(user, { supplier_id: group.supplierId, purchase_date: group.day, purchase_ids: group.billIds });
+      const response = await axios.post(`${SYNC_API_URL}/api/v3/purchases/join-day`, joinWrite.body, joinWrite.config);
+      await Promise.all([loadPurchases(), loadSupplierData(), loadAccounts(), loadAccountOutstanding()]).catch(() => null);
+      reportPurchaseAction(successNotice(describeJoinResult(response.data)));
+    } catch (error) {
+      reportPurchaseAction(errorNotice(getErrorMessage(error, "The bills could not be joined. Nothing was changed.")));
     }
   };
 
@@ -11975,6 +12044,7 @@ function App() {
                     onCancel={cancelPurchase}
                     onComplete={completePendingPurchase}
                     onEdit={editPurchase}
+                    onJoinDay={["Owner", "Admin"].includes(user.role) ? joinDayBills : null}
                     onQueryChange={setPurchaseFinderQuery}
                     onReload={loadPurchases}
                     onSearchServer={searchPurchasesOnServer}
@@ -12250,6 +12320,13 @@ function App() {
                               <Field label="Reference"><input placeholder="UPI or cheque no." value={purchasePaymentReference} onChange={(event) => setPurchasePaymentReference(event.target.value)} /></Field>
                             </div>
                           )}
+                          {canTypePurchaseRebate && purchaseBillStatus === "BILL_COMPLETED" && (
+                            <div className="bill-field-row">
+                              <Field label="Rebate ₹ (empty = automatic)">
+                                <input id="purchase-rebate" inputMode="decimal" min="0" placeholder="Automatic" step="0.01" type="number" value={purchaseManualRebate} onChange={(event) => setPurchaseManualRebate(event.target.value)} />
+                              </Field>
+                            </div>
+                          )}
                           {/* The rebate is picked by days from arrival to payment, not chosen. Said in one
                               line; a date that cannot be read is an error, never "0%". */}
                           {!purchasePlan.arrivalOnly && purchaseRebateNote && (
@@ -12394,6 +12471,7 @@ function App() {
               deviceInfo={deviceInfo}
               discountRules={discountRules}
               lotDiscounts={lotDiscounts}
+              productSlabs={productDiscountSlabs}
               onDiscountsStale={reloadPosDiscounts}
               inventory={posShelf.loaded ? posShelf.inventoryLots : inventory}
               counterScope={counterScope}
@@ -12473,6 +12551,16 @@ function App() {
           {activeView === "discounts" && (
             <DiscountManagementModule
               canManage={canManageRates}
+              products={products}
+              saleRateSettings={settingsData.saleRateSettings}
+              onRulesChanged={async () => {
+                // POS reads bill slabs from `discountRules`, product slabs from
+                // `productDiscountSlabs` and the bill-slab switch from the settings bundle; all are
+                // refreshed, quietly -- each panel reports its own save.
+                const results = await Promise.allSettled([loadDiscountRules(), loadSettingsData()]);
+                if (isTauriRuntime()) runSyncNow({ force: true }).catch(() => null);
+                return results.every((result) => result.status === "fulfilled");
+              }}
               // The list this screen loaded is the one POS gives, so POS takes it as is.
               onDiscountsLoaded={setLotDiscounts}
               onSaved={() => {
@@ -12595,14 +12683,6 @@ function App() {
                 onCheckConnection={() => performConnectivityCheck("settings-sync-check", { force: true, timeoutMs: 3500 })}
                 onConnectivityModeChange={changeConnectivityMode}
                 onApproveCloudDevice={approveCloudDevice}
-                discountUnavailableReason={discountUnavailableReason}
-                onDiscountRulesChanged={async () => {
-                  // POS reads slabs from `discountRules` and on/off from the settings bundle; both
-                  // are refreshed, quietly -- the settings card reports its own save.
-                  const results = await Promise.allSettled([loadDiscountRules(), loadSettingsData()]);
-                  if (isTauriRuntime()) runSyncNow({ force: true }).catch(() => null);
-                  return results.every((result) => result.status === "fulfilled");
-                }}
                 // Never rejects, and never lets one failed read fail the other two.
                 //
                 // Twenty settings handlers await this inside the same try as their own write, so a
@@ -16591,6 +16671,7 @@ function PurchaseFinder({
   onCancel,
   onComplete,
   onEdit,
+  onJoinDay = null,
   onQueryChange,
   onReload,
   onSearchServer,
@@ -16640,6 +16721,10 @@ function PurchaseFinder({
     [query.from, query.search, query.to, status, visibleRows]
   );
   const note = purchaseFinderNote({ searching, serverSearch: found });
+  // A supplier's bills of one day, two or more: "Join" makes them one bill, so one payment clears them.
+  const [showAllJoins, setShowAllJoins] = useState(false);
+  // Newest day first, so the bills just entered are on top.
+  const joinGroups = useMemo(() => [...joinableDayGroups(bills).values()].sort((left, right) => right.day.localeCompare(left.day)), [bills]);
   const chips = canSeeCompleted ? PURCHASE_FINDER_STATUSES : PURCHASE_FINDER_STATUSES.filter((chip) => chip.value === "PENDING");
   const update = (changes) => onQueryChange({ ...query, ...changes });
   const failedLoad = loadState.status === "failed";
@@ -16688,6 +16773,25 @@ function PurchaseFinder({
         ))}
       </div>
       <p className={`purchase-finder-note is-${note.tone}`} role={note.tone === "error" ? "alert" : "status"}>{note.text}</p>
+      {onJoinDay && joinGroups.length > 0 && (
+        <section aria-label="Same-day bills that can become one" className="purchase-join-box">
+          <strong>One supplier, one day, more than one bill</strong>
+          <span className="form-note">Join them into one bill, so one payment clears them all.</span>
+          <ul>
+            {(showAllJoins ? joinGroups : joinGroups.slice(0, 3)).map((group) => (
+              <li key={group.key}>
+                <span>{`${group.supplierName || "Supplier"} · ${formatDisplayDate(group.day)} · ${group.count} bills`}</span>
+                <button className="table-action" onClick={() => onJoinDay(group)} type="button">Join</button>
+              </li>
+            ))}
+          </ul>
+          {joinGroups.length > 3 && (
+            <button className="table-action purchase-join-more" onClick={() => setShowAllJoins(!showAllJoins)} type="button">
+              {showAllJoins ? "Show fewer" : `Show all ${joinGroups.length} days`}
+            </button>
+          )}
+        </section>
+      )}
       {failedLoad && (
         <div className="error-banner" role="alert">
           {`${loadState.message || "The purchases could not be loaded."} What is shown may be out of date.`}{" "}
@@ -18914,7 +19018,317 @@ function SaleRateCombos({ desiredMargin = "", onSaved, products = [], rates = []
   );
 }
 
-function DiscountManagementModule({ canManage = false, onDiscountsLoaded, onSaved, unavailableReason = null }) {
+/**
+ * Discounts (owner, 3 Dec 2026: "simple, sophisticated and proper; shouldnt create any confusion").
+ * Every discount POS gives by itself lives here, one tab per place the money comes off:
+ *
+ *   - On the bill total: money off the whole bill by its total (moved here from Settings).
+ *   - On a product: money off when a customer takes more of one fruit (local/productSlabs.js).
+ *   - On a lot: money off one lot of fruit, as before.
+ *
+ * The three panels stay mounted (hidden when not chosen), so a half-typed form survives a tab change.
+ */
+const DISCOUNT_KINDS = Object.freeze([
+  { id: "BILL", label: "On the bill total", note: "Money off the whole bill when its total is in a range, like ₹1,000 or more." },
+  { id: "PRODUCT", label: "On a product", note: "Money off when a customer buys more of one fruit, like 5 kg or more." },
+  { id: "LOT", label: "On a lot", note: "Money off one lot of fruit: ₹ off, % off, or a fixed price." },
+]);
+const DISCOUNT_TAB_STORAGE_KEY = "froozerp_discounts_tab";
+
+function DiscountManagementModule({ canManage = false, onDiscountsLoaded, onRulesChanged, onSaved, products = [], saleRateSettings = {}, unavailableReason = null }) {
+  const [kind, setKind] = useState(() => {
+    try {
+      const stored = localStorage.getItem(DISCOUNT_TAB_STORAGE_KEY);
+      return DISCOUNT_KINDS.some((item) => item.id === stored) ? stored : DISCOUNT_KINDS[0].id;
+    } catch {
+      return DISCOUNT_KINDS[0].id;
+    }
+  });
+  const choose = (id) => {
+    setKind(id);
+    try { localStorage.setItem(DISCOUNT_TAB_STORAGE_KEY, id); } catch { /* remembered for this visit only */ }
+  };
+  const chosen = DISCOUNT_KINDS.find((item) => item.id === kind) || DISCOUNT_KINDS[0];
+  return (
+    <section className="settings-layout">
+      <ModuleCard eyebrow="Pricing" title="Discounts" subtitle="POS gives these by itself. A lot's discount and a product's offer never add up on one item: the bigger one is given. The bill-total discount comes on top.">
+        <div aria-label="Where the money comes off" className="account-tabs discount-kind-tabs" role="tablist">
+          {DISCOUNT_KINDS.map((item) => (
+            <button
+              aria-controls={`discount-panel-${item.id}`}
+              aria-selected={kind === item.id}
+              className={kind === item.id ? "account-tab account-tab-active" : "account-tab"}
+              id={`discount-tab-${item.id}`}
+              key={item.id}
+              onClick={() => choose(item.id)}
+              role="tab"
+              type="button"
+            >
+              {item.label}
+            </button>
+          ))}
+        </div>
+        <p className="form-note discount-kind-note">{chosen.note}</p>
+        <div aria-labelledby="discount-tab-BILL" hidden={kind !== "BILL"} id="discount-panel-BILL" role="tabpanel">
+          <BillTotalDiscountPanel canManage={canManage} onChanged={onRulesChanged} saleRateSettings={saleRateSettings} unavailableReason={unavailableReason} />
+        </div>
+        <div aria-labelledby="discount-tab-PRODUCT" hidden={kind !== "PRODUCT"} id="discount-panel-PRODUCT" role="tabpanel">
+          <ProductSlabsPanel canManage={canManage} onChanged={onRulesChanged} products={products} unavailableReason={unavailableReason} />
+        </div>
+        <div aria-labelledby="discount-tab-LOT" hidden={kind !== "LOT"} id="discount-panel-LOT" role="tabpanel">
+          <LotDiscountsPanel canManage={canManage} onDiscountsLoaded={onDiscountsLoaded} onSaved={onSaved} unavailableReason={unavailableReason} />
+        </div>
+      </ModuleCard>
+    </section>
+  );
+}
+
+/** Discounts → On a product: each fruit's own quantity offers ("5 kg or more → 10% off"). */
+function ProductSlabsPanel({ canManage = false, onChanged, products = [], unavailableReason = null }) {
+  const [slabs, setSlabs] = useState([]);
+  const [load, setLoad] = useState({ status: "idle", message: "" });
+  const [productId, setProductId] = useState("");
+  const [draft, setDraft] = useState(EMPTY_PRODUCT_SLAB_DRAFT);
+  const [editingId, setEditingId] = useState(null);
+  const [attempted, setAttempted] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const [saveError, setSaveError] = useState("");
+  const [notice, setNotice] = useState("");
+  const [busy, setBusy] = useState(null);
+
+  const loadSlabs = async () => {
+    setLoad((current) => ({ ...current, status: "loading", message: "" }));
+    try {
+      const response = await axios.get(`${API_URL}/product-discount-slabs`, { params: { include_inactive: "true" } });
+      if (!Array.isArray(response.data)) throw new Error("the server sent something that is not a list");
+      setSlabs(response.data);
+      setLoad({ status: "ready", message: "" });
+      return true;
+    } catch (error) {
+      setLoad({ status: "failed", message: `Product offers could not be loaded (${getErrorMessage(error, error?.message || "no answer from the server")}). Nothing here is current.` });
+      return false;
+    }
+  };
+
+  useEffect(() => {
+    if (unavailableReason) return;
+    loadSlabs();
+  }, [unavailableReason]);
+
+  const choices = (Array.isArray(products) ? products : [])
+    .filter((item) => item && item.active !== false)
+    .sort((left, right) => String(left.product_name || "").localeCompare(String(right.product_name || "")));
+  const product = choices.find((item) => inventoryIdsEqual(item.id, productId)) || null;
+  const unit = product?.unit || "";
+  const unitText = unitWord(unit);
+  const rate = Number(product?.selling_rate) > 0 ? Number(product.selling_rate) : null;
+  const disabled = !canManage || Boolean(unavailableReason);
+  const failed = load.status === "failed";
+  const firstLoad = (load.status === "idle" || load.status === "loading") && slabs.length === 0;
+  const groups = groupProductSlabs(slabs, products);
+  const fieldErrors = attempted ? validateProductSlabDraft(draft, { unit, rate }) : {};
+  const overlap = attempted && product && Object.keys(fieldErrors).length === 0
+    ? findProductSlabOverlap({ ...draft, product_id: product.id }, slabs, { ignoreId: editingId })
+    : null;
+  const refusals = [
+    ...(attempted && !product ? ["Choose a fruit."] : []),
+    ...Object.values(fieldErrors),
+    ...(overlap ? [`This overlaps '${describeProductSlabRange(overlap, unit)}' on ${product?.product_name}. Change the quantities.`] : []),
+  ];
+  // What the offer means at its first quantity, in rupees, so the owner sees it before saving.
+  const exampleQty = Number(draft.min_qty);
+  const example = product && rate !== null && Number.isFinite(exampleQty) && exampleQty > 0 && Object.keys(validateProductSlabDraft(draft, { unit, rate })).length === 0
+    ? matchProductSlab([{ ...buildProductSlabPayload({ ...draft, product_id: product.id }), id: "draft" }], { productId: product.id, quantity: exampleQty, rate })
+    : null;
+
+  const resetForm = () => {
+    setEditingId(null);
+    setDraft(EMPTY_PRODUCT_SLAB_DRAFT);
+    setAttempted(false);
+    setSaveError("");
+  };
+
+  const startEdit = (slab) => {
+    setEditingId(slab.id);
+    setProductId(String(slab.product_id));
+    setDraft(productSlabDraftFrom(slab));
+    setAttempted(false);
+    setSaveError("");
+    setNotice("");
+    focusField("product-slab-min");
+  };
+
+  const write = async (slabId, body) => (slabId === null
+    ? axios.post(`${API_URL}/product-discount-slabs`, body)
+    : axios.put(`${API_URL}/product-discount-slabs/${encodeURIComponent(String(slabId))}`, body));
+
+  const afterChange = async (text) => {
+    const reloaded = await loadSlabs();
+    const refreshed = await Promise.resolve(onChanged?.()).catch(() => false);
+    setNotice(`${text}${reloaded ? " Counters pick it up at their next sync." : " The list could not be refreshed."}${refreshed === false ? " POS on this computer could not refresh; open it again to check." : ""}`);
+  };
+
+  const saveSlab = async () => {
+    setAttempted(true);
+    setSaveError("");
+    setNotice("");
+    if (disabled || saving || !product) return;
+    if (Object.keys(validateProductSlabDraft(draft, { unit, rate })).length > 0) return;
+    if (findProductSlabOverlap({ ...draft, product_id: product.id }, slabs, { ignoreId: editingId })) return;
+    const body = buildProductSlabPayload({ ...draft, product_id: product.id });
+    setSaving(true);
+    try {
+      await write(editingId, body);
+    } catch (error) {
+      setSaveError(getErrorMessage(error, "Not saved. Nothing was changed."));
+      setSaving(false);
+      return;
+    }
+    setSaving(false);
+    const saved = `${editingId === null ? "Added" : "Saved"}: ${product.product_name}, ${describeProductSlab(body, unit)}.`;
+    resetForm();
+    await afterChange(saved);
+  };
+
+  const switchSlab = async (slab, unitCode) => {
+    if (disabled || busy) return;
+    setBusy({ id: slab.id, kind: "switch", error: "" });
+    setNotice("");
+    const next = slab.active === false;
+    try {
+      await write(slab.id, buildProductSlabPayload({ ...productSlabDraftFrom(slab), product_id: slab.product_id, active: next }));
+    } catch (error) {
+      setBusy({ id: slab.id, kind: "switch", error: getErrorMessage(error, `Not changed. It is still ${next ? "off" : "on"}.`) });
+      return;
+    }
+    setBusy(null);
+    await afterChange(`${next ? "Switched on" : "Switched off"}: ${describeProductSlab(slab, unitCode)}.`);
+  };
+
+  const removeSlab = async (slab, unitCode) => {
+    if (disabled || !busy || busy.saving) return;
+    setBusy({ ...busy, saving: true, error: "" });
+    try {
+      await axios.delete(`${API_URL}/product-discount-slabs/${encodeURIComponent(String(slab.id))}`);
+    } catch (error) {
+      setBusy({ ...busy, saving: false, error: getErrorMessage(error, "Not removed. It is still given.") });
+      return;
+    }
+    setBusy(null);
+    if (editingId !== null && inventoryIdsEqual(editingId, slab.id)) resetForm();
+    await afterChange(`Removed: ${describeProductSlab(slab, unitCode)}.`);
+  };
+
+  if (unavailableReason) return <div className="warning-note" role="status">{unavailableReason}</div>;
+
+  return (
+    <div className="slab-settings product-slab-panel">
+      {!canManage && <p className="form-note">Only the Owner or an Admin can change product offers. You can see what is given.</p>}
+      {failed && (
+        <div className="inline-error" role="alert">
+          {load.message}{" "}
+          <button className="secondary-button compact-button" type="button" onClick={() => loadSlabs()}>Try again</button>
+        </div>
+      )}
+      {notice && <p className="form-note stock-ok" role="status">{notice}</p>}
+      {!failed && (
+        <div className="product-slab-groups">
+          {firstLoad && <p className="slab-empty">Loading product offers…</p>}
+          {!firstLoad && groups.length === 0 && <p className="slab-empty">No product offers yet. Add one below.</p>}
+          {groups.map((group) => (
+            <div className="product-slab-group" key={String(group.productId)}>
+              <h4>{group.productName}</h4>
+              <ul className="slab-list">
+                {group.slabs.map((slab) => (
+                  <li className={slab.active === false ? "slab-item slab-item-off" : "slab-item"} key={String(slab.id)}>
+                    <div className="slab-text">
+                      <strong>{describeProductSlabRange(slab, group.unit)}</strong>
+                      <small>{`${describeProductSlabOffer(slab, group.unit)}${slab.active === false ? "" : ", given at POS"}`}</small>
+                      {slab.active === false && <small><span className="tag">Switched off</span> Not given at POS.</small>}
+                    </div>
+                    {!disabled && (
+                      <div className="button-row slab-actions">
+                        <button className="table-action" disabled={saving || Boolean(busy)} type="button" onClick={() => startEdit(slab)}>Edit</button>
+                        <button className="table-action" disabled={saving || Boolean(busy)} type="button" onClick={() => switchSlab(slab, group.unit)}>{slab.active === false ? "Switch on" : "Switch off"}</button>
+                        <button className="danger-text-button compact-button" disabled={saving || Boolean(busy)} type="button" onClick={() => setBusy({ id: slab.id, kind: "remove", saving: false, error: "" })}>Remove</button>
+                      </div>
+                    )}
+                    {busy && busy.kind === "switch" && inventoryIdsEqual(busy.id, slab.id) && busy.error && (
+                      <div className="inline-error" role="alert">{busy.error} <button className="table-action" type="button" onClick={() => setBusy(null)}>OK</button></div>
+                    )}
+                    {busy && busy.kind === "remove" && inventoryIdsEqual(busy.id, slab.id) && (
+                      <div className="discount-confirm slab-confirm" role="group" aria-label="Remove this product offer">
+                        <strong>{`Remove ${describeProductSlabRange(slab, group.unit)} on ${group.productName}?`}</strong>
+                        <span className="form-note">Bills already made keep their discount.</span>
+                        <div className="button-row">
+                          <button className="primary-button" disabled={busy.saving} type="button" onClick={() => removeSlab(slab, group.unit)}>{busy.saving ? "Removing…" : "Remove"}</button>
+                          <button className="secondary-button" disabled={busy.saving} type="button" onClick={() => setBusy(null)}>Keep it</button>
+                        </div>
+                        {busy.error && <div className="inline-error" role="alert">{busy.error}</div>}
+                      </div>
+                    )}
+                  </li>
+                ))}
+              </ul>
+            </div>
+          ))}
+        </div>
+      )}
+      {!failed && !disabled && (
+        <div className="slab-form">
+          <h3>{editingId === null ? "Add a product offer" : `Change this offer on ${product?.product_name || "this fruit"}`}</h3>
+          <div className="slab-form-grid">
+            <Field label="Fruit">
+              <select aria-invalid={(attempted && !product) || undefined} disabled={editingId !== null} value={productId} onChange={(event) => { setProductId(event.target.value); setAttempted(false); setNotice(""); }}>
+                <option value="">{choices.length === 0 ? "No products" : "Choose a fruit"}</option>
+                {choices.map((item) => <option key={String(item.id)} value={String(item.id)}>{item.product_name}</option>)}
+              </select>
+            </Field>
+            <Field label={`From (${unitText})`}>
+              <input aria-invalid={Boolean(fieldErrors.min_qty || overlap) || undefined} id="product-slab-min" inputMode="decimal" min="0" placeholder={unit && unit.toUpperCase() !== "KG" ? "12" : "5"} step={unit && unit.toUpperCase() !== "KG" ? "1" : "0.001"} type="number" value={draft.min_qty} onChange={(event) => setDraft({ ...draft, min_qty: event.target.value })} />
+            </Field>
+            <Field label={`Up to (${unitText}, empty = and more)`}>
+              <input aria-invalid={Boolean(fieldErrors.max_qty || overlap) || undefined} inputMode="decimal" min="0" placeholder="and more" step={unit && unit.toUpperCase() !== "KG" ? "1" : "0.001"} type="number" value={draft.max_qty} onChange={(event) => setDraft({ ...draft, max_qty: event.target.value })} />
+            </Field>
+            <div className="discount-offer-field">
+              <span className="discount-field-label" id="product-slab-type-label">Offer</span>
+              <div aria-labelledby="product-slab-type-label" className="account-tabs" role="group">
+                {[["PERCENTAGE", "% off"], ["PER_UNIT_AMOUNT", `₹ off per ${unitText}`]].map(([type, label]) => (
+                  <button aria-pressed={draft.discount_type === type} className={draft.discount_type === type ? "account-tab account-tab-active" : "account-tab"} key={type} type="button" onClick={() => setDraft({ ...draft, discount_type: type })}>{label}</button>
+                ))}
+              </div>
+            </div>
+            <Field label={draft.discount_type === "PERCENTAGE" ? "Percent off" : `Rupees off each ${unitText}`}>
+              <input aria-invalid={Boolean(fieldErrors.discount_value) || undefined} inputMode="decimal" min="0" step="0.01" type="number" value={draft.discount_value} onChange={(event) => setDraft({ ...draft, discount_value: event.target.value })} />
+            </Field>
+            <label className="check-field">
+              <input checked={draft.active !== false} type="checkbox" onChange={(event) => setDraft({ ...draft, active: event.target.checked })} />
+              <span>Give this offer at POS</span>
+            </label>
+          </div>
+          {example && example.slab && (
+            <p className="form-note product-slab-example">
+              {`At today's ${formatDiscountRupees(rate)} per ${unitText}: ${Number(exampleQty)} ${unitText} costs ${formatDiscountRupees(roundDiscountMoney(rate * exampleQty - example.amount))} instead of ${formatDiscountRupees(roundDiscountMoney(rate * exampleQty))}.`}
+            </p>
+          )}
+          {refusals.length > 0 && (
+            <div className="inline-error" role="alert">
+              {refusals.length === 1 ? refusals[0] : <ul>{refusals.map((refusal) => <li key={refusal}>{refusal}</li>)}</ul>}
+            </div>
+          )}
+          {saveError && <div className="inline-error" role="alert">{saveError}</div>}
+          <div className="button-row">
+            <button className="primary-button" disabled={saving} type="button" onClick={saveSlab}>{saving ? "Saving…" : editingId === null ? "Add offer" : "Save changes"}</button>
+            {editingId !== null && <button className="secondary-button" disabled={saving} type="button" onClick={resetForm}>Cancel</button>}
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
+/** Discounts → On a lot: money off one lot of fruit (₹ off, % off or a fixed price). */
+function LotDiscountsPanel({ canManage = false, onDiscountsLoaded, onSaved, unavailableReason = null }) {
   const today = toDateKey(new Date());
   const [load, setLoad] = useState({ status: "idle", message: "" });
   const [discounts, setDiscounts] = useState([]);
@@ -19064,12 +19478,7 @@ function DiscountManagementModule({ canManage = false, onDiscountsLoaded, onSave
     : `${formatDiscountRupees(row.currentRate)} → ${formatDiscountRupees(row.customerPays)} per ${row.unit}`);
 
   return (
-    <section className="settings-layout">
-      <ModuleCard
-        eyebrow="Pricing"
-        title="Discounts"
-        subtitle="Money off a lot of fruit at the counter. Discounts on the whole bill are in Settings → Discount on bill total."
-      >
+    <>
         {unavailableReason ? (
           <div className="warning-note" role="status">{unavailableReason}</div>
         ) : (
@@ -19278,8 +19687,7 @@ function DiscountManagementModule({ canManage = false, onDiscountsLoaded, onSave
             )}
           </>
         )}
-      </ModuleCard>
-    </section>
+    </>
   );
 }
 
@@ -20569,7 +20977,9 @@ function ReportsModule({ accounts = [], loadPackingStock = null, canCancelSales,
       render: (row, index) => {
         // A field the server did not send is unknown, not ₹0.
         const known = (value) => (value === null || value === undefined || value === "" ? MISSING_VALUE : money(value));
-        const kind = row.discount_type
+        const kind = row.discount_kind === "PRODUCT_SLAB"
+          ? `${row.discount_kind_label || "Product slab"}: ${labelFor("discountType", row.discount_type)}`
+          : row.discount_type
           ? labelFor("discountType", row.discount_type)
           : Number(row.bill_discount_share || 0) > 0
             ? (row.bill_discount_rule_name ? `Bill: ${row.bill_discount_rule_name}` : "Bill discount")
@@ -24969,6 +25379,10 @@ function AccountsModule({ accounts, accountLedger, accountOutstanding = null, ac
   // The chosen supplier's completed bills with money still open. "error" is its own state: a
   // failed load is never shown as "No open bills".
   const [openBills, setOpenBills] = useState({ accountKey: "", status: "idle", rows: [], error: "" });
+  // "All bills of a day" in Against bill: the server's plan for them (local/supplierDayPay.js).
+  const [dayPreview, setDayPreview] = useState({ key: "", status: "idle", data: null, error: "" });
+  // Only the Owner or an Admin types a rebate (the server refuses anyone else, MANUAL_REBATE_NOT_ALLOWED).
+  const canTypeRebate = ["Owner", "Admin"].includes(user?.role);
   const [openBillsReload, setOpenBillsReload] = useState(0);
   const [paymentAudit, setPaymentAudit] = useState(null);
   const [receiptPayment, setReceiptPayment] = useState(null);
@@ -25066,39 +25480,117 @@ function AccountsModule({ accounts, accountLedger, accountOutstanding = null, ac
     ? openBills.rows.find((bill) => inventoryIdsEqual(bill.id, payment.purchase_id)) || null
     : null;
   const paymentMoney = (value) => currency.format(value);
+  // A bill whose rebate was typed keeps that rebate: no automatic one is added on top later.
+  const billRebateRules = (bill) => (bill?.rebate_manual === true ? [] : rebateRules);
+  const dayChoice = offerBills ? dayOfChoice(payment.purchase_id) : "";
+  const dayChoices = offerBills && openBills.status === "ready" && openBills.accountKey === supplierBillsKey
+    ? dayBillChoices(openBills.rows, { money: paymentMoney })
+    : [];
+  // The rebate box: empty = automatic; a number = that rebate (Owner/Admin, against a bill or a day).
+  const rebateBoxShown = canTypeRebate && isSupplierPayment && Boolean(selectedBill || dayChoice);
+  const rebateBox = rebateBoxShown ? readRebateBox(payment.manual_rebate) : { send: false, amount: null, error: "" };
   // The automatic rebate on a payment against a bill: earned only by the payment that clears it.
-  const billPreview = selectedBill
-    ? settleBillRebate({ rules: rebateRules, bill: selectedBill, paymentDate: payment.payment_date, paymentAmount: payment.amount, money: paymentMoney })
+  const billPreview = selectedBill && !rebateBox.send
+    ? settleBillRebate({ rules: billRebateRules(selectedBill), bill: selectedBill, paymentDate: payment.payment_date, paymentAmount: payment.amount, money: paymentMoney })
     : null;
-  const billRebateNote = billPreview ? rebateExplanation(billPreview, { money: paymentMoney }) : null;
+  // A typed rebate on one bill: the payment and the rebate together may not pass what is open.
+  const manualBillPreview = selectedBill && rebateBox.send
+    ? settleBillManualRebate({ bill: selectedBill, paymentDate: payment.payment_date, paymentAmount: payment.amount, manualRebate: rebateBox.amount, money: paymentMoney })
+    : null;
+  const billRebateNote = billPreview
+    ? rebateExplanation(billPreview, { money: paymentMoney })
+    : manualBillPreview
+      ? (manualBillPreview.refusal
+        ? { text: manualBillPreview.refusal.message, isError: true }
+        : { text: `Your rebate ${paymentMoney(manualBillPreview.rebateAmount)} is used instead of the automatic one.${manualBillPreview.settles ? " This clears the bill." : ""}`, isError: false })
+      : null;
+  const dayData = dayChoice && dayPreview.status === "ready" ? dayPreview.data : null;
   const rebateAmount = !isSupplierPayment
     ? 0
-    : billPreview
-      ? billPreview.rebateAmount
-      : linkedPaymentEdit
-        ? Number(linkedPaymentEdit.rebate_amount || 0)
-        : Number(payment.rebate_amount || 0);
+    : dayChoice
+      ? Number(dayData?.rebate_total || 0)
+      : manualBillPreview
+        ? manualBillPreview.rebateAmount
+        : billPreview
+          ? billPreview.rebateAmount
+          : linkedPaymentEdit
+            ? Number(linkedPaymentEdit.rebate_amount || 0)
+            : Number(payment.rebate_amount || 0);
+  // The day's bills, asked again whenever the day, the payment date or the typed rebate changes.
+  const dayPreviewKey = dayChoice ? `${supplierBillsKey}|${dayChoice}|${payment.payment_date}|${rebateBox.error ? "?" : rebateBox.send ? rebateBox.amount : ""}` : "";
+  useEffect(() => {
+    if (!dayPreviewKey) {
+      setDayPreview({ key: "", status: "idle", data: null, error: "" });
+      return undefined;
+    }
+    if (rebateBox.error) {
+      setDayPreview({ key: dayPreviewKey, status: "error", data: null, error: rebateBox.error });
+      return undefined;
+    }
+    let current = true;
+    setDayPreview({ key: dayPreviewKey, status: "loading", data: null, error: "" });
+    axios.get(`${API_URL}/accounts/supplier-day-bills`, {
+      params: { account_key: supplierBillsKey, date: dayChoice, payment_date: payment.payment_date, ...(rebateBox.send ? { manual_rebate: rebateBox.amount } : {}) },
+    })
+      .then((response) => {
+        if (!current) return;
+        const data = response.data;
+        if (!data || !Array.isArray(data.bills) || data.bills.length < 2) {
+          setDayPreview({ key: dayPreviewKey, status: "error", data: null, error: "This day no longer has two open bills. Choose again." });
+          return;
+        }
+        setDayPreview({ key: dayPreviewKey, status: "ready", data, error: "" });
+        // The amount is what clears the day's bills; a part payment is made one bill at a time.
+        setPayment((now) => ({ ...now, amount: Number(data.amount_to_settle || 0).toFixed(2) }));
+      })
+      .catch((error) => {
+        if (!current) return;
+        setDayPreview({ key: dayPreviewKey, status: "error", data: null, error: getErrorMessage(error, "The day's bills could not be read.") });
+      });
+    return () => { current = false; };
+    // The key carries everything the request reads.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [dayPreviewKey]);
   const billLabel = (bill) => [
     bill.bill_number ? `Bill ${bill.bill_number}` : `Bill #${bill.id}`,
     formatDisplayDate(bill.purchase_date),
     `open ${currency.format(Number(bill.open_amount || 0))}`,
   ].join(" · ");
   const chooseBill = (purchaseId) => {
+    if (isDayChoice(purchaseId)) {
+      // Filled in by the day's plan when it arrives.
+      setPayment((current) => ({ ...current, purchase_id: purchaseId, amount: "", rebate_amount: "" }));
+      return;
+    }
     const bill = openBills.rows.find((row) => inventoryIdsEqual(row.id, purchaseId));
     if (!bill) {
       setPayment((current) => ({ ...current, purchase_id: "" }));
       return;
     }
     // The amount starts at what clears the bill after its rebate.
-    const preview = settleBillRebate({ rules: rebateRules, bill, paymentDate: payment.payment_date, paymentAmount: 0 });
-    setPayment((current) => ({ ...current, purchase_id: String(bill.id), amount: preview.amountToSettle.toFixed(2), rebate_amount: "" }));
+    const preview = settleBillRebate({ rules: billRebateRules(bill), bill, paymentDate: payment.payment_date, paymentAmount: 0 });
+    const typed = canTypeRebate ? readRebateBox(payment.manual_rebate) : { send: false };
+    const amount = typed.send ? Math.max(0, preview.open - typed.amount) : preview.amountToSettle;
+    setPayment((current) => ({ ...current, purchase_id: String(bill.id), amount: amount.toFixed(2), rebate_amount: "" }));
+  };
+  // Typing the rebate moves the amount to what then clears the bill.
+  const changeRebateBox = (value) => {
+    setPayment((current) => {
+      const next = { ...current, manual_rebate: value };
+      if (selectedBill) {
+        const typed = readRebateBox(value);
+        const open = settleBillRebate({ rules: billRebateRules(selectedBill), bill: selectedBill, paymentDate: current.payment_date, paymentAmount: 0 });
+        if (!typed.error) next.amount = (typed.send ? Math.max(0, open.open - typed.amount) : open.amountToSettle).toFixed(2);
+      }
+      return next;
+    });
   };
   const changePaymentDate = (nextDate) => {
     setPayment((current) => {
       const next = { ...current, payment_date: nextDate };
       // An amount still at "what clears the bill" follows the date, since the rebate does.
-      if (selectedBill && billPreview && Math.abs(Number(current.amount) - billPreview.amountToSettle) < 0.005) {
-        next.amount = settleBillRebate({ rules: rebateRules, bill: selectedBill, paymentDate: nextDate, paymentAmount: 0 }).amountToSettle.toFixed(2);
+      if (selectedBill && billPreview && !rebateBox.send && Math.abs(Number(current.amount) - billPreview.amountToSettle) < 0.005) {
+        next.amount = settleBillRebate({ rules: billRebateRules(selectedBill), bill: selectedBill, paymentDate: nextDate, paymentAmount: 0 }).amountToSettle.toFixed(2);
       }
       return next;
     });
@@ -25312,9 +25804,24 @@ function AccountsModule({ accounts, accountLedger, accountOutstanding = null, ac
       focusField("payment-amount", { scroll: false });
       return;
     }
-    if (offerBills && payment.purchase_id && !selectedBill) {
+    if (offerBills && payment.purchase_id && !selectedBill && !dayChoice) {
       showPaymentNotice(errorNotice("The chosen bill is not in the open bills any more. Choose it again, or pay without a bill.", "payment-bill"));
       focusField("payment-bill", { scroll: false });
+      return;
+    }
+    if (rebateBox.error) {
+      showPaymentNotice(errorNotice(rebateBox.error, "payment-rebate"));
+      focusField("payment-rebate", { scroll: false });
+      return;
+    }
+    if (dayChoice && !dayData) {
+      showPaymentNotice(errorNotice(dayPreview.status === "loading" ? "The day's bills are still loading. Try again in a moment." : dayPreview.error || "Choose the day's bills again.", "payment-bill"));
+      focusField("payment-bill", { scroll: false });
+      return;
+    }
+    if (manualBillPreview?.refusal) {
+      showPaymentNotice(errorNotice(manualBillPreview.refusal.message, "payment-amount"));
+      focusField("payment-amount", { scroll: false });
       return;
     }
     if (billPreview?.refusal) {
@@ -25326,15 +25833,19 @@ function AccountsModule({ accounts, accountLedger, accountOutstanding = null, ac
     const wasEditing = Boolean(editingPaymentKey);
     const savedWords = `${currency.format(Number(payment.amount || 0))} ${isSupplierPayment ? "to" : "from"} ${selectedPaymentAccount?.account_name || "the account"}`;
     try {
-      const { purchase_id: _chosenBill, ...paymentFields } = payment;
+      const { purchase_id: _chosenBill, manual_rebate: _typedRebate, ...paymentFields } = payment;
       const payload = {
         ...paymentFields,
         amount: Number(payment.amount || 0),
         payment_amount: Number(payment.amount || 0),
         // Against a bill the server works out the rebate itself; a saved bill payment keeps its own.
-        rebate_amount: !isSupplierPayment ? 0 : selectedBill ? 0 : linkedPaymentEdit ? Number(linkedPaymentEdit.rebate_amount || 0) : Number(payment.rebate_amount || 0),
+        rebate_amount: !isSupplierPayment ? 0 : selectedBill || dayChoice ? 0 : linkedPaymentEdit ? Number(linkedPaymentEdit.rebate_amount || 0) : Number(payment.rebate_amount || 0),
         // Only sent with a bill: a general payment's body is exactly as before.
         ...(selectedBill ? { purchase_id: selectedBill.id } : linkedPaymentEdit ? { purchase_id: linkedPaymentEdit.purchase_id } : {}),
+        // Every bill of the day with one payment, each cleared with its own rebate.
+        ...(dayData ? dayPaymentFields({ preview: dayData, rebateBox: payment.manual_rebate }) : {}),
+        // The rebate typed by the Owner or an Admin instead of the automatic one.
+        ...(selectedBill && rebateBox.send ? { manual_rebate: rebateBox.amount } : {}),
         branch_id: user.branch_id,
         created_by: user.id,
         edited_by: user.id,
@@ -25353,9 +25864,10 @@ function AccountsModule({ accounts, accountLedger, accountOutstanding = null, ac
       } else {
         response = await axios.post(`${API_URL}/accounts/payments`, payload);
       }
+      const savedPayment = dayData ? dayPaymentReceipt(response.data) : response.data;
       setReceiptPayment({
-        ...response.data,
-        payment_key: editingPaymentKey || `${isSupplierPayment ? "SUPPLIER" : "CUSTOMER"}-${response.data.id}`,
+        ...savedPayment,
+        payment_key: editingPaymentKey || `${isSupplierPayment ? "SUPPLIER" : "CUSTOMER"}-${savedPayment.id}`,
         payment_source: isSupplierPayment ? "SUPPLIER" : "CUSTOMER",
         account_key: payment.account_key,
         account_name: selectedPaymentAccount?.account_name,
@@ -25368,11 +25880,11 @@ function AccountsModule({ accounts, accountLedger, accountOutstanding = null, ac
       });
       setEditingPaymentKey("");
       setLinkedPaymentEdit(null);
-      setPayment((current) => ({ ...current, amount: "", rebate_amount: "", reference_number: "", remarks: "", purchase_id: "" }));
+      setPayment((current) => ({ ...current, amount: "", rebate_amount: "", manual_rebate: "", reference_number: "", remarks: "", purchase_id: "" }));
       // The bill just paid has less open, or none.
       setOpenBillsReload((count) => count + 1);
       const refresh = await onReload().then(() => "", (error) => getErrorMessage(error, "the list did not refresh"));
-      const saved = `Payment of ${savedWords} ${wasEditing ? "updated" : "saved"}.`;
+      const saved = `Payment of ${savedWords}${dayData ? ` for ${dayData.bills.length} bills` : ""} ${wasEditing ? "updated" : "saved"}.`;
       showPaymentNotice(refresh ? warningNotice(`${saved} But ${refresh}; press Refresh Payment History.`) : successNotice(saved));
     } catch (error) {
       showPaymentNotice(errorNotice(getErrorMessage(error, "The payment could not be saved. Nothing was recorded; try again.")));
@@ -25868,15 +26380,30 @@ function AccountsModule({ accounts, accountLedger, accountOutstanding = null, ac
                   : (
                     <select disabled={openBills.status !== "ready"} id="payment-bill" value={payment.purchase_id} onChange={(event) => chooseBill(event.target.value)}>
                       <option value="">{openBills.status === "loading" ? "Loading bills…" : openBills.rows.length ? "No bill (general payment)" : "No open bills"}</option>
-                      {openBills.rows.map((bill) => <option key={bill.id} value={String(bill.id)}>{billLabel(bill)}</option>)}
+                      {dayChoices.length > 0 && (
+                        <optgroup label="A whole day's bills, one payment">
+                          {dayChoices.map((choice) => <option key={choice.value} value={choice.value}>{choice.label}</option>)}
+                        </optgroup>
+                      )}
+                      {dayChoices.length > 0
+                        ? <optgroup label="One bill">{openBills.rows.map((bill) => <option key={bill.id} value={String(bill.id)}>{billLabel(bill)}</option>)}</optgroup>
+                        : openBills.rows.map((bill) => <option key={bill.id} value={String(bill.id)}>{billLabel(bill)}</option>)}
                     </select>
                   )}
+                {dayChoice && dayPreview.status === "loading" && <small className="cell-note">Reading the day's bills…</small>}
+                {dayChoice && dayPreview.status === "error" && <small className="cell-note stock-low" role="alert">{dayPreview.error}</small>}
+                {dayData && <small className="cell-note">{describeDayPreview(dayData, { money: paymentMoney })}</small>}
               </Field>
             )}
             <Field label="Payment Date"><input disabled={Boolean(linkedPaymentEdit)} id="payment-date" type="date" value={payment.payment_date} onChange={(event) => changePaymentDate(event.target.value)} /></Field>
-            <Field label={<RequiredLabel>{isSupplierPayment ? "Amount paid" : "Amount received"}</RequiredLabel>}><input aria-invalid={paymentNotice?.field === "payment-amount" ? "true" : undefined} disabled={Boolean(linkedPaymentEdit)} id="payment-amount" min="0" step="0.01" type="number" value={payment.amount} onChange={(event) => setPayment({ ...payment, amount: event.target.value })} /></Field>
+            <Field label={<RequiredLabel>{isSupplierPayment ? "Amount paid" : "Amount received"}</RequiredLabel>}><input aria-invalid={paymentNotice?.field === "payment-amount" ? "true" : undefined} disabled={Boolean(linkedPaymentEdit)} id="payment-amount" min="0" readOnly={Boolean(dayChoice)} step="0.01" title={dayChoice ? "What clears all the day's bills. To pay part, choose one bill." : undefined} type="number" value={payment.amount} onChange={(event) => setPayment({ ...payment, amount: event.target.value })} /></Field>
+            {rebateBoxShown && (
+              <Field label="Rebate ₹ (empty = automatic)">
+                <input aria-invalid={paymentNotice?.field === "payment-rebate" || Boolean(rebateBox.error) || undefined} id="payment-rebate" inputMode="decimal" min="0" placeholder="Automatic" step="0.01" type="number" value={payment.manual_rebate || ""} onChange={(event) => changeRebateBox(event.target.value)} />
+              </Field>
+            )}
             {/* Typed by hand only for a general payment; against a bill it is worked out below. */}
-            {isSupplierPayment && !selectedBill && !linkedPaymentEdit && <Field label="Rebate Received"><input min="0" step="0.01" type="number" value={payment.rebate_amount} onChange={(event) => setPayment({ ...payment, rebate_amount: event.target.value })} /></Field>}
+            {isSupplierPayment && !selectedBill && !dayChoice && !linkedPaymentEdit && <Field label="Rebate Received"><input min="0" step="0.01" type="number" value={payment.rebate_amount} onChange={(event) => setPayment({ ...payment, rebate_amount: event.target.value })} /></Field>}
             <Field label="Payment Mode">
               <select value={payment.payment_mode} onChange={(event) => setPayment({ ...payment, payment_mode: event.target.value })}>
                 {supplierPaymentModes.map(([value, label]) => <option key={value} value={value}>{label}</option>)}
@@ -25894,7 +26421,7 @@ function AccountsModule({ accounts, accountLedger, accountOutstanding = null, ac
           <div className="purchase-summary-grid supplier-payment-preview">
             <SummaryMetric label={isSupplierPayment ? "Outstanding Payable Before" : "Outstanding Receivable Before"} value={payment.account_key ? currency.format(outstandingBefore) : MISSING_VALUE} />
             <SummaryMetric label={isSupplierPayment ? "This payment" : "This receipt"} value={currency.format(paymentAmount)} />
-            {isSupplierPayment && <SummaryMetric label={selectedBill ? "Rebate (automatic)" : "Rebate Received"} value={billPreview?.status === "BAD_DATE" || billPreview?.status === "BAD_FORMULA" ? MISSING_VALUE : currency.format(rebateAmount)} positive />}
+            {isSupplierPayment && <SummaryMetric label={(selectedBill || dayChoice) ? (rebateBox.send ? "Rebate (typed)" : "Rebate (automatic)") : "Rebate Received"} value={billPreview?.status === "BAD_DATE" || billPreview?.status === "BAD_FORMULA" || (dayChoice && !dayData) ? MISSING_VALUE : currency.format(rebateAmount)} positive />}
             <SummaryMetric label={balancePreview.overpaid ? "Balance After Payment (advance)" : "Balance After Payment"} value={payment.account_key ? currency.format(outstandingAfter) : MISSING_VALUE} featured />
           </div>
           {overpaymentNote && <div className="warning-note" role="status">{overpaymentNote}</div>}
@@ -26022,8 +26549,6 @@ function SettingsModule({
   onCheckConnection,
   onConnectivityModeChange,
   onApproveCloudDevice,
-  discountUnavailableReason = null,
-  onDiscountRulesChanged,
   onQueueSyncTest,
   onRegisterCloudDevice,
   onReload,
@@ -26125,7 +26650,6 @@ function SettingsModule({
     "settings/delivery": <DeliverySettingsSection canEdit={canManage && ["OWNER", "ADMIN"].includes(String(user?.role || user?.role_name || "").toUpperCase())} onReload={onReloadDeliverySettings} onSave={onSaveDeliverySettings} settingsState={deliverySettingsState} />,
     "settings/supplier-rebate": <RebateSettings canManage={canManage} onReload={onReload} rules={rules.rebateRules} user={user} />,
     "settings/sale-rate-suggestions": <SaleRateSettingsSection canManage={canManage} onReload={onReload} saleRateSettings={settingsData.saleRateSettings} user={user} />,
-    "settings/bill-discount-slabs": <DiscountSettings canManage={canManage} onChanged={onDiscountRulesChanged} saleRateSettings={settingsData.saleRateSettings} unavailableReason={discountUnavailableReason} />,
     "settings/permission-matrix": <PermissionSettings canManage={canManage} key={JSON.stringify(settingsData.roles || [])} notice={permissionNotice} onClearNotice={clearPermissionNotice} onNotice={showPermissionNotice} onReload={onReload} roles={settingsData.roles} user={user} />,
     "settings/users": <UserManagementSection canManage={canManage} key={JSON.stringify(settingsData.users || [])} notice={userNotice} onClearNotice={clearUserNotice} onNotice={showUserNotice} onReload={onReload} roles={settingsData.roles} user={user} users={settingsData.users || []} />,
     "settings/updates": (
@@ -27212,7 +27736,11 @@ const EMPTY_SLAB_DRAFT = Object.freeze({ rule_name: "", minimum_bill_amount: "",
  * at once; each slab reads as a sentence; a slab that overlaps another is refused before it is sent,
  * with the same rule and words the server uses. Nothing is sent in Local Only or offline.
  */
-function DiscountSettings({ canManage, onChanged, saleRateSettings = {}, unavailableReason = null }) {
+/**
+ * Discounts → On the bill total: the switch and the slabs. Lived in Settings until 3 Dec 2026, when
+ * the owner asked for every discount to be in the Discounts module.
+ */
+function BillTotalDiscountPanel({ canManage, onChanged, saleRateSettings = {}, unavailableReason = null }) {
   const savedEnabled = saleRateSettings.bill_level_slab_discount_enabled !== false;
   const [enabled, setEnabled] = useState(savedEnabled);
   const [toggle, setToggle] = useState({ saving: false, error: "", note: "" });
@@ -27366,7 +27894,7 @@ function DiscountSettings({ canManage, onChanged, saleRateSettings = {}, unavail
   };
 
   return (
-    <ModuleCard eyebrow="Bill discounts" title="Discount on bill total" subtitle="Money off the whole bill when its total is in a range. POS works it out by itself.">
+    <>
       {unavailableReason ? (
         <div className="warning-note" role="status">{unavailableReason}</div>
       ) : (
@@ -27476,7 +28004,7 @@ function DiscountSettings({ canManage, onChanged, saleRateSettings = {}, unavail
           )}
         </div>
       )}
-    </ModuleCard>
+    </>
   );
 }
 
@@ -30471,12 +30999,22 @@ function OtherChargesPanel({ amountLabel = "Amount", canTypeAmount = false, char
 
 // A cart line's own id. At module level because the order-seed effect uses it before the rest of
 // POS's helpers are declared.
+// Ids for a bill saved on this computer. Outside PosBilling: they read the clock and chance, which
+// a component body may not (react-hooks/purity); they are only ever called from a save.
+const newSyncId = (prefix) => {
+  const id = typeof crypto !== "undefined" && crypto.randomUUID
+    ? crypto.randomUUID()
+    : `${Date.now()}-${Math.random().toString(16).slice(2)}`;
+  return `${prefix}-${id}`;
+};
+const newOfflineInvoiceRef = () => `OFF-${new Date().toISOString().replace(/[-:.TZ]/g, "").slice(0, 14)}-${String(Math.floor(Math.random() * 10000)).padStart(4, "0")}`;
+
 const newCartLineId = () => {
   if (window.crypto?.randomUUID) return window.crypto.randomUUID();
   return `pos-line-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
 };
 
-function PosBilling({ onOpenOrders = null, productPhotoIndex = null, canManualRateOverride = false, canPosDateOverride = false, chargeTypes = [], combos = null, comboProblems = null, packing = null, onPackingShortages, connectivityMode, counterScope = null, customers = [], deviceInfo = {}, discountRules = [], lotDiscounts = [], inventory, onConfigureMandiTax, onDiscountsStale, onInvoice, onSaved, onSeedConsumed, onWorkChange, offlineMode = false, orders = [], paymentSettings = {}, posSettings = {}, printSettings = {}, products, refreshToken = 0, saleRateSettings = {}, seedCart = null, shortcutsPaused = false, syncInBackground, user }) {
+function PosBilling({ onOpenOrders = null, productPhotoIndex = null, canManualRateOverride = false, canPosDateOverride = false, chargeTypes = [], combos = null, comboProblems = null, packing = null, onPackingShortages, connectivityMode, counterScope = null, customers = [], deviceInfo = {}, discountRules = [], lotDiscounts = [], productSlabs = [], inventory, onConfigureMandiTax, onDiscountsStale, onInvoice, onSaved, onSeedConsumed, onWorkChange, offlineMode = false, orders = [], paymentSettings = {}, posSettings = {}, printSettings = {}, products, refreshToken = 0, saleRateSettings = {}, seedCart = null, shortcutsPaused = false, syncInBackground, user }) {
   /**
    * The charges this bill has picked: which charge, how much of it, and how many.
    *
@@ -30664,6 +31202,14 @@ function PosBilling({ onOpenOrders = null, productPhotoIndex = null, canManualRa
     setTakenScaleReading(scale.readingId);
     setTakenScaleEmpties(Number.isInteger(scale.emptiedCount) ? scale.emptiedCount : null);
   };
+  // The "+" beside a line's quantity: one small box under that line (local/cartLineAdd.js).
+  const [lineAdd, setLineAdd] = useState({ lineId: null, value: "", message: "", fromScale: false });
+  const lineAddInputRef = useRef(null);
+  useEffect(() => {
+    if (!lineAdd.lineId) return;
+    lineAddInputRef.current?.focus();
+    lineAddInputRef.current?.select();
+  }, [lineAdd.lineId]);
   const lotSelectionMode = String(saleRateSettings.pos_lot_selection_mode || "ASK_MULTIPLE").toUpperCase();
   const rawLotBalance = (lot) => Number(lot?.remaining_qty ?? lot?.balance_qty ?? 0);
   const lotBalance = (lot) => lotAvailableQuantity(lot);
@@ -30998,8 +31544,13 @@ function PosBilling({ onOpenOrders = null, productPhotoIndex = null, canManualRa
   // Discounts reloaded (after a sync, a save on the Discounts screen, or a refused checkout) or the
   // bill date moved: re-price the lines whose lot discount changed, so the till never gives a
   // stopped discount or bills a changed one the server will refuse. Lines priced by hand are left.
+  // Product slabs (local/productSlabs.js) follow: a line POS priced by itself takes the bigger of
+  // its lot discount and its product's quantity offer at its quantity.
   useEffect(() => {
-    const { cart: next, changed } = reconcileCartLotDiscounts(cart, lotDiscounts, billDateKey);
+    const lots = reconcileCartLotDiscounts(cart, lotDiscounts, billDateKey);
+    const slabs = reconcileCartProductSlabs(lots.cart, { lotDiscountFor, productSlabs });
+    const next = slabs.cart;
+    const changed = [...lots.changed, ...slabs.changed];
     if (changed.length === 0) return;
     setCart(next.map((item, index) => (item === cart[index] ? item : {
       ...item,
@@ -31007,13 +31558,15 @@ function PosBilling({ onOpenOrders = null, productPhotoIndex = null, canManualRa
         product: { id: item.product_id, unit: item.unit, selling_rate: item.default_selling_rate },
         lot: { id: item.inventory_batch_id, lot_name: item.lot_name, lot_size: item.lot_size, unit: item.unit },
         unit: item.unit,
-        sellingRate: item.selling_rate,
+        // The rate a tap on this lot is matched by (addProduct): the lot's price at one unit, so a
+        // line the quantity offer priced at the base rate still takes the next tap.
+        sellingRate: applyLotDiscount(item.default_selling_rate, 1, lotDiscountFor(item.inventory_batch_id)).sellingRate,
       }),
     })));
     setDiscountNotice(`Discounts changed for ${[...new Set(changed)].join(", ")}. The bill has been updated - check it before saving.`);
     // Only a new discount list or a new bill date re-prices; the cart is read as it is now.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [lotDiscounts, billDateKey]);
+  }, [lotDiscounts, productSlabs, billDateKey]);
 
   const getCartQuantityForLot = (lotId, excludeLineId = "") =>
     cart
@@ -31110,11 +31663,20 @@ function PosBilling({ onOpenOrders = null, productPhotoIndex = null, canManualRa
     }
     clearAddNotice();
     const lineId = currentItem?.line_id || newCartLineId();
-    const nextDiscounted = applyLotDiscount(defaultRate, nextQuantity, lotDiscount);
+    // The lot's discount or the product's quantity offer, whichever takes more off (none on a combo's line).
+    const nextDiscounted = comboTag
+      ? { ...applyLotDiscount(defaultRate, nextQuantity, null), product: null }
+      : { ...applyLotDiscount(defaultRate, nextQuantity, lotDiscount), product: bestLineAutoPrice({ baseRate: defaultRate, quantity: nextQuantity, lotDiscount, productSlabs, productId: product.id }) };
 
     const priceCombo = (items) => (comboKey ? repriceCustomCombo(items, comboKey) : items);
     setCart((items) => priceCombo(currentItem
-      ? items.map((item) => item.line_id === currentItem.line_id ? { ...item, quantity: nextQuantity, scale_base_kg: scaleLine ? scaleLine.base : 0, discount_amount: roundUi(Number(item.lot_discount_per_unit || 0) * nextQuantity) } : item)
+      ? items.map((item) => {
+        if (item.line_id !== currentItem.line_id) return item;
+        const scaleBase = scaleLine ? scaleLine.base : 0;
+        const repriced = repriceLineQuantity(item, nextQuantity, { lotDiscount, productSlabs });
+        if (repriced) return { ...repriced, scale_base_kg: scaleBase };
+        return { ...item, quantity: nextQuantity, scale_base_kg: scaleBase, discount_amount: roundUi(Number(item.lot_discount_per_unit || 0) * nextQuantity) };
+      })
       : [...items, {
         line_id: lineId,
         cart_key: lineId,
@@ -31135,6 +31697,7 @@ function PosBilling({ onOpenOrders = null, productPhotoIndex = null, canManualRa
         lot_discount_type: lotDiscount?.discount_type || null,
         lot_discount_value: lotDiscount ? Number(lotDiscount.discount_value || 0) : 0,
         lot_discount_per_unit: nextDiscounted.discountPerUnit,
+        ...(nextDiscounted.product || {}),
         ...(comboTag || {}),
       }]
     ));
@@ -31201,10 +31764,21 @@ function PosBilling({ onOpenOrders = null, productPhotoIndex = null, canManualRa
     const repriceAfter = (items) => (isComboLine(comboLine) ? repriceCustomCombo(items, comboLine.combo_line_key) : items);
     setCart((items) => repriceAfter(items.map((item) => {
       if (item.line_id !== lineId) return item;
+      if (field === "quantity") {
+        // A line POS priced by itself is priced again at the new quantity: the lot's discount or the
+        // product's quantity offer, whichever is bigger, and the cashier's own discount on top.
+        const repriced = repriceLineQuantity(item, value, { lotDiscount: lotDiscountFor(item.inventory_batch_id), productSlabs });
+        if (repriced) return repriced;
+      }
       if (field === "quantity" && item.lot_discount_id) {
         return { ...item, quantity: value, discount_amount: roundUi(Number(item.lot_discount_per_unit || 0) * number) };
       }
       const updated = { ...item, [field]: value };
+      if (field === "selling_rate" && item.product_slab_id) {
+        // A typed rate is a price by hand: the quantity offer no longer applies to it, and only the
+        // cashier's own part of the discount stays.
+        Object.assign(updated, { discount_amount: lineOwnDiscount(item), product_slab_id: null, product_slab_type: null, product_slab_value: 0, product_slab_min_qty: null, product_slab_per_unit: 0 });
+      }
       if (field === "selling_rate") {
         updated.cart_identity = buildCartIdentity({
           product: { id: item.product_id, unit: item.unit, selling_rate: item.default_selling_rate },
@@ -31389,6 +31963,41 @@ function PosBilling({ onOpenOrders = null, productPhotoIndex = null, canManualRa
     input?.select();
   };
 
+  // "+" by a line's quantity: more of the same fruit, same lot and rate, without picking it again.
+  const openLineAdd = (item) => {
+    const start = lineAddStart({ unit: item.unit, scaleView: effectiveQuantityMode === "SCALE" ? scale : null, takenReadingId: takenScaleReading });
+    setLineAdd({ lineId: item.line_id, value: start, message: "", fromScale: isWeighedUnit(item.unit) && start !== "" });
+  };
+  const closeLineAdd = ({ focusLine = true } = {}) => {
+    const lineId = lineAdd.lineId;
+    setLineAdd({ lineId: null, value: "", message: "", fromScale: false });
+    if (focusLine && lineId) window.requestAnimationFrame(() => quantityRefs.current[lineId]?.focus());
+  };
+  const commitLineAdd = () => {
+    const target = cart.find((item) => item.line_id === lineAdd.lineId);
+    if (!target) {
+      closeLineAdd({ focusLine: false });
+      return;
+    }
+    const result = lineAddQuantity({ existing: target.quantity, added: lineAdd.value, unit: target.unit });
+    if (!result.ok) {
+      setLineAdd((current) => ({ ...current, message: result.message }));
+      return;
+    }
+    // Stock, orders' holds and the lot's balance are checked there; a refusal says why on the bill.
+    if (updateCartItem(target.line_id, "quantity", String(result.quantity)) !== true) {
+      setLineAdd((current) => ({ ...current, message: "Not added: see the note above the bill." }));
+      return;
+    }
+    // A scale weight used here is not offered again, so one bag counts once.
+    if (lineAdd.fromScale && String(scaleQuantityFor(target.unit, scale, null)) === String(result.added)) {
+      takeScaleReading();
+      setCart((items) => items.map((item) => (item.line_id === target.line_id ? { ...item, scale_base_kg: result.before } : item)));
+    }
+    if (isWeighedUnit(target.unit)) setScaleMessage(addedWeightMessage(target.product_name, result));
+    closeLineAdd();
+  };
+
   const selectCustomer = (customerId) => {
     const selected = customers.find((item) => String(item.id) === String(customerId));
     if (!selected) {
@@ -31406,12 +32015,6 @@ function PosBilling({ onOpenOrders = null, productPhotoIndex = null, canManualRa
     });
   };
 
-  const newSyncId = (prefix) => {
-    const id = typeof crypto !== "undefined" && crypto.randomUUID
-      ? crypto.randomUUID()
-      : `${Date.now()}-${Math.random().toString(16).slice(2)}`;
-    return `${prefix}-${id}`;
-  };
 
   /**
    * PEP Pack on this bill (desktop only): what packing its combos use -- a fixed combo's own, a
@@ -31489,7 +32092,7 @@ function PosBilling({ onOpenOrders = null, productPhotoIndex = null, canManualRa
 
   const buildLocalSalePayload = ({ payments, selectedBillDate, billDateTime: savedBillDateTime, dateOverrideReason, operationId = "", discountApprovalId = "", billNo = "" }) => {
     const invoiceGlobalId = newSyncId("invoice");
-    const offlineInvoiceRef = `OFF-${new Date().toISOString().replace(/[-:.TZ]/g, "").slice(0, 14)}-${String(Math.floor(Math.random() * 10000)).padStart(4, "0")}`;
+    const offlineInvoiceRef = newOfflineInvoiceRef();
     const savedCustomer = customer.account_id
       ? customer
       : { ...customer, name: "Walk-in Customer", mobile: customer.mobile || "", system_account: true };
@@ -31586,6 +32189,8 @@ function PosBilling({ onOpenOrders = null, productPhotoIndex = null, canManualRa
           lot_discount_id: item.lot_discount_id || null,
           lot_discount_type: item.lot_discount_type || null,
           lot_discount_value: Number(item.lot_discount_value || 0),
+          // The product's quantity offer, when POS gave it instead of the lot's discount (local/productSlabs.js).
+          ...productSlabClaim(item),
           // The eight combo fields, on every line (null on a loose one); `line_index` is its place.
           ...comboLineFields(item, index),
         };
@@ -31921,6 +32526,10 @@ function PosBilling({ onOpenOrders = null, productPhotoIndex = null, canManualRa
             // "Discount 10%" and "Special price" on the printed bill, as on the browser's.
             lot_discount_type: item.lot_discount_type,
             lot_discount_value: item.lot_discount_value,
+            product_slab_id: item.product_slab_id || null,
+            product_slab_type: item.product_slab_type || null,
+            product_slab_value: item.product_slab_value || 0,
+            product_slab_min_qty: item.product_slab_min_qty ?? null,
             // So the bill printed now groups its combos the way the bill reopened later does.
             ...comboLineFields(item),
           })),
@@ -31974,6 +32583,8 @@ function PosBilling({ onOpenOrders = null, productPhotoIndex = null, canManualRa
           lot_discount_id: item.lot_discount_id || null,
           lot_discount_type: item.lot_discount_type || null,
           lot_discount_value: Number(item.lot_discount_value || 0),
+          // The product's quantity offer, when POS gave it instead of the lot's discount (local/productSlabs.js).
+          ...productSlabClaim(item),
           line_index: index,
         })),
         customer,
@@ -32311,10 +32922,12 @@ function PosBilling({ onOpenOrders = null, productPhotoIndex = null, canManualRa
   const renderCartRow = (item) => {
     if (isComboLine(item)) return renderComboItemRow(item);
     return (
-      <tr key={item.line_id}>
+      <React.Fragment key={item.line_id}>
+      <tr>
         <td className="primary-cell">
           {item.product_name}
           <small className="cell-note">{describeCartLotLeft(item)}</small>
+          {describeLineProductSlab(item) && <small className="cell-note stock-ok">{describeLineProductSlab(item)}</small>}
           {/* Said before the operator tries, not only when they are refused. A
               refusal at the till happens with a customer standing there. */}
           {reservedNote(reservedIndex, item.product_id, cartUnitName(item.unit)) && (
@@ -32334,8 +32947,11 @@ function PosBilling({ onOpenOrders = null, productPhotoIndex = null, canManualRa
             onChange={(event) => updateCartItem(item.line_id, "selling_rate", event.target.value)}
           />
         </td>
-        <td>
-          <input className="table-input" min="0.001" ref={(node) => { quantityRefs.current[item.line_id] = node; }} step="0.001" type="number" value={item.quantity} onChange={(event) => updateCartItem(item.line_id, "quantity", event.target.value)} onKeyDown={completeQuantityEntry} />
+        <td className="pos-qty-cell">
+          <div className="pos-qty-row">
+            <input className="table-input" min="0.001" ref={(node) => { quantityRefs.current[item.line_id] = node; }} step="0.001" type="number" value={item.quantity} onChange={(event) => updateCartItem(item.line_id, "quantity", event.target.value)} onKeyDown={completeQuantityEntry} />
+            <button aria-expanded={lineAdd.lineId === item.line_id} aria-label={`Add more ${item.product_name}`} className="pos-qty-add" onClick={() => (lineAdd.lineId === item.line_id ? closeLineAdd() : openLineAdd(item))} title="Add more of this item, same lot and rate" type="button"><Icon name="add" size={14} /></button>
+          </div>
         </td>
         {printSettings.show_item_discount_column_pos !== false && (
           <td>
@@ -32349,6 +32965,35 @@ function PosBilling({ onOpenOrders = null, productPhotoIndex = null, canManualRa
         <td className="primary-cell amount-cell">{currency.format(lineGross(item) - Number(item.discount_amount || 0))}</td>
         <td><button aria-label={`Remove ${item.product_name}`} className="remove-button" onClick={() => removeCartItem(item.line_id)}><Icon name="trash" size={16} /></button></td>
       </tr>
+      {lineAdd.lineId === item.line_id && (
+        <tr className="pos-qty-add-row">
+          <td colSpan={cartColumnCount}>
+            <div className="pos-qty-add-box">
+              <label htmlFor={`line-add-${item.line_id}`}>{`Add more ${item.product_name}`}</label>
+              <input
+                className="table-input"
+                id={`line-add-${item.line_id}`}
+                inputMode="decimal"
+                placeholder={isWeighedUnit(item.unit) ? "0.000" : "1"}
+                ref={(node) => { lineAddInputRef.current = node; }}
+                value={lineAdd.value}
+                onChange={(event) => setLineAdd((current) => ({ ...current, value: event.target.value, message: "", fromScale: false }))}
+                onKeyDown={(event) => {
+                  if (event.key === "Enter") { event.preventDefault(); commitLineAdd(); }
+                  if (event.key === "Escape") { event.preventDefault(); closeLineAdd(); }
+                }}
+              />
+              <span className="pos-qty-add-unit">{cartUnitName(item.unit)}</span>
+              <button className="primary-button compact-button" onClick={() => commitLineAdd()} type="button">Add</button>
+              <button className="secondary-button compact-button" onClick={() => closeLineAdd()} type="button">Cancel</button>
+              {lineAdd.message
+                ? <small className="cell-note stock-low">{lineAdd.message}</small>
+                : <small className="cell-note">{lineAdd.fromScale ? "Weight from the scale. Same lot and rate. Enter adds, Esc closes." : "Same lot and rate. Enter adds, Esc closes."}</small>}
+            </div>
+          </td>
+        </tr>
+      )}
+      </React.Fragment>
     );
   };
 
@@ -32615,7 +33260,7 @@ function PosBilling({ onOpenOrders = null, productPhotoIndex = null, canManualRa
           ) : (
             <div className="table-wrap cart-table">
               <table>
-                <thead><tr><th>Product</th><th>Lot</th><th className="amount-cell">Rate</th><th className="amount-cell">Qty</th>{printSettings.show_item_discount_column_pos !== false && <th className="amount-cell cart-discount-head" title="Discount in ₹ on this line">Discount{!discountExempt && <small className="cell-note pos-discount-limit-note">{DISCOUNT_APPROVAL_NOTE}</small>}</th>}<th className="amount-cell">Total</th><th><span className="pm-sr-only">Remove</span></th></tr></thead>
+                <thead><tr><th>Product</th><th>Lot</th><th className="amount-cell">Rate</th><th className="amount-cell cart-qty-head">Qty</th>{printSettings.show_item_discount_column_pos !== false && <th className="amount-cell cart-discount-head" title="Discount in ₹ on this line">Discount{!discountExempt && <small className="cell-note pos-discount-limit-note">{DISCOUNT_APPROVAL_NOTE}</small>}</th>}<th className="amount-cell">Total</th><th><span className="pm-sr-only">Remove</span></th></tr></thead>
                 <tbody>
                   {groupComboLines(cart).map((group) => (group.kind === "line"
                     ? renderCartRow(group.line)
@@ -33422,6 +34067,10 @@ function SaleEditModal({ canSaleDateEdit = false, chargeTypes = [], connectivity
     lot_discount_id: item.lot_discount_id || null,
     lot_discount_type: item.lot_discount_type || null,
     lot_discount_value: item.lot_discount_value || 0,
+    product_slab_id: item.product_slab_id || null,
+    product_slab_type: item.product_slab_type || null,
+    product_slab_value: item.product_slab_value || 0,
+    product_slab_min_qty: item.product_slab_min_qty ?? null,
   })));
   const [customer, setCustomer] = useState(initialCustomer);
   const [customerSearch, setCustomerSearch] = useState("");
@@ -33663,6 +34312,8 @@ function SaleEditModal({ canSaleDateEdit = false, chargeTypes = [], connectivity
           lot_discount_id: item.lot_discount_id || null,
           lot_discount_type: item.lot_discount_type || null,
           lot_discount_value: Number(item.lot_discount_value || 0),
+          // The product's quantity offer, when POS gave it instead of the lot's discount (local/productSlabs.js).
+          ...productSlabClaim(item),
           stock_movement_id: item.stock_movement_id || `stock-edit-${crypto.randomUUID?.() || Date.now()}`,
         }));
       const payload = {
@@ -33745,6 +34396,8 @@ function SaleEditModal({ canSaleDateEdit = false, chargeTypes = [], connectivity
             lot_discount_id: item.lot_discount_id || null,
             lot_discount_type: item.lot_discount_type || null,
             lot_discount_value: Number(item.lot_discount_value || 0),
+            // The product's quantity offer, when POS gave it instead of the lot's discount (local/productSlabs.js).
+            ...productSlabClaim(item),
           })),
         });
         await axios.put(
