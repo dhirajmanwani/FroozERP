@@ -173,6 +173,8 @@ import { CONNECTION_TONE, connectionNeedsAttention, resolveConnectionStatus } fr
 import { resolveShellStatus } from "./local/shellStatus";
 import { plainServerMessage } from "./local/plainServerMessage";
 import { describeReport } from "./local/reportDescriptions";
+import { WASTE_VIEWS, WASTE_VIEW_HEADERS, wasteReportRows, wasteReportTotals } from "./local/wasteReport";
+import { DAILY_REPORTS, REPORT_DATE_CHIPS, activeReportFilters, findReports, homeCategoryOrder, ledgerBalanceWords, moreFiltersLabel, reportCategoryOf, reportHasMoreFilters } from "./local/reportHome";
 import { labelFor, toneFor } from "./local/displayLabels";
 import { markNumericColumns } from "./local/tableColumns";
 import { BILL_DISCOUNT_PAYMENT_MODES, DISCOUNT_APPROVAL_ACTION, DISCOUNT_APPROVAL_MODE, DISCOUNT_APPROVAL_NOTE, MANUAL_BILL_DISCOUNT_MODE, activeLotDiscount, applyLotDiscount, billGross, buildDiscountRows, buildLotDiscountPayload, buildSlabPayload, currentLotDiscount, describeBillDiscountPreview, describeDiscountApprovalError, describeDiscountApprovalLine, discountApprovalExempt, describeLotOffer, describeSlab, describeSlabOverlap, describeStartResult, discountableLots, discountableProducts, discountedUnitPrice, findSlabOverlap, formatRupees as formatDiscountRupees, formatShortDate, lotCost, lotCurrentRate, lotDiscountStatusText, lotLabel, lotOfferChoices, lotStock, matchBillSlab, billDiscountRuleName, describeBillApprovalLine, lineGross, describePosDiscountApprovalReason, posDiscountApproval, readBillDiscountTooLarge, readDiscountApprovalRequired, readDiscountConflict, reconcileCartLotDiscounts, slabBase, resolveDiscountApprovalRoute, resolveDiscountAvailability, resolveManualBillDiscount, roundMoney as roundDiscountMoney, slabDisplayName, slabPaymentMode, slabSnapshot, unitWord, validateLotDiscountDraft, validateSlabDraft } from "./local/discounts";
@@ -247,7 +249,7 @@ import { FeedbackDialogHost, SaveNotice } from "./feedbackDialogs";
 import { appDialogQueue, useAskReason, useConfirm, useSaveInFlight, useSaveNotice } from "./feedbackContext";
 import { errorNotice, successNotice, warningNotice } from "./local/feedback";
 import { errorOrDash, formatFileSize, isNegativeFigure, isZeroFigure, reportDraftPending, reportHasContent, reportResultsHeading, scopeChangeDialog, settingsSavedNotice, tidyStoredDecimal } from "./local/backOfficeScreens";
-import { completedBillOwedNote, paidNowDefault, paidNowShortfall, paidNowShortfallQuestion, costPerUnitSummary, distributionLotOptions, distributionStatusClass, formatQuantityWithUnit, isPendingBillCompletion, pendingItemNarration, pendingPurchasesPresentation, purchaseEntryHeadings, purchaseSavedMessage, stockLotName, wasteProductOptionLabel } from "./local/stockScreens";
+import { completedBillOwedNote, paidNowDefault, paidNowShortfall, paidNowShortfallQuestion, costPerUnitSummary, distributionLotOptions, distributionStatusClass, formatQuantityWithUnit, isPendingBillCompletion, purchaseEntryHeadings, purchaseSavedMessage, stockLotName, wasteProductOptionLabel } from "./local/stockScreens";
 import { buildReportPdfModel, renderReportPdf, reportPdfHasContent } from "./local/reportPdf";
 import { adminWritePayload } from "./local/adminWritePayload";
 import { checkProductPhoto, imageFromTransfer, indexProductPhotos, photoForProduct, readCachedProductPhotos, shrinkProductPhoto, withProductPhoto, writeCachedProductPhotos } from "./local/productPhotos";
@@ -279,8 +281,9 @@ import {
   preserveVerifiedLocalCollection,
   preserveVerifiedLocalValue,
 } from "./local/cloudAvailability";
+import { PURCHASE_FINDER_STATUSES, findPurchaseBills, mergePurchaseRows, purchaseFinderNote, purchaseFinderStatus, wantsPurchaseSearch } from "./local/purchaseFinder";
 import { PURCHASE_ENTRY_KINDS, PURCHASE_PAYMENT_CHOICES, purchaseEntryDestination, unsentLocalPurchases, unsentPurchaseKind } from "./local/purchaseEntryChoices";
-import { PURCHASE_FORM_AFTER_SAVE, completionLinesPayload, billsBySupplier, completionLinesProblem, groupPurchaseBills, keptLines, lineRemoved, pendingCompletionLines, pendingItemRate, purchaseHistoryAmounts, purchaseFormAfterSave, purchaseItemCounts, purchaseRowNet, supplierDayBillToJoin, toggleLineRemoved } from "./local/purchaseRows";
+import { PURCHASE_FORM_AFTER_SAVE, completionLinesPayload, completionLinesProblem, groupPurchaseBills, keptLines, lineRemoved, pendingCompletionLines, pendingItemRate, purchaseHistoryAmounts, purchaseFormAfterSave, purchaseItemCounts, purchaseRowNet, supplierDayBillToJoin, toggleLineRemoved } from "./local/purchaseRows";
 import {
   describeFrostTransportFailure,
   hasCloudSession,
@@ -1298,8 +1301,8 @@ const navigationItems = [
   // named per module in local/appNavigation.js, so Orders keeps Alt+5 wherever it sits.
   ["orders", "Orders"],
   ["products", "Products"],
-  ["purchase", "Purchase Entry"],
-  ["pending-bills", "Bills"],
+  ["purchase", "Purchases"],
+  ["pending-bills", "Customer Bills"],
   ["accounts", "Accounts"],
   ["returns", "Sale Returns"],
   ["waste", "Waste Management"],
@@ -2297,6 +2300,7 @@ function Icon({ name, size = 18 }) {
     sidebar: <><rect x="3" y="4" width="18" height="16" rx="2" /><path d="M9 4v16" /></>,
     logout: <><path d="M10 17l5-5-5-5M15 12H3M21 19V5a2 2 0 0 0-2-2h-6" /></>,
     search: <><circle cx="11" cy="11" r="7" /><path d="m20 20-3.5-3.5" /></>,
+    filter: <><path d="M3 5h18l-7 8v6l-4 2v-8Z" /></>,
     keyboard: <><rect x="2" y="6" width="20" height="12" rx="2" /><path d="M6 10h.01M10 10h.01M14 10h.01M18 10h.01M8 14h8" /></>,
     "arrow-left": <><path d="M19 12H5" /><path d="m12 19-7-7 7-7" /></>,
     "arrow-right": <><path d="M5 12h14" /><path d="m12 5 7 7-7 7" /></>,
@@ -2702,6 +2706,9 @@ function App() {
   // online the list above is the cloud's alone, and an entry that failed to send must not vanish.
   const [localPurchaseQueue, setLocalPurchaseQueue] = useState([]);
   const [unsentRetryBusy, setUnsentRetryBusy] = useState(false);
+  // Purchases in one place (local/purchaseFinder.js): a new purchase, or the list of every one.
+  const [purchaseTab, setPurchaseTab] = useState("new");
+  const [purchaseFinderQuery, setPurchaseFinderQuery] = useState({ search: "", status: "ALL", from: "", to: "" });
   const [unsentNotice, setUnsentNotice] = useState(null);
   const [purchaseSaveBusy, setPurchaseSaveBusy] = useState(false);
   // The stock screens' in-app notices and boxes, in place of the browser's alert, confirm and
@@ -5009,6 +5016,26 @@ function App() {
     joinPreview: purchaseJoinPreview,
   });
   const unsentPurchases = useMemo(() => unsentLocalPurchases(localPurchaseQueue), [localPurchaseQueue]);
+  // The finder's search over every purchase (backend/purchaseSearch.js). Offline, or in Local Only,
+  // nothing is asked of the cloud and the finder says it searched this computer's list only.
+  const searchPurchasesOnServer = async ({ search = "", from = "", to = "" } = {}) => {
+    if (isTauriRuntime() && (offlineMode || readConnectivityMode() === CONNECTIVITY_MODES.LOCAL_ONLY)) return { offline: true };
+    const params = {};
+    if (search) params.search = search;
+    if (from) params.from = from;
+    if (to) params.to = to;
+    const response = await axios.get(`${API_URL}/purchases`, { params });
+    return { rows: Array.isArray(response.data) ? response.data : [] };
+  };
+  // Which half of Purchases shows: a correction, a bill being completed or a forgotten item always
+  // opens the form; otherwise the tab chosen.
+  const purchasePane = purchasePlan.arrivalOnly || editingPurchaseId || purchaseAmendmentMode || completionLines ? "new" : purchaseTab;
+  const pendingPurchaseBillCount = useMemo(() => findPurchaseBills(purchases, { status: "PENDING" }).counts.PENDING, [purchases]);
+  const choosePurchaseTab = (tab) => {
+    if (editingPurchaseId || purchaseAmendmentMode || completionLines) resetPurchaseForm();
+    clearPurchaseNotice();
+    setPurchaseTab(tab);
+  };
   // Failed purchases go back in the queue and are sent at once (the cloud is idempotent per entry).
   const retryUnsentPurchases = async () => {
     setUnsentRetryBusy(true);
@@ -9989,7 +10016,9 @@ function App() {
 
   // `removeItemId`: open the bill with that fruit already marked to come off ("Cancel fruit" on a
   // completed bill), so its new totals are seen before anything is saved.
-  const editPurchase = (purchase, { removeItemId = null } = {}) => {
+  const editPurchase = (purchase, { removeItemId = null, billRows: givenBillRows = null } = {}) => {
+    // A bill the search found beyond the screen's list joins it, so the correction reads it whole.
+    if (givenBillRows?.length) setPurchases((current) => mergePurchaseRows(current, givenBillRows));
     setCompletionLines(null);
     setEditingPurchaseId(purchase.id);
     setPurchaseAmendmentMode(true);
@@ -10035,7 +10064,7 @@ function App() {
     setPurchaseCompletedFor("");
     // A completed bill with several fruits is corrected as the bill, one line per fruit (1 Dec
     // 2026): any fruit's quantity, rate or lot, or a fruit taken off (local/purchaseRows.js).
-    const billRows = purchases.filter((row) => inventoryIdsEqual(row.id, purchase.id));
+    const billRows = givenBillRows?.length ? givenBillRows : purchases.filter((row) => inventoryIdsEqual(row.id, purchase.id));
     if (billRows.length > 1 && purchase.purchase_bill_status !== "BILL_PENDING") {
       const prepared = pendingCompletionLines(billRows);
       if (prepared.error) {
@@ -10050,7 +10079,8 @@ function App() {
     if (activeView !== "purchase") navigate("purchase");
   };
 
-  const openPurchaseAmendment = (purchase) => {
+  const openPurchaseAmendment = (purchase, { billRows: givenBillRows = null } = {}) => {
+    if (givenBillRows?.length) setPurchases((current) => mergePurchaseRows(current, givenBillRows));
     setPurchaseAmendmentMode(true);
     setEditingPurchaseId(null);
     setAmendmentDate(toDateKey(purchase.purchase_date || new Date()));
@@ -10122,10 +10152,10 @@ function App() {
     resetPurchaseItemFields();
   };
 
-  const completePendingPurchase = (purchase) => {
+  const completePendingPurchase = (purchase, { billRows: givenBillRows = null } = {}) => {
     clearPurchaseActionNotice();
     // An arrival with several fruits is completed in one go, with a final rate for each fruit.
-    const billRows = purchases.filter((row) => inventoryIdsEqual(row.id, purchase.id));
+    const billRows = givenBillRows?.length ? givenBillRows : purchases.filter((row) => inventoryIdsEqual(row.id, purchase.id));
     let lines = null;
     if (billRows.length > 1) {
       const prepared = pendingCompletionLines(billRows);
@@ -10139,7 +10169,7 @@ function App() {
       ...purchase,
       purchase_bill_status: "BILL_COMPLETED",
       purchase_rate: purchase.expected_purchase_rate || purchase.purchase_rate || "",
-    });
+    }, { billRows: givenBillRows });
     if (lines) setCompletionLines(lines);
     setPurchaseBillStatus("BILL_COMPLETED");
     setPurchaseType("CREDIT");
@@ -11865,6 +11895,19 @@ function App() {
 
           {activeView === "purchase" && (
             <section className="settings-layout">
+              {!purchasePlan.arrivalOnly && (
+                <div aria-label="Purchases" className="purchase-hub-tabs" role="tablist">
+                  <button aria-selected={purchasePane === "new"} className={purchasePane === "new" ? "purchase-hub-tab is-active" : "purchase-hub-tab"} onClick={() => choosePurchaseTab("new")} role="tab" type="button">
+                    <Icon name="add" size={16} />
+                    {editingPurchaseId || purchaseAmendmentMode || completionLines ? "New purchase (leave this correction)" : "New purchase"}
+                  </button>
+                  <button aria-selected={purchasePane === "find"} className={purchasePane === "find" ? "purchase-hub-tab is-active" : "purchase-hub-tab"} onClick={() => choosePurchaseTab("find")} role="tab" type="button">
+                    <Icon name="search" size={16} />
+                    All purchases
+                    {pendingPurchaseBillCount > 0 && <span className="purchase-hub-badge">{`${pendingPurchaseBillCount} ${pendingPurchaseBillCount === 1 ? "bill" : "bills"} pending`}</span>}
+                  </button>
+                </div>
+              )}
               {unsentPurchases.length > 0 && (
                 <ModuleCard eyebrow="Saved on this computer" title={unsentPurchases.length === 1 ? "1 purchase not sent yet" : `${unsentPurchases.length} purchases not sent yet`} subtitle="Safe on this computer. Bills, reports and other computers see them once they reach the cloud.">
                   <DataTable className="unsent-purchase-table" headers={["Supplier", "Date", "Fruit", "Entry", "Status"]}>
@@ -11889,6 +11932,30 @@ function App() {
                   <SaveNotice notice={unsentNotice} />
                 </ModuleCard>
               )}
+              {purchasePane === "find" && (
+                <>
+                  {/* A save that ended a correction comes back here; its result is said here too. */}
+                  <SaveNotice notice={purchaseNotice} />
+                  <PurchaseFinder
+                    actionNotice={purchaseActionNotice}
+                    businessName={(brandIdentityStore.getSnapshot() || DEFAULT_BRAND_IDENTITY).title || settingsData.businessSettings?.business_name || ""}
+                    canManage={canManagePendingPurchaseBills(user.role)}
+                    canSeeCompleted={canSeeCompletedBills({ role: user.role, permissions: rolePermissionMap.get(user.role) })}
+                    loadState={purchasesLoad}
+                    onAddItem={openPurchaseAmendment}
+                    onCancel={cancelPurchase}
+                    onComplete={completePendingPurchase}
+                    onEdit={editPurchase}
+                    onQueryChange={setPurchaseFinderQuery}
+                    onReload={loadPurchases}
+                    onSearchServer={searchPurchasesOnServer}
+                    query={purchaseFinderQuery}
+                    rows={purchases}
+                  />
+                </>
+              )}
+              {purchasePane === "new" && (
+              <>
               {/* Hidden while a pending bill is being completed: that is one bill, and this card's
                   list of every purchase on the day only got in the way of it. */}
               {purchaseAmendmentMode && !purchaseCompleting && (
@@ -12167,7 +12234,7 @@ function App() {
                     )}
                     <Field label="Bill notes"><textarea rows={2} value={purchaseRemarks} onChange={(event) => setPurchaseRemarks(event.target.value)} /></Field>
                     {activeSuppliers.length === 0 && <p className="form-note">No suppliers yet. Add one with Add supplier before saving a purchase.</p>}
-                    {purchaseBillStatus === "BILL_PENDING" && <p className="form-note">The stock goes into the shop now. Profit on it stays provisional until the bill is completed in Bills.</p>}
+                    {purchaseBillStatus === "BILL_PENDING" && <p className="form-note">The stock goes into the shop now. Profit on it stays provisional until the bill is completed from All purchases.</p>}
                   </div>
                   {/* Totals are the purchase's money; a role recording arrivals only does not see them. */}
                   {!purchasePlan.arrivalOnly && (
@@ -12189,42 +12256,40 @@ function App() {
                   </button>
                   {editingPurchaseId && (
                     <button className="secondary-button" onClick={purchaseCompleting
-                      ? () => { resetPurchaseForm(); navigate("pending-bills"); }
+                      ? () => { resetPurchaseForm(); setPurchaseTab("find"); }
                       : purchaseAmendmentMode ? cancelPurchaseAmendment : resetPurchaseForm}
                     >
                       {purchaseCompleting ? "Cancel" : "Cancel correction"}
                     </button>
                   )}
                   {purchaseCompletedFor && (
-                    <button className="secondary-button" onClick={() => { setPurchaseCompletedFor(""); clearPurchaseNotice(); navigate("pending-bills"); }} type="button">Back to Bills</button>
+                    <button className="secondary-button" onClick={() => { setPurchaseCompletedFor(""); clearPurchaseNotice(); setPurchaseTab("find"); }} type="button">Back to all purchases</button>
                   )}
                   {!editingPurchaseId && !purchaseCompletedFor && <button className="secondary-button" onClick={() => navigate("accounts")}>Add supplier</button>}
                 </div>
                 <div id="purchase-save-notice"><SaveNotice notice={purchaseNotice} /></div>
               </ModuleCard>
+              </>
+              )}
             </section>
           )}
 
           {activeView === "pending-bills" && (
             <PendingBillsModule
-              businessName={(brandIdentityStore.getSnapshot() || DEFAULT_BRAND_IDENTITY).title || settingsData.businessSettings?.business_name || ""}
-              canManagePending={canManagePendingPurchaseBills(user.role)}
-              canSeeCompleted={canSeeCompletedBills({ role: user.role, permissions: rolePermissionMap.get(user.role) })}
+              onOpenSupplierBills={() => {
+                setPurchaseFinderQuery((current) => ({ ...current, status: "PENDING" }));
+                setPurchaseTab("find");
+                navigate("purchase");
+              }}
               // Customer Payments from the role's permission map (Owner always), not a list of names.
               canReceivePayment={resolveAccountPermissions({ role: user.role, permissions: rolePermissionMap.get(user.role) }).customerPayments}
               customerPendingBills={customerPendingBills}
               customerPendingBillsError={customerPendingBillsError}
               customers={customers}
-              onCancelPurchase={cancelPurchase}
-              onCompletePurchase={completePendingPurchase}
-              onEditPurchase={editPurchase}
               onReload={async () => {
                 await Promise.all([loadPurchases(), loadCustomerPendingBills(), loadDashboardData(), loadReports()]);
               }}
-              onOpenPurchaseAmendment={openPurchaseAmendment}
               onViewInvoice={loadInvoice}
-              purchaseActionNotice={purchaseActionNotice}
-              purchases={purchases}
               purchasesLoad={purchasesLoad}
               user={user}
             />
@@ -13372,7 +13437,7 @@ function AiBusinessAssistantModule({
   };
   const openLinkedModule = (type) => {
     if (type === "customer") return onNavigate("accounts");
-    if (type === "supplier" || type === "purchase") return onNavigate("pending-bills");
+    if (type === "supplier" || type === "purchase") return onNavigate("purchase");
     if (type === "product") return onNavigate("products");
     return onNavigate("reports");
   };
@@ -16452,168 +16517,6 @@ const matchesPendingBillSearch = (values, search) => {
   return values.some((value) => String(value ?? "").toLowerCase().includes(text));
 };
 
-function PendingPurchaseBillsModule({ actionNotice = null, businessName = "", canManagePending = false, canSeeCompleted = false, loadState = { status: "ready", message: "" }, onCancelPurchase, onCompletePurchase, onEditPurchase, onOpenPurchaseAmendment, onReload, purchases, search = "" }) {
-  const [selectedSupplierKey, setSelectedSupplierKey] = useState("");
-  // Pending (arrived, bill to follow) or Completed (final rate entered). Completed only for a role
-  // that may see it (Settings -> Role Permissions -> Completed Bills; local/rolePermissions.js).
-  const [billView, setBillView] = useState("pending");
-  // The completed bill open in "View bill", shown as a bill.
-  const [viewingBill, setViewingBill] = useState(null);
-  const showingCompleted = canSeeCompleted && billView === "completed";
-  // A failed or unfinished read of the purchases is said, never shown as "nothing pending" (logic E).
-  const presentation = pendingPurchasesPresentation(loadState);
-  const wantedStatus = showingCompleted ? "BILL_COMPLETED" : "BILL_PENDING";
-  const baseRows = purchases.filter((purchase) =>
-    purchase.purchase_status !== "CANCELLED" &&
-    (wantedStatus === "BILL_COMPLETED" ? purchase.purchase_bill_status === "BILL_COMPLETED" : purchase.purchase_bill_status === "BILL_PENDING")
-  );
-  // "Apple 5.000 Kg × ₹95.00 = ₹475.00" (local/stockScreens.js).
-  const narration = (purchase) => pendingItemNarration(purchase, pendingItemRate(purchase), (value) => currency.format(value));
-  const estimatedValue = (purchase) => Number(purchase.quantity || 0) * pendingItemRate(purchase);
-  // A pending bill is worth its estimate; a completed one its own net (the bill's total, sent on
-  // every item row of that bill, so it is read once per bill).
-  const billValue = (bill) => (showingCompleted ? Number(bill.net_payable || 0) : bill.items.reduce((sum, item) => sum + estimatedValue(item), 0));
-  const matchingRows = baseRows.filter((purchase) => matchesPendingBillSearch([
-    purchase.supplier_name,
-    purchase.firm_name,
-    purchase.purchase_date,
-    purchase.bill_number,
-    purchase.payment_mode,
-    purchase.purchase_type,
-    purchase.remarks,
-    purchase.product_name,
-    purchase.quantity,
-    purchase.expected_purchase_rate,
-    purchase.purchase_rate,
-    estimatedValue(purchase),
-    narration(purchase),
-    showingCompleted ? "Completed Bill" : "Pending Bill",
-  ], search));
-  // One entry per bill: the rows are one per item (local/purchaseRows.js).
-  const bills = groupPurchaseBills(matchingRows);
-  const supplierSummaries = billsBySupplier(bills, { amountOf: billValue, dateOf: toDateKey });
-  const selectedSupplier = supplierSummaries.find((summary) => summary.key === selectedSupplierKey);
-  const selectedRows = selectedSupplier?.rows || [];
-  const showFigures = presentation.figures;
-  const chooseView = (view) => {
-    setBillView(view);
-    setSelectedSupplierKey("");
-  };
-  const emptyMessage = presentation.kind === "loading"
-    ? "Loading bills…"
-    : presentation.kind === "failed"
-      ? MISSING_VALUE
-      : baseRows.length
-        ? "No bills match the search."
-        : showingCompleted
-          ? "No completed bills yet."
-          : "No bills are waiting. Stock entered as \"bill to follow\" appears here.";
-
-  return (
-    <section className="settings-layout">
-      <ModuleCard
-        eyebrow="Supplier bills"
-        title={showingCompleted ? "Completed bills, by supplier" : "Waiting for a bill, by supplier"}
-        subtitle={showingCompleted ? "Bills whose final rate is entered. Open a supplier to see or edit a bill." : "Stock that has arrived but whose supplier bill is not complete yet."}
-      >
-        {canSeeCompleted && (
-          <div className="bill-view-choice">
-            <Field label="Show">
-              <select aria-label="Show pending or completed bills" value={showingCompleted ? "completed" : "pending"} onChange={(event) => chooseView(event.target.value)}>
-                <option value="pending">Pending bills</option>
-                <option value="completed">Completed bills</option>
-              </select>
-            </Field>
-          </div>
-        )}
-        {presentation.kind === "failed" && (
-          <div className="error-banner" role="alert">
-            {`${presentation.message} What is shown may be out of date.`}{" "}
-            <button className="secondary-button compact-button" onClick={() => onReload?.().catch(() => null)} type="button">Try again</button>
-          </div>
-        )}
-        {!selectedSupplier && <SaveNotice notice={actionNotice} />}
-        <div className="purchase-summary-grid supplier-payment-preview">
-          <SummaryMetric label={showingCompleted ? "Suppliers" : "Suppliers waiting"} value={showFigures ? supplierSummaries.length : MISSING_VALUE} featured />
-          <SummaryMetric label={showingCompleted ? "Completed bills" : "Bills waiting"} value={showFigures ? bills.length : MISSING_VALUE} />
-          <SummaryMetric label={showingCompleted ? "Bill value" : "Estimated value"} value={showFigures ? currency.format(supplierSummaries.reduce((sum, summary) => sum + summary.value, 0)) : MISSING_VALUE} />
-        </div>
-        <DataTable className="pending-bills-table" headers={["Supplier", "From", "To", { label: "Bills", numeric: true }, { label: "Items", numeric: true }, { label: "Value", numeric: true }, ""]}>
-          {supplierSummaries.map((summary) => (
-            <tr key={summary.key}>
-              <td className="primary-cell">{summary.supplier_name}</td>
-              <td>{formatDisplayDate(summary.from)}</td>
-              <td>{formatDisplayDate(summary.to)}</td>
-              <td>{summary.billCount}</td>
-              <td>{summary.itemCount}</td>
-              <td>{currency.format(summary.value)}</td>
-              <td><button className="table-action" onClick={() => setSelectedSupplierKey(summary.key)} type="button">View bills</button></td>
-            </tr>
-          ))}
-          {supplierSummaries.length === 0 && (
-            <tr>
-              <td className="empty-cell" colSpan={7}>{emptyMessage}</td>
-            </tr>
-          )}
-        </DataTable>
-      </ModuleCard>
-
-      {selectedSupplier && (
-        <ModuleCard
-          eyebrow={showingCompleted ? "Completed bills from one supplier" : "Bills from one supplier"}
-          title={selectedSupplier.supplier_name}
-          subtitle={showingCompleted ? "Edit a bill to change its rate, charges or payment, or cancel a wrong one." : "Complete a bill when the supplier's bill comes in. Edit or cancel an entry that was wrong."}
-        >
-          <SaveNotice notice={actionNotice} />
-          <DataTable className="pending-bills-table" headers={[showingCompleted ? "Date" : "Arrived", "Items", { label: showingCompleted ? "Bill value" : "Estimated", numeric: true }, "Actions"]}>
-            {selectedRows.map((bill) => {
-              const purchase = bill.items[0];
-              const itemsNarration = bill.items.map(narration).join("; ");
-              const changeBlock = bill.itemCount > 1 && purchase.purchase_bill_status === "BILL_PENDING" ? PENDING_SEVERAL_FRUITS_NOTE : "";
-              return (
-              // No row click: it used to open the amendment screen without saying so. The buttons
-              // say what each one does.
-              <tr key={bill.key}>
-                <td>
-                  {formatDisplayDate(purchase.purchase_date)}
-                  <small className="cell-note">{`Bill #${purchase.id}`}</small>
-                  {showingCompleted && purchase.bill_number && <small className="cell-note">{`Supplier bill ${purchase.bill_number}`}</small>}
-                  {purchase.created_by_name && <small className="cell-note">{`Entered by ${purchase.created_by_name}`}</small>}
-                </td>
-                <td className="primary-cell purchase-items-cell">
-                  <span title={itemsNarration}>{itemsNarration}</span>
-                  {changeBlock && <small className="cell-note">{changeBlock}</small>}
-                </td>
-                <td>{currency.format(billValue(bill))}</td>
-                <td>
-                  {/* The server lets only Owner and Admin complete, edit or cancel a purchase bill
-                      (requireRateManager). Anyone else got buttons that could only fail. */}
-                  {showingCompleted && !canManagePending && (
-                    <button className="table-action" onClick={() => setViewingBill(bill)} type="button">View bill</button>
-                  )}
-                  {canManagePending ? (
-                    <div className="button-row table-actions-row">
-                      {showingCompleted && <button className="table-action" onClick={() => setViewingBill(bill)} type="button">View bill</button>}
-                      {!showingCompleted && <button className="primary-button compact-button" onClick={() => onCompletePurchase(purchase)} type="button">Complete bill</button>}
-                      <button className="table-action" disabled={Boolean(changeBlock)} onClick={() => onEditPurchase(bill.items[0])} title={changeBlock || undefined} type="button">{bill.itemCount > 1 ? "Edit bill" : "Edit"}</button>
-                      <button className="danger-text-button" onClick={() => onCancelPurchase(purchase)} type="button">{bill.itemCount > 1 ? "Cancel whole bill" : "Cancel"}</button>
-                    </div>
-                  ) : <small className="cell-note">{PENDING_BILL_MANAGER_NOTE}</small>}
-                </td>
-              </tr>
-              );
-            })}
-          </DataTable>
-          <div className="button-row">
-            {!showingCompleted && <button className="secondary-button" onClick={() => onOpenPurchaseAmendment(selectedRows[0]?.items[0])} type="button">Add forgotten item</button>}
-            <button className="secondary-button" onClick={() => setSelectedSupplierKey("")} type="button">Back to all suppliers</button>
-          </div>
-        </ModuleCard>
-      )}
-      {viewingBill && <PurchaseBillDialog bill={viewingBill} businessName={businessName} onClose={() => setViewingBill(null)} />}
-    </section>
-  );
-}
 
 // A pending arrival with several fruits is corrected through Complete bill (a rate, quantity or
 // Take off per fruit); Edit is for a bill that is complete.
@@ -16621,8 +16524,179 @@ const PENDING_SEVERAL_FRUITS_NOTE = "Use Complete bill to correct each fruit or 
 
 const CUSTOMER_PAYMENT_MODES = Object.freeze([["CASH", "Cash"], ["UPI", "UPI"], ["CARD", "Card"], ["BANK_TRANSFER", "Bank transfer"]]);
 
-function PendingBillsModule({ businessName = "", canManagePending = false, canReceivePayment = false, canSeeCompleted = false, customerPendingBills = { summary: [], invoices: [] }, customerPendingBillsError = "", customers = [], onCancelPurchase, onCompletePurchase, onEditPurchase, onOpenPurchaseAmendment, onReload, onViewInvoice, purchaseActionNotice = null, purchases, purchasesLoad = { status: "ready", message: "" }, user }) {
-  const [activeTab, setActiveTab] = useState("purchase");
+// Purchases in one place (3 Dec 2026): one search box over every purchase, its status as chips,
+// one row per bill with what can be done to it. Logic in local/purchaseFinder.js; the server search
+// in backend/purchaseSearch.js. Cancelled bills are listed under their own chip, never dropped.
+const PURCHASE_FINDER_PAGE = 40;
+
+function PurchaseFinder({
+  actionNotice = null,
+  businessName = "",
+  canManage = false,
+  canSeeCompleted = false,
+  loadState = { status: "ready", message: "" },
+  onAddItem,
+  onCancel,
+  onComplete,
+  onEdit,
+  onQueryChange,
+  onReload,
+  onSearchServer,
+  query,
+  rows = [],
+}) {
+  const [found, setFound] = useState({ status: "idle", rows: [], message: "", billCount: 0 });
+  const [shown, setShown] = useState(PURCHASE_FINDER_PAGE);
+  const [viewingBill, setViewingBill] = useState(null);
+  const searching = wantsPurchaseSearch(query);
+  useEffect(() => {
+    setShown(PURCHASE_FINDER_PAGE);
+    if (!searching) {
+      setFound({ status: "idle", rows: [], message: "", billCount: 0 });
+      return undefined;
+    }
+    let cancelled = false;
+    setFound((current) => ({ ...current, status: "searching" }));
+    const timer = window.setTimeout(async () => {
+      try {
+        const result = await onSearchServer({ search: query.search.trim(), from: query.from, to: query.to });
+        if (cancelled) return;
+        if (result?.offline) {
+          setFound({ status: "offline", rows: [], message: "", billCount: 0 });
+          return;
+        }
+        const foundRows = Array.isArray(result?.rows) ? result.rows : [];
+        setFound({ status: "ready", rows: foundRows, message: "", billCount: groupPurchaseBills(foundRows).length });
+      } catch (error) {
+        if (!cancelled) setFound({ status: "failed", rows: [], message: getErrorMessage(error, error?.message || "no answer from the server"), billCount: 0 });
+      }
+    }, 350);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [query.search, query.from, query.to, searching]);
+  // A role that may not see completed bills sees the arrivals waiting for one, as Bills showed it.
+  const visibleRows = useMemo(() => {
+    const merged = found.status === "ready" ? mergePurchaseRows(rows, found.rows) : rows;
+    return canSeeCompleted ? merged : merged.filter((row) => purchaseFinderStatus(row) === "PENDING");
+  }, [canSeeCompleted, found, rows]);
+  const status = canSeeCompleted ? query.status : "PENDING";
+  const { bills, counts } = useMemo(
+    () => findPurchaseBills(visibleRows, { search: query.search, status, from: query.from, to: query.to, dateOf: toDateKey }),
+    [query.from, query.search, query.to, status, visibleRows]
+  );
+  const note = purchaseFinderNote({ searching, serverSearch: found });
+  const chips = canSeeCompleted ? PURCHASE_FINDER_STATUSES : PURCHASE_FINDER_STATUSES.filter((chip) => chip.value === "PENDING");
+  const update = (changes) => onQueryChange({ ...query, ...changes });
+  const failedLoad = loadState.status === "failed";
+  const emptyText = loadState.status === "loading" || loadState.status === "idle"
+    ? "Loading purchases…"
+    : failedLoad
+      ? MISSING_VALUE
+      : searching || status !== "ALL"
+        ? "No purchase matches. Try another word, or the All chip."
+        : "No purchases yet. Press New purchase to enter one.";
+  // A bill found only by the server search is acted on with its own rows (local/purchaseFinder.js).
+  const act = (handler, bill, options) => handler(bill.items[0], { ...options, billRows: bill.items });
+
+  return (
+    <ModuleCard eyebrow="All purchases" title="Find a purchase" subtitle="Every purchase and supplier bill in one list. Search by fruit, supplier, bill number or lot.">
+      <div className="purchase-finder-bar">
+        <label className="icon-input purchase-finder-search">
+          <Icon name="search" />
+          <input
+            aria-label="Search purchases"
+            autoFocus
+            placeholder="Fruit, supplier, bill no. or lot"
+            type="search"
+            value={query.search}
+            onChange={(event) => update({ search: event.target.value })}
+          />
+        </label>
+        <label className="purchase-finder-date">
+          <span>From</span>
+          <input aria-label="From date" type="date" value={query.from} onChange={(event) => update({ from: event.target.value })} />
+        </label>
+        <label className="purchase-finder-date">
+          <span>To</span>
+          <input aria-label="To date" type="date" value={query.to} onChange={(event) => update({ to: event.target.value })} />
+        </label>
+        {(query.search || query.from || query.to) && (
+          <button className="secondary-button" onClick={() => update({ search: "", from: "", to: "" })} type="button">Clear</button>
+        )}
+      </div>
+      <div aria-label="Show purchases" className="purchase-finder-chips" role="radiogroup">
+        {chips.map((chip) => (
+          <button aria-checked={status === chip.value} className={status === chip.value ? "purchase-chip is-chosen" : "purchase-chip"} key={chip.value} onClick={() => update({ status: chip.value })} role="radio" type="button">
+            {chip.label}
+            <span className="purchase-chip-count">{failedLoad ? MISSING_VALUE : counts[chip.value]}</span>
+          </button>
+        ))}
+      </div>
+      <p className={`purchase-finder-note is-${note.tone}`} role={note.tone === "error" ? "alert" : "status"}>{note.text}</p>
+      {failedLoad && (
+        <div className="error-banner" role="alert">
+          {`${loadState.message || "The purchases could not be loaded."} What is shown may be out of date.`}{" "}
+          <button className="secondary-button compact-button" onClick={() => onReload?.().catch(() => null)} type="button">Try again</button>
+        </div>
+      )}
+      <SaveNotice notice={actionNotice} />
+      <DataTable className="purchase-finder-table" headers={["Date", "Supplier", "Fruit", { label: "Amount", numeric: true }, "Status", "Actions"]}>
+        {bills.slice(0, shown).map((bill) => {
+          const pending = bill.status === "PENDING";
+          const cancelled = bill.status === "CANCELLED";
+          const changeBlock = bill.itemCount > 1 && pending ? PENDING_SEVERAL_FRUITS_NOTE : "";
+          return (
+            <tr className={cancelled ? "is-cancelled" : undefined} key={bill.key}>
+              <td>
+                <span className="purchase-finder-day">{bill.day ? formatDisplayDate(bill.day) : MISSING_VALUE}</span>
+                <small className="cell-note">{`Bill #${bill.id}`}{bill.bill_number ? ` · Supplier bill ${bill.bill_number}` : ""}</small>
+              </td>
+              <td className="primary-cell">
+                {bill.supplier_name || MISSING_VALUE}
+                {(bill.firm_name || bill.created_by_name) && <small className="cell-note">{[bill.firm_name, bill.created_by_name ? `Entered by ${bill.created_by_name}` : ""].filter(Boolean).join(" · ")}</small>}
+              </td>
+              <td className="purchase-items-cell"><span title={bill.fruits}>{bill.fruits || MISSING_VALUE}</span></td>
+              <td>
+                {bill.value === null ? MISSING_VALUE : currency.format(bill.value)}
+                {bill.value !== null && bill.valueIsEstimate && <small className="cell-note">Estimate</small>}
+              </td>
+              <td><span className={cancelled ? "stock-low" : pending ? "origin-rate" : "stock-ok"}>{bill.statusWords}</span></td>
+              <td>
+                <div className="button-row table-actions-row">
+                  {!pending && <button className="table-action" onClick={() => setViewingBill(bill)} type="button">View bill</button>}
+                  {canManage && pending && <button className="primary-button compact-button" onClick={() => act(onComplete, bill)} type="button">Complete bill</button>}
+                  {canManage && !cancelled && <button className="table-action" disabled={Boolean(changeBlock)} onClick={() => act(onEdit, bill)} title={changeBlock || undefined} type="button">{bill.itemCount > 1 ? "Edit bill" : "Edit"}</button>}
+                  {canManage && !cancelled && <button className="table-action" onClick={() => act(onAddItem, bill)} type="button">Add item</button>}
+                  {canManage && !cancelled && <button className="danger-text-button" onClick={() => onCancel(bill.items[0])} type="button">Cancel</button>}
+                </div>
+                {!canManage && !cancelled && <small className="cell-note">{PENDING_BILL_MANAGER_NOTE}</small>}
+              </td>
+            </tr>
+          );
+        })}
+        {bills.length === 0 && (
+          <tr>
+            <td className="empty-cell" colSpan={6}>{emptyText}</td>
+          </tr>
+        )}
+      </DataTable>
+      {bills.length > shown && (
+        <div className="button-row">
+          <button className="secondary-button" onClick={() => setShown((count) => count + PURCHASE_FINDER_PAGE)} type="button">{`Show ${Math.min(PURCHASE_FINDER_PAGE, bills.length - shown)} more`}</button>
+          <span className="pm-required-legend">{`${shown} of ${bills.length} bills shown`}</span>
+        </div>
+      )}
+      {viewingBill && <PurchaseBillDialog bill={viewingBill} businessName={businessName} onClose={() => setViewingBill(null)} />}
+    </ModuleCard>
+  );
+}
+
+function PendingBillsModule({ onOpenSupplierBills, canReceivePayment = false, customerPendingBills = { summary: [], invoices: [] }, customerPendingBillsError = "", customers = [], onReload, onViewInvoice, purchasesLoad = { status: "ready", message: "" }, user }) {
+  // Supplier bills live in Purchases since 3 Dec 2026 (purchases in one place); this screen keeps
+  // customer credit only.
   const [selectedCustomerKey, setSelectedCustomerKey] = useState("");
   const [pendingSearch, setPendingSearch] = useState("");
   const [paymentNotice, showPaymentNotice, clearPaymentNotice] = useSaveNotice();
@@ -16737,135 +16811,117 @@ function PendingBillsModule({ businessName = "", canManagePending = false, canRe
 
   return (
     <section className="settings-layout">
-      <ModuleCard eyebrow="Waiting to be settled" title="Supplier bills and customer credit" subtitle="Finish supplier bills for stock that arrived without one, and collect what customers owe on credit.">
+      <ModuleCard eyebrow="Waiting to be settled" title="Customer credit bills" subtitle="Collect what customers owe on credit.">
         <label className="icon-input table-search-input">
           <Icon name="search" />
           <input
             aria-label="Search pending bills"
-            placeholder="Search supplier, customer, invoice or fruit"
+            placeholder="Search customer, invoice or fruit"
             value={pendingSearch}
             onChange={(event) => setPendingSearch(event.target.value)}
           />
         </label>
-        <div className="settings-tabs">
-          <button className={activeTab === "purchase" ? "tab-active" : ""} onClick={() => setActiveTab("purchase")} type="button">Supplier bills</button>
-          <button className={activeTab === "customer" ? "tab-active" : ""} onClick={() => setActiveTab("customer")} type="button">Customer credit</button>
-        </div>
+        {onOpenSupplierBills && (
+          <div className="entry-destination supplier-bills-moved" role="note">
+            <strong>Supplier bills are in Purchases</strong>
+            <span>Every purchase, pending or completed, is listed and searched there.</span>
+            <button className="secondary-button compact-button" onClick={onOpenSupplierBills} type="button">Open supplier bills</button>
+          </div>
+        )}
       </ModuleCard>
 
-      {activeTab === "purchase" && (
-        <PendingPurchaseBillsModule
-          actionNotice={purchaseActionNotice}
-          businessName={businessName}
-          canManagePending={canManagePending}
-          canSeeCompleted={canSeeCompleted}
-          loadState={purchasesLoad}
-          onCancelPurchase={onCancelPurchase}
-          onCompletePurchase={onCompletePurchase}
-          onEditPurchase={onEditPurchase}
-          onOpenPurchaseAmendment={onOpenPurchaseAmendment}
-          onReload={onReload}
-          purchases={purchases}
-          search={pendingSearch}
-        />
+      <ModuleCard eyebrow="Customer credit" title="Credit bills, by customer" subtitle="Every bill a customer still owes on, and any opening balance, stays here until it is paid.">
+        {/* A failed read is said, not shown as "no customers owe anything". */}
+        {customerPendingBillsError && <div className="error-banner" role="alert">{`Customer pending bills could not be loaded: ${customerPendingBillsError}. What is shown may be out of date.`}</div>}
+        {!paymentDraft.customer_id && <SaveNotice notice={paymentNotice} />}
+        <div className="purchase-summary-grid supplier-payment-preview">
+          <SummaryMetric label="Customers owing" value={customerPendingBillsError ? UNKNOWN_FIGURE : summaries.length} featured />
+          <SummaryMetric label="Credit amount" value={customerPendingBillsError ? UNKNOWN_FIGURE : currency.format(summaries.reduce((sum, row) => sum + Number(row.total_credit_amount || 0), 0))} />
+          <SummaryMetric label="Balance" value={customerPendingBillsError ? UNKNOWN_FIGURE : currency.format(summaries.reduce((sum, row) => sum + Number(row.balance || 0), 0))} />
+        </div>
+        <DataTable className="pending-bills-table" headers={["Customer", "From", "To", { label: "Bills", numeric: true }, { label: "Credit", numeric: true }, { label: "Received", numeric: true }, { label: "Returned", numeric: true }, { label: "Balance", numeric: true }, ""]}>
+          {summaries.map((summary) => (
+            <tr key={summary.key}>
+              <td className="primary-cell">{summary.customer_name}</td>
+              <td>{formatDisplayDate(summary.from)}</td>
+              <td>{formatDisplayDate(summary.to)}</td>
+              <td>{summary.pending_bill_count}</td>
+              <td>{currency.format(Number(summary.total_credit_amount || 0))}</td>
+              <td>{currency.format(Number(summary.amount_received || 0))}</td>
+              {/* Goods returned on a credit note or future adjustment, so Credit - Received - Returned = Balance. */}
+              <td>{currency.format(Number(summary.amount_returned || 0))}</td>
+              <td className="balance-cell">{currency.format(Number(summary.balance || 0))}</td>
+              <td><button className="table-action" onClick={() => setSelectedCustomerKey(summary.key)} type="button">View bills</button></td>
+            </tr>
+          ))}
+          {summaries.length === 0 && (
+            <tr><td className="empty-cell" colSpan={9}>{customerPendingBillsError ? MISSING_VALUE : rawSummaries.length ? "No credit bills match the search." : "No customer owes anything on credit."}</td></tr>
+          )}
+        </DataTable>
+      </ModuleCard>
+
+      {selectedCustomer && (
+        <ModuleCard eyebrow="Bills of one customer" title={selectedCustomer.customer_name} subtitle="Receive a payment, open an invoice or print the customer's statement.">
+          <DataTable className="pending-bills-table customer-credit-bills" headers={["Bill", "Items", { label: "Net", numeric: true }, { label: "Received", numeric: true }, { label: "Balance", numeric: true }, "Due", "Status", "Actions"]}>
+            {selectedCustomer.rows.map((invoice) => {
+              const discount = Number(invoice.item_discount_amount || 0) + Number(invoice.invoice_discount_amount || 0);
+              const returned = Number(invoice.returned_amount || 0);
+              // Gross, discount and returns are on the Net cell's tooltip and note, so the row
+              // fits a 1366 screen without scrolling sideways.
+              const netNote = [discount > 0 ? `after ${currency.format(discount)} off` : "", returned > 0 ? `${currency.format(returned)} returned` : ""].filter(Boolean).join(", ");
+              return (
+              <tr key={invoice.id}>
+                <td><span className="batch-id">{invoice.invoice_no || `#${invoice.id}`}</span><small className="cell-note">{formatDisplayDate(invoice.sale_date)}</small></td>
+                <td className="primary-cell purchase-items-cell"><span title={invoice.item_narration}>{String(invoice.item_narration || "").split("\n").slice(0, 2).join(", ")}</span></td>
+                <td title={`Gross ${currency.format(Number(invoice.gross_amount || 0))}`}>{currency.format(Number(invoice.total_amount || 0))}{netNote && <small className="cell-note">{netNote}</small>}</td>
+                <td>{currency.format(Number(invoice.received_amount || 0))}</td>
+                <td className="balance-cell">{currency.format(Number(invoice.balance_amount || 0))}</td>
+                <td>{invoice.due_date ? formatDisplayDate(invoice.due_date) : MISSING_VALUE}</td>
+                <td><span className={invoice.credit_status === "Paid" ? "stock-ok" : invoice.credit_status === "Partially Paid" ? "origin-rate" : "stock-low"}>{labelFor("credit_status", invoice.credit_status)}</span></td>
+                <td>
+                  <div className="button-row table-actions-row">
+                    <button className="primary-button compact-button" disabled={Number(invoice.balance_amount || 0) <= 0} onClick={() => openReceivePayment(selectedCustomer, invoice)} type="button">Receive</button>
+                    {/* An opening balance is owed but is no bill: nothing to open. */}
+                    {!invoice.is_opening_balance && <button className="table-action" onClick={() => onViewInvoice(invoice.id)} type="button">Invoice</button>}
+                  </div>
+                </td>
+              </tr>
+              );
+            })}
+          </DataTable>
+          <div className="button-row">
+            <button className="secondary-button" onClick={() => openReceivePayment(selectedCustomer)} type="button">Receive a general payment</button>
+            <button className="secondary-button" onClick={() => window.print()} type="button">Print statement</button>
+            <button className="secondary-button" onClick={() => setSelectedCustomerKey("")} type="button">Back to all customers</button>
+          </div>
+        </ModuleCard>
       )}
 
-      {activeTab === "customer" && (
-        <>
-          <ModuleCard eyebrow="Customer credit" title="Credit bills, by customer" subtitle="Every bill a customer still owes on, and any opening balance, stays here until it is paid.">
-            {/* A failed read is said, not shown as "no customers owe anything". */}
-            {customerPendingBillsError && <div className="error-banner" role="alert">{`Customer pending bills could not be loaded: ${customerPendingBillsError}. What is shown may be out of date.`}</div>}
-            {!paymentDraft.customer_id && <SaveNotice notice={paymentNotice} />}
-            <div className="purchase-summary-grid supplier-payment-preview">
-              <SummaryMetric label="Customers owing" value={customerPendingBillsError ? UNKNOWN_FIGURE : summaries.length} featured />
-              <SummaryMetric label="Credit amount" value={customerPendingBillsError ? UNKNOWN_FIGURE : currency.format(summaries.reduce((sum, row) => sum + Number(row.total_credit_amount || 0), 0))} />
-              <SummaryMetric label="Balance" value={customerPendingBillsError ? UNKNOWN_FIGURE : currency.format(summaries.reduce((sum, row) => sum + Number(row.balance || 0), 0))} />
-            </div>
-            <DataTable className="pending-bills-table" headers={["Customer", "From", "To", { label: "Bills", numeric: true }, { label: "Credit", numeric: true }, { label: "Received", numeric: true }, { label: "Returned", numeric: true }, { label: "Balance", numeric: true }, ""]}>
-              {summaries.map((summary) => (
-                <tr key={summary.key}>
-                  <td className="primary-cell">{summary.customer_name}</td>
-                  <td>{formatDisplayDate(summary.from)}</td>
-                  <td>{formatDisplayDate(summary.to)}</td>
-                  <td>{summary.pending_bill_count}</td>
-                  <td>{currency.format(Number(summary.total_credit_amount || 0))}</td>
-                  <td>{currency.format(Number(summary.amount_received || 0))}</td>
-                  {/* Goods returned on a credit note or future adjustment, so Credit - Received - Returned = Balance. */}
-                  <td>{currency.format(Number(summary.amount_returned || 0))}</td>
-                  <td className="balance-cell">{currency.format(Number(summary.balance || 0))}</td>
-                  <td><button className="table-action" onClick={() => setSelectedCustomerKey(summary.key)} type="button">View bills</button></td>
-                </tr>
-              ))}
-              {summaries.length === 0 && (
-                <tr><td className="empty-cell" colSpan={9}>{customerPendingBillsError ? MISSING_VALUE : rawSummaries.length ? "No credit bills match the search." : "No customer owes anything on credit."}</td></tr>
-              )}
-            </DataTable>
-          </ModuleCard>
-
-          {selectedCustomer && (
-            <ModuleCard eyebrow="Bills of one customer" title={selectedCustomer.customer_name} subtitle="Receive a payment, open an invoice or print the customer's statement.">
-              <DataTable className="pending-bills-table customer-credit-bills" headers={["Bill", "Items", { label: "Net", numeric: true }, { label: "Received", numeric: true }, { label: "Balance", numeric: true }, "Due", "Status", "Actions"]}>
-                {selectedCustomer.rows.map((invoice) => {
-                  const discount = Number(invoice.item_discount_amount || 0) + Number(invoice.invoice_discount_amount || 0);
-                  const returned = Number(invoice.returned_amount || 0);
-                  // Gross, discount and returns are on the Net cell's tooltip and note, so the row
-                  // fits a 1366 screen without scrolling sideways.
-                  const netNote = [discount > 0 ? `after ${currency.format(discount)} off` : "", returned > 0 ? `${currency.format(returned)} returned` : ""].filter(Boolean).join(", ");
-                  return (
-                  <tr key={invoice.id}>
-                    <td><span className="batch-id">{invoice.invoice_no || `#${invoice.id}`}</span><small className="cell-note">{formatDisplayDate(invoice.sale_date)}</small></td>
-                    <td className="primary-cell purchase-items-cell"><span title={invoice.item_narration}>{String(invoice.item_narration || "").split("\n").slice(0, 2).join(", ")}</span></td>
-                    <td title={`Gross ${currency.format(Number(invoice.gross_amount || 0))}`}>{currency.format(Number(invoice.total_amount || 0))}{netNote && <small className="cell-note">{netNote}</small>}</td>
-                    <td>{currency.format(Number(invoice.received_amount || 0))}</td>
-                    <td className="balance-cell">{currency.format(Number(invoice.balance_amount || 0))}</td>
-                    <td>{invoice.due_date ? formatDisplayDate(invoice.due_date) : MISSING_VALUE}</td>
-                    <td><span className={invoice.credit_status === "Paid" ? "stock-ok" : invoice.credit_status === "Partially Paid" ? "origin-rate" : "stock-low"}>{labelFor("credit_status", invoice.credit_status)}</span></td>
-                    <td>
-                      <div className="button-row table-actions-row">
-                        <button className="primary-button compact-button" disabled={Number(invoice.balance_amount || 0) <= 0} onClick={() => openReceivePayment(selectedCustomer, invoice)} type="button">Receive</button>
-                        {/* An opening balance is owed but is no bill: nothing to open. */}
-                        {!invoice.is_opening_balance && <button className="table-action" onClick={() => onViewInvoice(invoice.id)} type="button">Invoice</button>}
-                      </div>
-                    </td>
-                  </tr>
-                  );
-                })}
-              </DataTable>
-              <div className="button-row">
-                <button className="secondary-button" onClick={() => openReceivePayment(selectedCustomer)} type="button">Receive a general payment</button>
-                <button className="secondary-button" onClick={() => window.print()} type="button">Print statement</button>
-                <button className="secondary-button" onClick={() => setSelectedCustomerKey("")} type="button">Back to all customers</button>
-              </div>
-            </ModuleCard>
-          )}
-
-          {paymentDraft.customer_id && (
-            <ModuleCard eyebrow="Customer receipt" title="Receive a payment" onChange={clearPaymentNotice} subtitle="The payment lowers what the customer owes and goes into the cash or bank book by its mode.">
-              <div className="form-grid supplier-form-grid">
-                <Field label={<RequiredLabel>Customer</RequiredLabel>}>
-                  <select id="customer-payment-customer" value={paymentDraft.customer_id} onChange={(event) => setPaymentDraft({ ...paymentDraft, customer_id: event.target.value })}>
-                    <option value="">Choose a customer</option>
-                    {customers.filter((customer) => customer.active !== false).map((customer) => <option key={customer.id} value={customer.id}>{customer.customer_name}</option>)}
-                  </select>
-                </Field>
-                <Field label="Payment date"><input type="date" value={paymentDraft.payment_date} onChange={(event) => setPaymentDraft({ ...paymentDraft, payment_date: event.target.value })} /></Field>
-                <Field label={<RequiredLabel>Amount (₹)</RequiredLabel>}><input id="customer-payment-amount" min="0" step="0.01" type="number" value={paymentDraft.payment_amount} onChange={(event) => setPaymentDraft({ ...paymentDraft, payment_amount: event.target.value })} /></Field>
-                <Field label="Payment mode">
-                  <select value={paymentDraft.payment_mode} onChange={(event) => setPaymentDraft({ ...paymentDraft, payment_mode: event.target.value })}>
-                    {CUSTOMER_PAYMENT_MODES.map(([value, label]) => <option key={value} value={value}>{label}</option>)}
-                  </select>
-                </Field>
-                <Field label="Reference number"><input value={paymentDraft.reference_number} onChange={(event) => setPaymentDraft({ ...paymentDraft, reference_number: event.target.value })} /></Field>
-                <Field label="Notes"><input value={paymentDraft.remarks} onChange={(event) => setPaymentDraft({ ...paymentDraft, remarks: event.target.value })} /></Field>
-              </div>
-              <div className="button-row">
-                <button className="primary-button" disabled={paymentSaving} onClick={saveCustomerPayment} type="button">{paymentSaving ? "Saving…" : "Save payment"}</button>
-                <button className="secondary-button" onClick={() => { setPaymentDraft(emptyPaymentDraft()); clearPaymentNotice(); }} type="button">Cancel</button>
-              </div>
-              <SaveNotice notice={paymentNotice} />
-            </ModuleCard>
-          )}
-        </>
+      {paymentDraft.customer_id && (
+        <ModuleCard eyebrow="Customer receipt" title="Receive a payment" onChange={clearPaymentNotice} subtitle="The payment lowers what the customer owes and goes into the cash or bank book by its mode.">
+          <div className="form-grid supplier-form-grid">
+            <Field label={<RequiredLabel>Customer</RequiredLabel>}>
+              <select id="customer-payment-customer" value={paymentDraft.customer_id} onChange={(event) => setPaymentDraft({ ...paymentDraft, customer_id: event.target.value })}>
+                <option value="">Choose a customer</option>
+                {customers.filter((customer) => customer.active !== false).map((customer) => <option key={customer.id} value={customer.id}>{customer.customer_name}</option>)}
+              </select>
+            </Field>
+            <Field label="Payment date"><input type="date" value={paymentDraft.payment_date} onChange={(event) => setPaymentDraft({ ...paymentDraft, payment_date: event.target.value })} /></Field>
+            <Field label={<RequiredLabel>Amount (₹)</RequiredLabel>}><input id="customer-payment-amount" min="0" step="0.01" type="number" value={paymentDraft.payment_amount} onChange={(event) => setPaymentDraft({ ...paymentDraft, payment_amount: event.target.value })} /></Field>
+            <Field label="Payment mode">
+              <select value={paymentDraft.payment_mode} onChange={(event) => setPaymentDraft({ ...paymentDraft, payment_mode: event.target.value })}>
+                {CUSTOMER_PAYMENT_MODES.map(([value, label]) => <option key={value} value={value}>{label}</option>)}
+              </select>
+            </Field>
+            <Field label="Reference number"><input value={paymentDraft.reference_number} onChange={(event) => setPaymentDraft({ ...paymentDraft, reference_number: event.target.value })} /></Field>
+            <Field label="Notes"><input value={paymentDraft.remarks} onChange={(event) => setPaymentDraft({ ...paymentDraft, remarks: event.target.value })} /></Field>
+          </div>
+          <div className="button-row">
+            <button className="primary-button" disabled={paymentSaving} onClick={saveCustomerPayment} type="button">{paymentSaving ? "Saving…" : "Save payment"}</button>
+            <button className="secondary-button" onClick={() => { setPaymentDraft(emptyPaymentDraft()); clearPaymentNotice(); }} type="button">Cancel</button>
+          </div>
+          <SaveNotice notice={paymentNotice} />
+        </ModuleCard>
       )}
     </section>
   );
@@ -19200,13 +19256,16 @@ function ReportsModule({ accounts = [], loadPackingStock = null, canCancelSales,
   const [search, setSearch] = useState("");
   const [selectedCategory, setSelectedCategory] = useState("");
   const [selectedReport, setSelectedReport] = useState("");
+  const [reportSearch, setReportSearch] = useState("");
+  const [showMoreFilters, setShowMoreFilters] = useState(false);
+  const [wasteViewChoice, setWasteViewChoice] = useState("DAY");
   const askNarration = useConfirm();
   /**
    * Open the report category a search asked for.
    *
-   * Simpler than Settings' equivalent because Report Center's categories are the drill-down: there
-   * is no card to scroll to, opening the category *is* arriving. The registry id is
-   * `reports/<category>`, and the part after the slash is the category id this screen already uses.
+   * Every report is listed on the Report Center under its category (3 Dec 2026), so arriving is
+   * scrolling to that category's card. The registry id is `reports/<category>`, and the part after
+   * the slash is the category id.
    */
   useEffect(() => {
     if (!focusSection) return;
@@ -19220,6 +19279,11 @@ function ReportsModule({ accounts = [], loadPackingStock = null, canCancelSales,
     onFocusSectionHandled?.();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [focusSection]);
+  useEffect(() => {
+    if (!selectedCategory || selectedReport) return undefined;
+    const timer = setTimeout(() => document.getElementById(`report-category-${selectedCategory}`)?.scrollIntoView({ block: "start", behavior: "smooth" }), 60);
+    return () => clearTimeout(timer);
+  }, [selectedCategory, selectedReport]);
   const [clubSalesItems, setClubSalesItems] = useState(false);
   const [salesPrintNarration, setSalesPrintNarration] = useState(false);
   const salesPrintNarrationRef = useRef(false);
@@ -19325,6 +19389,20 @@ function ReportsModule({ accounts = [], loadPackingStock = null, canCancelSales,
     } finally {
       setRefreshBusy(false);
     }
+  };
+  // A date chip shows its dates at once (owner, 3 Dec 2026: reports must be simple to use); typed
+  // dates and the search still wait for Show report or Enter. The effect runs after the new range
+  // is in state, so refreshReports reads it.
+  const [applyReportDates, setApplyReportDates] = useState(false);
+  useEffect(() => {
+    if (!applyReportDates) return;
+    setApplyReportDates(false);
+    refreshReports();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [applyReportDates]);
+  const chooseReportDates = (value) => {
+    setRange(value);
+    if (value !== "custom") setApplyReportDates(true);
   };
   const reloadCashBook = async (filters = cashBookFilters) => {
     await onReload(currentCashBookParams({ filters }));
@@ -19581,7 +19659,8 @@ function ReportsModule({ accounts = [], loadPackingStock = null, canCancelSales,
   const cancelledBillsShowApprover = carriesApprover(cancelledBills);
   const approverCell = (row) => String(row.approved_by_name || "").trim() || "—";
   const purchaseChanges = filterRows(data.purchaseChangeReport);
-  const wasteProductRows = filterRows(data.wasteProductReport);
+  // One Waste report, looked at by day, month or product (local/wasteReport.js).
+  const wasteRows = wasteReportRows(wasteViewChoice, { dayRows: filterRows(data.wasteReport), productRows: filterRows(data.wasteProductReport), dateOf: toDateKey });
   const purchaseHistoryRawRows = filterRows(data.purchaseHistoryReport).filter((row) =>
     row.purchase_status === "CANCELLED" || row.purchase_bill_status === "BILL_COMPLETED"
   );
@@ -20433,7 +20512,7 @@ function ReportsModule({ accounts = [], loadPackingStock = null, canCancelSales,
       rows: filterRows(data.discountReport),
       // `discount_amount` is item discounts plus each line's share of the bill discount, so the
       // total counts bill-total (slab) discounts too; they used to be left out of it.
-      summary: (rows) => [["Discount Amount", money(totalOf(rows, "discount_amount")), true], ["Bill Discounts", money(totalOf(rows, "bill_discount_share"))], ["Gross of Discounted Lines", money(totalOf(rows, "gross_amount"))], ["Net of Discounted Lines", money(totalOf(rows, "net_amount"))], ["Profit Impact", money(totalOf(rows, "profit_impact"))]],
+      summary: (rows) => [["Discount Amount", money(totalOf(rows, "discount_amount")), true], ["Bill Discounts", money(totalOf(rows, "bill_discount_share"))], ["Before discount", money(totalOf(rows, "gross_amount"))], ["After discount", money(totalOf(rows, "net_amount"))], ["Profit Impact", money(totalOf(rows, "profit_impact"))]],
       headers: ["Date", "Product", "Lot", "Discount Type", "Discount Value", "Qty Sold", "Gross Amount", "Item Discount", "Bill Discount Share", "Discount Amount", "Net Amount", "Profit Impact"],
       render: (row, index) => {
         // A field the server did not send is unknown, not ₹0.
@@ -20483,7 +20562,7 @@ function ReportsModule({ accounts = [], loadPackingStock = null, canCancelSales,
         ["Net Total", money(rows.filter((row) => row.status_label !== "Cancelled").reduce((sum, row) => sum + Number(row.net_total || 0), 0))],
         ["Balance", money(rows.filter((row) => row.status_label !== "Cancelled").reduce((sum, row) => sum + Number(row.balance_total || 0), 0))],
       ],
-      headers: ["Date", "Supplier", "Narration", "Gross Total", "Net Total", "Status"],
+      headers: ["Date", "Supplier", "Items", "Gross Total", "Net Total", "Status"],
       render: (row) => (
         <tr className="report-row-clickable" key={row.display_key} onClick={() => onOpenPurchaseAmendment?.(row.source_rows?.[0] || row)} tabIndex={0} onKeyDown={activateOnEnter(() => onOpenPurchaseAmendment?.(row.source_rows?.[0] || row))}>
           <td className="primary-cell date-cell">{formatDisplayDate(row.purchase_date)}</td>
@@ -20509,7 +20588,7 @@ function ReportsModule({ accounts = [], loadPackingStock = null, canCancelSales,
       title: "Pending Purchase Bills",
       rows: filterRows(data.pendingPurchaseBillsReport),
       summary: (rows) => [["Pending Bills", purchaseItemCounts(rows).size, true], ["Quantity", number(totalOf(rows, "quantity"))], ["Remaining", number(totalOf(rows, "remaining_qty"))]],
-      headers: ["Purchase", "Date", "Supplier", "Product", "Qty", "Remaining", "Temp Sale Rate", "Expected Rate", "Entered By", "Remarks"],
+      headers: ["Purchase", "Date", "Supplier", "Product", "Qty", "Remaining", "Selling Rate for Now", "Expected Rate", "Entered By", "Remarks"],
       render: (row, index) => <tr key={`${row.id}-${row.batch_no || index}`}><td>#{row.id}</td><td>{row.purchase_date}</td><td>{row.supplier_name}</td><td className="primary-cell">{row.product_name}<small className="cell-note">{labelFor("unit", row.unit)}</small></td><td>{number(row.quantity)}</td><td>{number(row.remaining_qty)}</td><td>{money(row.temporary_sale_rate)}</td><td>{money(pendingItemRate(row))}</td><td>{row.created_by_name || MISSING_VALUE}</td><td>{row.remarks || MISSING_VALUE}</td></tr>,
     },
     stockWithoutBill: {
@@ -20522,19 +20601,21 @@ function ReportsModule({ accounts = [], loadPackingStock = null, canCancelSales,
     customerLedger: {
       title: "Customer Ledger",
       rows: customerLedgerRows,
-      summary: (rows) => [["Debits", money(totalOf(rows, "debit")), true], ["Credits", money(totalOf(rows, "credit"))], ["Rows", rows.length]],
-      headers: ["Date", "Particulars / Narration", "Voucher Type", "Voucher No.", "Debit", "Credit", "Balance"],
-      render: (row, index) => <tr key={`${row.date}-${index}`}><td>{formatDisplayDate(row.date)}</td><td className="primary-cell purchase-items-cell"><span title={row.narration || row.remarks}>{ledgerNarration(row)}</span><small className="cell-note">{row.party_name}</small></td><td>{labelFor("transactionType", row.voucher_type || row.transaction_type)}</td><td>{row.voucher_no || MISSING_VALUE}</td><td>{money(row.debit)}</td><td>{money(row.credit)}</td><td className="balance-cell">{money(Math.abs(Number(row.running_balance || 0)))} {Number(row.running_balance || 0) >= 0 ? "Dr" : "Cr"}</td></tr>,
+      // Debit and credit keep their names for the accountant; each also says, in the owner's words,
+      // what it is (a customer's Dr balance is what they owe the shop).
+      summary: (rows) => [["Sold on credit (Dr)", money(totalOf(rows, "debit")), true], ["Received & returns (Cr)", money(totalOf(rows, "credit"))], ["Entries", rows.length]],
+      headers: ["Date", "Details", "Type", "Ref No.", "Sold on credit (Dr)", "Received & returns (Cr)", "Balance"],
+      render: (row, index) => <tr key={`${row.date}-${index}`}><td>{formatDisplayDate(row.date)}</td><td className="primary-cell purchase-items-cell"><span title={row.narration || row.remarks}>{ledgerNarration(row)}</span><small className="cell-note">{row.party_name}</small></td><td>{labelFor("transactionType", row.voucher_type || row.transaction_type)}</td><td>{row.voucher_no || MISSING_VALUE}</td><td>{money(row.debit)}</td><td>{money(row.credit)}</td><td className="balance-cell">{money(Math.abs(Number(row.running_balance || 0)))} {Number(row.running_balance || 0) >= 0 ? "Dr" : "Cr"}<small className="cell-note">{ledgerBalanceWords("customer", row.running_balance)}</small></td></tr>,
     },
     supplierLedger: {
       title: "Supplier Ledger",
       rows: supplierLedgerRows,
       summary: (rows) => {
         const periodRows = rows.filter((row) => !row.is_opening);
-        return [["Opening b/f", supplierOpeningTile], ["Debits", money(totalOf(periodRows, "debit")), true], ["Credits", money(totalOf(periodRows, "credit"))], ["Rows", periodRows.length]];
+        return [["Opening balance", supplierOpeningTile], ["Paid & rebates (Dr)", money(totalOf(periodRows, "debit")), true], ["Bought (Cr)", money(totalOf(periodRows, "credit"))], ["Entries", periodRows.length]];
       },
-      headers: ["Date", "Particulars / Narration", "Voucher Type", "Voucher No.", "Debit", "Credit", "Balance"],
-      render: (row, index) => <tr key={`${row.date}-${index}`}><td>{formatDisplayDate(row.date)}</td><td className="primary-cell purchase-items-cell"><span title={row.narration || row.remarks}>{ledgerNarration(row)}</span><small className="cell-note">{row.party_name}</small></td><td>{labelFor("transactionType", row.voucher_type || row.transaction_type)}</td><td>{row.voucher_no || MISSING_VALUE}</td><td>{money(row.debit)}</td><td>{money(row.credit)}</td><td className="balance-cell">{row.running_balance === null ? MISSING_VALUE : `${money(Math.abs(Number(row.running_balance || 0)))} ${Number(row.running_balance || 0) >= 0 ? "Cr" : "Dr"}`}</td></tr>,
+      headers: ["Date", "Details", "Type", "Ref No.", "Paid & rebates (Dr)", "Bought (Cr)", "Balance"],
+      render: (row, index) => <tr key={`${row.date}-${index}`}><td>{formatDisplayDate(row.date)}</td><td className="primary-cell purchase-items-cell"><span title={row.narration || row.remarks}>{ledgerNarration(row)}</span><small className="cell-note">{row.party_name}</small></td><td>{labelFor("transactionType", row.voucher_type || row.transaction_type)}</td><td>{row.voucher_no || MISSING_VALUE}</td><td>{money(row.debit)}</td><td>{money(row.credit)}</td><td className="balance-cell">{row.running_balance === null ? MISSING_VALUE : `${money(Math.abs(Number(row.running_balance || 0)))} ${Number(row.running_balance || 0) >= 0 ? "Cr" : "Dr"}`}{row.running_balance !== null && <small className="cell-note">{ledgerBalanceWords("supplier", row.running_balance)}</small>}</td></tr>,
     },
     accountStatement: {
       title: "Account Statement",
@@ -20597,40 +20678,22 @@ function ReportsModule({ accounts = [], loadPackingStock = null, canCancelSales,
       headers: ["Reason", "Returns", "Return Value"],
       render: (row) => <tr key={row.return_reason}><td className="primary-cell">{row.return_reason}</td><td>{row.return_count}</td><td>{money(row.return_value)}</td></tr>,
     },
-    dailyWaste: {
-      title: "Daily Waste",
-      rows: filterRows(data.wasteReport),
-      summary: (rows) => [["Waste Cost", money(totalOf(rows, "waste_cost")), true], ["Waste Quantity", number(totalOf(rows, "waste_quantity"))], ["Entries", number(totalOf(rows, "entry_count"))]],
-      headers: ["Date", "Type", "Entries", "Quantity", "Cost"],
-      render: (row) => <tr key={`${row.waste_date}-${row.waste_type}`}><td>{row.waste_date}</td><td>{labelFor("wasteType", row.waste_type)}</td><td>{row.entry_count}</td><td>{number(row.waste_quantity)}</td><td>{money(row.waste_cost)}</td></tr>,
-    },
-    monthlyWaste: {
-      title: "Monthly Waste",
-      rows: filterRows(data.wasteReport),
-      summary: (rows) => [["Waste Cost", money(totalOf(rows, "waste_cost")), true], ["Waste Quantity", number(totalOf(rows, "waste_quantity"))], ["Entries", number(totalOf(rows, "entry_count"))]],
-      headers: ["Date", "Type", "Entries", "Quantity", "Cost"],
-      render: (row) => <tr key={`${row.waste_date}-${row.waste_type}`}><td>{row.waste_date}</td><td>{labelFor("wasteType", row.waste_type)}</td><td>{row.entry_count}</td><td>{number(row.waste_quantity)}</td><td>{money(row.waste_cost)}</td></tr>,
-    },
-    productWiseWaste: {
-      title: "Product Wise Waste",
-      rows: wasteProductRows,
-      summary: (rows) => [["Waste Cost", money(totalOf(rows, "waste_cost")), true], ["Waste Quantity", number(totalOf(rows, "waste_quantity"))], ["Products", rows.length]],
-      headers: ["Product", "Quantity", "Cost"],
-      render: (row) => <tr key={row.product_name}><td className="primary-cell">{row.product_name}<small className="cell-note">{labelFor("unit", row.unit)}</small></td><td>{number(row.waste_quantity)}</td><td>{money(row.waste_cost)}</td></tr>,
-    },
-    mostWastedProducts: {
-      title: "Most Wasted Products",
-      rows: wasteProductRows.slice(0, 10),
-      summary: (rows) => [["Waste Cost", money(totalOf(rows, "waste_cost")), true], ["Waste Quantity", number(totalOf(rows, "waste_quantity"))], ["Products", rows.length]],
-      headers: ["Product", "Quantity", "Cost"],
-      render: (row) => <tr key={row.product_name}><td className="primary-cell">{row.product_name}<small className="cell-note">{labelFor("unit", row.unit)}</small></td><td>{number(row.waste_quantity)}</td><td>{money(row.waste_cost)}</td></tr>,
-    },
-    wasteCost: {
-      title: "Waste Cost Report",
-      rows: filterRows(data.wasteReport),
-      summary: (rows) => [["Waste Cost", money(totalOf(rows, "waste_cost")), true], ["Waste Quantity", number(totalOf(rows, "waste_quantity"))]],
-      headers: ["Date", "Type", "Quantity", "Cost"],
-      render: (row) => <tr key={`${row.waste_date}-${row.waste_type}`}><td>{row.waste_date}</td><td>{labelFor("wasteType", row.waste_type)}</td><td>{number(row.waste_quantity)}</td><td>{money(row.waste_cost)}</td></tr>,
+    wasteReport: {
+      title: "Waste Report",
+      rows: wasteRows,
+      summary: (rows) => {
+        const totals = wasteReportTotals(rows);
+        const known = (value, format) => (value === null ? UNKNOWN_FIGURE : format(value));
+        return [
+          ["Waste Cost", known(totals.cost, money), true],
+          ["Waste Quantity", known(totals.quantity, number)],
+          wasteViewChoice === "PRODUCT" ? ["Products", rows.length] : ["Entries", known(totals.entries, number)],
+        ];
+      },
+      headers: [...WASTE_VIEW_HEADERS[wasteViewChoice]],
+      render: (row, index) => wasteViewChoice === "PRODUCT"
+        ? <tr key={`${row.product_name}-${index}`}><td className="primary-cell">{row.product_name}<small className="cell-note">{labelFor("unit", row.unit)}</small></td><td>{row.waste_quantity === null ? MISSING_VALUE : number(row.waste_quantity)}</td><td>{row.waste_cost === null ? MISSING_VALUE : money(row.waste_cost)}</td></tr>
+        : <tr key={`${row.day || row.month}-${row.waste_type}-${index}`}><td>{wasteViewChoice === "MONTH" ? row.month_label || MISSING_VALUE : row.day ? formatDisplayDate(row.day) : MISSING_VALUE}</td><td>{labelFor("wasteType", row.waste_type)}</td><td>{row.entry_count === null ? MISSING_VALUE : row.entry_count}</td><td>{row.waste_quantity === null ? MISSING_VALUE : number(row.waste_quantity)}</td><td>{row.waste_cost === null ? MISSING_VALUE : money(row.waste_cost)}</td></tr>,
     },
     stockInventory: {
       title: "Stock Inventory",
@@ -20757,11 +20820,17 @@ function ReportsModule({ accounts = [], loadPackingStock = null, canCancelSales,
     { id: "purchase", title: "Purchase Reports", icon: "cart", description: "Every purchase with its items, bill status, payments and changes.", reports: ["purchaseHistory", "pendingPurchaseBills", "purchaseEditCancel"] },
     { id: "accounts", title: "Accounts & Ledger", icon: "users", description: "Customer ledger, supplier ledger, statements, payments and balances.", reports: ["customerLedger", "supplierLedger", "accountStatement", "paymentReport", "paymentModeSummary", "receivableReport", "payableReport"] },
     { id: "returns", title: "Sale Returns", icon: "history", description: "What came back, what it was worth, and why.", reports: ["returnHistory", "returnValue", "returnReason"] },
-    { id: "waste", title: "Waste Management", icon: "alert", description: "Waste by day, month and product, and what it cost.", reports: ["dailyWaste", "monthlyWaste", "productWiseWaste", "mostWastedProducts", "wasteCost"] },
+    { id: "waste", title: "Waste Management", icon: "alert", description: "What was thrown away and what it cost, by day, month or product.", reports: ["wasteReport"] },
     { id: "inventory", title: "Inventory Reports", icon: "layers", description: "Stock on hand, lots, value, corrections and their history.", reports: ["stockInventory"] },
     { id: "financial", title: "Financial Reports", icon: "wallet", description: "Profit and loss, balance sheet, cash book and expense reports.", reports: ["profitLoss", "balanceSheet", "cashBook", "expenseReport"] },
   ];
-  const currentCategory = categories.find((category) => category.id === selectedCategory);
+  const currentCategory = reportCategoryOf(categories, selectedReport);
+  // The report's own filters that are on: "More filters" says how many and stays open while any is,
+  // so an effective filter is never out of sight (local/reportHome.js).
+  const activeExtraFilters = activeReportFilters(selectedReport, { salesFilters, purchaseFilters, accountReportFilters, cashBookFilters, lotFilter: inventoryLotReportFilter });
+  const moreFiltersOpen = showMoreFilters || activeExtraFilters.length > 0;
+  const foundReports = findReports(categories, (id) => reports[id]?.title || "", reportSearch);
+  const openReport = (reportId) => { setSearch(""); setShowMoreFilters(false); setSelectedReport(reportId); };
   const currentReport = reports[selectedReport];
   const reportAvailability = resolveReportAvailability(selectedReport, data, { selfContained: [...Object.values(ORDER_REPORT), ...Object.values(DELIVERY_REPORT)] });
   const profitLossLine = (label, value, options = {}) => {
@@ -20875,308 +20944,324 @@ function ReportsModule({ accounts = [], loadPackingStock = null, canCancelSales,
       {refreshError && <div className="error-banner" role="alert">{refreshError}</div>}
     </div>
   ) : (
-    <div className={selectedReport === "purchaseHistory" ? "ledger-toolbar purchase-history-toolbar" : "ledger-toolbar"}>
-      {selectedReport === "balanceSheet" ? (
-        // The balance sheet is as at one day, so it asks for that day only, and the input always
-        // shows the day in force (a preset range's last day) rather than looking empty (UI-9).
-        <Field label="As at date">
-          <input
-            type="date"
-            value={balanceSheetAsAtInput({ range, customRange, resolve: resolveReportDateRange })}
-            onChange={(event) => {
-              setRange("custom");
-              setCustomRange({ ...customRange, date_from: event.target.value, date_to: event.target.value });
-            }}
-          />
-        </Field>
-      ) : (
-        <>
-          <Field label="Report Range">
-            <select value={range} onChange={(event) => setRange(event.target.value)}>
-              <option value="today">Today</option>
-              <option value="yesterday">Yesterday</option>
-              <option value="week">This Week</option>
-              <option value="month">This Month</option>
-              <option value="custom">Custom Date Range</option>
-            </select>
+    <>
+      <div className="report-quickbar">
+        {selectedReport === "balanceSheet" ? (
+          // The balance sheet is as at one day, so it asks for that day only, and the input always
+          // shows the day in force (a preset range's last day) rather than looking empty (UI-9).
+          <Field label="As at date">
+            <input
+              type="date"
+              value={balanceSheetAsAtInput({ range, customRange, resolve: resolveReportDateRange })}
+              onChange={(event) => {
+                setRange("custom");
+                setCustomRange({ ...customRange, date_from: event.target.value, date_to: event.target.value });
+              }}
+            />
           </Field>
-          {range === "custom" && (
+        ) : (
+          <>
+            <div aria-label="Dates" className="report-date-chips" role="radiogroup">
+              {REPORT_DATE_CHIPS.map((chip) => (
+                <button aria-checked={range === chip.value} className={range === chip.value ? "purchase-chip is-chosen" : "purchase-chip"} key={chip.value} onClick={() => chooseReportDates(chip.value)} role="radio" type="button">{chip.label}</button>
+              ))}
+            </div>
+            {range === "custom" && (
+              <>
+                <Field label="Date From"><input type="date" value={customRange.date_from} onChange={(event) => setCustomRange({ ...customRange, date_from: event.target.value })} /></Field>
+                <Field label="Date To"><input type="date" value={customRange.date_to} onChange={(event) => setCustomRange({ ...customRange, date_to: event.target.value })} /></Field>
+              </>
+            )}
+          </>
+        )}
+        {selectedReport === "wasteReport" && (
+          <div aria-label="View by" className="report-date-chips report-view-chips" role="radiogroup">
+            <span className="report-view-label">View by</span>
+            {WASTE_VIEWS.map((view) => (
+              <button aria-checked={wasteViewChoice === view.value} className={wasteViewChoice === view.value ? "purchase-chip is-chosen" : "purchase-chip"} key={view.value} onClick={() => setWasteViewChoice(view.value)} role="radio" type="button">{view.label}</button>
+            ))}
+          </div>
+        )}
+        <Field label="Search"><input onChange={(event) => setSearch(event.target.value)} onKeyDown={(event) => { if (event.key === "Enter") refreshReports(); }} placeholder="Search this report, then press Enter" value={search} /></Field>
+        {showReportButton()}
+      </div>
+      {reportHasMoreFilters(selectedReport) && (
+        <button aria-expanded={moreFiltersOpen} className="secondary-button compact-button report-more-toggle" onClick={() => setShowMoreFilters((open) => !open)} type="button">
+          <Icon name="filter" size={15} />
+          {moreFiltersLabel(activeExtraFilters.length)}
+        </button>
+      )}
+      {reportHasMoreFilters(selectedReport) && moreFiltersOpen && (
+        <div className={selectedReport === "purchaseHistory" ? "ledger-toolbar purchase-history-toolbar" : "ledger-toolbar"}>
+          {["customerLedger", "supplierLedger", "accountStatement"].includes(selectedReport) && (
             <>
-              <Field label="Date From"><input type="date" value={customRange.date_from} onChange={(event) => setCustomRange({ ...customRange, date_from: event.target.value })} /></Field>
-              <Field label="Date To"><input type="date" value={customRange.date_to} onChange={(event) => setCustomRange({ ...customRange, date_to: event.target.value })} /></Field>
-            </>
-          )}
-        </>
-      )}
-      <Field label="Search / Filter"><input placeholder="Search this report" value={search} onChange={(event) => setSearch(event.target.value)} /></Field>
-      {["customerLedger", "supplierLedger", "accountStatement"].includes(selectedReport) && (
-        <>
-          <Field label="Account Type">
-            <select value={accountReportFilters.accountType} onChange={(event) => setAccountReportFilters({ ...accountReportFilters, accountType: event.target.value })}>
-              <option value="">All account types</option>
-              <option value="CUSTOMER">Customer</option>
-              <option value="SUPPLIER">Supplier</option>
-              <option value="CASH">Cash</option>
-              <option value="BANK">Bank</option>
-              <option value="EXPENSE">Expense</option>
-              <option value="INCOME">Income</option>
-              <option value="INVENTORY">Inventory</option>
-              <option value="CAPITAL">Capital</option>
-              <option value="LIABILITY">Liability</option>
-              <option value="ASSET">Asset</option>
-              <option value="OTHER">Other</option>
-            </select>
-          </Field>
-          <Field label="Account">
-            <select value={accountReportFilters.accountName} onChange={(event) => setAccountReportFilters({ ...accountReportFilters, accountName: event.target.value })}>
-              <option value="">All accounts</option>
-              {accountNames.map((name) => <option key={name} value={name}>{name}</option>)}
-            </select>
-          </Field>
-          <Field label="Voucher Type">
-            <select value={accountReportFilters.voucherType} onChange={(event) => setAccountReportFilters({ ...accountReportFilters, voucherType: event.target.value })}>
-              <option value="">All vouchers</option>
-              {voucherTypes.map((type) => <option key={type} value={type}>{type}</option>)}
-            </select>
-          </Field>
-          <Field label="Payment Mode">
-            <select value={accountReportFilters.paymentMode} onChange={(event) => setAccountReportFilters({ ...accountReportFilters, paymentMode: event.target.value })}>
-              <option value="">All modes</option>
-              <option value="CASH">Cash</option>
-              <option value="UPI">UPI</option>
-              <option value="CARD">Card</option>
-              <option value="BANK_TRANSFER">Bank Transfer</option>
-              <option value="CREDIT">Credit</option>
-              <option value="OTHER">Other</option>
-              <option value="CHEQUE">Cheque</option>
-            </select>
-          </Field>
-          <label className="check-field report-check-field">
-            <input checked={clubLedgerEntries} type="checkbox" onChange={(event) => setClubLedgerEntries(event.target.checked)} />
-            <span>Club Entries</span>
-          </label>
-          <button className="secondary-button" onClick={clearLedgerFilters}>Clear Ledger Filters</button>
-        </>
-      )}
-      {selectedReport === "cashBook" && (
-        <>
-          <Field label="Book Account">
-            <select value={cashBookFilters.bookAccount} onChange={(event) => {
-              const next = { ...cashBookFilters, bookAccount: event.target.value, paymentMode: "" };
-              setCashBookFilters(next);
-              reloadCashBook(next);
-            }}>
-              <option value="ALL">All Cash + Bank</option>
-              <option value="CASH">Cash</option>
-              <option value="BANK">All Bank / UPI / Card</option>
-              <option value="UPI">UPI</option>
-              <option value="CARD">Card</option>
-              <option value="BANK_TRANSFER">Bank Transfer</option>
-            </select>
-          </Field>
-          <Field label="Payment Mode">
-            <select value={cashBookFilters.paymentMode} onChange={(event) => {
-              const next = { ...cashBookFilters, paymentMode: event.target.value };
-              setCashBookFilters(next);
-              reloadCashBook(next);
-            }} disabled={["UPI", "CARD", "BANK_TRANSFER"].includes(cashBookFilters.bookAccount)}>
-              <option value="">All modes</option>
-              {cashBookFilters.bookAccount === "CASH" ? <option value="CASH">Cash</option> : cashBookFilters.bookAccount === "ALL" ? (
-                <>
+              <Field label="Account Type">
+                <select value={accountReportFilters.accountType} onChange={(event) => setAccountReportFilters({ ...accountReportFilters, accountType: event.target.value })}>
+                  <option value="">All account types</option>
+                  <option value="CUSTOMER">Customer</option>
+                  <option value="SUPPLIER">Supplier</option>
+                  <option value="CASH">Cash</option>
+                  <option value="BANK">Bank</option>
+                  <option value="EXPENSE">Expense</option>
+                  <option value="INCOME">Income</option>
+                  <option value="INVENTORY">Inventory</option>
+                  <option value="CAPITAL">Capital</option>
+                  <option value="LIABILITY">Liability</option>
+                  <option value="ASSET">Asset</option>
+                  <option value="OTHER">Other</option>
+                </select>
+              </Field>
+              <Field label="Account">
+                <select value={accountReportFilters.accountName} onChange={(event) => setAccountReportFilters({ ...accountReportFilters, accountName: event.target.value })}>
+                  <option value="">All accounts</option>
+                  {accountNames.map((name) => <option key={name} value={name}>{name}</option>)}
+                </select>
+              </Field>
+              <Field label="Voucher Type">
+                <select value={accountReportFilters.voucherType} onChange={(event) => setAccountReportFilters({ ...accountReportFilters, voucherType: event.target.value })}>
+                  <option value="">All vouchers</option>
+                  {voucherTypes.map((type) => <option key={type} value={type}>{type}</option>)}
+                </select>
+              </Field>
+              <Field label="Payment Mode">
+                <select value={accountReportFilters.paymentMode} onChange={(event) => setAccountReportFilters({ ...accountReportFilters, paymentMode: event.target.value })}>
+                  <option value="">All modes</option>
                   <option value="CASH">Cash</option>
                   <option value="UPI">UPI</option>
                   <option value="CARD">Card</option>
                   <option value="BANK_TRANSFER">Bank Transfer</option>
-                </>
-              ) : (
-                <>
+                  <option value="CREDIT">Credit</option>
+                  <option value="OTHER">Other</option>
+                  <option value="CHEQUE">Cheque</option>
+                </select>
+              </Field>
+              <label className="check-field report-check-field">
+                <input checked={clubLedgerEntries} type="checkbox" onChange={(event) => setClubLedgerEntries(event.target.checked)} />
+                <span>Club Entries</span>
+              </label>
+              <button className="secondary-button" onClick={clearLedgerFilters}>Clear Ledger Filters</button>
+            </>
+          )}
+          {selectedReport === "cashBook" && (
+            <>
+              <Field label="Book Account">
+                <select value={cashBookFilters.bookAccount} onChange={(event) => {
+                  const next = { ...cashBookFilters, bookAccount: event.target.value, paymentMode: "" };
+                  setCashBookFilters(next);
+                  reloadCashBook(next);
+                }}>
+                  <option value="ALL">All Cash + Bank</option>
+                  <option value="CASH">Cash</option>
+                  <option value="BANK">All Bank / UPI / Card</option>
                   <option value="UPI">UPI</option>
                   <option value="CARD">Card</option>
                   <option value="BANK_TRANSFER">Bank Transfer</option>
-                </>
+                </select>
+              </Field>
+              <Field label="Payment Mode">
+                <select value={cashBookFilters.paymentMode} onChange={(event) => {
+                  const next = { ...cashBookFilters, paymentMode: event.target.value };
+                  setCashBookFilters(next);
+                  reloadCashBook(next);
+                }} disabled={["UPI", "CARD", "BANK_TRANSFER"].includes(cashBookFilters.bookAccount)}>
+                  <option value="">All modes</option>
+                  {cashBookFilters.bookAccount === "CASH" ? <option value="CASH">Cash</option> : cashBookFilters.bookAccount === "ALL" ? (
+                    <>
+                      <option value="CASH">Cash</option>
+                      <option value="UPI">UPI</option>
+                      <option value="CARD">Card</option>
+                      <option value="BANK_TRANSFER">Bank Transfer</option>
+                    </>
+                  ) : (
+                    <>
+                      <option value="UPI">UPI</option>
+                      <option value="CARD">Card</option>
+                      <option value="BANK_TRANSFER">Bank Transfer</option>
+                    </>
+                  )}
+                </select>
+              </Field>
+              <Field label="Account / Party">
+                <select value={cashBookFilters.accountFilter} onChange={(event) => {
+                  const next = { ...cashBookFilters, accountFilter: event.target.value };
+                  setCashBookFilters(next);
+                  reloadCashBook(next);
+                }}>
+                  <option value="">All accounts</option>
+                  <option value="CUSTOMER">Customer</option>
+                  <option value="SUPPLIER">Supplier</option>
+                  <option value="EXPENSE">Expense</option>
+                  <option value="EMPLOYEE">Employee</option>
+                  <option value="OWNER">Owner</option>
+                </select>
+              </Field>
+              <Field label="View Mode">
+                <select value={cashBookViewMode} onChange={(event) => setCashBookViewMode(event.target.value)}>
+                  <option value="SUMMARY">Account Summary</option>
+                  <option value="ENTRY">Entry-wise</option>
+                </select>
+              </Field>
+              <Field label="Group By">
+                <select value={cashBookGroupBy} onChange={(event) => setCashBookGroupBy(event.target.value)}>
+                  <option value="PERIOD">Entire Selected Period</option>
+                  <option value="DATE">Date-wise</option>
+                  <option value="MONTH">Month-wise</option>
+                </select>
+              </Field>
+              <label className="check-field report-check-field">
+                <input checked={showCashBookRemarks} type="checkbox" onChange={(event) => setShowCashBookRemarks(event.target.checked)} />
+                <span>Show Entry Wise Remarks</span>
+              </label>
+              <button className="secondary-button" onClick={() => {
+                const next = { paymentMode: "", accountFilter: "", bookAccount: "ALL" };
+                setCashBookFilters(next);
+                setCashBookViewMode("SUMMARY");
+                setCashBookGroupBy("PERIOD");
+                reloadCashBook(next);
+              }}>Clear Cash Book Filters</button>
+            </>
+          )}
+          {selectedReport === "lotWiseStock" && (
+            <Field label="Lot Visibility">
+              <select value={inventoryLotReportFilter} onChange={(event) => setInventoryLotReportFilter(event.target.value)}>
+                <option value="ACTIVE">Active Stock Only</option>
+                <option value="SOLD_OUT">Include Sold Out Lots</option>
+                <option value="ALL">Include Cancelled/Inactive Lots</option>
+              </select>
+            </Field>
+          )}
+          {selectedReport === "salesHistory" && (
+            <>
+              <Field label="View Mode">
+                <select value={salesFilters.viewMode} onChange={(event) => setSalesFilters({ ...salesFilters, viewMode: event.target.value })}>
+                  <option value="INVOICE">Invoice-wise</option>
+                  <option value="CUSTOMER">Customer-wise</option>
+                  <option value="ITEM">Item-wise</option>
+                  <option value="LOT">Lot-wise</option>
+                </select>
+              </Field>
+              <Field label="Exact Date">
+                <input type="date" value={salesFilters.date} onChange={(event) => setSalesFilters({ ...salesFilters, date: event.target.value })} />
+              </Field>
+              <Field label="Customer">
+                <select value={salesFilters.customerMode} onChange={(event) => setSalesFilters({ ...salesFilters, customerMode: event.target.value, customer: "", selectedCustomers: [] })}>
+                  <option value="ALL">All Customers</option>
+                  <option value="WALK_IN">Walk-in Customer</option>
+                  <option value="SINGLE">Single Registered Customer</option>
+                  <option value="CUSTOM">Custom Customer Selection</option>
+                </select>
+              </Field>
+              {salesFilters.customerMode === "SINGLE" && (
+                <Field label="Select Customer">
+                  <select value={salesFilters.customer} onChange={(event) => setSalesFilters({ ...salesFilters, customer: event.target.value })}>
+                    <option value="">Choose customer</option>
+                    {[...salesFilterOptions.customers.entries()].filter(([key]) => key !== "WALK_IN").map(([key, label]) => <option key={key} value={key}>{label}</option>)}
+                  </select>
+                </Field>
               )}
-            </select>
-          </Field>
-          <Field label="Account / Party">
-            <select value={cashBookFilters.accountFilter} onChange={(event) => {
-              const next = { ...cashBookFilters, accountFilter: event.target.value };
-              setCashBookFilters(next);
-              reloadCashBook(next);
-            }}>
-              <option value="">All accounts</option>
-              <option value="CUSTOMER">Customer</option>
-              <option value="SUPPLIER">Supplier</option>
-              <option value="EXPENSE">Expense</option>
-              <option value="EMPLOYEE">Employee</option>
-              <option value="OWNER">Owner</option>
-            </select>
-          </Field>
-          <Field label="View Mode">
-            <select value={cashBookViewMode} onChange={(event) => setCashBookViewMode(event.target.value)}>
-              <option value="SUMMARY">Account Summary</option>
-              <option value="ENTRY">Entry-wise</option>
-            </select>
-          </Field>
-          <Field label="Group By">
-            <select value={cashBookGroupBy} onChange={(event) => setCashBookGroupBy(event.target.value)}>
-              <option value="PERIOD">Entire Selected Period</option>
-              <option value="DATE">Date-wise</option>
-              <option value="MONTH">Month-wise</option>
-            </select>
-          </Field>
-          <label className="check-field report-check-field">
-            <input checked={showCashBookRemarks} type="checkbox" onChange={(event) => setShowCashBookRemarks(event.target.checked)} />
-            <span>Show Entry Wise Remarks</span>
-          </label>
-          <button className="secondary-button" onClick={() => {
-            const next = { paymentMode: "", accountFilter: "", bookAccount: "ALL" };
-            setCashBookFilters(next);
-            setCashBookViewMode("SUMMARY");
-            setCashBookGroupBy("PERIOD");
-            reloadCashBook(next);
-          }}>Clear Cash Book Filters</button>
-        </>
-      )}
-      {selectedReport === "lotWiseStock" && (
-        <Field label="Lot Visibility">
-          <select value={inventoryLotReportFilter} onChange={(event) => setInventoryLotReportFilter(event.target.value)}>
-            <option value="ACTIVE">Active Stock Only</option>
-            <option value="SOLD_OUT">Include Sold Out Lots</option>
-            <option value="ALL">Include Cancelled/Inactive Lots</option>
-          </select>
-        </Field>
-      )}
-      {selectedReport === "salesHistory" && (
-        <>
-          <Field label="View Mode">
-            <select value={salesFilters.viewMode} onChange={(event) => setSalesFilters({ ...salesFilters, viewMode: event.target.value })}>
-              <option value="INVOICE">Invoice-wise</option>
-              <option value="CUSTOMER">Customer-wise</option>
-              <option value="ITEM">Item-wise</option>
-              <option value="LOT">Lot-wise</option>
-            </select>
-          </Field>
-          <Field label="Exact Date">
-            <input type="date" value={salesFilters.date} onChange={(event) => setSalesFilters({ ...salesFilters, date: event.target.value })} />
-          </Field>
-          <Field label="Customer">
-            <select value={salesFilters.customerMode} onChange={(event) => setSalesFilters({ ...salesFilters, customerMode: event.target.value, customer: "", selectedCustomers: [] })}>
-              <option value="ALL">All Customers</option>
-              <option value="WALK_IN">Walk-in Customer</option>
-              <option value="SINGLE">Single Registered Customer</option>
-              <option value="CUSTOM">Custom Customer Selection</option>
-            </select>
-          </Field>
-          {salesFilters.customerMode === "SINGLE" && (
-            <Field label="Select Customer">
-              <select value={salesFilters.customer} onChange={(event) => setSalesFilters({ ...salesFilters, customer: event.target.value })}>
-                <option value="">Choose customer</option>
-                {[...salesFilterOptions.customers.entries()].filter(([key]) => key !== "WALK_IN").map(([key, label]) => <option key={key} value={key}>{label}</option>)}
-              </select>
-            </Field>
+              {salesFilters.customerMode === "CUSTOM" && (
+                <Field label="Customers">
+                  <select multiple size="3" value={salesFilters.selectedCustomers} onChange={(event) => setSalesFilters({ ...salesFilters, selectedCustomers: [...event.target.selectedOptions].map((option) => option.value) })}>
+                    {[...salesFilterOptions.customers.entries()].map(([key, label]) => <option key={key} value={key}>{label}</option>)}
+                  </select>
+                </Field>
+              )}
+              <Field label="User">
+                <select value={salesFilters.userMode} onChange={(event) => setSalesFilters({ ...salesFilters, userMode: event.target.value, user: "", selectedUsers: [] })}>
+                  <option value="ALL">All Users</option>
+                  <option value="SINGLE">Single User</option>
+                  <option value="CUSTOM">Custom Selection</option>
+                </select>
+              </Field>
+              {salesFilters.userMode === "SINGLE" && (
+                <Field label="Select User">
+                  <select value={salesFilters.user} onChange={(event) => setSalesFilters({ ...salesFilters, user: event.target.value })}>
+                    <option value="">Choose user</option>
+                    {[...salesFilterOptions.users.entries()].map(([key, label]) => <option key={key} value={key}>{label}</option>)}
+                  </select>
+                </Field>
+              )}
+              {salesFilters.userMode === "CUSTOM" && (
+                <Field label="Users">
+                  <select multiple size="3" value={salesFilters.selectedUsers} onChange={(event) => setSalesFilters({ ...salesFilters, selectedUsers: [...event.target.selectedOptions].map((option) => option.value) })}>
+                    {[...salesFilterOptions.users.entries()].map(([key, label]) => <option key={key} value={key}>{label}</option>)}
+                  </select>
+                </Field>
+              )}
+              <Field label="Product">
+                <select value={salesFilters.product} onChange={(event) => setSalesFilters({ ...salesFilters, product: event.target.value })}>
+                  <option value="">All products</option>
+                  {[...salesFilterOptions.products.entries()].map(([key, label]) => <option key={key} value={key}>{label}</option>)}
+                </select>
+              </Field>
+              <Field label="Lot">
+                <select value={salesFilters.lot} onChange={(event) => setSalesFilters({ ...salesFilters, lot: event.target.value })}>
+                  <option value="">All lots</option>
+                  {[...salesFilterOptions.lots.entries()].map(([key, label]) => <option key={key} value={key}>{label}</option>)}
+                </select>
+              </Field>
+              <Field label="Payment Mode">
+                <select value={salesFilters.paymentMode} onChange={(event) => setSalesFilters({ ...salesFilters, paymentMode: event.target.value })}>
+                  <option value="">All modes</option>
+                  {[...salesFilterOptions.paymentModes].sort().map((mode) => <option key={mode} value={mode}>{labelFor("paymentMode", mode)}</option>)}
+                </select>
+              </Field>
+              <Field label="Status">
+                <select value={salesFilters.status} onChange={(event) => setSalesFilters({ ...salesFilters, status: event.target.value })}>
+                  <option value="ACTIVE">Active Bills</option>
+                  <option value="ALL">All Bills</option>
+                  <option value="EDITED">Edited</option>
+                  <option value="CANCELLED">Cancelled</option>
+                </select>
+              </Field>
+              {/* A note, not a checkbox: nothing here can be ticked; it says what the search box does. */}
+              <p className="form-note">{search.trim() ? "Showing only the items that match the search, where a bill has several" : "The search also matches item names inside each bill"}</p>
+              <button className="secondary-button" onClick={() => setSalesFilters({ date: "", status: "ACTIVE", viewMode: "INVOICE", customerMode: "ALL", customer: "", selectedCustomers: [], product: "", lot: "", paymentMode: "", userMode: "ALL", user: "", selectedUsers: [] })}>Clear Sales Filters</button>
+            </>
           )}
-          {salesFilters.customerMode === "CUSTOM" && (
-            <Field label="Customers">
-              <select multiple size="3" value={salesFilters.selectedCustomers} onChange={(event) => setSalesFilters({ ...salesFilters, selectedCustomers: [...event.target.selectedOptions].map((option) => option.value) })}>
-                {[...salesFilterOptions.customers.entries()].map(([key, label]) => <option key={key} value={key}>{label}</option>)}
-              </select>
-            </Field>
+          {selectedReport === "purchaseHistory" && (
+            <>
+              <Field label="Supplier">
+                <select value={purchaseFilters.supplier} onChange={(event) => setPurchaseFilters({ ...purchaseFilters, supplier: event.target.value })}>
+                  <option value="">All suppliers</option>
+                  {purchaseSuppliers.map((row) => <option key={row.supplier_id || row.supplier_name} value={row.supplier_id || ""}>{row.supplier_name}{row.firm_name ? ` - ${row.firm_name}` : ""}</option>)}
+                </select>
+              </Field>
+              <Field label="Product">
+                <select value={purchaseFilters.product} onChange={(event) => setPurchaseFilters({ ...purchaseFilters, product: event.target.value })}>
+                  <option value="">All products</option>
+                  {purchaseProducts.map((row) => <option key={row.product_id || row.product_name} value={row.product_id || ""}>{row.product_name}</option>)}
+                </select>
+              </Field>
+              <Field label="Status">
+                <select value={purchaseFilters.status} onChange={(event) => setPurchaseFilters({ ...purchaseFilters, status: event.target.value })}>
+                  <option value="ACTIVE">Active Bills</option>
+                  <option value="BILL_COMPLETED">Completed Bill</option>
+                  <option value="CANCELLED">Cancelled</option>
+                </select>
+              </Field>
+              <Field label="Payment Type">
+                <select value={purchaseFilters.paymentType} onChange={(event) => setPurchaseFilters({ ...purchaseFilters, paymentType: event.target.value })}>
+                  <option value="">All payment types</option>
+                  <option value="CASH">Cash</option>
+                  <option value="CREDIT">Credit</option>
+                  <option value="PENDING_BILL">Pending Bill</option>
+                </select>
+              </Field>
+              <Field label="Exact Date">
+                <input type="date" value={purchaseFilters.date} onChange={(event) => setPurchaseFilters({ ...purchaseFilters, date: event.target.value })} />
+              </Field>
+              <label className="check-field report-check-field">
+                <input checked={clubPurchaseItems} type="checkbox" onChange={(event) => setClubPurchaseItems(event.target.checked)} />
+                <span>Club Items</span>
+              </label>
+              <button className="secondary-button" onClick={() => setPurchaseFilters({ supplier: "", product: "", status: "ACTIVE", paymentType: "", date: "" })}>Clear Purchase Filters</button>
+            </>
           )}
-          <Field label="User">
-            <select value={salesFilters.userMode} onChange={(event) => setSalesFilters({ ...salesFilters, userMode: event.target.value, user: "", selectedUsers: [] })}>
-              <option value="ALL">All Users</option>
-              <option value="SINGLE">Single User</option>
-              <option value="CUSTOM">Custom Selection</option>
-            </select>
-          </Field>
-          {salesFilters.userMode === "SINGLE" && (
-            <Field label="Select User">
-              <select value={salesFilters.user} onChange={(event) => setSalesFilters({ ...salesFilters, user: event.target.value })}>
-                <option value="">Choose user</option>
-                {[...salesFilterOptions.users.entries()].map(([key, label]) => <option key={key} value={key}>{label}</option>)}
-              </select>
-            </Field>
-          )}
-          {salesFilters.userMode === "CUSTOM" && (
-            <Field label="Users">
-              <select multiple size="3" value={salesFilters.selectedUsers} onChange={(event) => setSalesFilters({ ...salesFilters, selectedUsers: [...event.target.selectedOptions].map((option) => option.value) })}>
-                {[...salesFilterOptions.users.entries()].map(([key, label]) => <option key={key} value={key}>{label}</option>)}
-              </select>
-            </Field>
-          )}
-          <Field label="Product">
-            <select value={salesFilters.product} onChange={(event) => setSalesFilters({ ...salesFilters, product: event.target.value })}>
-              <option value="">All products</option>
-              {[...salesFilterOptions.products.entries()].map(([key, label]) => <option key={key} value={key}>{label}</option>)}
-            </select>
-          </Field>
-          <Field label="Lot">
-            <select value={salesFilters.lot} onChange={(event) => setSalesFilters({ ...salesFilters, lot: event.target.value })}>
-              <option value="">All lots</option>
-              {[...salesFilterOptions.lots.entries()].map(([key, label]) => <option key={key} value={key}>{label}</option>)}
-            </select>
-          </Field>
-          <Field label="Payment Mode">
-            <select value={salesFilters.paymentMode} onChange={(event) => setSalesFilters({ ...salesFilters, paymentMode: event.target.value })}>
-              <option value="">All modes</option>
-              {[...salesFilterOptions.paymentModes].sort().map((mode) => <option key={mode} value={mode}>{labelFor("paymentMode", mode)}</option>)}
-            </select>
-          </Field>
-          <Field label="Status">
-            <select value={salesFilters.status} onChange={(event) => setSalesFilters({ ...salesFilters, status: event.target.value })}>
-              <option value="ACTIVE">Active Bills</option>
-              <option value="ALL">All Bills</option>
-              <option value="EDITED">Edited</option>
-              <option value="CANCELLED">Cancelled</option>
-            </select>
-          </Field>
-          {/* A note, not a checkbox: nothing here can be ticked; it says what the search box does. */}
-          <p className="form-note">{search.trim() ? "Showing only the items that match the search, where a bill has several" : "The search also matches item names inside each bill"}</p>
-          <button className="secondary-button" onClick={() => setSalesFilters({ date: "", status: "ACTIVE", viewMode: "INVOICE", customerMode: "ALL", customer: "", selectedCustomers: [], product: "", lot: "", paymentMode: "", userMode: "ALL", user: "", selectedUsers: [] })}>Clear Sales Filters</button>
-        </>
+        </div>
       )}
-      {selectedReport === "purchaseHistory" && (
-        <>
-          <Field label="Supplier">
-            <select value={purchaseFilters.supplier} onChange={(event) => setPurchaseFilters({ ...purchaseFilters, supplier: event.target.value })}>
-              <option value="">All suppliers</option>
-              {purchaseSuppliers.map((row) => <option key={row.supplier_id || row.supplier_name} value={row.supplier_id || ""}>{row.supplier_name}{row.firm_name ? ` - ${row.firm_name}` : ""}</option>)}
-            </select>
-          </Field>
-          <Field label="Product">
-            <select value={purchaseFilters.product} onChange={(event) => setPurchaseFilters({ ...purchaseFilters, product: event.target.value })}>
-              <option value="">All products</option>
-              {purchaseProducts.map((row) => <option key={row.product_id || row.product_name} value={row.product_id || ""}>{row.product_name}</option>)}
-            </select>
-          </Field>
-          <Field label="Status">
-            <select value={purchaseFilters.status} onChange={(event) => setPurchaseFilters({ ...purchaseFilters, status: event.target.value })}>
-              <option value="ACTIVE">Active Bills</option>
-              <option value="BILL_COMPLETED">Completed Bill</option>
-              <option value="CANCELLED">Cancelled</option>
-            </select>
-          </Field>
-          <Field label="Payment Type">
-            <select value={purchaseFilters.paymentType} onChange={(event) => setPurchaseFilters({ ...purchaseFilters, paymentType: event.target.value })}>
-              <option value="">All payment types</option>
-              <option value="CASH">Cash</option>
-              <option value="CREDIT">Credit</option>
-              <option value="PENDING_BILL">Pending Bill</option>
-            </select>
-          </Field>
-          <Field label="Exact Date">
-            <input type="date" value={purchaseFilters.date} onChange={(event) => setPurchaseFilters({ ...purchaseFilters, date: event.target.value })} />
-          </Field>
-          <label className="check-field report-check-field">
-            <input checked={clubPurchaseItems} type="checkbox" onChange={(event) => setClubPurchaseItems(event.target.checked)} />
-            <span>Club Items</span>
-          </label>
-          <button className="secondary-button" onClick={() => setPurchaseFilters({ supplier: "", product: "", status: "ACTIVE", paymentType: "", date: "" })}>Clear Purchase Filters</button>
-        </>
-      )}
-      {showReportButton()}
       {refreshError && <div className="error-banner" role="alert">{refreshError}</div>}
-    </div>
+    </>
   );
   const balanceDetailColumnValue = (row, column) => {
     const keyMap = {
@@ -21517,6 +21602,7 @@ function ReportsModule({ accounts = [], loadPackingStock = null, canCancelSales,
       // exists to prevent, so it is surfaced beside the range rather than only in a tile.
       if (isOrderReport && orderReportsState.notice) parts.push(orderReportsState.notice);
       if (isDeliveryReport && deliveryReportsState.notice) parts.push(deliveryReportsState.notice);
+      if (selectedReport === "wasteReport") parts.push(`View: ${WASTE_VIEWS.find((view) => view.value === wasteViewChoice)?.label || "By day"}`);
       if (selectedReport === "salesHistory") {
         parts.push(`View: ${salesFilters.viewMode === "CUSTOMER" ? "Customer-wise" : salesFilters.viewMode === "INVOICE" ? "Invoice-wise" : salesFilters.viewMode === "LOT" ? "Lot-wise" : "Item-wise"}`);
         parts.push(`Status: ${labelFor("status", salesFilters.status)}`);
@@ -21531,11 +21617,17 @@ function ReportsModule({ accounts = [], loadPackingStock = null, canCancelSales,
     return (
       <>
         <section className="settings-layout">
-          <ModuleCard eyebrow={currentCategory?.title || "Reports"} title={currentReport.title} subtitle={describeReport(selectedReport) || "Set the filters, then print or export."}>
-            <div className="button-row">
-              <button className="secondary-button" onClick={() => setSelectedReport("")}>Back to {currentCategory?.title || "Reports"}</button>
-              {selectedReport === "purchaseHistory" && <button className="primary-button" onClick={onOpenBlankPurchaseAmendment}>Add/Edit Purchase</button>}
-            </div>
+          <ModuleCard
+            actions={(
+              <>
+                {selectedReport === "purchaseHistory" && <button className="primary-button compact-button" onClick={onOpenBlankPurchaseAmendment} type="button">Add/Edit Purchase</button>}
+                <button className="secondary-button compact-button" onClick={() => setSelectedReport("")} type="button">All reports</button>
+              </>
+            )}
+            eyebrow={currentCategory?.title || "Reports"}
+            subtitle={describeReport(selectedReport) || "Set the filters, then print or export."}
+            title={currentReport.title}
+          >
             {renderFilters()}
           </ModuleCard>
           <ModuleCard
@@ -21615,30 +21707,14 @@ function ReportsModule({ accounts = [], loadPackingStock = null, canCancelSales,
       </>
     );
   }
-  if (currentCategory) {
-    return (
-      <section className="settings-layout">
-        <ModuleCard eyebrow="Reports" title={currentCategory.title} subtitle={currentCategory.description}>
-          <div className="button-row">
-            <button className="secondary-button" onClick={() => setSelectedCategory("")}>Back to Report Center</button>
-          </div>
-        </ModuleCard>
-        <section className="report-center-grid">
-          {currentCategory.reports.map((reportId) => {
-            const report = reports[reportId];
-            if (!report) return null;
-            return (
-              <button className="report-menu-card" key={reportId} onClick={() => { setSearch(""); setSelectedReport(reportId); }}>
-                <Icon name={currentCategory.icon} size={22} />
-                <strong>{report.title}</strong>
-                <span>{describeReport(reportId)}</span>
-              </button>
-            );
-          })}
-        </section>
-      </section>
-    );
-  }
+  const reportLink = (report, { tile = false } = {}) => (
+    <button className={tile ? "report-menu-card" : "report-link"} key={report.id} onClick={() => openReport(report.id)} type="button">
+      {tile && <Icon name={report.icon} size={22} />}
+      <strong>{report.title}</strong>
+      <span>{report.description}</span>
+    </button>
+  );
+  const dailyReports = DAILY_REPORTS.map((id) => foundReports.find((report) => report.id === id)).filter(Boolean);
   return (
     <section className="settings-layout">
       {/* The range every report opens with. Named here because it is an effective filter: an
@@ -21647,17 +21723,36 @@ function ReportsModule({ accounts = [], loadPackingStock = null, canCancelSales,
         eyebrow="Report Center"
         title="Choose a report"
         subtitle={<>Reports open for <strong>{REPORT_RANGE_LABELS[appliedQuery.range] || "the chosen dates"}</strong>{` (${formatIndianReportDate(appliedQuery.date_from)} to ${formatIndianReportDate(appliedQuery.date_to)}). `}Change the dates inside any report.</>}
-      />
-      <section className="report-center-grid">
-        {categories.map((category) => (
-          <button className="report-category-card" key={category.id} onClick={() => setSelectedCategory(category.id)}>
-            <span className="report-category-icon"><Icon name={category.icon} size={24} /></span>
-            <strong>{category.title}</strong>
-            <span>{category.description}</span>
-            <em>{category.reports.length} {category.reports.length === 1 ? "report" : "reports"}</em>
-          </button>
-        ))}
-      </section>
+      >
+        <label className="icon-input purchase-finder-search report-home-search">
+          <Icon name="search" />
+          <input aria-label="Search reports" autoFocus onChange={(event) => setReportSearch(event.target.value)} placeholder="Sales, udhaar, stock, profit, cash book…" type="search" value={reportSearch} />
+        </label>
+      </ModuleCard>
+      {reportSearch.trim() ? (
+        <ModuleCard eyebrow="Search" title={foundReports.length === 1 ? "1 report" : `${foundReports.length} reports`}>
+          {foundReports.length > 0
+            ? <div className="report-link-list">{foundReports.map((report) => reportLink(report))}</div>
+            : <p className="cart-empty">No report matches. Try another word, like sales, stock or udhaar.</p>}
+        </ModuleCard>
+      ) : (
+        <>
+          <span className="eyebrow report-section-label">Used every day</span>
+          <section aria-label="Used every day" className="report-center-grid report-daily-grid">
+            {dailyReports.map((report) => reportLink(report, { tile: true }))}
+          </section>
+          <span className="eyebrow report-section-label">All reports</span>
+          <section className="report-category-columns">
+            {homeCategoryOrder(categories).map((category) => (
+              <ModuleCard eyebrow={`${category.reports.length} ${category.reports.length === 1 ? "report" : "reports"}`} id={`report-category-${category.id}`} key={category.id} title={category.title}>
+                <div className="report-link-list">
+                  {foundReports.filter((report) => report.categoryId === category.id).map((report) => reportLink(report))}
+                </div>
+              </ModuleCard>
+            ))}
+          </section>
+        </>
+      )}
     </section>
   );
 }
@@ -27444,7 +27539,7 @@ const permissionLabels = [
   // Records a stock arrival (bill to follow) and no other purchase; the stock sells at today's rate.
   ["stock_arrival", "Stock Arrival (bill to follow)"],
   // Completed supplier bills in Bills; Owner and Admin by default, staff only when ticked.
-  ["completed_bills", "Completed Bills (see in Bills)"],
+  ["completed_bills", "Completed Bills (see in Purchases)"],
   ["supplier_accounts", "Supplier Accounts"],
   // A-4d. Kept adjacent to Supplier Accounts because the pair is the whole point: the two sides of
   // the account master are now separately grantable, so revoking one does not revoke the other.

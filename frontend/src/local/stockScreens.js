@@ -100,7 +100,7 @@ export const purchaseEntryHeadings = ({ completing = false, editing = false, pen
     eyebrow: "New purchase",
     title: "Purchase entry",
     subtitle: pending
-      ? "Stock that arrived without a bill. Add each fruit; the bill is completed later from Bills."
+      ? "Stock that arrived without a bill. Add each fruit; the bill is completed later from All purchases."
       : "Choose the supplier, add each fruit on the bill, then save.",
     itemsEyebrow: "Items",
     itemsTitle: "Fruit on this bill",
@@ -126,10 +126,10 @@ export const purchaseSavedMessage = ({ completing = false, editing = false, pend
   const billId = text(billJoin?.billId);
   if (billJoin?.joined === true && billId) {
     const dayBill = `${billJoin.today ? "today's" : "that day's"} bill #${billId}${from}`;
-    return pending ? `Stock arrival added to ${dayBill}. The bill is waiting in Bills.` : `Added to ${dayBill}.`;
+    return pending ? `Stock arrival added to ${dayBill}. The bill is waiting in All purchases.` : `Added to ${dayBill}.`;
   }
   const reason = text(billJoin?.reason);
-  const saved = pending ? `Stock arrival${from} saved. The bill is waiting in Bills.` : `Purchase saved${forSupplier}.`;
+  const saved = pending ? `Stock arrival${from} saved. The bill is waiting in All purchases.` : `Purchase saved${forSupplier}.`;
   return reason ? `${saved} ${reason}` : saved;
 };
 

@@ -118,7 +118,7 @@ test("Supplier Ledger is wired to the opening balances and shows an unknown bala
   assert.match(appSource, /supplierLedgerOpening\(data\.ledgerOpeningBalances,/);
   assert.match(appSource, /openingUnavailable: supplierOpening\.status === "unavailable"/);
   assert.match(appSource, /row\.running_balance === null \? MISSING_VALUE/);
-  assert.match(appSource, /\["Opening b\/f", supplierOpeningTile\]/);
+  assert.match(appSource, /\["Opening balance", supplierOpeningTile\]/);
 });
 
 // UI-9 ---------------------------------------------------------------------------------------
@@ -134,8 +134,8 @@ test("Balance Sheet: one date input that always shows the day in force", () => {
 });
 
 test("Balance Sheet filter has a single As at date input and names the server's asAtDate", () => {
-  const filters = appSource.slice(appSource.indexOf("const renderFilters = () =>"), appSource.indexOf("<Field label=\"Search / Filter\">"));
-  const sheet = filters.slice(filters.indexOf('selectedReport === "balanceSheet" ? ('), filters.indexOf(") : (\n        <>"));
+  const filters = appSource.slice(appSource.indexOf("const renderFilters = () =>"), appSource.indexOf("<Field label=\"Search\">"));
+  const sheet = filters.slice(filters.indexOf('selectedReport === "balanceSheet" ? ('), filters.indexOf('aria-label="Dates"'));
   assert.equal((sheet.match(/type="date"/g) || []).length, 1);
   assert.match(sheet, /balanceSheetAsAtInput\(/);
   assert.doesNotMatch(sheet, /<select/);

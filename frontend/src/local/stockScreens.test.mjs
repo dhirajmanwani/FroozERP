@@ -86,7 +86,7 @@ test("a saved purchase is reported with what was saved and for whom", () => {
   assert.equal(purchaseSavedMessage({ supplierName: "Ramesh" }), "Purchase saved for Ramesh.");
   assert.equal(purchaseSavedMessage({ completing: true, editing: true, supplierName: "Ramesh" }), "Bill completed for Ramesh.");
   assert.equal(purchaseSavedMessage({ editing: true, supplierName: "Ramesh" }), "Purchase for Ramesh corrected.");
-  assert.match(purchaseSavedMessage({ pending: true, supplierName: "Ramesh" }), /^Stock arrival from Ramesh saved\. The bill is waiting in Bills\.$/);
+  assert.match(purchaseSavedMessage({ pending: true, supplierName: "Ramesh" }), /^Stock arrival from Ramesh saved\. The bill is waiting in All purchases\.$/);
   assert.match(purchaseSavedMessage({ queuedOffline: true, supplierName: "Ramesh" }), /saved on this computer/);
   assert.equal(purchaseSavedMessage({}), "Purchase saved.");
 });
@@ -102,7 +102,7 @@ test("a purchase added to the supplier's bill for the day says which bill; a new
   );
   assert.equal(
     purchaseSavedMessage({ pending: true, supplierName: "Neeraj", billJoin: { joined: true, billId: "41", today: true } }),
-    "Stock arrival added to today's bill #41 from Neeraj. The bill is waiting in Bills.",
+    "Stock arrival added to today's bill #41 from Neeraj. The bill is waiting in All purchases.",
   );
   assert.equal(
     purchaseSavedMessage({ supplierName: "Neeraj", billJoin: { joined: false, billId: 42, reason: "Bill #41 from this supplier today is already paid, so this is a new bill." } }),

@@ -20,10 +20,10 @@ test("module access is decided by the stored permission map", () => {
 });
 
 test("pending purchase bill actions are drawn only for Owner and Admin", () => {
-  const pending = body("function PendingPurchaseBillsModule(");
-  assert.match(pending, /canManagePending \? \(/);
-  assert.match(pending, /PENDING_BILL_MANAGER_NOTE/);
-  assert.match(app, /canManagePending=\{canManagePendingPurchaseBills\(user\.role\)\}/);
+  const finder = body("function PurchaseFinder(");
+  assert.match(finder, /\{canManage && pending && <button[^>]*onClick=\{\(\) => act\(onComplete, bill\)\}/);
+  assert.match(finder, /\{!canManage && !cancelled && <small className="cell-note">\{PENDING_BILL_MANAGER_NOTE\}/);
+  assert.match(app, /canManage=\{canManagePendingPurchaseBills\(user\.role\)\}/);
   assert.match(app, /\{canManagePendingPurchaseBills\(user\.role\) \? \(\s*\n\s*<div className="button-row table-actions-row">\s*\n\s*<button className="table-action" disabled=\{purchase\.purchase_status === "CANCELLED" \|\| Boolean\(changeBlock\)\} onClick=\{\(\) => editPurchase\(purchase\)\}/);
 });
 

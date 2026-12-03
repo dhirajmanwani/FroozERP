@@ -83,11 +83,11 @@ test("a several-item bill shows each item's own net, never the bill's net on eve
   assert.equal(purchaseRowNet({ net_payable: null, total_amount: "75" }, 1), 75, "one-item bills read as before");
 });
 
-test("Pending Bills and the amendment table use the grouping and the pending-only note", () => {
+test("All purchases and the amendment table use the grouping and the pending-only note", () => {
   const app = readFileSync(new URL("../App.jsx", import.meta.url), "utf8");
-  const start = app.indexOf("function PendingPurchaseBillsModule(");
+  const start = app.indexOf("function PurchaseFinder(");
   const pending = app.slice(start, app.indexOf("\nfunction ", start + 10));
-  assert.match(pending, /groupPurchaseBills\(/);
+  assert.match(pending, /findPurchaseBills\(/, "one row per bill, grouped in local/purchaseFinder.js");
   assert.match(pending, /PENDING_SEVERAL_FRUITS_NOTE/);
   assert.doesNotMatch(app, /purchaseChangeBlock/, "a completed bill with several fruits is no longer blocked from Edit");
   assert.match(app, /cancelPurchaseFruit\(purchase\)/);
@@ -182,8 +182,10 @@ test("Purchase History counts a bill with several fruits once, not once per frui
 
 test("the purchase screen completes several fruits together and the reports use the shared helpers", () => {
   const app = readFileSync(new URL("../App.jsx", import.meta.url), "utf8");
-  const complete = app.slice(app.indexOf("const completePendingPurchase = (purchase) => {"), app.indexOf("const cancelPurchase = async"));
+  const complete = app.slice(app.indexOf("const completePendingPurchase = (purchase"), app.indexOf("const cancelPurchase = async"));
   assert.match(complete, /inventoryIdsEqual\(row\.id, purchase\.id\)/);
+  // A bill the finder found beyond the loaded list is completed from its own rows.
+  assert.match(complete, /givenBillRows\?\.length \? givenBillRows : purchases\.filter/);
   assert.match(complete, /pendingCompletionLines\(billRows\)/);
   assert.match(complete, /setCompletionLines\(lines\)/);
   assert.match(app, /items: completionLinesPayload\(completionLines\)/);
@@ -232,14 +234,13 @@ test("Bills groups bills by supplier, newest first, with the value the caller pi
   assert.deepEqual(billsBySupplier(null), []);
 });
 
-test("Bills offers Pending and Completed, and Completed only when the role may see it", () => {
+test("All purchases offers every status, and only pending bills when the role may not see completed ones", () => {
   const app = readFileSync(new URL("../App.jsx", import.meta.url), "utf8");
-  const start = app.indexOf("function PendingPurchaseBillsModule(");
+  const start = app.indexOf("function PurchaseFinder(");
   const module = app.slice(start, app.indexOf("\nfunction ", start + 10));
-  assert.match(module, /purchase_bill_status === "BILL_COMPLETED"/);
-  assert.match(module, /billsBySupplier\(/);
-  assert.match(module, /\{canSeeCompleted && \(/, "the Completed choice is drawn only for a role that may see it");
-  assert.match(module, /onEditPurchase\(bill\.items\[0\]\)/, "a completed bill can be edited");
+  assert.match(module, /canSeeCompleted \? merged : merged\.filter\(\(row\) => purchaseFinderStatus\(row\) === "PENDING"\)/);
+  assert.match(module, /const chips = canSeeCompleted \? PURCHASE_FINDER_STATUSES : PURCHASE_FINDER_STATUSES\.filter/, "the other chips are drawn only for a role that may see them");
+  assert.match(module, /act\(onEdit, bill\)/, "a completed bill can be edited");
   assert.match(app, /canSeeCompleted=\{canSeeCompletedBills\(/);
-  assert.match(app, /\["completed_bills", "Completed Bills \(see in Bills\)"\]/, "the tick is in Settings -> Role Permissions");
+  assert.match(app, /\["completed_bills", "Completed Bills \(see in Purchases\)"\]/, "the tick is in Settings -> Role Permissions");
 });

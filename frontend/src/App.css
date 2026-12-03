@@ -14280,3 +14280,282 @@ td.wrap-cell {
   flex-wrap: wrap;
   max-width: 240px;
 }
+
+/* Purchases in one place (3 Dec 2026): two big tabs over the screen, then either the new-purchase
+   form or the list of every purchase with one search box. */
+.purchase-hub-tabs {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 220px), 1fr));
+  gap: 6px;
+  padding: 6px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-lg, 14px);
+  background: var(--card);
+}
+
+.purchase-hub-tab {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  min-height: 44px;
+  margin: 0;
+  padding: 8px 16px;
+  border: 1px solid transparent;
+  border-radius: var(--radius-md, 10px);
+  background: transparent;
+  color: var(--ink-muted);
+  font: inherit;
+  font-size: 15px;
+  font-weight: 700;
+  cursor: pointer;
+  box-shadow: none;
+}
+
+.purchase-hub-tab:hover {
+  background: var(--hover);
+  color: var(--ink-strong);
+}
+
+.purchase-hub-tab:focus-visible {
+  outline: none;
+  box-shadow: 0 0 0 3px var(--focus-ring);
+}
+
+.purchase-hub-tab.is-active {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  color: var(--ink-strong);
+}
+
+.purchase-hub-badge {
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: var(--warning-soft);
+  color: var(--warning-ink);
+  font-size: 12px;
+  font-weight: 700;
+  white-space: nowrap;
+}
+
+.purchase-finder-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: end;
+  gap: var(--space-3, 12px);
+}
+
+.purchase-finder-search {
+  flex: 1 1 320px;
+  min-width: 0;
+}
+
+.purchase-finder-search input {
+  width: 100%;
+  min-height: 46px;
+  font-size: 16px;
+}
+
+.purchase-finder-date {
+  display: grid;
+  gap: 4px;
+  flex: 0 1 170px;
+  min-width: 0;
+  color: var(--ink-muted);
+  font-size: 12px;
+  font-weight: 700;
+}
+
+.purchase-finder-date input {
+  width: 100%;
+  min-width: 0;
+}
+
+.purchase-finder-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: var(--space-3, 12px);
+}
+
+.purchase-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  margin: 0;
+  padding: 7px 14px;
+  border: 1px solid var(--line-strong);
+  border-radius: 999px;
+  background: var(--card);
+  color: var(--ink-body);
+  font: inherit;
+  font-size: 14px;
+  font-weight: 600;
+  cursor: pointer;
+  box-shadow: none;
+}
+
+.purchase-chip:hover {
+  border-color: var(--accent-line-strong);
+}
+
+.purchase-chip:focus-visible {
+  outline: none;
+  box-shadow: 0 0 0 3px var(--focus-ring);
+}
+
+.purchase-chip.is-chosen {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  color: var(--ink-strong);
+}
+
+.purchase-chip-count {
+  min-width: 22px;
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: var(--fill-strong);
+  font-size: 12px;
+  text-align: center;
+}
+
+.purchase-finder-note {
+  margin: var(--space-3, 12px) 0;
+  color: var(--ink-muted);
+  font-size: 13px;
+}
+
+.purchase-finder-note.is-warning {
+  color: var(--warning-ink);
+}
+
+.purchase-finder-note.is-error {
+  color: var(--danger-ink);
+  font-weight: 600;
+}
+
+.purchase-finder-day {
+  color: var(--ink-strong);
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.purchase-finder-table tr.is-cancelled td {
+  color: var(--ink-faint);
+}
+
+.purchase-finder-table tr.is-cancelled td .stock-low {
+  color: var(--danger-ink);
+}
+
+.supplier-bills-moved {
+  align-items: center;
+}
+
+.supplier-bills-moved .compact-button {
+  margin-left: auto;
+}
+
+/* Reports, simpler (3 Dec 2026): one search over every report, the daily ones on top, every report
+   one press away under its category (local/reportHome.js). */
+.report-home-search {
+  display: flex;
+  max-width: 640px;
+}
+
+.report-daily-grid .report-menu-card {
+  min-height: 104px;
+}
+
+.report-category-columns {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(300px, 1fr));
+  gap: var(--space-5);
+  align-items: start;
+}
+
+.report-category-columns > .content-card {
+  scroll-margin-top: 96px;
+}
+
+.report-link-list {
+  display: grid;
+  gap: 2px;
+}
+
+.report-link {
+  display: grid;
+  gap: 2px;
+  width: 100%;
+  padding: 10px 12px;
+  border: 1px solid transparent;
+  border-radius: 10px;
+  background: transparent;
+  color: var(--ink);
+  text-align: left;
+  cursor: pointer;
+}
+
+.report-link strong {
+  font-size: 15px;
+}
+
+.report-link span {
+  color: var(--ink-muted);
+  font-size: 13px;
+  line-height: 1.45;
+}
+
+.report-link:hover,
+.report-link:focus-visible {
+  border-color: var(--accent-line-strong);
+  background: var(--accent-soft);
+}
+
+/* Inside a report: the dates as chips, the search and Show report on one line; the report's own
+   filters behind More filters. */
+.report-quickbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: end;
+  gap: var(--space-3, 12px);
+  margin-bottom: var(--space-3, 12px);
+}
+
+.report-quickbar > .field,
+.report-quickbar > label {
+  flex: 1 1 220px;
+  min-width: 0;
+}
+
+.report-quickbar .report-apply-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.report-date-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  flex: 1 1 100%;
+}
+
+.report-more-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: var(--space-3, 12px);
+}
+
+.report-section-label {
+  margin: var(--space-2, 8px) 0 calc(-1 * var(--space-2, 8px));
+}
+
+.report-view-label {
+  align-self: center;
+  color: var(--ink-muted);
+  font-size: 13px;
+  font-weight: 700;
+}

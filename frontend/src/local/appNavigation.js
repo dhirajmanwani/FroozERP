@@ -43,9 +43,9 @@ export const NAVIGATION_LOOKUP = Object.freeze({
  *                           finds without looking.
  *   Alt+2  Products         opened *during* a sale to check a rate or what is left, so it sits
  *                           next to the till rather than off in a catalogue section.
- *   Alt+3  Purchase Entry   the first job of the morning, after the mandi run.
+ *   Alt+3  Purchases        the first job of the morning, after the mandi run.
  *   Alt+4  Sale Rate Update done immediately after purchase and before the shutters go up —
- *                           one morning task with Purchase Entry, so one adjacent pair of keys.
+ *                           one morning task with Purchases, so one adjacent pair of keys.
  *   Alt+5  Orders           phone and WhatsApp orders, worked between walk-ins all day.
  *
  * 6-9 then descend by how often the screen is opened: ledgers, the credit chase, returns, and
@@ -108,18 +108,19 @@ const modules = [
   },
   {
     id: "purchase",
-    label: "Purchase Entry",
+    label: "Purchases",
     icon: "cart",
     shortcut: "3",
-    keywords: ["mandi", "supplier", "buy", "inward", "lot", "arrival"],
+    // Purchase Entry, supplier bills and finding an old purchase are one screen (3 Dec 2026).
+    keywords: ["mandi", "supplier", "buy", "inward", "lot", "arrival", "purchase entry", "supplier bills", "pending bills", "completed bills", "find purchase"],
     sections: [],
   },
   {
     id: "pending-bills",
-    label: "Bills",
+    label: "Customer Bills",
     icon: "alert",
     shortcut: "7",
-    keywords: ["unpaid", "outstanding", "due", "credit", "supplier payment", "pending bills", "completed bills", "supplier bills"],
+    keywords: ["unpaid", "outstanding", "due", "credit", "customer credit", "udhaar", "bills"],
     sections: [],
   },
   {
