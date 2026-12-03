@@ -99,10 +99,10 @@ export const plainScaleError = (error, port = "the scale's port") => {
   const raw = typeof error === "string" ? error.trim() : "";
   const text = raw.toLowerCase();
   if (/semaphore timeout|os error 121|timed out/.test(text)) {
-    return `The scale did not answer on ${port}. It may be OFF, too far away, or connected to the phone's iScale app (close that app or turn the phone's Bluetooth off).`;
+    return `The scale did not answer on ${port}. It may be OFF, too far away, or joined to another phone or computer by Bluetooth. If it is ON and near, ${port} may be the wrong one of its two ports: press Find scale in Settings > Weighing Scale.`;
   }
   if (/access is denied|os error 5\b|permission denied|busy/.test(text)) {
-    return `${port} is being used by another program (perhaps the iScale app on this computer). Close it and the scale connects by itself.`;
+    return `${port} is being used by another program on this computer. Close it and the scale connects by itself.`;
   }
   if (/cannot find the file|os error 2\b|no such file|not found|element not found|os error 1168/.test(text)) {
     return `${port} is not on this computer any more. Pair the scale again in Windows Bluetooth settings (PIN 0111), then press Find scale.`;
@@ -229,6 +229,40 @@ export const scaleQuantityFor = (unit, view, takenReadingId = null) => {
 export const scaleLineQuantity = ({ existing = 0, added = 1, fromScale = false } = {}) => {
   if (fromScale) return roundKg(Number(added));
   return roundKg(Number(existing || 0) + Number(added));
+};
+
+/**
+ * F8 or numpad + ("+ Add Weight"): the steady weight is added to what the line already has, for one fruit
+ * weighed crate by crate (owner's ask, 3 Dec 2026). F6 and adding an item still *set* the line to
+ * the pan, so a pan that was never emptied is not billed twice. The guard that keeps this one safe
+ * is the reading id: a steady weight already used (by F6, by adding the item, or by an earlier add)
+ * is refused until the scale settles on a new one, so pressing it twice on the same crate adds it
+ * once. `reason` is one of NOT_KG, NOT_LIVE, EMPTY, SETTLING, SAME_READING.
+ */
+export const addScaleWeight = ({ unit, view, existing = 0, takenReadingId = null } = {}) => {
+  if (!isWeighedUnit(unit)) return { ok: false, reason: "NOT_KG" };
+  if (!view || view.state !== SCALE_STATES.LIVE) return { ok: false, reason: "NOT_LIVE" };
+  if (!(typeof view.kg === "number" && view.kg > 0)) return { ok: false, reason: "EMPTY" };
+  if (!view.steady) return { ok: false, reason: "SETTLING" };
+  if (takenReadingId !== null && view.readingId === takenReadingId) return { ok: false, reason: "SAME_READING" };
+  const number = Number(existing);
+  const before = roundKg(Number.isFinite(number) && number > 0 ? number : 0);
+  const added = roundKg(view.kg);
+  return { ok: true, before, added, quantity: roundKg(before + added) };
+};
+
+/** What the counter reads after an add, in words: "Papaya: 3.250 kg + 2.800 kg = 6.050 kg". */
+export const addedWeightMessage = (productName, result, view = null) => {
+  const name = productName || "This item";
+  if (result?.ok) return `${name}: ${formatKg(result.before)} + ${formatKg(result.added)} = ${formatKg(result.quantity)}.`;
+  switch (result?.reason) {
+    case "NOT_KG": return `${name} is not sold by the kg, so it takes no weight. Type its quantity.`;
+    case "NOT_LIVE": return view?.message || "The scale is not sending a weight.";
+    case "EMPTY": return "Nothing on the scale. Put the next crate on it, then press F8.";
+    case "SETTLING": return "The weight is still settling. Press F8 again when it holds.";
+    case "SAME_READING": return `This weight is already on ${name}. Put the next crate on the scale, then press F8.`;
+    default: return `${name} could not take the weight. Type its quantity.`;
+  }
 };
 
 /**

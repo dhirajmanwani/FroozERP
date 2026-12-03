@@ -59,6 +59,19 @@ export const isProductSearchKey = (event) => {
   return code === "" && event.key === PRODUCT_SEARCH_KEY;
 };
 
+/**
+ * Weighing Scale mode: add the next crate's weight to the same item. F8, or the + on the number
+ * pad (the owner asked for "+"). Not F7, which Edge's engine answers with a caret-browsing
+ * question, and not the main keyboard's + (Shift and =), which is typed into boxes.
+ */
+export const isAddWeightKey = (event) => {
+  if (!event || typeof event !== "object") return false;
+  if (event.isComposing === true || event.keyCode === 229) return false;
+  if (event.ctrlKey === true || event.metaKey === true || event.altKey === true) return false;
+  if (event.key === "F8") return true;
+  return event.code === "NumpadAdd";
+};
+
 const POS_ROWS = Object.freeze([
   Object.freeze({ keys: `${PRODUCT_SEARCH_KEY} or F2`, label: "Go to product search (the ` key is left of 1)" }),
   Object.freeze({ keys: "F3", label: "Go to barcode scan" }),
@@ -66,6 +79,7 @@ const POS_ROWS = Object.freeze([
   // own Print button, and prints by itself when Settings > "Auto print after billing" is on.
   Object.freeze({ keys: "F4", label: "Checkout (prints too when Auto print is on)" }),
   Object.freeze({ keys: "F6", label: "Read the scale weight (Weighing Scale mode)" }),
+  Object.freeze({ keys: "F8 or numpad +", label: "Add the next crate's weight to the same item (Weighing Scale mode)" }),
 ]);
 
 export const SHORTCUT_SHEET_STATUS = Object.freeze({

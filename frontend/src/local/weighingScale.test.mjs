@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
+  addScaleWeight,
+  addedWeightMessage,
   SCALE_SILENT_MS,
   SCALE_STATES,
   SCALE_STEADY_MS,
@@ -147,7 +149,7 @@ test("saved port: per computer, and a storage that throws is not a crash", () =>
 });
 
 test("errors: Windows' words become what to do, and a reader that is retrying says so", () => {
-  assert.match(plainScaleError("COM12 could not be opened: The semaphore timeout period has expired.", "COM12"), /did not answer on COM12.*phone's iScale app/);
+  assert.match(plainScaleError("COM12 could not be opened: The semaphore timeout period has expired.", "COM12"), /did not answer on COM12.*another phone or computer.*press Find scale/);
   assert.match(plainScaleError("COM12 could not be opened: Access is denied.", "COM12"), /being used by another program/);
   assert.match(plainScaleError("COM9 could not be opened: The system cannot find the file specified.", "COM9"), /not on this computer any more.*PIN 0111/);
   assert.match(plainScaleError("The link to the scale on COM12 dropped: broken pipe", "COM12"), /dropped.*ON and in range/);
@@ -186,4 +188,33 @@ test("POS-8: a scale weight sets the line to the pan's weight; a plain tap adds 
   assert.equal(scaleLineQuantity({ existing: 0, added: 1.25, fromScale: true }), 1.25, "a new line takes the weight");
   assert.equal(scaleLineQuantity({ existing: 2, added: 1, fromScale: false }), 3, "no weight: one more unit, as before");
   assert.equal(scaleLineQuantity({ existing: 0.89, added: 1, fromScale: false }), 1.89, "3 decimals, no float tail");
+});
+
+test("F8 adds the next crate's steady weight to the same item, and one crate counts once", () => {
+  const crateTwo = { state: SCALE_STATES.LIVE, kg: 2.8, steady: true, readingId: 7, message: "Scale: 2.800 kg" };
+  const added = addScaleWeight({ unit: "KG", view: crateTwo, existing: 3.25, takenReadingId: 6 });
+  assert.deepEqual(added, { ok: true, before: 3.25, added: 2.8, quantity: 6.05 });
+  assert.equal(addedWeightMessage("Papaya", added), "Papaya: 3.250 kg + 2.800 kg = 6.050 kg.");
+  // Pressed again on the same crate: the reading was already used.
+  const again = addScaleWeight({ unit: "KG", view: crateTwo, existing: 6.05, takenReadingId: 7 });
+  assert.deepEqual(again, { ok: false, reason: "SAME_READING" });
+  assert.match(addedWeightMessage("Papaya", again), /already on Papaya\. Put the next crate on the scale/);
+  // Three decimals, no float dust: 0.1 + 0.2 kg is 0.3 kg.
+  assert.equal(addScaleWeight({ unit: "KG", view: { ...crateTwo, kg: 0.2 }, existing: "0.1" }).quantity, 0.3);
+  // A line with no usable quantity starts from zero.
+  assert.equal(addScaleWeight({ unit: "KG", view: crateTwo, existing: "" }).quantity, 2.8);
+});
+
+test("F8 refuses, in words, anything that is not a steady weight on a kg item", () => {
+  const live = { state: SCALE_STATES.LIVE, kg: 1.5, steady: true, readingId: 2 };
+  assert.equal(addScaleWeight({ unit: "PIECE", view: live }).reason, "NOT_KG");
+  assert.equal(addScaleWeight({ unit: "KG", view: { ...live, steady: false } }).reason, "SETTLING");
+  assert.equal(addScaleWeight({ unit: "KG", view: { ...live, kg: 0 } }).reason, "EMPTY");
+  const off = { state: SCALE_STATES.SILENT, kg: null, steady: false, message: "The scale stopped sending." };
+  const refused = addScaleWeight({ unit: "KG", view: off });
+  assert.equal(refused.reason, "NOT_LIVE");
+  assert.equal(addedWeightMessage("Papaya", refused, off), "The scale stopped sending.");
+  assert.match(addedWeightMessage("Kiwi", { ok: false, reason: "NOT_KG" }), /Kiwi is not sold by the kg/);
+  assert.match(addedWeightMessage("Kiwi", { ok: false, reason: "SETTLING" }), /Press F8 again/);
+  assert.match(addedWeightMessage("Kiwi", { ok: false, reason: "REFUSED" }), /could not take the weight/);
 });
