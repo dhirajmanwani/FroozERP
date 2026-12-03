@@ -100,6 +100,7 @@ const discountRules = require("./discounts");
 const purchaseRebate = require("./purchaseRebate");
 const rebateFormula = require("./rebateFormula");
 const purchaseBillJoin = require("./purchaseBillJoin");
+const purchaseSearch = require("./purchaseSearch");
 const partyLinkRules = require("./partyLinks");
 const saleReturnRules = require("./saleReturns");
 const {
@@ -24870,6 +24871,12 @@ const recalculateSalesForBatch = async (client, batchId) => {
 };
 
 app.get("/purchases", async (req, res) => {
+  // One search over every purchase of this shop (`purchaseSearch.js`); without one, the newest rows.
+  const searchRequest = purchaseSearch.readPurchaseSearch(req.query);
+  if (searchRequest?.error) return res.status(400).json({ message: searchRequest.error });
+  const searchClause = searchRequest
+    ? purchaseSearch.purchaseSearchClause(searchRequest, req.auth.branchId, 1)
+    : null;
   try {
     const result = await pool.query(
       `
@@ -24949,11 +24956,18 @@ app.get("/purchases", async (req, res) => {
         FROM supplier_payments sp
         WHERE sp.purchase_id = p.id AND sp.cancelled IS NOT TRUE
       ) bill_payments ON TRUE
-      WHERE p.branch_id = $1
+      WHERE ${searchClause
+        ? `p.id IN (
+            SELECT p.id FROM purchases p
+            WHERE ${searchClause.sql}
+            ORDER BY p.purchase_date DESC, p.created_at DESC, p.id DESC
+            LIMIT ${purchaseSearch.SEARCH_BILL_LIMIT}
+          )`
+        : "p.branch_id = $1"}
       ORDER BY p.purchase_date DESC, p.created_at DESC, p.id DESC, pi.id
-      LIMIT 250
+      ${searchClause ? "" : "LIMIT 250"}
       `,
-      [req.auth.branchId]
+      searchClause ? searchClause.params : [req.auth.branchId]
     );
     return res.json(result.rows);
   } catch (error) {

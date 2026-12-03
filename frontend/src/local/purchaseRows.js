@@ -97,11 +97,11 @@ const finiteNumber = (value) => {
  */
 export const pendingCompletionLines = (rows = []) => {
   const list = Array.isArray(rows) ? rows : [];
-  if (list.length === 0) return { error: "This arrival's fruits could not be read. Reload Bills and try again." };
+  if (list.length === 0) return { error: "This arrival's fruits could not be read. Reload All purchases and try again." };
   const lines = [];
   for (const row of list) {
     if (row?.purchase_item_id === null || row?.purchase_item_id === undefined || row?.purchase_item_id === "") {
-      return { error: "This arrival's fruits could not be told apart, so it cannot be completed from here yet. Reload Bills and try again; if it repeats, the server needs updating." };
+      return { error: "This arrival's fruits could not be told apart, so it cannot be completed from here yet. Reload All purchases and try again; if it repeats, the server needs updating." };
     }
     const expectedRate = pendingItemRate(row);
     lines.push({

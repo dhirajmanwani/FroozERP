@@ -56,5 +56,5 @@ test("the audit reports are on the menu, and an arrival names who entered it", (
   assert.match(app, /reports: \["salesHistory", "discountReport", "editedBills", "cancelledBills"\]/);
   assert.match(app, /reports: \["purchaseHistory", "pendingPurchaseBills", "purchaseEditCancel"\]/);
   assert.match(app, /"Expected Rate", "Entered By", "Remarks"\]/);
-  assert.match(app, /Entered by \$\{purchase\.created_by_name\}/, "Pending Bills shows who saved each arrival");
+  assert.match(app, /`Entered by \$\{bill\.created_by_name\}`/, "All purchases shows who saved each arrival");
 });

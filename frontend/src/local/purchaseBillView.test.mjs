@@ -92,8 +92,8 @@ test("an online sign-in keeps the crate and other charge list, and the screens d
   assert.match(body, /offlineChargeTypes: /);
   assert.match(app, /emptyNote="No crate or other listed charges are set up\./, "Purchase Entry says where the list is kept");
   assert.match(app, /<PurchaseSummary chargeLines=\{purchaseChargesPriced\.lines\}/);
-  const bills = app.slice(app.indexOf("function PendingPurchaseBillsModule("), app.indexOf("const CUSTOMER_PAYMENT_MODES"));
-  assert.match(bills, /onClick=\{\(\) => setViewingBill\(bill\)\}[^>]*>View bill</, "completed bills have View bill");
+  const bills = app.slice(app.indexOf("function PurchaseFinder("), app.indexOf("function PendingBillsModule("));
+  assert.match(bills, /\{!pending && <button[^>]*onClick=\{\(\) => setViewingBill\(bill\)\}[^>]*>View bill</, "completed bills have View bill");
   assert.match(bills, /<PurchaseBillDialog bill=\{viewingBill\}/);
 });
 

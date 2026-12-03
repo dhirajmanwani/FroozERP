@@ -19,7 +19,7 @@ export const PURCHASE_ENTRY_KINDS = Object.freeze([
   Object.freeze({
     value: "BILL_PENDING",
     title: "Goods arrived, bill later",
-    help: "Enter the quantities now. Rates are filled in from Bills when the bill comes.",
+    help: "Enter the quantities now. Rates are filled in from All purchases when the bill comes.",
   }),
 ]);
 
