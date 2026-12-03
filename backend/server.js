@@ -101,6 +101,7 @@ const purchaseRebate = require("./purchaseRebate");
 const rebateFormula = require("./rebateFormula");
 const purchaseBillJoin = require("./purchaseBillJoin");
 const purchaseSearch = require("./purchaseSearch");
+const { billOwnedLotRefusal, lotHasPurchaseBill } = require("./purchaseLotEdit");
 const partyLinkRules = require("./partyLinks");
 const saleReturnRules = require("./saleReturns");
 const {
@@ -18008,6 +18009,11 @@ const stockInventorySelectSql = `
     ib.balance_amount,
     ib.supplier_id,
     ib.supplier_name,
+    -- The bill a lot came from, and the supplier the bill names: a lot whose supplier was changed
+    -- on the lot alone (before 3 Dec 2026) shows the difference instead of hiding it.
+    ib.purchase_id,
+    bill.supplier_id AS bill_supplier_id,
+    bill.supplier_name AS bill_supplier_name,
     ib.remarks,
     ib.purchase_date,
     ib.created_at,
@@ -18022,6 +18028,7 @@ const stockInventorySelectSql = `
     latest_audit.edited_by_name AS last_edited_by_name
   FROM inventory_batches ib
   JOIN products p ON p.id = ib.product_id
+  LEFT JOIN purchases bill ON bill.id = ib.purchase_id
   LEFT JOIN LATERAL (
     SELECT COALESCE(SUM(sba.quantity), 0) AS sold_qty
     FROM sale_batch_allocations sba
@@ -18097,7 +18104,7 @@ const updateInventoryLotHandler = async (req, res) => {
     const saleRate = parsePositiveNumber(req.body.sale_rate);
     const reason = cleanText(req.body.reason || "Opening stock lot edited");
     if (!manager) return res.status(403).json({ message: "Only Owner or Admin can edit opening stock lots" });
-    if (!lotId || !purchaseRate) return res.status(400).json({ message: "Enter valid lot details and cost rate" });
+    if (!lotId) return res.status(400).json({ message: "Enter valid lot details and cost rate" });
     await client.query("BEGIN");
     const replay = await beginV3BusinessOperation(client, req, "inventory_lot");
     if (replay) return sendV3Replay(client, res, replay);
@@ -18121,68 +18128,94 @@ const updateInventoryLotHandler = async (req, res) => {
       await client.query("ROLLBACK");
       return res.status(404).json({ message: "Inventory lot not found" });
     }
-    const oldPurchaseQty = Number(lot.purchase_qty || 0);
-    const oldRemainingQty = Number(lot.remaining_qty || 0);
-    const requestedPurchaseQty = req.body.purchase_qty === undefined || req.body.purchase_qty === null || req.body.purchase_qty === ""
-      ? oldPurchaseQty
-      : parseNonNegativeNumber(req.body.purchase_qty);
-    if (requestedPurchaseQty === null) {
+    // A lot from a purchase bill: the bill owns its supplier, name, quantity, cost and date
+    // (backend/purchaseLotEdit.js). Changing them here changed the lot alone, never the bill, the
+    // supplier's account or the reports (owner, 3 Dec 2026).
+    const refusal = billOwnedLotRefusal(lot, req.body, { dateKeyOf: toDateKey });
+    if (refusal) {
       await client.query("ROLLBACK");
-      return res.status(400).json({ message: "Enter a valid opening quantity" });
+      return res.status(409).json(refusal);
     }
-    const quantityDiff = roundUnitCost(requestedPurchaseQty - oldPurchaseQty);
-    const nextRemainingQty = roundUnitCost(oldRemainingQty + quantityDiff);
-    if (nextRemainingQty < 0) {
-      await client.query("ROLLBACK");
-      return res.status(400).json({ message: `Cannot reduce opening quantity below already used stock. Minimum opening quantity is ${roundUnitCost(oldPurchaseQty - oldRemainingQty)}.` });
-    }
-    const supplierId = parsePositiveInteger(req.body.supplier_id);
-    const supplierName = supplierId ? nullableText(req.body.supplier_name) || lot.supplier_name : null;
-    const lotName = cleanText(req.body.lot_name || req.body.lot_number || lot.lot_name || "Opening Stock Lot");
-    const lotSize = nullableText(req.body.lot_size || req.body.size_grade || req.body.size);
-    const purchaseDate = isDateInput(req.body.opening_stock_date || req.body.purchase_date) ? (req.body.opening_stock_date || req.body.purchase_date) : toDateKey(lot.purchase_date || new Date());
-    const remarks = nullableText(req.body.remarks);
-    const netPayable = roundCurrency(requestedPurchaseQty * purchaseRate);
-    const updateResult = await client.query(
-      `
-      UPDATE inventory_batches
-      SET lot_name = $1, lot_size = $2, supplier_id = $3, supplier_name = $4,
-          purchase_qty = $5::numeric, remaining_qty = $6::numeric,
-          purchase_rate = $7, effective_cost_per_unit = $7,
-          gross_amount = $8, net_payable = $8,
-          balance_amount = 0, temporary_sale_rate = COALESCE($9, temporary_sale_rate),
-          purchase_date = $10, remarks = $11,
-          batch_status = CASE
-            WHEN COALESCE(batch_status, 'ACTIVE') = 'CANCELLED' THEN batch_status
-            WHEN $6::numeric > 0 THEN 'ACTIVE'
-            ELSE batch_status
-          END
-      WHERE id = $12
-      RETURNING *
-      `,
-      [
-        lotName, lotSize, supplierId || null, supplierName,
-        requestedPurchaseQty, nextRemainingQty, purchaseRate, netPayable, saleRate || null,
-        purchaseDate, remarks, lotId,
-      ]
-    );
-    if (quantityDiff !== 0) {
-      await client.query(
-        `INSERT INTO stock_transactions (
-           product_id, quantity, transaction_type, remarks, user_id, branch_id,
-           company_id, operational_location_id
-         ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8)`,
+    let updateResult;
+    let quantityDiff = 0;
+    if (lotHasPurchaseBill(lot)) {
+      // Only what is the lot's own: the sale price and the notes. The bill's figures stay as the
+      // bill wrote them.
+      updateResult = await client.query(
+        `UPDATE inventory_batches
+         SET temporary_sale_rate = COALESCE($1, temporary_sale_rate), remarks = $2
+         WHERE id = $3
+         RETURNING *`,
+        [saleRate || null, req.body.remarks === undefined ? lot.remarks : nullableText(req.body.remarks), lotId]
+      );
+    } else {
+      if (!purchaseRate) {
+        await client.query("ROLLBACK");
+        return res.status(400).json({ message: "Enter valid lot details and cost rate" });
+      }
+      const oldPurchaseQty = Number(lot.purchase_qty || 0);
+      const oldRemainingQty = Number(lot.remaining_qty || 0);
+      const requestedPurchaseQty = req.body.purchase_qty === undefined || req.body.purchase_qty === null || req.body.purchase_qty === ""
+        ? oldPurchaseQty
+        : parseNonNegativeNumber(req.body.purchase_qty);
+      if (requestedPurchaseQty === null) {
+        await client.query("ROLLBACK");
+        return res.status(400).json({ message: "Enter a valid opening quantity" });
+      }
+      quantityDiff = roundUnitCost(requestedPurchaseQty - oldPurchaseQty);
+      const nextRemainingQty = roundUnitCost(oldRemainingQty + quantityDiff);
+      if (nextRemainingQty < 0) {
+        await client.query("ROLLBACK");
+        return res.status(400).json({ message: `Cannot reduce opening quantity below already used stock. Minimum opening quantity is ${roundUnitCost(oldPurchaseQty - oldRemainingQty)}.` });
+      }
+      const supplierId = parsePositiveInteger(req.body.supplier_id);
+      const supplierName = supplierId ? nullableText(req.body.supplier_name) || lot.supplier_name : null;
+      const lotName = cleanText(req.body.lot_name || req.body.lot_number || lot.lot_name || "Opening Stock Lot");
+      const lotSize = nullableText(req.body.lot_size || req.body.size_grade || req.body.size);
+      const purchaseDate = isDateInput(req.body.opening_stock_date || req.body.purchase_date) ? (req.body.opening_stock_date || req.body.purchase_date) : toDateKey(lot.purchase_date || new Date());
+      const remarks = nullableText(req.body.remarks);
+      const netPayable = roundCurrency(requestedPurchaseQty * purchaseRate);
+      updateResult = await client.query(
+        `
+        UPDATE inventory_batches
+        SET lot_name = $1, lot_size = $2, supplier_id = $3, supplier_name = $4,
+            purchase_qty = $5::numeric, remaining_qty = $6::numeric,
+            purchase_rate = $7, effective_cost_per_unit = $7,
+            gross_amount = $8, net_payable = $8,
+            balance_amount = 0, temporary_sale_rate = COALESCE($9, temporary_sale_rate),
+            purchase_date = $10, remarks = $11,
+            batch_status = CASE
+              WHEN COALESCE(batch_status, 'ACTIVE') = 'CANCELLED' THEN batch_status
+              WHEN $6::numeric > 0 THEN 'ACTIVE'
+              ELSE batch_status
+            END
+        WHERE id = $12
+        RETURNING *
+        `,
         [
-          lot.product_id,
-          Math.abs(quantityDiff),
-          quantityDiff > 0 ? "IN" : "OUT",
-          `Lot opening quantity edited: ${reason}`,
-          manager.id,
-          context?.branch_id || lot.branch_id || 1,
-          context?.company_id || lot.company_id || null,
-          context?.operational_location_id || lot.operational_location_id || null,
+          lotName, lotSize, supplierId || null, supplierName,
+          requestedPurchaseQty, nextRemainingQty, purchaseRate, netPayable, saleRate || null,
+          purchaseDate, remarks, lotId,
         ]
       );
+      if (quantityDiff !== 0) {
+        await client.query(
+          `INSERT INTO stock_transactions (
+             product_id, quantity, transaction_type, remarks, user_id, branch_id,
+             company_id, operational_location_id
+           ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8)`,
+          [
+            lot.product_id,
+            Math.abs(quantityDiff),
+            quantityDiff > 0 ? "IN" : "OUT",
+            `Lot opening quantity edited: ${reason}`,
+            manager.id,
+            context?.branch_id || lot.branch_id || 1,
+            context?.company_id || lot.company_id || null,
+            context?.operational_location_id || lot.operational_location_id || null,
+          ]
+        );
+      }
     }
     if (saleRate && Number(saleRate) !== Number(lot.temporary_sale_rate || 0)) {
       const productResult = await client.query(

@@ -126,6 +126,14 @@
     padding-block: calc(10px * var(--font-scale));
     white-space: nowrap;
   }
+
+  /* A name cell and the small note under any cell still wrap. Without this the rule above beat
+     td.primary-cell's own wrap, and at Large text the note under a party's name ran out of its
+     340px cell across the next columns (owner, 3 Dec 2026). */
+  :root[data-app-font-size="large"] :is(td.primary-cell, td.purchase-items-cell, td .cell-note),
+  :root[data-app-font-size="extra-large"] :is(td.primary-cell, td.purchase-items-cell, td .cell-note) {
+    white-space: normal;
+  }
 }
 
 .sidebar {
@@ -1055,7 +1063,9 @@ input[type="number"] {
    across instead of shrinking below what a rupee value needs. */
 .kpi-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(215px, 1fr));
+  /* Grows with the text size: a tile's figure never breaks, so at Extra Large a 215px tile was
+     too narrow for "₹40,533.20" and the figure ran out of it. */
+  grid-template-columns: repeat(auto-fit, minmax(calc(215px * var(--font-scale, 1)), 1fr));
   gap: var(--space-5);
   margin: var(--module-gap) 0;
 }
@@ -11658,8 +11668,26 @@ td .field-hint {
 
 /* Expenses: seven filters on one tidy grid that wraps, Search a little wider, Refresh as wide as
    its label. The shared toolbar is a three-track grid built for three controls. */
+/* Wraps as whole fields: a fixed first column beside auto-fit ones let the From date run out of
+   the card at Extra Large text (3 Dec 2026). Each field's floor grows with the text. */
 .ledger-toolbar.expense-toolbar {
-  grid-template-columns: minmax(200px, 1.6fr) repeat(auto-fit, minmax(140px, 1fr));
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+}
+
+.ledger-toolbar.expense-toolbar > label {
+  flex: 1 1 calc(150px * var(--font-scale, 1));
+  min-width: calc(150px * var(--font-scale, 1));
+}
+
+.ledger-toolbar.expense-toolbar > label:first-child {
+  flex: 2 1 calc(220px * var(--font-scale, 1));
+}
+
+.ledger-toolbar.expense-toolbar > label :is(input, select) {
+  width: 100%;
+  min-width: 0;
 }
 
 .expense-register td.expense-notes-cell {
@@ -14558,4 +14586,27 @@ td.wrap-cell {
   color: var(--ink-muted);
   font-size: 13px;
   font-weight: 700;
+}
+
+/* A lot from a purchase bill: what the bill owns is changed on the bill (local/lotBill.js). */
+.lot-bill-note {
+  display: grid;
+  gap: 8px;
+  justify-items: start;
+  margin-bottom: 14px;
+  padding: 12px 14px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--veil);
+  color: var(--ink-body);
+  line-height: 1.4;
+}
+
+.lot-bill-note p {
+  margin: 0;
+}
+
+.lot-bill-mismatch {
+  color: var(--danger-ink);
+  font-weight: 650;
 }

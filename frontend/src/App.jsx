@@ -399,7 +399,8 @@ import {
 import { describeEnrolmentAttempt, readPastedActivation } from "./local/activationEnrolment";
 import { describeInitialPullFailure } from "./local/freshDeviceOnboarding";
 import { plainRefusalMessage } from "./local/refusalMessages";
-import { canOfferPartyLink, combinePartyRows, defaultSetOffAmount, isSetOffPayment, partyBalanceLine, partyBalanceWords, partyLinkCandidates, partyLinkRequest, partyPaymentShortcut, setOffRefusal } from "./local/partyLinks";
+import { lotBillRows, lotBillSupplierDiffers, lotEditRequest, lotFromPurchaseBill } from "./local/lotBill";
+import { canOfferPartyLink, combinePartyRows, defaultSetOffAmount, isSetOffPayment, partyBalanceLine, partyBalanceShort, partyBalanceWords, partyLinkCandidates, partyLinkRequest, partyPaymentShortcut, setOffRefusal } from "./local/partyLinks";
 import { PENDING_BILL_MANAGER_NOTE, accountMasterTypeOptions, accountPaymentShortcut, accountTabsFor, allowedPaymentAction, branchesScreenPlan, mayReadReports, canEditAccountRow, canManagePendingPurchaseBills, canSeeCompletedBills, permissionMatrixDraft, defaultAccountMasterType, isRateManagerRole, missingArrivalRateMessage, purchaseEntryPlan, resolveAccountPermissions, resolveModuleAccess } from "./local/rolePermissions";
 import { findPurchaseSupplier, findSaleCustomer, overpaymentWarning, paymentBalancePreview, resolveOutstandingPresentation, supplierLedgerKey } from "./local/accountsPresentation";
 import { productStockKeyResolver, wasteEntryProductId } from "./local/wasteStock";
@@ -9047,7 +9048,8 @@ function App() {
       supplier_id: lot.supplier_id ? String(lot.supplier_id) : "",
       purchase_qty: String(lot.purchase_qty || ""),
       purchase_rate: String(lot.purchase_rate || lot.effective_cost_per_unit || ""),
-      sale_rate: String(lot.temporary_sale_rate || lot.selling_rate || ""),
+      // "0.00" is a string and truthy, so || showed a lot without its own price as ₹0.00.
+      sale_rate: String(pickRate(lot.temporary_sale_rate, lot.selling_rate) ?? ""),
       opening_stock_date: toDateKey(lot.purchase_date || new Date()),
       remarks: lot.remarks || "",
       quantity: "",
@@ -9056,6 +9058,34 @@ function App() {
       adjustment_date: toDateKey(new Date()),
       reason: "",
     });
+  };
+
+  // A bill's lot is changed on its bill (local/lotBill.js): find the bill's rows, from the list
+  // already here or from the server's search by bill number, and open it for correction.
+  const openLotBill = async (lot) => {
+    let rows = lotBillRows(lot, purchases);
+    if (!rows.length) {
+      try {
+        const found = await searchPurchasesOnServer({ search: `#${lot.purchase_id}` });
+        if (found.offline) {
+          showLotNotice(errorNotice(`Bill #${lot.purchase_id} is not on this computer's list, and the cloud cannot be asked while offline. Try again once online.`));
+          return;
+        }
+        rows = lotBillRows(lot, found.rows);
+      } catch (error) {
+        showLotNotice(errorNotice(`Bill #${lot.purchase_id} could not be opened: ${getErrorMessage(error, "no answer from the server")}.`));
+        return;
+      }
+    }
+    if (!rows.length) {
+      showLotNotice(errorNotice(`Bill #${lot.purchase_id} was not found. Open Purchases, All purchases and search #${lot.purchase_id}.`));
+      return;
+    }
+    closeLotAction();
+    closeProductStockLots();
+    editPurchase(rows[0], { billRows: rows });
+    // The correction opens below the lists; take the owner to its supplier box, the usual change.
+    window.setTimeout(() => focusField("purchase-supplier"), 300);
   };
 
   const closeLotAction = () => {
@@ -9101,7 +9131,8 @@ function App() {
         branch_id: user.branch_id,
         reason: lotDraft.reason,
       };
-      if (lotAction.type === "edit") {
+      const billLot = lotFromPurchaseBill(lotAction.lot);
+      if (lotAction.type === "edit" && !billLot) {
         const nextQty = Number(lotDraft.purchase_qty || 0);
         const nextCost = Number(lotDraft.purchase_rate || 0);
         if (!lotDraft.lot_name.trim()) {
@@ -9116,25 +9147,20 @@ function App() {
           refuse("Enter a cost price above zero.", "lot-action-cost");
           return;
         }
+      }
+      if (lotAction.type === "edit") {
+        // A bill's lot sends only its sale price and notes; the rest is changed on the bill
+        // (local/lotBill.js), so the bill, the supplier's account and the reports move together.
         const lotWrite = createOperationalWrite(user, {
           ...basePayload,
-          lot_name: lotDraft.lot_name,
-          lot_size: lotDraft.lot_size,
-          supplier_id: lotDraft.supplier_id || null,
-          supplier_name: selectedSupplier?.supplier_name || null,
-          purchase_qty: lotDraft.purchase_qty,
-          purchase_rate: lotDraft.purchase_rate,
-          sale_rate: lotDraft.sale_rate,
-          opening_stock_date: lotDraft.opening_stock_date,
-          remarks: lotDraft.remarks,
-          reason: lotDraft.reason || "Opening stock lot edited",
+          ...lotEditRequest(lotAction.lot, lotDraft, { supplierName: selectedSupplier?.supplier_name || null }),
         });
         await axios.put(
           `${API_URL}/api/v3/inventory-lots/${lotAction.lot.id}`,
           lotWrite.body,
           lotWrite.config
         );
-        doneMessage = `Lot "${lotDraft.lot_name.trim()}" saved.`;
+        doneMessage = `Lot "${billLot ? lotName : lotDraft.lot_name.trim()}" saved.`;
       }
       if (lotAction.type === "add") {
         if (Number(lotDraft.quantity || 0) <= 0) {
@@ -11817,7 +11843,10 @@ function App() {
                                 <span className="pm-cell-strong">{lotLabel}</span>
                                 <small className="pm-product-note"><span className={lotStatusClass(lot)}>{lotStatusLabel(lot)}</span>{lotNotes ? ` · ${lotNotes}` : ""}</small>
                               </td>
-                              <td title={lot.supplier_name || "None"}>{lot.supplier_name || "None"}</td>
+                              <td title={lot.supplier_name || "None"}>
+                                {lot.supplier_name || "None"}
+                                {lotBillSupplierDiffers(lot) && <small className="cell-note lot-bill-mismatch">{`Bill says ${lotBillSupplierDiffers(lot)}`}</small>}
+                              </td>
                               <td>{lot.purchase_date ? formatDisplayDate(lot.purchase_date) : MISSING_VALUE}</td>
                               <td className="pm-num">{formatOptionalQuantity(lot.purchase_qty)}</td>
                               <td className="pm-num">{formatOptionalQuantity(lot.sold_qty)}</td>
@@ -12903,7 +12932,30 @@ function App() {
                 <SummaryMetric label="Stock in system" value={formatQuantityWithUnit(pickQuantity(lotAction.lot.balance_qty, lotAction.lot.remaining_qty), lotActionUnit)} featured />
               </div>
 
-              {lotAction.type === "edit" && (
+              {lotAction.type === "edit" && lotFromPurchaseBill(lotAction.lot) && (
+                <>
+                  <div className="lot-bill-note" role="note">
+                    <p><strong>{`This lot came from purchase bill #${lotAction.lot.purchase_id}.`}</strong> Its supplier, name, grade, quantity, cost and date are changed on the bill, so the supplier&apos;s account and the reports change with it.</p>
+                    {lotBillSupplierDiffers(lotAction.lot) && (
+                      <p className="lot-bill-mismatch">{`The bill says ${lotBillSupplierDiffers(lotAction.lot)}, this lot says ${lotAction.lot.supplier_name || "no supplier"}. Edit the bill and save the right supplier: the lot follows it.`}</p>
+                    )}
+                    <button className="primary-button" onClick={() => openLotBill(lotAction.lot)} type="button">Edit the bill</button>
+                  </div>
+                  <div className="form-grid supplier-form-grid">
+                    <Field label="Supplier"><input readOnly value={lotAction.lot.supplier_name || "None"} /></Field>
+                    <Field label="Lot name"><input readOnly value={lotAction.lot.lot_name || lotAction.lot.batch_no || ""} /></Field>
+                    <Field label="Grade"><input readOnly value={lotAction.lot.lot_size || ""} /></Field>
+                    <Field label={lotActionUnitLabel("Quantity")}><input readOnly value={formatQuantityWithUnit(lotAction.lot.purchase_qty, lotActionUnit)} /></Field>
+                    <Field label="Cost price (₹)"><input readOnly value={formatOptionalMoney(pickRate(lotAction.lot.purchase_rate, lotAction.lot.effective_cost_per_unit), currency)} /></Field>
+                    <Field label="Stock date"><input readOnly value={lotAction.lot.purchase_date ? formatDisplayDate(lotAction.lot.purchase_date) : MISSING_VALUE} /></Field>
+                    <Field label="Sale price (₹)"><input autoFocus min="0" step="0.01" type="number" value={lotDraft.sale_rate} onChange={(event) => setLotDraft({ ...lotDraft, sale_rate: event.target.value })} /></Field>
+                    <Field label="Notes"><input value={lotDraft.remarks} onChange={(event) => setLotDraft({ ...lotDraft, remarks: event.target.value })} /></Field>
+                    <Field label="Reason for the change"><input value={lotDraft.reason} onChange={(event) => setLotDraft({ ...lotDraft, reason: event.target.value })} placeholder="Kept in the change history" /></Field>
+                  </div>
+                </>
+              )}
+
+              {lotAction.type === "edit" && !lotFromPurchaseBill(lotAction.lot) && (
                 <div className="form-grid supplier-form-grid">
                   <Field label="Supplier (optional)">
                     <select value={lotDraft.supplier_id} onChange={(event) => setLotDraft({ ...lotDraft, supplier_id: event.target.value })}>
@@ -25571,7 +25623,7 @@ function AccountsModule({ accounts, accountLedger, accountOutstanding = null, ac
         <tr className="party-row">
           <td className="primary-cell party-name-cell">
             {pair.account_name}
-            <small className="cell-note">{partyBalanceLine(pair, { money: partyMoney })}</small>
+            <small className="cell-note">{partyBalanceShort(pair, { money: partyMoney })}</small>
           </td>
           <td><span className="tag">{labelFor("accountType", "PARTY")}</span></td>
           <td>{pair.customer.mobile_number || pair.supplier.mobile_number || MISSING_VALUE}</td>

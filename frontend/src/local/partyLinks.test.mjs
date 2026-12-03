@@ -10,6 +10,7 @@ import {
   isSetOffPayment,
   partyBalance,
   partyBalanceLine,
+  partyBalanceShort,
   partyBalanceWords,
   partyLinkCandidates,
   partyLinkRequest,
@@ -71,6 +72,15 @@ test("the one line says both sides and which way the balance goes; unknown is ne
   assert.equal(partyBalanceWords(0), "Settled");
   assert.equal(partyBalanceWords(undefined), "Not known");
   assert.equal(partyBalanceLine({ receivable: 900, payable: 600 }, { money: (value) => `Rs ${value}` }), "We owe Rs 600 · They owe Rs 900 · Balance Rs 300 they owe us");
+});
+
+test("the row note under a party's name says only which way the balance goes", () => {
+  assert.equal(partyBalanceShort({ receivable: 0, payable: 471.87 }), "Balance ₹471.87 we owe them");
+  assert.equal(partyBalanceShort({ receivable: 900, payable: 600 }), "Balance ₹300.00 they owe us");
+  assert.equal(partyBalanceShort({ receivable: 40, payable: 40 }), "Balance settled");
+  assert.equal(partyBalanceShort({ receivable: null, payable: 40 }), "Balance not known. Press Refresh.");
+  const app = readFileSync(new URL("../App.jsx", import.meta.url), "utf8");
+  assert.match(app, /party-name-cell">\n\s+\{pair\.account_name\}\n\s+<small className="cell-note">\{partyBalanceShort\(pair, \{ money: partyMoney \}\)\}<\/small>/);
 });
 
 test("the set-off starts at the smaller side and is refused above it", () => {
