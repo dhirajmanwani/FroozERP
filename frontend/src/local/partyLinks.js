@@ -66,12 +66,22 @@ export const partyBalanceWords = (net, { money = defaultMoney } = {}) => {
   return "Settled";
 };
 
+/**
+ * Only which way the balance goes: "Balance ₹300.00 they owe us". The note under a party's name in
+ * Account Master, where Receivable and Payable already stand in their own columns, so repeating
+ * both amounts there only made the line long enough to spill out of its cell (owner, 3 Dec 2026).
+ */
+export const partyBalanceShort = ({ receivable, payable } = {}, { money = defaultMoney } = {}) => {
+  const balance = partyBalance({ receivable, payable });
+  if (balance.direction === "UNKNOWN") return "Balance not known. Press Refresh.";
+  return balance.direction === "SETTLED" ? "Balance settled" : `Balance ${partyBalanceWords(balance.net, { money })}`;
+};
+
 /** The pair's one line: "We owe ₹X · They owe ₹Y · Balance ₹Z they owe us". */
 export const partyBalanceLine = ({ receivable, payable } = {}, { money = defaultMoney } = {}) => {
   const balance = partyBalance({ receivable, payable });
   if (balance.direction === "UNKNOWN") return "Balance not known. Press Refresh.";
-  const words = balance.direction === "SETTLED" ? "Balance settled" : `Balance ${partyBalanceWords(balance.net, { money })}`;
-  return `We owe ${money(balance.weOwe)} · They owe ${money(balance.theyOwe)} · ${words}`;
+  return `We owe ${money(balance.weOwe)} · They owe ${money(balance.theyOwe)} · ${partyBalanceShort({ receivable, payable }, { money })}`;
 };
 
 /**
