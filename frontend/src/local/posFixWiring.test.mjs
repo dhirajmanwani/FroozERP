@@ -62,7 +62,7 @@ test("POS-6: choosing Walk-in mid-bill keeps the bill's charges", () => {
 test("POS-7: F6 says the weight was taken only when the line took it", () => {
   const read = slice("const readScaleWeight = () => {", "const selectCustomer = ");
   assert.match(read, /scaleTargetLine\(cart, focusedLineId\)/);
-  assert.match(read, /if \(updateCartItem\(target\.line_id, "quantity", kg\) === true\) \{\s*setTakenScaleReading/);
+  assert.match(read, /if \(updateCartItem\(target\.line_id, "quantity", f6Line\.quantity\) === true\) \{\s*takeScaleReading\(\)/);
   const update = slice("const updateCartItem = (lineId, field, value) => {", "const completeQuantityEntry = ");
   assert.doesNotMatch(update, /return;\n/, "every refusal returns false");
   assert.match(update, /return true;\n  \};\s*$/);
@@ -70,7 +70,9 @@ test("POS-7: F6 says the weight was taken only when the line took it", () => {
 
 test("POS-8: tapping a fruit again with the scale on sets its line, and stock is checked by the change", () => {
   const add = slice("const addProduct = (product, selectedLot = null) => {", "const updateCartItem = ");
-  assert.match(add, /scaleLineQuantity\(\{ existing: currentQuantity, added: addQuantity, fromScale: weighed !== null \}\)/);
+  assert.match(add, /scaleLineAfterWeight\(\{ existing: currentQuantity, base: currentItem\?\.scale_base_kg, kg: weighed, newCrate \}\)/);
+  // A new crate (pan emptied since the last weight) adds; a pan never emptied still sets.
+  assert.match(add, /const newCrate = weighed !== null && Boolean\(currentItem\) && panEmptiedSince\(scale, takenScaleEmpties\);/);
   assert.match(add, /const nextLotQuantity = getCartQuantityForLot\(lot\.id\) \+ quantityChange;/);
   assert.doesNotMatch(add, /Number\(currentItem\?\.quantity \|\| 0\) \+ addQuantity/);
 });
