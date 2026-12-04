@@ -125,12 +125,13 @@ import { SETTINGS_GROUPS, formatShortcut, navigationRegistry, resolveShortcutTar
 import { DEFAULT_THEME_MODE, SYSTEM_DARK_QUERY, THEME_MODES, applyThemeMode, describeThemeMode, readThemeMode, resolveTheme, systemPrefersDarkFrom, watchSystemTheme, writeThemePreference } from "./local/themePreference";
 import { buildCommandIndex, highlightSegments, searchCommands } from "./local/commandPalette";
 import { SHORTCUT_SHEET_CHORD, SHORTCUT_SHEET_STATUS, buildShortcutSheet, isAddWeightKey, isProductSearchKey, isShortcutSheetChord } from "./local/keyboardShortcuts";
-import { WHATSAPP_OPENED, describeChatHandoff, initialWhatsappSelection } from "./local/whatsappHandoff";
+import { WHATSAPP_OPENED, WHATSAPP_ROUTE, chooseWhatsappRoute, describeChatHandoff, initialWhatsappSelection, knownWhatsappApiReady, logRefusalMeansApiOn, rememberWhatsappApi, shouldAutoSendWhatsapp, whatsappApiReadyFromSettings } from "./local/whatsappHandoff";
 import { SALE_EDIT_CATALOG_SOURCE, buildSaleEditCatalog, failedSaleEditCatalog, saleEditLotChoices, saleEditLotLabel } from "./local/saleEditCatalog";
 import { RETURN_INVOICE_DEFAULT_DAYS, buildSaleReturnDraft, filterReturnInvoices, refundPerUnit, returnInvoiceListParams, saleReturnFingerprint, saleReturnPayload } from "./local/saleReturnDraft";
 import { CHECKOUT_GATE, cartEntryFits, cartLineProblem, chargeRefusalProblem, checkoutDateReasonDialog, checkoutGateDialog, checkoutGateRefusal, describeMandiTaxPanel, describeSavedBillRefreshFailure, editLineAmount, editedBillDateTime, lotLeftAfterCart, lotTapQuantity, resolveDateOverrideReason, resolvePosBillDateTime, saleEditTotals } from "./local/posCheckout";
 import { billDateHint, counterQuantityWithUnit, invoiceCloseLabel, lotShortMessage, orderSavedText, ordersNeedCheckingText, posRateLabel, posTileStockLine, returnInvoiceOptionLabel, returnItemsText, shouldShowLotFilters } from "./local/counterScreens";
 import { POS_LEAVE_PROMPT, shouldConfirmLeavingPos } from "./local/posLeaveGuard";
+import { POS_TAB_LIMIT, canOpenPosTab, closePosTab, createPosTabs, emptyPosBillDraft, finishPosTab, openPosTab, posTabCloseQuestion, posTabLabel, posTabsLineCount, switchPosTab } from "./local/posTabs";
 import { canRetireDeviceId, normalizeMachineFingerprint, previousIdsNote, retireDeviceConfirmText, waitingIdsNote } from "./local/deviceBoxes";
 import { DASHBOARD_BLOCKS, DEFAULT_DASHBOARD_ORDER, dashboardDropIndex, isDefaultDashboardOrder, moveDashboardBlock, nudgeDashboardBlock, readDashboardOrder, writeDashboardOrder } from "./local/dashboardLayout";
 import { PRICE_LIST_SHARE_ROUTE, PRICE_LIST_SHARE_TIMEOUT_MS, PRICE_LIST_STATUS, buildPriceList, buildPriceListHeader, choosePriceListShareRoute, parseWhatsappGroupInvite, priceListCaption, priceListCopySaveOutcome, priceListFileName, priceListGroupLink, priceListGroupOutcome, readLastPreparedOn, readPriceListGroup, readPriceListSchedule, shouldPreparePriceList, writeLastPreparedOn, writePriceListGroup, writePriceListSchedule } from "./local/dailyPriceList";
@@ -2692,6 +2693,11 @@ function App() {
     if (business === defaultBusinessSettings || !(business?.updated_at || business?.id)) return;
     brandIdentityStore.set(resolveBrandIdentity(business));
   }, [settingsData.businessSettings]);
+  // Whether the WhatsApp Business API is set up, so a bill on WhatsApp can skip the cloud round
+  // trip when it is not (local/whatsappHandoff.js). Built-in defaults teach nothing.
+  useEffect(() => {
+    rememberWhatsappApi(whatsappApiReadyFromSettings(settingsData.whatsappSettings));
+  }, [settingsData.whatsappSettings]);
   const [discountRules, setDiscountRules] = useState([]);
   // Per-product quantity offers (local/productSlabs.js), active ones, for POS.
   const [productDiscountSlabs, setProductDiscountSlabs] = useState([]);
@@ -3044,7 +3050,7 @@ function App() {
    */
   const [posWork, setPosWork] = useState({ cartLines: 0, saving: false });
   /*
-   * "Leave POS? The bill in progress will be cleared." Leaving the POS screen throws its cart away
+   * "Leave POS? Every bill in progress will be cleared." Leaving the POS screen throws its cart away
    * and there is no held bill, so the sidebar, Ctrl K, the Alt keys and Back/Forward ask first
    * (local/posLeaveGuard.js). Holds where the cashier was going: { view } or { history }.
    */
@@ -15923,6 +15929,7 @@ function WhatsAppSendModal({
   sourceType = "report",
   title = "Send via WhatsApp",
   user,
+  autoSend = false,
 }) {
   const [search, setSearch] = useState("");
   const [manualNumber, setManualNumber] = useState("");
@@ -16016,6 +16023,26 @@ function WhatsAppSendModal({
     }));
     return true;
   };
+  // The WhatsApp log on the cloud keeps every send, the fast ones too: the same request as before,
+  // minus the PDF, sent after WhatsApp has opened so the counter never waits on it. A failure here
+  // loses only the log line, and is written to the diagnostic log.
+  const logWhatsappHandoff = (phoneNumbers, fileName) => {
+    axios.post(`${API_URL}/api/whatsapp/send-document`, {
+      phoneNumbers,
+      caption,
+      documentName: fileName,
+      sourceType,
+      sourceId,
+    }).then((response) => {
+      rememberWhatsappApi(response.data?.configured === false ? false : null);
+    }).catch((logError) => {
+      if (logRefusalMeansApiOn(logError?.response?.status, logError?.response?.data?.message)) {
+        rememberWhatsappApi(true);
+        return;
+      }
+      writeDiagnosticLog("WARN", "whatsapp-handoff-log-failed", { message: logError?.message || String(logError) });
+    });
+  };
   const send = async () => {
     setError("");
     setResults([]);
@@ -16038,8 +16065,31 @@ function WhatsAppSendModal({
     setSending(true);
     setStatus("Generating PDF…");
     let pdfResult = null;
+    // The API is known to be off: no upload to the cloud just to hear that. The PDF goes to the
+    // clipboard and WhatsApp opens at once; the cloud gets the log line afterwards, without the PDF.
+    if (chooseWhatsappRoute({ desktop: isDesktopShell() && !MOBILE_SHELL, apiReady: knownWhatsappApiReady() }) === WHATSAPP_ROUTE.HANDOFF) {
+      try {
+        pdfResult = await generatePdf();
+        const fileName = pdfResult.fileName || documentName;
+        setStatus("Opening WhatsApp…");
+        if (await handOffToWhatsappDesktop(pdfResult, fileName)) {
+          setStatus("");
+          setSending(false);
+          logWhatsappHandoff(normalizedNumbers, fileName);
+          return;
+        }
+        // No hand-off was possible (no number for the first name): the cloud is asked, as before.
+      } catch (handoffError) {
+        if (!pdfResult) {
+          setError(`The PDF could not be made: ${getErrorMessage(handoffError, "try again")}.`);
+          setStatus("");
+          setSending(false);
+          return;
+        }
+      }
+    }
     try {
-      pdfResult = await generatePdf();
+      pdfResult = pdfResult || await generatePdf();
       const fileName = pdfResult.fileName || documentName;
       setStatus("Sending PDF on WhatsApp…");
       const pdfBase64 = await blobToBase64(pdfResult.blob);
@@ -16054,6 +16104,7 @@ function WhatsAppSendModal({
       });
       const responseResults = response.data?.results || [];
       setResults(responseResults);
+      rememberWhatsappApi(response.data?.configured === false ? false : responseResults.some((item) => item.status === "sent") ? true : null);
       if (response.data?.configured === false) {
         if (await handOffToWhatsappDesktop(pdfResult, fileName)) {
           setStatus("");
@@ -16091,6 +16142,16 @@ function WhatsAppSendModal({
       setSending(false);
     }
   };
+  // A bill whose one customer has a number goes straight to the chat (local/whatsappHandoff.js).
+  const autoSendRef = useRef(false);
+  useEffect(() => {
+    if (autoSendRef.current) return;
+    const route = chooseWhatsappRoute({ desktop: isDesktopShell() && !MOBILE_SHELL, apiReady: knownWhatsappApiReady() });
+    if (!shouldAutoSendWhatsapp({ autoSend, route, selectedCount: selectedKeys.size })) return;
+    autoSendRef.current = true;
+    send();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
   return (
     <div className="modal-backdrop">
       <section className="invoice-modal whatsapp-send-modal">
@@ -19051,6 +19112,13 @@ function DiscountManagementModule({ canManage = false, onDiscountsLoaded, onRule
     try { localStorage.setItem(DISCOUNT_TAB_STORAGE_KEY, id); } catch { /* remembered for this visit only */ }
   };
   const chosen = DISCOUNT_KINDS.find((item) => item.id === kind) || DISCOUNT_KINDS[0];
+  // How many of each kind POS is giving now, said on its tab once that tab's list has loaded
+  // (null until then, or when it failed: no number rather than a wrong 0).
+  const [counts, setCounts] = useState({ BILL: null, PRODUCT: null, LOT: null });
+  const countFor = useMemo(() => Object.fromEntries(DISCOUNT_KINDS.map((item) => [
+    item.id,
+    (value) => setCounts((current) => (current[item.id] === value ? current : { ...current, [item.id]: value })),
+  ])), []);
   return (
     <section className="settings-layout">
       <ModuleCard eyebrow="Pricing" title="Discounts" subtitle="POS gives these by itself. A lot's discount and a product's offer never add up on one item: the bigger one is given. The bill-total discount comes on top.">
@@ -19066,19 +19134,22 @@ function DiscountManagementModule({ canManage = false, onDiscountsLoaded, onRule
               role="tab"
               type="button"
             >
-              {item.label}
+              <span>{item.label}</span>
+              {Number.isInteger(counts[item.id]) && (
+                <span className={counts[item.id] > 0 ? "discount-kind-count is-on" : "discount-kind-count"} title={`${counts[item.id]} given at POS now`}>{counts[item.id]}</span>
+              )}
             </button>
           ))}
         </div>
         <p className="form-note discount-kind-note">{chosen.note}</p>
         <div aria-labelledby="discount-tab-BILL" hidden={kind !== "BILL"} id="discount-panel-BILL" role="tabpanel">
-          <BillTotalDiscountPanel canManage={canManage} onChanged={onRulesChanged} saleRateSettings={saleRateSettings} unavailableReason={unavailableReason} />
+          <BillTotalDiscountPanel canManage={canManage} onChanged={onRulesChanged} onCount={countFor.BILL} saleRateSettings={saleRateSettings} unavailableReason={unavailableReason} />
         </div>
         <div aria-labelledby="discount-tab-PRODUCT" hidden={kind !== "PRODUCT"} id="discount-panel-PRODUCT" role="tabpanel">
-          <ProductSlabsPanel canManage={canManage} onChanged={onRulesChanged} products={products} unavailableReason={unavailableReason} />
+          <ProductSlabsPanel canManage={canManage} onChanged={onRulesChanged} onCount={countFor.PRODUCT} products={products} unavailableReason={unavailableReason} />
         </div>
         <div aria-labelledby="discount-tab-LOT" hidden={kind !== "LOT"} id="discount-panel-LOT" role="tabpanel">
-          <LotDiscountsPanel canManage={canManage} onDiscountsLoaded={onDiscountsLoaded} onSaved={onSaved} unavailableReason={unavailableReason} />
+          <LotDiscountsPanel canManage={canManage} onCount={countFor.LOT} onDiscountsLoaded={onDiscountsLoaded} onSaved={onSaved} unavailableReason={unavailableReason} />
         </div>
       </ModuleCard>
     </section>
@@ -19086,7 +19157,7 @@ function DiscountManagementModule({ canManage = false, onDiscountsLoaded, onRule
 }
 
 /** Discounts → On a product: each fruit's own quantity offers ("5 kg or more → 10% off"). */
-function ProductSlabsPanel({ canManage = false, onChanged, products = [], unavailableReason = null }) {
+function ProductSlabsPanel({ canManage = false, onChanged, onCount, products = [], unavailableReason = null }) {
   const [slabs, setSlabs] = useState([]);
   const [load, setLoad] = useState({ status: "idle", message: "" });
   const [productId, setProductId] = useState("");
@@ -19128,6 +19199,8 @@ function ProductSlabsPanel({ canManage = false, onChanged, products = [], unavai
   const failed = load.status === "failed";
   const firstLoad = (load.status === "idle" || load.status === "loading") && slabs.length === 0;
   const groups = groupProductSlabs(slabs, products);
+  const givenCount = load.status === "ready" ? slabs.filter((slab) => slab.active !== false).length : null;
+  useEffect(() => { onCount?.(givenCount); }, [givenCount, onCount]);
   const fieldErrors = attempted ? validateProductSlabDraft(draft, { unit, rate }) : {};
   const overlap = attempted && product && Object.keys(fieldErrors).length === 0
     ? findProductSlabOverlap({ ...draft, product_id: product.id }, slabs, { ignoreId: editingId })
@@ -19192,7 +19265,7 @@ function ProductSlabsPanel({ canManage = false, onChanged, products = [], unavai
     await afterChange(saved);
   };
 
-  const switchSlab = async (slab, unitCode) => {
+  const switchSlab = async (slab, unitCode, productName = "") => {
     if (disabled || busy) return;
     setBusy({ id: slab.id, kind: "switch", error: "" });
     setNotice("");
@@ -19204,10 +19277,10 @@ function ProductSlabsPanel({ canManage = false, onChanged, products = [], unavai
       return;
     }
     setBusy(null);
-    await afterChange(`${next ? "Switched on" : "Switched off"}: ${describeProductSlab(slab, unitCode)}.`);
+    await afterChange(`${next ? "Switched on" : "Switched off"}: ${productName ? `${productName}, ` : ""}${describeProductSlab(slab, unitCode)}.`);
   };
 
-  const removeSlab = async (slab, unitCode) => {
+  const removeSlab = async (slab, unitCode, productName = "") => {
     if (disabled || !busy || busy.saving) return;
     setBusy({ ...busy, saving: true, error: "" });
     try {
@@ -19218,7 +19291,7 @@ function ProductSlabsPanel({ canManage = false, onChanged, products = [], unavai
     }
     setBusy(null);
     if (editingId !== null && inventoryIdsEqual(editingId, slab.id)) resetForm();
-    await afterChange(`Removed: ${describeProductSlab(slab, unitCode)}.`);
+    await afterChange(`Removed: ${productName ? `${productName}, ` : ""}${describeProductSlab(slab, unitCode)}.`);
   };
 
   if (unavailableReason) return <div className="warning-note" role="status">{unavailableReason}</div>;
@@ -19233,6 +19306,7 @@ function ProductSlabsPanel({ canManage = false, onChanged, products = [], unavai
         </div>
       )}
       {notice && <p className="form-note stock-ok" role="status">{notice}</p>}
+      {!failed && <h3 className="slab-list-head">Your product offers</h3>}
       {!failed && (
         <div className="product-slab-groups">
           {firstLoad && <p className="slab-empty">Loading product offers…</p>}
@@ -19242,7 +19316,7 @@ function ProductSlabsPanel({ canManage = false, onChanged, products = [], unavai
               <h4>{group.productName}</h4>
               <ul className="slab-list">
                 {group.slabs.map((slab) => (
-                  <li className={slab.active === false ? "slab-item slab-item-off" : "slab-item"} key={String(slab.id)}>
+                  <li className={`slab-item${slab.active === false ? " slab-item-off" : ""}${editingId !== null && inventoryIdsEqual(editingId, slab.id) ? " slab-item-editing" : ""}`} key={String(slab.id)}>
                     <div className="slab-text">
                       <strong>{describeProductSlabRange(slab, group.unit)}</strong>
                       <small>{`${describeProductSlabOffer(slab, group.unit)}${slab.active === false ? "" : ", given at POS"}`}</small>
@@ -19251,7 +19325,7 @@ function ProductSlabsPanel({ canManage = false, onChanged, products = [], unavai
                     {!disabled && (
                       <div className="button-row slab-actions">
                         <button className="table-action" disabled={saving || Boolean(busy)} type="button" onClick={() => startEdit(slab)}>Edit</button>
-                        <button className="table-action" disabled={saving || Boolean(busy)} type="button" onClick={() => switchSlab(slab, group.unit)}>{slab.active === false ? "Switch on" : "Switch off"}</button>
+                        <button className="table-action" disabled={saving || Boolean(busy)} type="button" onClick={() => switchSlab(slab, group.unit, group.productName)}>{slab.active === false ? "Switch on" : "Switch off"}</button>
                         <button className="danger-text-button compact-button" disabled={saving || Boolean(busy)} type="button" onClick={() => setBusy({ id: slab.id, kind: "remove", saving: false, error: "" })}>Remove</button>
                       </div>
                     )}
@@ -19263,7 +19337,7 @@ function ProductSlabsPanel({ canManage = false, onChanged, products = [], unavai
                         <strong>{`Remove ${describeProductSlabRange(slab, group.unit)} on ${group.productName}?`}</strong>
                         <span className="form-note">Bills already made keep their discount.</span>
                         <div className="button-row">
-                          <button className="primary-button" disabled={busy.saving} type="button" onClick={() => removeSlab(slab, group.unit)}>{busy.saving ? "Removing…" : "Remove"}</button>
+                          <button className="primary-button" disabled={busy.saving} type="button" onClick={() => removeSlab(slab, group.unit, group.productName)}>{busy.saving ? "Removing…" : "Remove"}</button>
                           <button className="secondary-button" disabled={busy.saving} type="button" onClick={() => setBusy(null)}>Keep it</button>
                         </div>
                         {busy.error && <div className="inline-error" role="alert">{busy.error}</div>}
@@ -19330,7 +19404,7 @@ function ProductSlabsPanel({ canManage = false, onChanged, products = [], unavai
 }
 
 /** Discounts → On a lot: money off one lot of fruit (₹ off, % off or a fixed price). */
-function LotDiscountsPanel({ canManage = false, onDiscountsLoaded, onSaved, unavailableReason = null }) {
+function LotDiscountsPanel({ canManage = false, onCount, onDiscountsLoaded, onSaved, unavailableReason = null }) {
   const today = toDateKey(new Date());
   const [load, setLoad] = useState({ status: "idle", message: "" });
   const [discounts, setDiscounts] = useState([]);
@@ -19377,6 +19451,8 @@ function LotDiscountsPanel({ canManage = false, onDiscountsLoaded, onSaved, unav
   const failed = load.status === "failed";
   const firstLoad = (load.status === "idle" || load.status === "loading") && discounts.length === 0 && lots.length === 0;
   const { rows, hiddenCount } = buildDiscountRows(discounts, lots, { today, showEnded });
+  const runningCount = load.status === "ready" ? buildDiscountRows(discounts, lots, { today, showEnded: false }).rows.filter((row) => row.status === "RUNNING").length : null;
+  useEffect(() => { onCount?.(runningCount); }, [runningCount, onCount]);
   const products = discountableProducts(lots);
   const product = products.find((item) => inventoryIdsEqual(item.id, productId)) || null;
   const productLots = product ? discountableLots(lots, product.id) : [];
@@ -19582,7 +19658,14 @@ function LotDiscountsPanel({ canManage = false, onDiscountsLoaded, onSaved, unav
                   </Field>
                   {product && (
                     <fieldset className="discount-lots" disabled={disabled}>
-                      <legend>Lots</legend>
+                      <legend>
+                        <span>{`Lots (${chosenLots.length} of ${productLots.length} chosen)`}</span>
+                        {productLots.length > 1 && (
+                          <button className="table-action" type="button" onClick={() => setSelectedLots(chosenLots.length === productLots.length ? [] : productLots.map((lot) => lot.id))}>
+                            {chosenLots.length === productLots.length ? "Clear all" : "Choose all"}
+                          </button>
+                        )}
+                      </legend>
                       {productLots.map((lot) => {
                         const rate = lotCurrentRate(lot);
                         const stock = lotStock(lot);
@@ -27742,7 +27825,7 @@ const EMPTY_SLAB_DRAFT = Object.freeze({ rule_name: "", minimum_bill_amount: "",
  * Discounts → On the bill total: the switch and the slabs. Lived in Settings until 3 Dec 2026, when
  * the owner asked for every discount to be in the Discounts module.
  */
-function BillTotalDiscountPanel({ canManage, onChanged, saleRateSettings = {}, unavailableReason = null }) {
+function BillTotalDiscountPanel({ canManage, onChanged, onCount, saleRateSettings = {}, unavailableReason = null }) {
   const savedEnabled = saleRateSettings.bill_level_slab_discount_enabled !== false;
   const [enabled, setEnabled] = useState(savedEnabled);
   const [toggle, setToggle] = useState({ saving: false, error: "", note: "" });
@@ -27790,6 +27873,12 @@ function BillTotalDiscountPanel({ canManage, onChanged, saleRateSettings = {}, u
   const fieldErrors = attempted ? validateSlabDraft(draft) : {};
   const overlap = attempted && Object.keys(fieldErrors).length === 0 ? findSlabOverlap(draft, rules, { ignoreId: editingId }) : null;
   const refusals = [...Object.values(fieldErrors), ...(overlap ? [describeSlabOverlap(overlap)] : [])];
+  // With the main switch off POS gives none of them, so the tab says 0.
+  const givenCount = load.status === "ready" ? (enabled ? rules.filter((rule) => rule.active !== false).length : 0) : null;
+  useEffect(() => { onCount?.(givenCount); }, [givenCount, onCount]);
+  // Switch off / Switch on beside a discount, as on a product's offers: one row changes, the form
+  // below is left as it is.
+  const [switching, setSwitching] = useState(null);
 
   const saveToggle = async (next) => {
     if (disabled || toggle.saving) return;
@@ -27823,7 +27912,7 @@ function BillTotalDiscountPanel({ canManage, onChanged, saleRateSettings = {}, u
     });
   };
 
-  const startEdit = (rule) => {
+  const draftFromRule = (rule) => {
     // "1000.00" from the database reads as 1000 in the box.
     const amountText = (value) => {
       const number = Number.parseFloat(value);
@@ -27832,8 +27921,7 @@ function BillTotalDiscountPanel({ canManage, onChanged, saleRateSettings = {}, u
     const maximum = Number.parseFloat(rule.maximum_bill_amount);
     // A name made from the range is left blank, so it follows the range if that is changed.
     const autoName = slabDisplayName({ ...rule, rule_name: "" });
-    setEditingId(rule.id);
-    setDraft({
+    return {
       rule_name: String(rule.rule_name || "").trim() === autoName ? "" : rule.rule_name || "",
       minimum_bill_amount: amountText(rule.minimum_bill_amount),
       maximum_bill_amount: Number.isFinite(maximum) && maximum !== 0 ? String(maximum) : "",
@@ -27841,7 +27929,12 @@ function BillTotalDiscountPanel({ canManage, onChanged, saleRateSettings = {}, u
       discount_value: amountText(rule.discount_value),
       payment_mode: String(rule.payment_mode || "ALL").toUpperCase(),
       active: rule.active !== false,
-    });
+    };
+  };
+
+  const startEdit = (rule) => {
+    setEditingId(rule.id);
+    setDraft(draftFromRule(rule));
     setAttempted(false);
     setSaveError("");
     setNotice("");
@@ -27876,6 +27969,24 @@ function BillTotalDiscountPanel({ canManage, onChanged, saleRateSettings = {}, u
     const reloaded = await loadRules();
     await Promise.resolve(onChanged?.()).catch(() => false);
     setNotice(reloaded ? `${saved} Counters pick it up at their next sync.` : `${saved} The list could not be refreshed.`);
+  };
+
+  const switchRule = async (rule) => {
+    if (disabled || switching || saving || removing) return;
+    const next = rule.active === false;
+    setSwitching({ id: rule.id, error: "" });
+    setNotice("");
+    try {
+      const body = { ...buildSlabPayload(draftFromRule(rule)), active: next };
+      await axios.put(`${API_URL}/settings/discount-rules/${encodeURIComponent(String(rule.id))}`, body);
+    } catch (error) {
+      setSwitching({ id: rule.id, error: getErrorMessage(error, `Not changed. It is still ${next ? "off" : "on"}.`) });
+      return;
+    }
+    setSwitching(null);
+    const reloaded = await loadRules();
+    await Promise.resolve(onChanged?.()).catch(() => false);
+    setNotice(`${next ? "Switched on" : "Switched off"}: ${describeSlab(rule)}.${reloaded ? " Counters pick it up at their next sync." : " The list could not be refreshed."}`);
   };
 
   const confirmRemove = async () => {
@@ -27924,12 +28035,13 @@ function BillTotalDiscountPanel({ canManage, onChanged, saleRateSettings = {}, u
             </div>
           )}
           {notice && <p className="form-note stock-ok" role="status">{notice}</p>}
+          {!failed && <h3 className="slab-list-head">Your bill-total discounts</h3>}
           {!failed && (
             <ul className="slab-list">
               {firstLoad && <li className="slab-empty">Loading bill-total discounts…</li>}
               {!firstLoad && sortedRules.length === 0 && <li className="slab-empty">No bill-total discounts yet. Add one below.</li>}
               {sortedRules.map((rule) => (
-                <li className={rule.active === false ? "slab-item slab-item-off" : "slab-item"} key={String(rule.id)}>
+                <li className={`slab-item${rule.active === false ? " slab-item-off" : ""}${editingId !== null && inventoryIdsEqual(editingId, rule.id) ? " slab-item-editing" : ""}`} key={String(rule.id)}>
                   <div className="slab-text">
                     <strong>{describeSlab(rule)}</strong>
                     {rule.rule_name && rule.rule_name !== slabDisplayName({ ...rule, rule_name: "" }) && <small>{`On the bill: ${rule.rule_name}`}</small>}
@@ -27937,9 +28049,13 @@ function BillTotalDiscountPanel({ canManage, onChanged, saleRateSettings = {}, u
                   </div>
                   {!disabled && (
                     <div className="button-row slab-actions">
-                      <button className="table-action" disabled={saving || Boolean(removing)} type="button" onClick={() => startEdit(rule)}>Edit</button>
-                      <button className="danger-text-button compact-button" disabled={saving || Boolean(removing)} type="button" onClick={() => setRemoving({ rule, saving: false, error: "" })}>Remove</button>
+                      <button className="table-action" disabled={saving || Boolean(removing) || Boolean(switching)} type="button" onClick={() => startEdit(rule)}>Edit</button>
+                      <button className="table-action" disabled={saving || Boolean(removing) || Boolean(switching)} type="button" onClick={() => switchRule(rule)}>{switching && inventoryIdsEqual(switching.id, rule.id) && !switching.error ? "Saving…" : rule.active === false ? "Switch on" : "Switch off"}</button>
+                      <button className="danger-text-button compact-button" disabled={saving || Boolean(removing) || Boolean(switching)} type="button" onClick={() => setRemoving({ rule, saving: false, error: "" })}>Remove</button>
                     </div>
+                  )}
+                  {switching && switching.error && inventoryIdsEqual(switching.id, rule.id) && (
+                    <div className="inline-error" role="alert">{switching.error} <button className="table-action" type="button" onClick={() => setSwitching(null)}>OK</button></div>
                   )}
                   {removing && inventoryIdsEqual(removing.rule.id, rule.id) && (
                     <div className="discount-confirm slab-confirm" role="group" aria-label="Remove this bill-total discount">
@@ -31150,9 +31266,18 @@ function PosBilling({ onOpenOrders = null, productPhotoIndex = null, canManualRa
    * install itself: a restart in the wrong second loses the bill with the customer standing
    * there. Only the two facts that decide it go up, never the cart itself.
    */
+  // Bill tabs (owner, 4 Dec 2026; local/posTabs.js): one bill per tab, like a browser. The open
+  // bill stays in this screen's state; the others wait as drafts. Every bill counts as work in
+  // progress, so leaving POS still asks while any tab has fruit on it.
+  const [billTabs, setBillTabs] = useState(createPosTabs);
+  const billTabsRef = useRef(billTabs);
+  const commitBillTabs = (state) => {
+    billTabsRef.current = state;
+    setBillTabs(state);
+  };
   useEffect(() => {
-    onWorkChange?.({ cartLines: cart.length, saving });
-  }, [cart.length, saving, onWorkChange]);
+    onWorkChange?.({ cartLines: posTabsLineCount(billTabs, cart), saving });
+  }, [billTabs, cart, saving, onWorkChange]);
   const searchRef = useRef(null);
   const barcodeRef = useRef(null);
   const quantityRefs = useRef({});
@@ -31168,29 +31293,6 @@ function PosBilling({ onOpenOrders = null, productPhotoIndex = null, canManualRa
     searchRef.current?.focus();
   }, [refreshToken]);
 
-  /**
-   * Load a cart prepared from a sent order.
-   *
-   * Replaces whatever is in the cart rather than appending: the operator was moved here by sending
-   * an order, and merging a half-typed walk-in sale into that customer's bill would put somebody
-   * else's fruit on their invoice. Consumed immediately so a re-render cannot load it twice.
-   */
-  useEffect(() => {
-    const seedLines = Array.isArray(seedCart?.lines) ? seedCart.lines : [];
-    if (seedLines.length === 0) return;
-    if (seedCart?.customer?.name) {
-      setCustomer((current) => ({ ...current, ...seedCart.customer, system_account: false }));
-    }
-    // Each line's "available" is its lot's balance, so the order can grow at the till
-    // (local/orderBilling.js).
-    setCart(seedLinesToCart(seedLines, { lots: inventory, newLineId: newCartLineId }));
-    // A customer-paid delivery arrives as an Other Charges line; the note says what was or was not
-    // put on the bill (local/deliveryUi.js, deliveryBillCharge).
-    setChargeSelections(Array.isArray(seedCart?.charges) ? seedCart.charges : []);
-    setSeedChargeNote(seedCart?.chargeNote ? { text: seedCart.chargeNote, tone: seedCart.chargeNoteTone || "info" } : null);
-    onSeedConsumed?.();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [seedCart]);
 
   const effectiveQuantityMode = posSettings.enable_weighing_scale ? quantityMode : "MANUAL";
   // The scale's live weight while in scale mode, and the steady weight last put on an item: adding
@@ -31207,6 +31309,125 @@ function PosBilling({ onOpenOrders = null, productPhotoIndex = null, canManualRa
   // The "+" beside a line's quantity: one small box under that line (local/cartLineAdd.js).
   const [lineAdd, setLineAdd] = useState({ lineId: null, value: "", message: "", fromScale: false });
   const lineAddInputRef = useRef(null);
+  /** The open bill as it stands, to wait in its tab (local/posTabs.js, emptyPosBillDraft). */
+  const captureBillDraft = () => ({
+    cart,
+    customer,
+    creditInfo,
+    paymentMode,
+    mixedPayments,
+    chargeSelections,
+    seedChargeNote,
+    billDiscountInput,
+    // A bill nobody re-dated follows the clock, so only a date the Owner set is kept.
+    billDateTime: billDateEdited ? billDateTime : null,
+    billDateEdited,
+    customPacking,
+  });
+  /** Bring a waiting bill out exactly as it was left. Anything half-open on the counter closes. */
+  const applyBillDraft = (draft) => {
+    const next = { ...emptyPosBillDraft(), ...(draft || {}) };
+    setCart(next.cart);
+    setCustomer(next.customer);
+    setCreditInfo(next.creditInfo);
+    setPaymentMode(next.paymentMode);
+    setMixedPayments(next.mixedPayments);
+    setChargeSelections(next.chargeSelections);
+    setSeedChargeNote(next.seedChargeNote);
+    if (next.billDiscountInput) setBillDiscountInput(next.billDiscountInput);
+    else clearBillDiscount();
+    if (next.billDateEdited && next.billDateTime) {
+      setBillDateTime(next.billDateTime);
+      setBillDateEdited(true);
+    } else {
+      resetBillDate();
+    }
+    setCustomPacking(next.customPacking);
+    setCustomBuild(null);
+    setPackPickFor(null);
+    setComboAsk(null);
+    setLineAdd({ lineId: null, value: "", message: "", fromScale: false });
+    setDiscountNotice("");
+    setSaveNotice("");
+    clearCartNotice();
+    clearCheckoutNotice();
+  };
+  // No tab moves while checkout is running or waiting on one of its questions: the bill being
+  // saved must stay the bill on the screen.
+  const billTabsLocked = saving || checkoutAskingRef.current || Boolean(discountApproval) || Boolean(paymentConfirm);
+  const openBillTab = () => {
+    if (billTabsLocked) return;
+    const { state, load } = openPosTab(billTabsRef.current, captureBillDraft());
+    if (!load) {
+      showCartNotice(warningNotice(`At most ${POS_TAB_LIMIT} bills can be open at once. Save or close one first.`));
+      return;
+    }
+    commitBillTabs(state);
+    applyBillDraft(load);
+    searchRef.current?.focus();
+  };
+  const switchBillTab = (id) => {
+    if (billTabsLocked) return;
+    const { state, load } = switchPosTab(billTabsRef.current, id, captureBillDraft());
+    if (!load) return;
+    commitBillTabs(state);
+    applyBillDraft(load);
+    searchRef.current?.focus();
+  };
+  const closeBillTab = async (id, number) => {
+    if (billTabsLocked) return;
+    const current = billTabsRef.current;
+    const tab = current.tabs.find((entry) => entry.id === id);
+    if (!tab) return;
+    const draft = id === current.activeId ? captureBillDraft() : tab.draft;
+    const question = posTabCloseQuestion(draft, number);
+    if (question && !(await confirmGate({ ...question, tone: "danger" }))) return;
+    const { state, load } = closePosTab(billTabsRef.current, id);
+    commitBillTabs(state);
+    if (load) applyBillDraft(load);
+    searchRef.current?.focus();
+  };
+  // A bill was saved: its tab closes and the customer who stepped aside comes back. With no other
+  // tab the counter stays on the same, now empty, bill, as it always has.
+  const goBackToWaitingBill = () => {
+    const { state, load } = finishPosTab(billTabsRef.current);
+    if (!load) return;
+    commitBillTabs(state);
+    applyBillDraft(load);
+  };
+
+  /**
+   * Load a cart prepared from a sent order.
+   *
+   * Replaces whatever is in the cart rather than appending: the operator was moved here by sending
+   * an order, and merging a half-typed walk-in sale into that customer's bill would put somebody
+   * else's fruit on their invoice. Consumed immediately so a re-render cannot load it twice.
+   */
+  useEffect(() => {
+    const seedLines = Array.isArray(seedCart?.lines) ? seedCart.lines : [];
+    if (seedLines.length === 0) return;
+    // A half-made bill on the counter waits in its own tab while the order's bill opens in a new
+    // one. Only with every tab taken does the order replace it, as it did before tabs.
+    if (cart.length > 0 && canOpenPosTab(billTabsRef.current)) {
+      const { state, load } = openPosTab(billTabsRef.current, captureBillDraft());
+      if (load) {
+        commitBillTabs(state);
+        applyBillDraft(load);
+      }
+    }
+    if (seedCart?.customer?.name) {
+      setCustomer((current) => ({ ...current, ...seedCart.customer, system_account: false }));
+    }
+    // Each line's "available" is its lot's balance, so the order can grow at the till
+    // (local/orderBilling.js).
+    setCart(seedLinesToCart(seedLines, { lots: inventory, newLineId: newCartLineId }));
+    // A customer-paid delivery arrives as an Other Charges line; the note says what was or was not
+    // put on the bill (local/deliveryUi.js, deliveryBillCharge).
+    setChargeSelections(Array.isArray(seedCart?.charges) ? seedCart.charges : []);
+    setSeedChargeNote(seedCart?.chargeNote ? { text: seedCart.chargeNote, tone: seedCart.chargeNoteTone || "info" } : null);
+    onSeedConsumed?.();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [seedCart]);
   useEffect(() => {
     if (!lineAdd.lineId) return;
     lineAddInputRef.current?.focus();
@@ -32556,6 +32777,7 @@ function PosBilling({ onOpenOrders = null, productPhotoIndex = null, canManualRa
         setDiscountNotice("");
         clearBillDiscount();
         setSaveNotice("");
+        goBackToWaitingBill();
         // The invoice first, then the refresh. A refresh that fails (a status read, the orders
         // list) used to land in the checkout's catch: "Unable to complete checkout", no invoice, and
         // a cashier who rang the bill up again. Printing goes through the invoice's own print path.
@@ -32649,6 +32871,7 @@ function PosBilling({ onOpenOrders = null, productPhotoIndex = null, canManualRa
       // layer uses to refuse a second billing, so the order stayed cancellable and re-billable.
       // The invoice first, then the refresh; a failed refresh is said as such, never as a failed bill.
       setSaveNotice("");
+      goBackToWaitingBill();
       // The receipt greets the walk-in customer by the name typed (the saved sale keeps the walk-in account).
       const receiptSale = withTypedCustomerName(response.data.sale, customer);
       setLastInvoice(receiptSale);
@@ -32842,6 +33065,16 @@ function PosBilling({ onOpenOrders = null, productPhotoIndex = null, canManualRa
       event.preventDefault();
       readScaleWeight();
     }
+    // F7 opens a new bill beside this one, F9 goes to the next bill (local/posTabs.js).
+    if (event.key === "F7") {
+      event.preventDefault();
+      openBillTab();
+    }
+    if (event.key === "F9" && billTabs.tabs.length > 1) {
+      event.preventDefault();
+      const index = billTabs.tabs.findIndex((tab) => tab.id === billTabs.activeId);
+      switchBillTab(billTabs.tabs[(index + 1) % billTabs.tabs.length].id);
+    }
     if (effectiveQuantityMode === "SCALE" && isAddWeightKey(event)) {
       event.preventDefault();
       addScaleWeightToLine();
@@ -33007,6 +33240,52 @@ function PosBilling({ onOpenOrders = null, productPhotoIndex = null, canManualRa
       <div className="mobile-pos-note">
         POS billing is optimized for tablet and desktop. Phone screens remain supported for quick invoice lookup and emergency billing.
       </div>
+      {/* One bill per tab, like a browser (owner, 4 Dec 2026): a customer who goes back for more
+          fruit waits in their tab while the next one is billed. */}
+      <div className="pos-bill-tabs" role="tablist" aria-label="Bills on the counter">
+        {billTabs.tabs.map((tab, index) => {
+          const active = tab.id === billTabs.activeId;
+          const label = posTabLabel(active ? { cart, customer } : tab.draft, index + 1);
+          return (
+            <div className={`pos-bill-tab${active ? " is-active" : ""}`} key={tab.id}>
+              <button
+                aria-selected={active}
+                className="pos-bill-tab-main"
+                disabled={billTabsLocked && !active}
+                onClick={() => switchBillTab(tab.id)}
+                role="tab"
+                title={`${label.title}: ${label.countText}`}
+                type="button"
+              >
+                <span className="pos-bill-tab-title">{label.title}</span>
+                <span className={`pos-bill-tab-count${label.count > 0 ? " has-items" : ""}`}>{label.count > 0 ? label.count : "–"}</span>
+              </button>
+              {(billTabs.tabs.length > 1 || label.count > 0) && (
+                <button
+                  aria-label={`Close ${label.title}`}
+                  className="pos-bill-tab-close"
+                  disabled={billTabsLocked}
+                  onClick={() => closeBillTab(tab.id, index + 1)}
+                  title={billTabs.tabs.length > 1 ? "Close this bill" : "Clear this bill"}
+                  type="button"
+                >
+                  ×
+                </button>
+              )}
+            </div>
+          );
+        })}
+        <button
+          aria-label="New bill"
+          className="pos-bill-tab-new"
+          disabled={billTabsLocked || !canOpenPosTab(billTabs)}
+          onClick={openBillTab}
+          title={canOpenPosTab(billTabs) ? "New bill (F7)" : `At most ${POS_TAB_LIMIT} bills at once`}
+          type="button"
+        >
+          <span aria-hidden="true">+</span>
+        </button>
+      </div>
       <div className="pos-main">
         <section className="content-card pos-search-card">
           <div className="card-heading">
@@ -33023,7 +33302,7 @@ function PosBilling({ onOpenOrders = null, productPhotoIndex = null, canManualRa
                   <Icon name="parcel" size={15} /> Orders{openOrderCount > 0 && <span className="pos-orders-count">{openOrderCount}</span>}
                 </button>
               )}
-              <span className="shortcut-hint">` or F2 Search · F3 Barcode · F4 Checkout{effectiveQuantityMode === "SCALE" ? " · F6 Weight · F8 or numpad + Add crate" : ""}</span>
+              <span className="shortcut-hint">` or F2 Search · F3 Barcode · F4 Checkout · F7 New bill{effectiveQuantityMode === "SCALE" ? " · F6 Weight · F8 or numpad + Add crate" : ""}</span>
             </div>
           </div>
           {/* Only where a weighing scale is switched on in Settings. Without one there is nothing to
@@ -34798,6 +35077,7 @@ function PaymentReceiptModal({ canWhatsappSend = false, payment, onClose, user }
           <WhatsAppSendModal
             caption={`FroozERP payment receipt for ${payment.account_name || "account"} - ${receiptCurrency.format(paymentAmount)}.`}
             documentName={receiptFileName}
+            autoSend
             generatePdf={() => exportElementToPdf({ element: receiptRef.current, fileName: receiptFileName, mode: "A4", save: false })}
             onClose={() => setWhatsappOpen(false)}
             recipients={receiptRecipients}
@@ -35148,6 +35428,7 @@ function InvoiceModal({ autoPrintMode = null, canCancel = false, canEdit = false
           <WhatsAppSendModal
             caption={invoiceWhatsappMessage()}
             documentName={invoiceFileName()}
+            autoSend
             generatePdf={() => exportInvoicePdf(activePrintMode, false)}
             onClose={() => setWhatsappOpen(false)}
             recipients={invoiceWhatsappRecipients}

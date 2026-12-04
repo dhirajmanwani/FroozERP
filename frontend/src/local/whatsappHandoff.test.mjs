@@ -41,9 +41,16 @@ test("the send window hands off to WhatsApp Desktop only in the Windows app, and
   assert.match(body, /if \(!isDesktopShell\(\) \|\| MOBILE_SHELL \|\| !pdfResult\?\.blob\) return false;/);
   assert.match(body, /invokeTauriCommand\("copy_file_to_clipboard"/);
   assert.match(body, /invokeTauriCommand\("open_whatsapp_chat", \{ phone, text: caption \|\| "" \}\)/);
-  // The Business API is still tried first; the hand-off only replaces the old wa.me fallback.
+  // The Business API is still tried first unless this computer knows it is off (4 Dec 2026): then
+  // the hand-off comes first and the cloud only gets the log line, without the PDF.
   const send = appSource.slice(appSource.indexOf("const send = async () => {", start), appSource.indexOf("return (", start));
-  assert.ok(send.indexOf("/api/whatsapp/send-document") < send.indexOf("handOffToWhatsappDesktop("));
+  const fastRoute = send.indexOf("=== WHATSAPP_ROUTE.HANDOFF)");
+  const firstHandoff = send.indexOf("handOffToWhatsappDesktop(");
+  const upload = send.indexOf("/api/whatsapp/send-document");
+  assert.ok(fastRoute > 0 && fastRoute < firstHandoff, "the early hand-off only on the known-off route");
+  assert.ok(firstHandoff < upload && upload < send.indexOf("handOffToWhatsappDesktop(", firstHandoff + 1), "otherwise the API first, the hand-off as its fallback");
+  const log = appSource.slice(appSource.indexOf("const logWhatsappHandoff = ", start), appSource.indexOf("const send = async () => {", start));
+  assert.doesNotMatch(log, /pdfBase64/, "the log line never carries the PDF");
   assert.match(appSource, /useState\(\(\) => initialWhatsappSelection\(recipients\)\)/);
 });
 
@@ -56,4 +63,46 @@ test("the Rust commands exist, are registered, and only ever build WhatsApp link
   assert.match(rust, /whatsapp_phone_is_valid\(phone\)/);
   assert.match(rust, /"whatsapp:\/\/chat\/\?code=\{\}"/);
   assert.match(rust, /"whatsapp:\/\/send\?phone=\{\}&text=\{\}"/);
+});
+
+test("the fast route: straight to WhatsApp Desktop only when the API is known to be off", async () => {
+  const {
+    WHATSAPP_ROUTE, chooseWhatsappRoute, forgetWhatsappApi, knownWhatsappApiReady, rememberWhatsappApi,
+    shouldAutoSendWhatsapp, whatsappApiReadyFromSettings,
+  } = await import("./whatsappHandoff.js");
+  assert.equal(whatsappApiReadyFromSettings({ enabled: false, phone_number_id: "", access_token_configured: false }), null, "defaults are not the shop's settings");
+  assert.equal(whatsappApiReadyFromSettings({ enabled: false, updated_at: "" }), false);
+  assert.equal(whatsappApiReadyFromSettings({ enabled: true, phone_number_id: "123", access_token_configured: true, updated_at: "x" }), true);
+  assert.equal(whatsappApiReadyFromSettings({ enabled: true, phone_number_id: "", access_token_configured: true, updated_at: "x" }), false);
+
+  const store = new Map();
+  const storage = { getItem: (k) => (store.has(k) ? store.get(k) : null), setItem: (k, v) => store.set(k, v) };
+  forgetWhatsappApi();
+  assert.equal(knownWhatsappApiReady(storage), null);
+  rememberWhatsappApi(undefined, storage);
+  assert.equal(knownWhatsappApiReady(storage), null, "nothing learnt, nothing remembered");
+  rememberWhatsappApi(false, storage);
+  assert.equal(knownWhatsappApiReady(storage), false);
+  forgetWhatsappApi();
+  assert.equal(knownWhatsappApiReady(storage), false, "kept on this computer across a restart");
+  const broken = { getItem: () => { throw new Error("blocked"); }, setItem: () => { throw new Error("blocked"); } };
+  forgetWhatsappApi();
+  assert.equal(knownWhatsappApiReady(broken), null, "unreadable storage: not known");
+  rememberWhatsappApi(true, broken);
+  assert.equal(knownWhatsappApiReady(broken), true);
+
+  assert.equal(chooseWhatsappRoute({ desktop: true, apiReady: false }), WHATSAPP_ROUTE.HANDOFF);
+  assert.equal(chooseWhatsappRoute({ desktop: true, apiReady: null }), WHATSAPP_ROUTE.SERVER, "unknown: ask the cloud as before");
+  assert.equal(chooseWhatsappRoute({ desktop: true, apiReady: true }), WHATSAPP_ROUTE.SERVER);
+  assert.equal(chooseWhatsappRoute({ desktop: false, apiReady: false }), WHATSAPP_ROUTE.SERVER, "the browser has no hand-off");
+
+  assert.equal(shouldAutoSendWhatsapp({ autoSend: true, route: WHATSAPP_ROUTE.HANDOFF, selectedCount: 1 }), true);
+  assert.equal(shouldAutoSendWhatsapp({ autoSend: true, route: WHATSAPP_ROUTE.SERVER, selectedCount: 1 }), false, "the API never sends without the button");
+  assert.equal(shouldAutoSendWhatsapp({ autoSend: true, route: WHATSAPP_ROUTE.HANDOFF, selectedCount: 0 }), false, "no number: wait for one");
+  assert.equal(shouldAutoSendWhatsapp({ autoSend: false, route: WHATSAPP_ROUTE.HANDOFF, selectedCount: 1 }), false);
+  forgetWhatsappApi();
+  const { logRefusalMeansApiOn } = await import("./whatsappHandoff.js");
+  assert.equal(logRefusalMeansApiOn(400, "PDF document data is required."), true);
+  assert.equal(logRefusalMeansApiOn(400, "Select at least one WhatsApp number."), false);
+  assert.equal(logRefusalMeansApiOn(500, "PDF document data is required."), false);
 });

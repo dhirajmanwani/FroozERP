@@ -117,6 +117,6 @@ test("POS-20..25 polish: -₹0.00, lot left, row total, lot picker, wording", ()
   assert.doesNotMatch(pos, /"Change packing"/);
   assert.match(pos, /<option value="BANK_TRANSFER">Bank Transfer<\/option>/);
   // One checkout button since 22 Nov 2026: the hint names F4 as Checkout, with no "& Print".
-  assert.match(pos, /F4 Checkout\{effectiveQuantityMode/);
+  assert.match(pos, /F4 Checkout · F7 New bill\{effectiveQuantityMode/);
   assert.doesNotMatch(pos, /Checkout & Print/);
 });

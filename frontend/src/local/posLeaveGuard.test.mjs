@@ -17,7 +17,7 @@ test("leaving POS asks only when a bill is in progress", () => {
 
 test("the question is the owner's wording, with Stay and Leave", () => {
   assert.equal(POS_LEAVE_PROMPT.title, "Leave POS?");
-  assert.equal(POS_LEAVE_PROMPT.message, "The bill in progress will be cleared.");
+  assert.equal(POS_LEAVE_PROMPT.message, "Every bill in progress will be cleared.");
   assert.equal(POS_LEAVE_PROMPT.stay, "Stay");
   assert.equal(POS_LEAVE_PROMPT.leave, "Leave");
 });
