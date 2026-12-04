@@ -10287,7 +10287,9 @@ function App() {
       await Promise.all([loadPurchases(), loadSupplierData(), loadAccounts(), loadAccountOutstanding()]).catch(() => null);
       reportPurchaseAction(successNotice(describeJoinResult(response.data)));
     } catch (error) {
-      reportPurchaseAction(errorNotice(getErrorMessage(error, "The bills could not be joined. Nothing was changed.")));
+      // The server says which bill stayed out and why (paid, pending beside completed, another bill number).
+      const leftOut = (Array.isArray(error?.response?.data?.left_out) ? error.response.data.left_out : []).map((row) => String(row?.message || "").trim()).filter(Boolean);
+      reportPurchaseAction(errorNotice([getErrorMessage(error, "The bills could not be joined. Nothing was changed."), ...leftOut].join(" ")));
     }
   };
 
@@ -16776,18 +16778,18 @@ function PurchaseFinder({
       {onJoinDay && joinGroups.length > 0 && (
         <section aria-label="Same-day bills that can become one" className="purchase-join-box">
           <strong>One supplier, one day, more than one bill</strong>
-          <span className="form-note">Join them into one bill, so one payment clears them all.</span>
+          <span className="form-note">Join them into one bill, so one payment clears them all. A bill already paid, or a pending bill with a completed one, stays separate.</span>
           <ul>
             {(showAllJoins ? joinGroups : joinGroups.slice(0, 3)).map((group) => (
               <li key={group.key}>
-                <span>{`${group.supplierName || "Supplier"} · ${formatDisplayDate(group.day)} · ${group.count} bills`}</span>
+                <span>{`${group.supplierName || "Supplier"} · ${formatDisplayDate(group.day)} · ${group.count} ${group.kind === "PENDING" ? "pending bills" : "bills"}`}</span>
                 <button className="table-action" onClick={() => onJoinDay(group)} type="button">Join</button>
               </li>
             ))}
           </ul>
           {joinGroups.length > 3 && (
             <button className="table-action purchase-join-more" onClick={() => setShowAllJoins(!showAllJoins)} type="button">
-              {showAllJoins ? "Show fewer" : `Show all ${joinGroups.length} days`}
+              {showAllJoins ? "Show fewer" : `Show all ${joinGroups.length}`}
             </button>
           )}
         </section>

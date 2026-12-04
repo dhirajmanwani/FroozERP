@@ -102,20 +102,33 @@ export const dayPaymentReceipt = (data) => {
 };
 
 /**
- * All purchases → "Join same-day bills": a supplier's bills of one day that are not cancelled,
- * two or more, keyed `supplierId|day`. The server decides which can really join (open, on credit,
- * unpaid, same kind) and names the rest in `left_out`; this only says where the button belongs.
- * `bills` are `findPurchaseBills` rows (each with `day`, `status`, `items`).
+ * All purchases → "Join same-day bills": a supplier's bills of one day that the server can make one,
+ * two or more, keyed `supplierId|day|status`. The server's rule (`backend/purchaseBillJoin.js`): the
+ * same kind (two arrivals waiting for their bill, or two completed bills), and open: a completed bill
+ * on credit with nothing paid on it. A bill paid in Accounts against it is only known to the server,
+ * which names it in `left_out`. `bills` are `findPurchaseBills` rows (each with `day`, `status`).
+ *
+ * 4 Dec 2026: the list used to offer a pending bill with a completed one, and bills already paid;
+ * the server refused them, so Join seemed to do nothing.
  */
+const joinKind = (bill) => {
+  const type = text(bill?.purchase_type).toUpperCase();
+  if (bill?.status === "PENDING") return type === "" || type === "PENDING_BILL" ? "PENDING" : "";
+  if (bill?.status !== "COMPLETED" || type !== "CREDIT") return "";
+  const paid = Number(bill?.paid_amount);
+  return Number.isFinite(paid) && paid > 0.005 ? "" : "COMPLETED";
+};
+
 export const joinableDayGroups = (bills) => {
   const groups = new Map();
   for (const bill of Array.isArray(bills) ? bills : []) {
-    if (!bill || bill.status === "CANCELLED") continue;
+    const kind = joinKind(bill);
+    if (!kind) continue;
     const supplierId = canonicalInventoryId(bill.supplier_id ?? bill.items?.[0]?.supplier_id);
     const day = dayKey(bill.day || bill.purchase_date);
     if (!supplierId || !/^\d{4}-\d{2}-\d{2}$/.test(day)) continue;
-    const key = `${supplierId}|${day}`;
-    if (!groups.has(key)) groups.set(key, { key, supplierId, day, supplierName: text(bill.supplier_name), billIds: [] });
+    const key = `${supplierId}|${day}|${kind}`;
+    if (!groups.has(key)) groups.set(key, { key, supplierId, day, kind, supplierName: text(bill.supplier_name), billIds: [] });
     groups.get(key).billIds.push(bill.id);
   }
   for (const [key, group] of groups) {
