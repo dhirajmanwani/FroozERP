@@ -169,6 +169,8 @@ import { sameIdentityRecord, buildCanonicalAliasLoginClaim, reconcileCanonicalId
 import { buildLocalDashboardSnapshot, localSalesWindow } from "./local/dashboardSnapshot";
 import { INCLUDED_IN_COST_HEADING, balanceSheetAsAtInput, ledgerStatementBounds, ledgerWithRunningBalance, profitLossCostOfGoods, supplierLedgerOpening } from "./local/financialStatements";
 import { DASHBOARD_FILL, NULL_DASHBOARD_METRICS, fillUncomputedMetrics, shouldFetchCloudDashboardMetrics, unknownMetricNote } from "./local/dashboardCloudFill";
+import { NET_PROFIT_NEEDS_EXPENSES, mergeServerExpenses, todayProfitTile } from "./local/profitAfterExpenses";
+import { installStickyTableHeads } from "./local/stickyTableHeads";
 import { CONNECTIVITY_MODES, connectivityModeMessage, normalizeConnectivityMode, readConnectivityMode } from "./local/connectivityMode";
 import { CONNECTION_TONE, connectionNeedsAttention, resolveConnectionStatus } from "./local/connectionStatus";
 import { resolveShellStatus } from "./local/shellStatus";
@@ -2437,6 +2439,8 @@ function App() {
   // session stashed for exactly that reload is the difference between "apply the setting" and
   // "apply the setting, then also sign out", which is not what the maintainer asked this to do.
   const [user, setUser] = useState(() => consumeStashedSessionForReload());
+  // Every table's heading stays in sight while the page scrolls (local/stickyTableHeads.js).
+  useEffect(() => installStickyTableHeads(document, window), []);
   const [deviceInfo, setDeviceInfo] = useState(() => getClientDeviceInfo());
   const [localDbStatus, setLocalDbStatus] = useState(null);
   const [entitlement, setEntitlement] = useState(null);
@@ -4736,10 +4740,19 @@ function App() {
     const missing = unknownMetricNote({ fill: dashboardCloudFill, loadFailed: Boolean(dashboardError) });
     const unknownNote = (value) => (value === null ? missing : "");
     const withNote = (value, note) => (value === null ? unknownNote(value) : String(note || ""));
+    // Today's Profit has today's expenses taken off; while the expenses are unknown it is the sales
+    // profit, labelled "before expenses" (local/profitAfterExpenses.js).
+    const profitTile = todayProfitTile({
+      profit: metrics.todayProfit,
+      expenses: metrics.todayExpenses,
+      profitNote: supplierDashboard.profitNote,
+      missingNote: missing,
+      format: (number) => currency.format(number),
+    });
 
     return [
       ["Today's Sales", rupees(metrics.todaySales), "rupee", unknownNote(metrics.todaySales)],
-      ["Today's Profit", rupees(metrics.todayProfit), "trend", withNote(metrics.todayProfit, supplierDashboard.profitNote)],
+      ["Today's Profit", rupees(profitTile.value), "trend", profitTile.note],
       ["Stock Value", rupees(metrics.stockValue), "layers", withNote(metrics.stockValue, supplierDashboard.stockValueNote)],
       ["Supplier Outstanding", rupees(metrics.supplierOutstanding), "wallet", unknownNote(metrics.supplierOutstanding)],
       ["Customer Outstanding", rupees(metrics.customerOutstanding), "users", unknownNote(metrics.customerOutstanding)],
@@ -7500,6 +7513,9 @@ function App() {
       inventoryLoadState: inventoryFailure ? "error" : "ready",
       inventoryLoadError: inventoryFailure ? sanitizedInventoryLoadError(inventoryFailure) : "",
       cashBookReport: failures.some((failure) => failure.key === "cashBook") ? current.cashBookReport : values.cashBook,
+      // A cash book that failed to load says so instead of drawing ₹0.00 everywhere, or the last
+      // period's figures under this one's dates (local/reportCenterOffline.js).
+      cashBookLoadError: failures.find((failure) => failure.key === "cashBook")?.message || "",
       // The period printed on P&L describes the figures shown. When the summary failed the figures
       // shown are the previous ones, so the previous period stays with them.
       ...(summaryFailed ? {} : { dateFrom: normalizedParams.date_from, dateTo: normalizedParams.date_to }),
@@ -8218,14 +8234,28 @@ function App() {
         setDashboardCloudFill(DASHBOARD_FILL.OFFLINE);
         return;
       }
-      try {
-        const response = await axios.get(`${API_URL}/dashboard-metrics`, { params: { user_id: user?.id } });
+      // The day-by-day expenses (and purchases) come from the server's analytics, so the expense
+      // chart and the net-profit chart take the expenses off (local/profitAfterExpenses.js).
+      const [metricsResult, analyticsResult] = await Promise.allSettled([
+        axios.get(`${API_URL}/dashboard-metrics`, { params: { user_id: user?.id } }),
+        axios.get(`${API_URL}/dashboard-analytics`, { params: getDashboardParams(range, customRange) }),
+      ]);
+      if (analyticsResult.status === "rejected") {
+        writeDiagnosticLog("WARN", "dashboard-cloud-analytics-failed", { message: getErrorMessage(analyticsResult.reason, analyticsResult.reason?.message || "unknown") });
+      }
+      const serverAnalytics = analyticsResult.status === "fulfilled" ? analyticsResult.value.data : null;
+      if (metricsResult.status === "fulfilled") {
+        const response = metricsResult.value;
         const filled = fillUncomputedMetrics(localDashboard.metrics, response.data || {});
         setSupplierDashboard(filled);
-        setDashboardAnalytics({ ...localDashboard.analytics, summary: fillUncomputedMetrics(localDashboard.analytics.summary, response.data || {}) });
+        setDashboardAnalytics({
+          ...mergeServerExpenses(localDashboard.analytics, serverAnalytics),
+          summary: fillUncomputedMetrics(localDashboard.analytics.summary, response.data || {}),
+        });
         setDashboardCloudFill(DASHBOARD_FILL.LOADED);
-      } catch (error) {
-        writeDiagnosticLog("WARN", "dashboard-cloud-metrics-failed", { message: getErrorMessage(error, error?.message || "unknown") });
+      } else {
+        writeDiagnosticLog("WARN", "dashboard-cloud-metrics-failed", { message: getErrorMessage(metricsResult.reason, metricsResult.reason?.message || "unknown") });
+        setDashboardAnalytics(mergeServerExpenses(localDashboard.analytics, serverAnalytics));
         setDashboardCloudFill(DASHBOARD_FILL.FAILED);
       }
       return;
@@ -20895,21 +20925,32 @@ function ReportsModule({ accounts = [], loadPackingStock = null, canCancelSales,
     salesByDate: {
       title: "Sales by Date",
       rows: filterRows(data.salesReport),
-      summary: (rows) => [["Sales", money(totalOf(rows, "total_sales")), true], ["Cash", money(totalOf(rows, "cash_sales"))], ["UPI", money(totalOf(rows, "upi_sales"))], ["Profit", money(totalOf(rows, "total_profit"))]],
-      headers: ["Date", "Transactions", "Sales", "Cash", "UPI", "Bank/Card", "Cost", "Profit"],
+      // The profit column is each day's sales profit; the period's expenses (same dates, from the
+      // Expense Report) are taken off in the last tile, so an entered expense shows here too.
+      summary: (rows) => {
+        // Shown only for the whole period: a search that narrows the days would otherwise set some
+        // days' profit against the whole period's expenses.
+        const profit = totalOf(rows, "total_profit");
+        const tiles = [["Sales", money(totalOf(rows, "total_sales")), true], ["Cash", money(totalOf(rows, "cash_sales"))], ["UPI", money(totalOf(rows, "upi_sales"))], ["Profit before expenses", money(profit)]];
+        const wholePeriod = Array.isArray(data.salesReport) && rows.length === data.salesReport.length && Array.isArray(data.expenseReport);
+        if (!wholePeriod) return tiles;
+        const expenses = totalOf(data.expenseReport.filter((row) => row.status !== "CANCELLED"), "amount");
+        return [...tiles, ["Expenses", money(expenses)], ["Profit after expenses", money(profit - expenses), true]];
+      },
+      headers: ["Date", "Transactions", "Sales", "Cash", "UPI", "Bank/Card", "Cost", "Profit before expenses"],
       render: (row) => <tr key={row.sale_date}><td>{formatDisplayDate(row.sale_date)}</td><td>{row.transaction_count}</td><td>{money(row.total_sales)}</td><td>{money(row.cash_sales)}</td><td>{money(row.upi_sales)}</td><td>{money(row.bank_card_sales)}</td><td>{money(row.total_cost)}</td><ProfitCell format={money} value={row.total_profit} /></tr>,
     },
     salesByProduct: {
       title: "Sales by Product",
       rows: filterRows(data.salesProductReport),
-      summary: (rows) => [["Revenue", money(totalOf(rows, "revenue")), true], ["Quantity Sold", number(totalOf(rows, "quantity_sold"))], ["Profit", money(totalOf(rows, "profit"))]],
+      summary: (rows) => [["Revenue", money(totalOf(rows, "revenue")), true], ["Quantity Sold", number(totalOf(rows, "quantity_sold"))], ["Profit before expenses", money(totalOf(rows, "profit"))]],
       headers: ["Product", "Lot", "Quantity", "Rate", "Revenue", "Cost", "Profit"],
       render: (row) => <tr key={`${row.product_name}-${row.lot_name || "default"}-${row.lot_size || ""}`}><td className="primary-cell">{row.product_name}<small className="cell-note">{labelFor("unit", row.unit)}</small></td><td>{[row.lot_name, row.lot_size].filter(Boolean).join(" / ") || MISSING_VALUE}</td><td>{number(row.quantity_sold)}</td><td>{money(Number(row.quantity_sold || 0) ? Number(row.revenue || 0) / Number(row.quantity_sold || 1) : 0)}</td><td>{money(row.revenue)}</td><td>{money(row.cost)}</td><ProfitCell format={money} value={row.profit} /></tr>,
     },
     salesByCustomer: {
       title: "Sales by Customer",
       rows: filterRows(data.salesCustomerReport),
-      summary: (rows) => [["Sales", money(totalOf(rows, "total_sales")), true], ["Invoices", number(totalOf(rows, "invoice_count"))], ["Profit", money(totalOf(rows, "total_profit"))]],
+      summary: (rows) => [["Sales", money(totalOf(rows, "total_sales")), true], ["Invoices", number(totalOf(rows, "invoice_count"))], ["Profit before expenses", money(totalOf(rows, "total_profit"))]],
       headers: ["Customer", "Mobile", "Invoices", "Sales", "Profit"],
       render: (row) => <tr key={`${row.customer_name}-${row.customer_mobile}`}><td className="primary-cell">{row.customer_name}</td><td>{row.customer_mobile || MISSING_VALUE}</td><td>{row.invoice_count}</td><td>{money(row.total_sales)}</td><ProfitCell format={money} value={row.total_profit} /></tr>,
     },
@@ -22014,6 +22055,9 @@ function ReportsModule({ accounts = [], loadPackingStock = null, canCancelSales,
             printed page's) heading; "Traditional Double-Sided Format / CASH BOOK" said it twice more. */}
         <div className="pl-title-block cash-book-title">
           <p>{cashBookAccountLabel} · {cashBookViewMode === "SUMMARY" ? "Account summary" : "Entry by entry"} · {cashBookGroupBy === "PERIOD" ? "Whole period" : cashBookGroupBy === "DATE" ? "Day by day" : "Month by month"} · {formatDisplayDate(cashBookData.dateFrom || data.dateFrom)} to {formatDisplayDate(cashBookData.dateTo || data.dateTo)}</p>
+          {/* The sum the book comes to, in one line per account. */}
+          <p className="cash-book-sum-line"><strong>Cash:</strong> {money(cashBookOpeningCash)} opening + {money(cashBookReceiptsCash)} in − {money(cashBookPaymentsCash)} out = <strong>{money(cashBookClosingCash)}</strong> closing</p>
+          <p className="cash-book-sum-line"><strong>Bank / UPI / Card:</strong> {money(cashBookOpeningBank)} opening + {money(cashBookReceiptsBank)} in − {money(cashBookPaymentsBank)} out = <strong>{money(cashBookClosingBank)}</strong> closing</p>
         </div>
         {(cashBookClosingCash < 0 || cashBookClosingBank < 0) && (
           <div className="cash-book-warning">
@@ -22033,6 +22077,14 @@ function ReportsModule({ accounts = [], loadPackingStock = null, canCancelSales,
               </tr>
               {receiptRows.map((row) => renderBookRow(row, "RECEIPT"))}
               {receiptRows.length === 0 && <tr><td colSpan="5" className="empty-cell">No receipts found for this range.</td></tr>}
+              {/* The period's own total, apart from the opening balance. "Total Dr. Side" below adds
+                  the opening in, as a cash book does, which read as the book not adding up the
+                  day's money at all (4 Dec 2026). */}
+              <tr className="date-total-row cash-book-movement-total">
+                <td colSpan="3">Total money in</td>
+                <td className="balance-cell amount-cell">{money(cashBookReceiptsCash)}</td>
+                <td className="balance-cell amount-cell">{money(cashBookReceiptsBank)}</td>
+              </tr>
               <tr className="date-total-row">
                 <td colSpan="3">Total Dr. Side</td>
                 <td className="balance-cell amount-cell">{money(receiptSideCashTotal)}</td>
@@ -22045,6 +22097,11 @@ function ReportsModule({ accounts = [], loadPackingStock = null, canCancelSales,
             <DataTable headers={["Date", "Particulars", "L.F.", "Cash (₹)", "Bank (₹)"]}>
               {paymentRows.map((row) => renderBookRow(row, "PAYMENT"))}
               {paymentRows.length === 0 && <tr><td colSpan="5" className="empty-cell">No payments found for this range.</td></tr>}
+              <tr className="date-total-row cash-book-movement-total">
+                <td colSpan="3">Total money out</td>
+                <td className="balance-cell amount-cell">{money(cashBookPaymentsCash)}</td>
+                <td className="balance-cell amount-cell">{money(cashBookPaymentsBank)}</td>
+              </tr>
               <tr className="date-total-row">
                 <td>{formatDisplayDate(cashBookData.dateTo || data.dateTo)}</td>
                 <td className="primary-cell">By Balance c/d</td>
@@ -35567,17 +35624,20 @@ const formatChartDate = (date) =>
 // The axis is short (₹1.2K, ₹4.5 L); a point's tooltip carries the exact amount.
 const formatChartMoney = (value) => formatChartRupees(value);
 
-const getChartPoints = (data, valueKey, maxValue) => {
+// `minValue` is 0 or below: a loss (net profit after expenses can be one) is drawn under the zero
+// line inside the chart, not off its bottom edge.
+const getChartPoints = (data, valueKey, maxValue, minValue = 0) => {
   const innerWidth = chartSize.width - chartSize.padding * 2;
   const innerHeight = chartSize.height - chartSize.padding * 2;
+  const span = Math.max(maxValue - Math.min(0, minValue), 1);
   return data.map((row, index) => {
     const x = chartSize.padding + (data.length > 1 ? (index / (data.length - 1)) * innerWidth : innerWidth / 2);
-    const y = chartSize.height - chartSize.padding - (Number(row[valueKey] || 0) / maxValue) * innerHeight;
+    const y = chartSize.height - chartSize.padding - ((Number(row[valueKey] || 0) - Math.min(0, minValue)) / span) * innerHeight;
     return { x, y, value: Number(row[valueKey] || 0), date: row.date };
   });
 };
 
-function ChartFrame({ children, empty, subtitle, title }) {
+function ChartFrame({ children, empty, emptyText, subtitle, title }) {
   return (
     <section className="chart-card">
       <div className="chart-card-heading">
@@ -35586,19 +35646,20 @@ function ChartFrame({ children, empty, subtitle, title }) {
           <h3>{title}</h3>
         </div>
       </div>
-      {empty ? <div className="chart-empty">No values recorded for this period.</div> : children}
+      {empty ? <div className="chart-empty">{emptyText || "No values recorded for this period."}</div> : children}
     </section>
   );
 }
 
-function LineChart({ color = "#f59e0b", data, subtitle, title, valueKey }) {
+function LineChart({ color = "#f59e0b", data, emptyText, subtitle, title, valueKey }) {
   const rows = data || [];
   const maxValue = Math.max(1, ...rows.map((row) => Number(row[valueKey] || 0)));
-  const points = getChartPoints(rows, valueKey, maxValue);
+  const minValue = Math.min(0, ...rows.map((row) => Number(row[valueKey] || 0)));
+  const points = getChartPoints(rows, valueKey, maxValue, minValue);
   const pointString = points.map((point) => `${point.x},${point.y}`).join(" ");
 
   return (
-    <ChartFrame empty={!rows.length} subtitle={subtitle} title={title}>
+    <ChartFrame empty={!rows.length} emptyText={emptyText} subtitle={subtitle} title={title}>
       <svg className="chart-svg" role="img" viewBox={`0 0 ${chartSize.width} ${chartSize.height}`}>
         {[0.25, 0.5, 0.75].map((mark) => (
           <line
@@ -35625,14 +35686,14 @@ function LineChart({ color = "#f59e0b", data, subtitle, title, valueKey }) {
   );
 }
 
-function BarChart({ color = "#f59e0b", data, subtitle, title, valueKey }) {
+function BarChart({ color = "#f59e0b", data, emptyText, subtitle, title, valueKey }) {
   const rows = data || [];
   const maxValue = Math.max(1, ...rows.map((row) => Number(row[valueKey] || 0)));
   const innerWidth = chartSize.width - chartSize.padding * 2;
   const innerHeight = chartSize.height - chartSize.padding * 2;
   const barSlot = rows.length ? innerWidth / rows.length : innerWidth;
   return (
-    <ChartFrame empty={!rows.length} subtitle={subtitle} title={title}>
+    <ChartFrame empty={!rows.length} emptyText={emptyText} subtitle={subtitle} title={title}>
       <svg className="chart-svg" role="img" viewBox={`0 0 ${chartSize.width} ${chartSize.height}`}>
         {[0.25, 0.5, 0.75].map((mark) => (
           <line
@@ -36180,8 +36241,8 @@ function DashboardAnalytics({ analytics, customRange, onApplyCustomRange, onCust
         <LineChart color="#f59e0b" data={data.salesTrend} subtitle="Revenue" title="Daily Sales Trend" valueKey="sales" />
         {/* The range's caveat (lots still at an estimated cost), from local/dashboardSnapshot.js. */}
         <LineChart color="#22c55e" data={data.profitTrend} subtitle={data.profitNote ? `At purchase cost. ${data.profitNote}` : "At purchase cost"} title="Daily Profit Trend" valueKey="grossProfit" />
-        <BarChart color="#fb7185" data={data.expenseTrend} subtitle="Operating Cost" title="Daily Expense Trend" valueKey="expenses" />
-        <LineChart color="#a78bfa" data={data.netProfitTrend} subtitle="Profit After Expenses" title="Net Profit Trend" valueKey="netProfit" />
+        <BarChart color="#fb7185" data={data.expenseTrend} emptyText={data.expensesUnavailable ? NET_PROFIT_NEEDS_EXPENSES : undefined} subtitle="Operating Cost" title="Daily Expense Trend" valueKey="expenses" />
+        <LineChart color="#a78bfa" data={data.netProfitTrend} emptyText={data.expensesUnavailable ? NET_PROFIT_NEEDS_EXPENSES : undefined} subtitle="Profit After Expenses" title="Net Profit Trend" valueKey="netProfit" />
         <DualLineChart
           data={data.purchaseSalesComparison}
           firstKey="sales"
@@ -36265,7 +36326,7 @@ function SummaryMetric({ featured = false, label, positive = false, value }) {
   return (
     <div className={featured ? "summary-metric summary-metric-featured" : "summary-metric"} title={`${label}: ${displayValue}`}>
       <span>{label}</span>
-      <strong className={signed.negative ? "metric-value metric-negative" : gain ? "metric-value profit-cell" : "metric-value"}>{signed.text}</strong>
+      <strong className={`${signed.negative ? "metric-value metric-negative" : gain ? "metric-value profit-cell" : "metric-value"}${String(signed.text).length > 11 ? " metric-long" : ""}`}>{signed.text}</strong>
     </div>
   );
 }

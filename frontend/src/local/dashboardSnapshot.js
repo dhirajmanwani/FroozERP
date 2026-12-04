@@ -242,8 +242,11 @@ export function buildLocalDashboardSnapshot({
       profitNote: profitNoteFor(unpricedRange),
       salesTrend,
       profitTrend: salesTrend,
+      // Expenses live on the server. Until they are brought in (local/profitAfterExpenses.js) the
+      // net-profit chart is empty and says why; it used to plot the sales profit as "after expenses".
       expenseTrend: [],
-      netProfitTrend: salesTrend.map((row) => ({ date: row.date, netProfit: row.grossProfit })),
+      netProfitTrend: [],
+      expensesUnavailable: true,
       purchaseSalesComparison: salesTrend.map((row) => ({ date: row.date, sales: row.sales, purchases: 0 })),
       topSellingProducts: [...productSales.values()].sort((a, b) => b.sales - a.sales).slice(0, 10).map((item) => ({
         product_id: item.productId,

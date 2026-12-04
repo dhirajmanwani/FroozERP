@@ -5752,7 +5752,7 @@ const getDashboardSummary = async (branchId) => {
     readDashboardMetric("stockValue", "SELECT COALESCE(SUM(remaining_qty * COALESCE(effective_cost_per_unit, purchase_rate, 0)), 0) AS value FROM inventory_batches WHERE branch_id = $1 AND COALESCE(batch_status, 'ACTIVE') <> 'CANCELLED'", [branchId]),
     readDashboardMetric("lowStockItems", `SELECT COALESCE(COUNT(*), 0) AS value FROM (${DASHBOARD_LOW_STOCK_SQL}) low_stock`, [branchId]),
     readDashboardMetric("transactions", "SELECT COALESCE(COUNT(*), 0) AS value FROM sales WHERE branch_id = $1 AND sale_date = CURRENT_DATE AND COALESCE(sale_status, 'COMPLETED') <> 'CANCELLED'", [branchId]),
-    readDashboardMetric("todayExpenses", "SELECT COALESCE(SUM(amount), 0) AS value FROM expenses WHERE branch_id = $1 AND expense_date = CURRENT_DATE AND active IS DISTINCT FROM FALSE", [branchId]),
+    readDashboardMetric("todayExpenses", "SELECT COALESCE(SUM(amount), 0) AS value FROM expenses WHERE branch_id = $1 AND expense_date = CURRENT_DATE AND active IS DISTINCT FROM FALSE AND COALESCE(status, 'ACTIVE') <> 'CANCELLED'", [branchId]),
     readDashboardMetric("todayReturns", "SELECT COALESCE(SUM(total_return_amount), 0) AS value FROM sale_returns WHERE branch_id = $1 AND return_date = CURRENT_DATE", [branchId]),
     readDashboardMetric("monthlyReturns", "SELECT COALESCE(SUM(total_return_amount), 0) AS value FROM sale_returns WHERE branch_id = $1 AND return_date >= DATE_TRUNC('month', CURRENT_DATE)::date", [branchId]),
     readDashboardMetric("todayWaste", "SELECT COALESCE(SUM(cost_amount), 0) AS value FROM waste_entries WHERE branch_id = $1 AND waste_date = CURRENT_DATE", [branchId]),
@@ -5889,6 +5889,7 @@ const getDashboardExpenseTrend = async (dateFrom, dateTo, branchId) => {
       FROM expenses
       WHERE branch_id = $3
         AND active IS DISTINCT FROM FALSE
+        AND COALESCE(status, 'ACTIVE') <> 'CANCELLED'
         AND expense_date BETWEEN $1 AND $2
       GROUP BY expense_date
     )
@@ -6069,16 +6070,25 @@ const getDashboardAnalyticsPayload = async (query = {}, branchId) => {
     getDashboardTopSellingProducts(range.dateFrom, range.dateTo, branchId),
     getDashboardLowStockItems(branchId),
   ].map(resolveDashboardAnalyticsTask));
-  const expensesByDate = new Map(expenseTrend.map((row) => [row.date, row.expenses]));
-  const netProfitTrend = profitTrend.map((row) => {
-    const expenses = Number(expensesByDate.get(row.date) || 0);
-    return {
+  // Every day with a sale or an expense: a day with only an expense is a loss and is shown, not
+  // skipped (it was, when this walked the profit days alone).
+  const netProfitDays = new Map();
+  const netProfitDay = (date) => {
+    const key = String(date || "").slice(0, 10);
+    if (!netProfitDays.has(key)) netProfitDays.set(key, { date: key, grossProfit: 0, expenses: 0 });
+    return netProfitDays.get(key);
+  };
+  profitTrend.forEach((row) => { netProfitDay(row.date).grossProfit += Number(row.grossProfit || 0); });
+  expenseTrend.forEach((row) => { netProfitDay(row.date).expenses += Number(row.expenses || 0); });
+  const netProfitTrend = [...netProfitDays.values()]
+    .filter((row) => row.date)
+    .sort((a, b) => a.date.localeCompare(b.date))
+    .map((row) => ({
       date: row.date,
-      grossProfit: row.grossProfit,
-      expenses,
-      netProfit: roundCurrency(Number(row.grossProfit || 0) - expenses),
-    };
-  });
+      grossProfit: roundCurrency(row.grossProfit),
+      expenses: roundCurrency(row.expenses),
+      netProfit: roundCurrency(row.grossProfit - row.expenses),
+    }));
   return {
     dateFrom: range.dateFrom,
     dateTo: range.dateTo,
@@ -23801,7 +23811,7 @@ app.get("/reports/summary", async (req, res) => {
         expenses_by_day AS (
           SELECT expense_date::date AS day, SUM(amount) AS expenses
           FROM expenses
-          WHERE active IS DISTINCT FROM FALSE AND expense_date BETWEEN $1 AND $2 AND branch_id = $3
+          WHERE active IS DISTINCT FROM FALSE AND COALESCE(status, 'ACTIVE') <> 'CANCELLED' AND expense_date BETWEEN $1 AND $2 AND branch_id = $3
           GROUP BY expense_date
         ),
         sales_payments_by_day AS (

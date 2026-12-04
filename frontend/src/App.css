@@ -1824,6 +1824,30 @@ th {
   text-transform: uppercase;
 }
 
+/* A table's heading row stays under the top bar (and the bill tabs or a pinned filter bar) while
+   the page scrolls: local/stickyTableHeads.js sets how far it has to move. `sticky` above still
+   holds it at the top of a box that scrolls by itself. */
+.table-wrap > table > thead th {
+  /* Solid under the heading's own wash: rows passing beneath must not show through. */
+  background-color: var(--card);
+  transform: translateY(var(--head-shift, 0px));
+}
+
+.table-wrap.table-head-shifted > table > thead th {
+  z-index: 3;
+  box-shadow: 0 1px 0 var(--accent-line);
+}
+
+@media print {
+  .table-wrap > table > thead th {
+    transform: none !important;
+  }
+}
+
+.pdf-export-mode .table-wrap > table > thead th {
+  transform: none !important;
+}
+
 tbody tr {
   transition: background 160ms ease, box-shadow 160ms ease;
 }
@@ -2385,6 +2409,19 @@ td.origin-rate {
 .summary-metric strong.metric-negative {
   color: var(--danger-ink);
   font-size: clamp(13px, 1.3vw, 18px);
+}
+
+/* A long figure ("−₹2,00,092.23") in a narrow tile -- six to a row at Extra Large text -- still
+   broke over two lines ("−₹2,00,092.2" / "3"). It shrinks to the tile's own width instead. */
+.summary-metric:has(> strong.metric-long) {
+  container-type: inline-size;
+}
+
+.summary-metric strong.metric-long {
+  font-size: min(clamp(13px, 1.3vw, 18px), 13.5cqi);
+  overflow-wrap: normal;
+  word-break: normal;
+  white-space: nowrap;
 }
 
 .sync-owner-summary {
@@ -4441,6 +4478,17 @@ tbody tr:has(> .empty-cell):hover {
 
 .cash-book-title {
   margin-bottom: 0;
+}
+
+.pl-title-block p.cash-book-sum-line {
+  margin-top: 6px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
+
+.cash-book-movement-total td {
+  border-top: 1px solid var(--line);
 }
 
 .cash-book-warning {

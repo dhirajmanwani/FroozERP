@@ -253,6 +253,9 @@
   --control-height-sm: calc(30px * var(--font-scale, 1));
   /* The pinned top bar's height; anything else that sticks while the page scrolls starts below it. */
   --topbar-height: 76px;
+  /* How far a table's heading row is moved down to stay in sight; set per table by
+     local/stickyTableHeads.js while the page scrolls. */
+  --head-shift: 0px;
 }
 
 /* Block 2: the System state on a machine set to dark.
