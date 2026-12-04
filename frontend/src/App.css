@@ -2825,6 +2825,155 @@ td.origin-rate {
   gap: var(--module-gap);
 }
 
+/* Bill tabs (4 Dec 2026, local/posTabs.js): one bill per tab across the top of POS, like a
+   browser's. They span the till and the checkout panel, because both change with the tab. The
+   strip scrolls sideways rather than wrapping, so six long customer names never push POS down. */
+/* The strip sticks under the top bar, so the tabs stay in sight however far down a long cart the
+   cashier has scrolled; the checkout panel sticks below the strip rather than under it. */
+.pos-bill-tabs {
+  position: sticky;
+  top: var(--topbar-height, 0px);
+  z-index: 6;
+  grid-column: 1 / -1;
+  box-sizing: border-box;
+  min-height: calc(37px * var(--font-scale, 1) + 6px);
+  padding-top: 6px;
+  background: var(--ground);
+  display: flex;
+  align-items: flex-end;
+  gap: calc(4px * var(--font-scale, 1));
+  min-width: 0;
+  margin-bottom: calc(-1 * var(--module-gap) + 4px);
+  padding-inline: 2px;
+  overflow-x: auto;
+  overflow-y: hidden;
+  border-bottom: 1px solid var(--line-strong);
+  scrollbar-width: thin;
+}
+
+.pos-bill-tab {
+  position: relative;
+  display: flex;
+  flex: 0 1 calc(210px * var(--font-scale, 1));
+  align-items: center;
+  min-width: calc(118px * var(--font-scale, 1));
+  margin-bottom: -1px;
+  border: 1px solid var(--line);
+  border-bottom-color: var(--line-strong);
+  border-radius: 10px 10px 0 0;
+  background: var(--fill);
+  color: var(--ink-muted);
+}
+
+.pos-bill-tab:hover {
+  background: var(--fill-strong);
+}
+
+.pos-bill-tab.is-active {
+  border-color: var(--line-strong);
+  border-bottom-color: var(--card);
+  background: var(--card);
+  color: var(--ink);
+  box-shadow: inset 0 3px 0 var(--accent);
+}
+
+.pos-bill-tab-main {
+  display: flex;
+  flex: 1 1 auto;
+  align-items: center;
+  gap: calc(8px * var(--font-scale, 1));
+  min-width: 0;
+  min-height: calc(36px * var(--font-scale, 1));
+  padding: 0 calc(4px * var(--font-scale, 1)) 0 calc(12px * var(--font-scale, 1));
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  font-size: calc(13px * var(--font-scale, 1));
+  font-weight: 600;
+  text-align: left;
+  cursor: pointer;
+}
+
+.pos-bill-tab-main:disabled {
+  cursor: not-allowed;
+  opacity: 0.6;
+}
+
+.pos-bill-tab-main:focus-visible,
+.pos-bill-tab-close:focus-visible,
+.pos-bill-tab-new:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: -2px;
+}
+
+.pos-bill-tab-title {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.pos-bill-tab-count {
+  flex: 0 0 auto;
+  min-width: calc(20px * var(--font-scale, 1));
+  padding: 0 calc(6px * var(--font-scale, 1));
+  border-radius: var(--radius-pill);
+  background: var(--fill-strong);
+  color: var(--ink-muted);
+  font-size: calc(11px * var(--font-scale, 1));
+  font-variant-numeric: tabular-nums;
+  line-height: calc(20px * var(--font-scale, 1));
+  text-align: center;
+}
+
+.pos-bill-tab-count.has-items {
+  background: var(--accent);
+  color: var(--ink-on-accent);
+}
+
+.pos-bill-tab-close,
+.pos-bill-tab-new {
+  display: inline-grid;
+  flex: 0 0 auto;
+  place-items: center;
+  width: calc(26px * var(--font-scale, 1));
+  height: calc(26px * var(--font-scale, 1));
+  margin-right: calc(5px * var(--font-scale, 1));
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  background: transparent;
+  color: var(--ink-muted);
+  font: inherit;
+  font-size: calc(17px * var(--font-scale, 1));
+  line-height: 1;
+  cursor: pointer;
+}
+
+.pos-bill-tab-close:hover:not(:disabled),
+.pos-bill-tab-new:hover:not(:disabled) {
+  background: var(--fill-strong);
+  color: var(--ink);
+}
+
+.pos-bill-tab-close:disabled,
+.pos-bill-tab-new:disabled {
+  cursor: not-allowed;
+  opacity: 0.45;
+}
+
+.pos-bill-tab-new {
+  align-self: center;
+  width: calc(32px * var(--font-scale, 1));
+  height: calc(32px * var(--font-scale, 1));
+  margin: 0 0 2px 2px;
+  font-size: calc(20px * var(--font-scale, 1));
+  font-weight: 600;
+}
+
+
 .shortcut-hint {
   color: var(--ink-faint);
   font-size: 10px;
@@ -10024,7 +10173,7 @@ td .field-hint {
 .discount-form {
   display: grid;
   gap: var(--space-4);
-  max-width: 640px;
+  max-width: 920px;
 }
 
 .discount-form > label,
@@ -14688,9 +14837,68 @@ td.wrap-cell {
   text-align: right;
 }
 
-/* Discounts: the line under the three tabs sits clear of them (3 Dec 2026). */
+/* Discounts: the line under the three tabs sits clear of them (3 Dec 2026), and clear of what
+   follows it (4 Dec 2026). */
 .discount-kind-tabs + .discount-kind-note {
-  margin-top: 10px;
+  margin: 10px 0 var(--space-5, 20px);
+}
+
+/* Each tab says how many of its discounts POS gives now (4 Dec 2026). */
+.discount-kind-tabs .account-tab {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.discount-kind-count {
+  min-width: calc(20px * var(--font-scale, 1));
+  padding: 0 calc(6px * var(--font-scale, 1));
+  border-radius: var(--radius-pill);
+  background: var(--fill-strong);
+  color: var(--ink-muted);
+  font-size: calc(11px * var(--font-scale, 1));
+  font-variant-numeric: tabular-nums;
+  font-weight: 700;
+  line-height: calc(20px * var(--font-scale, 1));
+  text-align: center;
+}
+
+.discount-kind-count.is-on {
+  background: var(--accent);
+  color: var(--ink-on-accent);
+}
+
+/* "Your bill-total discounts" / "Your product offers": the same heading the lot tab's "Running
+   now" has, so the three tabs read alike. */
+.slab-list-head {
+  margin: var(--space-2, 8px) 0 0;
+  color: var(--ink);
+  font-size: calc(15px * var(--font-scale, 1));
+  font-weight: 700;
+}
+
+/* The row being changed in the form below is marked, so it is clear which one Save changes. */
+.slab-item-editing {
+  border-color: var(--accent-line-strong);
+  box-shadow: inset 3px 0 0 var(--accent);
+  background: var(--accent-wash);
+}
+
+.discount-block h3,
+.slab-form h3 {
+  font-size: calc(15px * var(--font-scale, 1));
+}
+
+.slab-text small {
+  font-size: calc(12px * var(--font-scale, 1));
+}
+
+.product-slab-group h4 {
+  margin: var(--space-3, 12px) 0 var(--space-2, 8px);
+  color: var(--ink-muted);
+  font-size: calc(13px * var(--font-scale, 1));
+  font-weight: 700;
+  letter-spacing: 0.02em;
 }
 
 /* All purchases: a supplier's same-day bills that can become one (3 Dec 2026). */
@@ -14746,4 +14954,39 @@ td.wrap-cell {
    bills) kept its box stretched to the taller row. Labels and boxes now line up at the top. */
 .form-grid > label {
   align-content: start;
+}
+
+/* POS bill tabs (4 Dec 2026): the checkout panel sticks below the tab strip (37px a tab, 6px
+   above it) rather than sliding under it. Only where the panel sits beside the till. */
+@media (min-width: 1181px) {
+  .pos-layout .checkout-card {
+    top: calc(var(--topbar-height, 0px) + 37px * var(--font-scale, 1) + 6px + 14px);
+    max-height: calc(100vh - 14px - 106px - var(--topbar-height, 0px) - 37px * var(--font-scale, 1) - 6px);
+  }
+}
+
+/* Discounts → On a lot (4 Dec 2026): a fruit with many lots no longer runs the form down the page.
+   The lots sit four to a row and scroll inside their own box; Choose all ticks every lot. */
+.discount-lots {
+  grid-template-columns: repeat(auto-fill, minmax(calc(190px * var(--font-scale, 1)), 1fr));
+  max-height: calc(330px * var(--font-scale, 1));
+  overflow-y: auto;
+  padding-right: 4px;
+}
+
+.discount-lots legend {
+  display: flex;
+  align-items: center;
+  gap: var(--space-3, 12px);
+  width: 100%;
+  font-size: calc(12px * var(--font-scale, 1));
+}
+
+.discount-lot small {
+  font-size: calc(12px * var(--font-scale, 1));
+}
+
+/* The offer amount and its end date stay side by side, not pushed to the form's far edge. */
+.discount-form .discount-inline-fields {
+  max-width: 660px;
 }
