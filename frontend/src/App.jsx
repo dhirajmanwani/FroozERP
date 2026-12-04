@@ -193,7 +193,7 @@ import { rebateFormulaPreview } from "./local/rebateFormula";
 import { purchaseBillView, purchaseEntryPaymentStatus, purchaseEntrySummary } from "./local/purchaseBillView";
 import { showSignInExitButton } from "./local/exitControls";
 import { purchaseChargeSelections, purchaseChargesPayload, purchaseChargesProblem, typedOtherCharges } from "./local/purchaseCharges";
-import { buildInvoiceLayout, buildInvoiceText } from "./local/invoiceLayout";
+import { buildInvoiceLayout, buildInvoiceText, withTypedCustomerName } from "./local/invoiceLayout";
 import {
   DISTRIBUTION_BOARD_STATUS,
   pendingAllocationLines,
@@ -10287,7 +10287,9 @@ function App() {
       await Promise.all([loadPurchases(), loadSupplierData(), loadAccounts(), loadAccountOutstanding()]).catch(() => null);
       reportPurchaseAction(successNotice(describeJoinResult(response.data)));
     } catch (error) {
-      reportPurchaseAction(errorNotice(getErrorMessage(error, "The bills could not be joined. Nothing was changed.")));
+      // The server says which bill stayed out and why (paid, pending beside completed, another bill number).
+      const leftOut = (Array.isArray(error?.response?.data?.left_out) ? error.response.data.left_out : []).map((row) => String(row?.message || "").trim()).filter(Boolean);
+      reportPurchaseAction(errorNotice([getErrorMessage(error, "The bills could not be joined. Nothing was changed."), ...leftOut].join(" ")));
     }
   };
 
@@ -16776,18 +16778,18 @@ function PurchaseFinder({
       {onJoinDay && joinGroups.length > 0 && (
         <section aria-label="Same-day bills that can become one" className="purchase-join-box">
           <strong>One supplier, one day, more than one bill</strong>
-          <span className="form-note">Join them into one bill, so one payment clears them all.</span>
+          <span className="form-note">Join them into one bill, so one payment clears them all. A bill already paid, or a pending bill with a completed one, stays separate.</span>
           <ul>
             {(showAllJoins ? joinGroups : joinGroups.slice(0, 3)).map((group) => (
               <li key={group.key}>
-                <span>{`${group.supplierName || "Supplier"} · ${formatDisplayDate(group.day)} · ${group.count} bills`}</span>
+                <span>{`${group.supplierName || "Supplier"} · ${formatDisplayDate(group.day)} · ${group.count} ${group.kind === "PENDING" ? "pending bills" : "bills"}`}</span>
                 <button className="table-action" onClick={() => onJoinDay(group)} type="button">Join</button>
               </li>
             ))}
           </ul>
           {joinGroups.length > 3 && (
             <button className="table-action purchase-join-more" onClick={() => setShowAllJoins(!showAllJoins)} type="button">
-              {showAllJoins ? "Show fewer" : `Show all ${joinGroups.length} days`}
+              {showAllJoins ? "Show fewer" : `Show all ${joinGroups.length}`}
             </button>
           )}
         </section>
@@ -32490,7 +32492,8 @@ function PosBilling({ onOpenOrders = null, productPhotoIndex = null, canManualRa
           offline_invoice_ref: localSale.offline_invoice_ref,
           sale_date: selectedBillDate,
           bill_datetime: effectiveBillDateTime,
-          customer_name: localSale.customer?.name || "Walk-in Customer",
+          // The name the cashier typed for a walk-in bill, on the receipt only (withTypedCustomerName).
+          customer_name: withTypedCustomerName({ customer_name: localSale.customer?.name || "Walk-in Customer" }, customer).customer_name,
           customer_mobile: localSale.customer?.mobile || "",
           payment_mode: paymentMode,
           amount: localSale.net_total,
@@ -32646,8 +32649,10 @@ function PosBilling({ onOpenOrders = null, productPhotoIndex = null, canManualRa
       // layer uses to refuse a second billing, so the order stayed cancellable and re-billable.
       // The invoice first, then the refresh; a failed refresh is said as such, never as a failed bill.
       setSaveNotice("");
-      setLastInvoice(response.data.sale);
-      onInvoice(response.data.sale, { print: printAfterSave || printSettings.auto_print_after_billing === true });
+      // The receipt greets the walk-in customer by the name typed (the saved sale keeps the walk-in account).
+      const receiptSale = withTypedCustomerName(response.data.sale, customer);
+      setLastInvoice(receiptSale);
+      onInvoice(receiptSale, { print: printAfterSave || printSettings.auto_print_after_billing === true });
       try {
         await onSaved({ sale: response.data.sale });
       } catch (refreshError) {

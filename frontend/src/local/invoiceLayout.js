@@ -594,42 +594,71 @@ export const buildInvoiceLayout = (sale = {}, settings = {}, options = {}) => {
 
 const plainMoney = (value) => formatBillMoney(value).replace(MINUS, "-");
 
-const lineText = (line) => {
-  const rows = [line.product + (line.note ? ` (${line.note})` : "")];
+const lineText = (line, number) => {
+  const rows = [`${number}. ${line.product}${line.note ? ` (${line.note})` : ""}`];
   const unit = line.unit === EMPTY_LABEL ? "" : ` ${line.unit}`;
-  const rate = line.rate === null ? "" : ` x ₹${line.rateText}`;
+  const rate = line.rate === null ? "" : ` × ₹${line.rateText}`;
   const amount = line.amount === null ? "" : ` = ₹${line.amountText}`;
-  rows.push(`  ${line.qtyText}${unit}${rate}${amount}`);
-  if (line.discount) rows.push(`  ${line.discount.label}: ${plainMoney(-line.discount.amount)}`);
+  rows.push(`    ${line.qtyText}${unit}${rate}${amount}`);
+  if (line.discount) rows.push(`    ${line.discount.label}: ${plainMoney(-line.discount.amount)}`);
   return rows;
 };
 
 const componentText = (line) => {
   const unit = line.unit === EMPTY_LABEL ? "" : ` ${line.unit}`;
-  return `  · ${line.product} ${line.qtyText}${unit}`;
+  return `    · ${line.product} ${line.qtyText}${unit}`;
 };
 
 // One block of the caption. A combo is one block, so trimming never cuts one in half.
-const blockText = (block) => {
-  if (block.kind !== "combo") return lineText(block.line);
+const blockText = (block, number) => {
+  if (block.kind !== "combo") return lineText(block.line, number);
   const amount = block.amount === null ? "" : ` = ₹${block.amountText}`;
-  return [`${block.title}${amount}`, ...block.components.map(componentText)];
+  return [`${number}. ${block.title}${amount}`, ...block.components.map(componentText)];
+};
+
+/** True for a bill with no customer of its own: the walk-in account, or no name at all. */
+export const isWalkInName = (name) => {
+  const value = text(name);
+  return value === "" || /^walk[\s-]*in(\s+customer)?$/i.test(value);
 };
 
 /**
- * The same bill as plain text, for the WhatsApp caption. WhatsApp caps a document caption at 1024
+ * The customer's name a receipt greets (4 Dec 2026, the owner: the name typed at POS never reached
+ * the WhatsApp receipt). A bill without a saved customer is stored on the walk-in account, so the
+ * saved sale says "Walk-in Customer"; the name the cashier typed is put back for the receipt only.
+ * Nothing stored changes: a typed name is not an account, and dues are never matched to it.
+ */
+export const withTypedCustomerName = (sale, customer) => {
+  if (!sale || typeof sale !== "object") return sale;
+  const typed = text(customer?.name);
+  if (text(customer?.account_id) || !typed || isWalkInName(typed) || !isWalkInName(sale.customer_name)) return sale;
+  return { ...sale, customer_name: typed };
+};
+
+/** "Namaste Ramesh ji 🙏", or "Namaste 🙏" when the bill has no name. */
+export const receiptGreeting = (name) => {
+  const value = text(name).replace(/\s+/g, " ");
+  if (isWalkInName(value)) return "Namaste 🙏";
+  return /\bji$/i.test(value) ? `Namaste ${value} 🙏` : `Namaste ${value} ji 🙏`;
+};
+
+/**
+ * The same bill as plain text, for the WhatsApp message (4 Dec 2026: greets the customer by name,
+ * numbered items, the total and the saving stand out). WhatsApp caps a document caption at 1024
  * characters and fails the send outright over it, so a long bill lists what fits and points to
- * the attached PDF for the rest. The totals, the grand total and the saving are never the part
- * that gets cut.
+ * the attached PDF for the rest. The greeting, the totals, the grand total and the saving are
+ * never the part that gets cut.
  */
 export const buildInvoiceText = (layout, { maxLength = INVOICE_TEXT_MAX_LENGTH } = {}) => {
   const { header, meta, lines, totals, payment, savings, footer } = layout;
+  const when = [meta.date === EMPTY_LABEL ? "" : meta.date, meta.time].filter(Boolean).join(", ");
   const head = [
-    `*${header.shopName}*`,
-    `${header.title} · Bill ${meta.billNo}`,
-    [meta.date === EMPTY_LABEL ? "" : meta.date, meta.time].filter(Boolean).join(" "),
-    `Customer: ${meta.customerName}`,
-  ].filter(Boolean);
+    receiptGreeting(meta.customerName),
+    `Thank you for shopping at *${header.shopName}*. Here is your bill.`,
+    "",
+    `🧾 *Bill ${meta.billNo}*`,
+  ];
+  if (when) head.push(`📅 ${when}`);
   if (meta.status) head.push(`Status: ${meta.status}`);
 
   const tail = [];
@@ -640,13 +669,17 @@ export const buildInvoiceText = (layout, { maxLength = INVOICE_TEXT_MAX_LENGTH }
   for (const row of payment.rows) {
     tail.push(`${row.label}: ${row.kind === "mode" && row.amount === undefined ? row.amountText : plainMoney(row.amount)}`);
   }
-  if (savings) tail.push("", `*${savings.text.replace(MINUS, "-")}*`);
-  tail.push("", footer.message);
+  if (savings) tail.push("", `🎉 *${savings.text.replace(MINUS, "-")}*`);
+  tail.push("", "The full bill is attached as a PDF.", footer.message);
+  const sign = [`— *${header.shopName}*`, header.phone ? `📞 ${header.phone}` : ""].filter(Boolean);
+  tail.push(...sign);
 
-  const itemBlocks = (Array.isArray(layout.blocks) ? layout.blocks : lines.map((line) => ({ kind: "line", line }))).map(blockText);
+  const itemBlocks = (Array.isArray(layout.blocks) ? layout.blocks : lines.map((line) => ({ kind: "line", line })))
+    .map((block, index) => blockText(block, index + 1));
   const assemble = (blocks, omitted) => [
     ...head,
     "",
+    "*Your items*",
     ...blocks.flat(),
     ...(omitted > 0 ? [`+ ${omitted} more item${omitted === 1 ? "" : "s"} (full bill in the PDF)`] : []),
     "",

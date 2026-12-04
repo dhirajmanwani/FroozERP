@@ -57,18 +57,26 @@ test("the receipt of a day payment shows the totals", () => {
   assert.equal(receipt.bill_count, 2);
 });
 
-test("join is offered on a supplier's same-day bills that are not cancelled", () => {
+test("join is offered only on bills the server can join: same kind, open, unpaid", () => {
+  const bill = (id, extra = {}) => ({ id, supplier_id: 4, supplier_name: "Neeraj", day: "2026-12-03", status: "COMPLETED", purchase_type: "CREDIT", paid_amount: "0", ...extra });
   const bills = [
-    { id: 41, supplier_id: 4, supplier_name: "Neeraj", day: "2026-12-03", status: "COMPLETED" },
-    { id: 42, supplier_id: "4", supplier_name: "Neeraj", day: "2026-12-03", status: "COMPLETED" },
-    { id: 43, supplier_id: 4, day: "2026-12-03", status: "CANCELLED" },
-    { id: 44, supplier_id: 5, day: "2026-12-03", status: "COMPLETED" },
-    { id: 45, supplier_id: "004", day: "2026-12-03", status: "COMPLETED" },
+    bill(41),
+    bill(42, { supplier_id: "4" }),
+    bill(43, { status: "CANCELLED" }),
+    bill(44, { supplier_id: 5 }),
+    bill(45, { supplier_id: "004" }),
+    bill(46, { purchase_type: "CASH", paid_amount: "500" }),
+    bill(47, { paid_amount: "100" }),
+    bill(48, { status: "PENDING", purchase_type: "PENDING_BILL" }),
+    bill(49, { status: "PENDING", purchase_type: "PENDING_BILL" }),
+    bill(50, { status: "PENDING", purchase_type: "PENDING_BILL", supplier_id: 5 }),
   ];
   const groups = joinableDayGroups(bills);
-  assert.deepEqual([...groups.keys()], ["4|2026-12-03"]);
-  assert.deepEqual(groups.get("4|2026-12-03").billIds, [41, 42]);
-  assert.equal(groups.get("4|2026-12-03").count, 2);
+  assert.deepEqual([...groups.keys()], ["4|2026-12-03|COMPLETED", "4|2026-12-03|PENDING"]);
+  assert.deepEqual(groups.get("4|2026-12-03|COMPLETED").billIds, [41, 42], "paid, cash, cancelled and other suppliers left out");
+  assert.deepEqual(groups.get("4|2026-12-03|PENDING").billIds, [48, 49], "a pending bill joins pending ones only");
+  assert.equal(groups.get("4|2026-12-03|PENDING").kind, "PENDING");
+  assert.equal(joinableDayGroups([bill(41), bill(48, { status: "PENDING", purchase_type: "PENDING_BILL" })]).size, 0, "one pending + one completed cannot join");
 });
 
 test("the join answer in one line, with what was left out", () => {

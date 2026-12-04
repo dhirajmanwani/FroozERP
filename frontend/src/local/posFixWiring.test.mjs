@@ -36,7 +36,7 @@ test("POS-2: the bill is stamped with the time it is saved unless the Owner re-d
 test("POS-4: the invoice is shown before the refresh, and a failed refresh is not a failed bill", () => {
   for (const [invoiceCall, savedCall] of [
     ["onInvoice(invoice, { print:", "await onSaved?.({ localSale: invoice"],
-    ["onInvoice(response.data.sale, { print:", "await onSaved({ sale: response.data.sale })"],
+    ["onInvoice(receiptSale, { print:", "await onSaved({ sale: response.data.sale })"],
   ]) {
     const at = checkout.indexOf(invoiceCall);
     const saved = checkout.indexOf(savedCall);
@@ -46,6 +46,9 @@ test("POS-4: the invoice is shown before the refresh, and a failed refresh is no
   }
   assert.match(checkout, /setSaveNotice\(describeSavedBillRefreshFailure\(invoice\.invoice_no, refreshError\)\)/);
   assert.match(saleEdit, /describeSavedBillRefreshFailure\(invoice\.invoice_no, refreshError, \{ edited: true \}\)/);
+  // The receipt greets a walk-in by the typed name; the saved sale handed to onSaved stays as stored.
+  assert.match(checkout, /const receiptSale = withTypedCustomerName\(response\.data\.sale, customer\);/);
+  assert.match(checkout, /customer_name: withTypedCustomerName\(\{ customer_name: localSale\.customer\?\.name \|\| "Walk-in Customer" \}, customer\)\.customer_name,/);
 });
 
 test("POS-5: a charge that could not be priced stops checkout and disables the checkout button", () => {
