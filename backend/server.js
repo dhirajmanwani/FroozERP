@@ -6181,8 +6181,8 @@ const getSettingsBundle = async (auth, deviceId = "") => {
     // company is the verified session's; the Discounts screen reads every slab from
     // `GET /product-discount-slabs?include_inactive=true`.
     pool.query(`
-      SELECT s.id, s.product_id, p.product_name, p.unit, s.min_qty, s.max_qty, s.discount_type,
-             s.discount_value, s.active, s.updated_at
+      SELECT s.id, s.product_id, p.global_id AS product_global_id, p.product_name, p.unit, s.min_qty,
+             s.max_qty, s.discount_type, s.discount_value, s.active, s.updated_at
       FROM product_discount_slabs s
       JOIN products p ON p.id = s.product_id
       WHERE s.active = TRUE AND (p.company_id IS NULL OR p.company_id = $1)
@@ -10478,8 +10478,8 @@ const readProductSlabRouteId = (value) => {
 const productSlabCompanyId = (req) => parsePositiveInteger(req.auth?.companyId);
 const productSlabNotFound = (res) => res.status(404).json({ code: "PRODUCT_SLAB_NOT_FOUND", message: "This quantity offer was not found." });
 const PRODUCT_SLAB_SELECT = `
-  SELECT s.id, s.product_id, p.product_name, p.unit, s.min_qty, s.max_qty, s.discount_type,
-         s.discount_value, s.active, s.created_at, s.updated_at
+  SELECT s.id, s.product_id, p.global_id AS product_global_id, p.product_name, p.unit, s.min_qty,
+         s.max_qty, s.discount_type, s.discount_value, s.active, s.created_at, s.updated_at
   FROM product_discount_slabs s
   JOIN products p ON p.id = s.product_id
 `;
@@ -10678,6 +10678,8 @@ app.get("/lot-discounts", async (req, res) => {
         ld.*,
         p.product_name,
         p.unit,
+        -- A counter names its lots by this, not by the row id (POS matches either).
+        ib.global_id AS inventory_batch_global_id,
         ib.batch_no,
         ib.lot_name,
         ib.lot_size,

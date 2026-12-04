@@ -43,9 +43,19 @@ export const productSlabMaximum = (slab) => {
 
 const productSlabMinimum = (slab) => roundQuantity(finiteOrNull(slab?.min_qty) ?? 0);
 
+/**
+ * Is this slab on this product? A counter's own database names a product by its cloud global id
+ * (`product-35`, or a `product-<uuid>` for newer ones), the server's slab list by the row id (35),
+ * so both are tried. Matching the row id alone gave no quantity offer on any desktop POS
+ * (4 Dec 2026, "grande pomegranate me 20rs/kg ka discount dala ... rate toh vhi ka vhi").
+ */
+export const productSlabOnProduct = (slab, productId) => (
+  inventoryIdsEqual(slab?.product_id, productId) || inventoryIdsEqual(slab?.product_global_id, productId)
+);
+
 /** Does this slab fit a line of this product and quantity? Switched-off slabs never do. */
 export const productSlabMatches = (slab, productId, quantity) => {
-  if (!slab || slab.active === false || !inventoryIdsEqual(slab.product_id, productId)) return false;
+  if (!slab || slab.active === false || !productSlabOnProduct(slab, productId)) return false;
   const qty = finiteOrNull(quantity);
   if (qty === null || qty <= 0) return false;
   const amount = roundQuantity(qty);
