@@ -125,7 +125,7 @@ import { SETTINGS_GROUPS, formatShortcut, navigationRegistry, resolveShortcutTar
 import { DEFAULT_THEME_MODE, SYSTEM_DARK_QUERY, THEME_MODES, applyThemeMode, describeThemeMode, readThemeMode, resolveTheme, systemPrefersDarkFrom, watchSystemTheme, writeThemePreference } from "./local/themePreference";
 import { buildCommandIndex, highlightSegments, searchCommands } from "./local/commandPalette";
 import { SHORTCUT_SHEET_CHORD, SHORTCUT_SHEET_STATUS, buildShortcutSheet, isAddWeightKey, isProductSearchKey, isShortcutSheetChord } from "./local/keyboardShortcuts";
-import { WHATSAPP_OPENED, describeChatHandoff, initialWhatsappSelection } from "./local/whatsappHandoff";
+import { WHATSAPP_OPENED, WHATSAPP_ROUTE, chooseWhatsappRoute, describeChatHandoff, initialWhatsappSelection, knownWhatsappApiReady, logRefusalMeansApiOn, rememberWhatsappApi, shouldAutoSendWhatsapp, whatsappApiReadyFromSettings } from "./local/whatsappHandoff";
 import { SALE_EDIT_CATALOG_SOURCE, buildSaleEditCatalog, failedSaleEditCatalog, saleEditLotChoices, saleEditLotLabel } from "./local/saleEditCatalog";
 import { RETURN_INVOICE_DEFAULT_DAYS, buildSaleReturnDraft, filterReturnInvoices, refundPerUnit, returnInvoiceListParams, saleReturnFingerprint, saleReturnPayload } from "./local/saleReturnDraft";
 import { CHECKOUT_GATE, cartEntryFits, cartLineProblem, chargeRefusalProblem, checkoutDateReasonDialog, checkoutGateDialog, checkoutGateRefusal, describeMandiTaxPanel, describeSavedBillRefreshFailure, editLineAmount, editedBillDateTime, lotLeftAfterCart, lotTapQuantity, resolveDateOverrideReason, resolvePosBillDateTime, saleEditTotals } from "./local/posCheckout";
@@ -2693,6 +2693,11 @@ function App() {
     if (business === defaultBusinessSettings || !(business?.updated_at || business?.id)) return;
     brandIdentityStore.set(resolveBrandIdentity(business));
   }, [settingsData.businessSettings]);
+  // Whether the WhatsApp Business API is set up, so a bill on WhatsApp can skip the cloud round
+  // trip when it is not (local/whatsappHandoff.js). Built-in defaults teach nothing.
+  useEffect(() => {
+    rememberWhatsappApi(whatsappApiReadyFromSettings(settingsData.whatsappSettings));
+  }, [settingsData.whatsappSettings]);
   const [discountRules, setDiscountRules] = useState([]);
   // Per-product quantity offers (local/productSlabs.js), active ones, for POS.
   const [productDiscountSlabs, setProductDiscountSlabs] = useState([]);
@@ -15924,6 +15929,7 @@ function WhatsAppSendModal({
   sourceType = "report",
   title = "Send via WhatsApp",
   user,
+  autoSend = false,
 }) {
   const [search, setSearch] = useState("");
   const [manualNumber, setManualNumber] = useState("");
@@ -16017,6 +16023,26 @@ function WhatsAppSendModal({
     }));
     return true;
   };
+  // The WhatsApp log on the cloud keeps every send, the fast ones too: the same request as before,
+  // minus the PDF, sent after WhatsApp has opened so the counter never waits on it. A failure here
+  // loses only the log line, and is written to the diagnostic log.
+  const logWhatsappHandoff = (phoneNumbers, fileName) => {
+    axios.post(`${API_URL}/api/whatsapp/send-document`, {
+      phoneNumbers,
+      caption,
+      documentName: fileName,
+      sourceType,
+      sourceId,
+    }).then((response) => {
+      rememberWhatsappApi(response.data?.configured === false ? false : null);
+    }).catch((logError) => {
+      if (logRefusalMeansApiOn(logError?.response?.status, logError?.response?.data?.message)) {
+        rememberWhatsappApi(true);
+        return;
+      }
+      writeDiagnosticLog("WARN", "whatsapp-handoff-log-failed", { message: logError?.message || String(logError) });
+    });
+  };
   const send = async () => {
     setError("");
     setResults([]);
@@ -16039,8 +16065,31 @@ function WhatsAppSendModal({
     setSending(true);
     setStatus("Generating PDF…");
     let pdfResult = null;
+    // The API is known to be off: no upload to the cloud just to hear that. The PDF goes to the
+    // clipboard and WhatsApp opens at once; the cloud gets the log line afterwards, without the PDF.
+    if (chooseWhatsappRoute({ desktop: isDesktopShell() && !MOBILE_SHELL, apiReady: knownWhatsappApiReady() }) === WHATSAPP_ROUTE.HANDOFF) {
+      try {
+        pdfResult = await generatePdf();
+        const fileName = pdfResult.fileName || documentName;
+        setStatus("Opening WhatsApp…");
+        if (await handOffToWhatsappDesktop(pdfResult, fileName)) {
+          setStatus("");
+          setSending(false);
+          logWhatsappHandoff(normalizedNumbers, fileName);
+          return;
+        }
+        // No hand-off was possible (no number for the first name): the cloud is asked, as before.
+      } catch (handoffError) {
+        if (!pdfResult) {
+          setError(`The PDF could not be made: ${getErrorMessage(handoffError, "try again")}.`);
+          setStatus("");
+          setSending(false);
+          return;
+        }
+      }
+    }
     try {
-      pdfResult = await generatePdf();
+      pdfResult = pdfResult || await generatePdf();
       const fileName = pdfResult.fileName || documentName;
       setStatus("Sending PDF on WhatsApp…");
       const pdfBase64 = await blobToBase64(pdfResult.blob);
@@ -16055,6 +16104,7 @@ function WhatsAppSendModal({
       });
       const responseResults = response.data?.results || [];
       setResults(responseResults);
+      rememberWhatsappApi(response.data?.configured === false ? false : responseResults.some((item) => item.status === "sent") ? true : null);
       if (response.data?.configured === false) {
         if (await handOffToWhatsappDesktop(pdfResult, fileName)) {
           setStatus("");
@@ -16092,6 +16142,16 @@ function WhatsAppSendModal({
       setSending(false);
     }
   };
+  // A bill whose one customer has a number goes straight to the chat (local/whatsappHandoff.js).
+  const autoSendRef = useRef(false);
+  useEffect(() => {
+    if (autoSendRef.current) return;
+    const route = chooseWhatsappRoute({ desktop: isDesktopShell() && !MOBILE_SHELL, apiReady: knownWhatsappApiReady() });
+    if (!shouldAutoSendWhatsapp({ autoSend, route, selectedCount: selectedKeys.size })) return;
+    autoSendRef.current = true;
+    send();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
   return (
     <div className="modal-backdrop">
       <section className="invoice-modal whatsapp-send-modal">
@@ -35017,6 +35077,7 @@ function PaymentReceiptModal({ canWhatsappSend = false, payment, onClose, user }
           <WhatsAppSendModal
             caption={`FroozERP payment receipt for ${payment.account_name || "account"} - ${receiptCurrency.format(paymentAmount)}.`}
             documentName={receiptFileName}
+            autoSend
             generatePdf={() => exportElementToPdf({ element: receiptRef.current, fileName: receiptFileName, mode: "A4", save: false })}
             onClose={() => setWhatsappOpen(false)}
             recipients={receiptRecipients}
@@ -35367,6 +35428,7 @@ function InvoiceModal({ autoPrintMode = null, canCancel = false, canEdit = false
           <WhatsAppSendModal
             caption={invoiceWhatsappMessage()}
             documentName={invoiceFileName()}
+            autoSend
             generatePdf={() => exportInvoicePdf(activePrintMode, false)}
             onClose={() => setWhatsappOpen(false)}
             recipients={invoiceWhatsappRecipients}
