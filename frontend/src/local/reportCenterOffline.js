@@ -28,7 +28,7 @@ const STATEMENT_KEYS = new Set(["balanceSheet", "profitLoss", "cashBookReport"])
 // Load bookkeeping that is not a report and is set explicitly by the caller.
 const BOOKKEEPING_KEYS = new Set([
   "inventoryLoadState", "inventoryLoadError", "dateFrom", "dateTo",
-  "offlineUnavailable", "salesHistoryLoadError", "serverReportsError",
+  "offlineUnavailable", "salesHistoryLoadError", "serverReportsError", "cashBookLoadError",
 ]);
 
 /**
@@ -63,6 +63,7 @@ export const buildLocalOnlyReportsData = (current = {}, {
     inventoryLoadError: "",
     offlineUnavailable: true,
     serverReportsError: "",
+    cashBookLoadError: "",
     dateFrom,
     dateTo,
   };
@@ -90,6 +91,9 @@ export const resolveReportAvailability = (reportId, data = {}, { selfContained =
   }
   if (String(data?.serverReportsError || "").trim() && !OFFLINE_COMPUTED_REPORTS.includes(reportId)) {
     return { available: false, tone: "error", message: `This report could not be loaded from the server: ${data.serverReportsError}` };
+  }
+  if (reportId === "cashBook" && String(data?.cashBookLoadError || "").trim()) {
+    return { available: false, tone: "error", message: `The cash book could not be loaded from the server: ${String(data.cashBookLoadError).trim().replace(/\.$/, "")}. Refresh to try again.` };
   }
   // The server could not work the sheet out; its figures are placeholders, not a sheet of zeroes.
   if (reportId === "balanceSheet" && data?.balanceSheet?.unavailable === true) {

@@ -130,3 +130,13 @@ test("a balance sheet the server could not work out is an error, never a sheet o
   // Only the balance sheet is held back; the other reports from the same load still show.
   assert.deepEqual(resolveReportAvailability("profitLoss", { balanceSheet: { unavailable: true } }), { available: true });
 });
+
+test("a cash book that failed to load is an error, never a book of ₹0.00", () => {
+  const verdict = resolveReportAvailability("cashBook", { cashBookLoadError: "Network Error." });
+  assert.equal(verdict.available, false);
+  assert.equal(verdict.tone, "error");
+  assert.equal(verdict.message, "The cash book could not be loaded from the server: Network Error. Refresh to try again.");
+  assert.equal(resolveReportAvailability("cashBook", { cashBookLoadError: "" }).available, true);
+  // Only the cash book is affected.
+  assert.equal(resolveReportAvailability("profitLoss", { cashBookLoadError: "x" }).available, true);
+});

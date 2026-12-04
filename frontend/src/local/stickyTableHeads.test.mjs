@@ -1,0 +1,47 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { PINNED_BARS, headShift, installStickyTableHeads } from "./stickyTableHeads.js";
+
+test("a heading still on screen below the top bar is not moved", () => {
+  assert.equal(headShift({ naturalTop: 300, headHeight: 40, stickTop: 77, boxBottom: 900 }), 0);
+});
+
+test("a heading scrolled up under the top bar is moved down to sit just under it", () => {
+  // The table's top is 500px above the top bar's bottom edge.
+  assert.equal(headShift({ naturalTop: -423, headHeight: 40, stickTop: 77, boxBottom: 900 }), 500);
+});
+
+test("the heading stops at the table's end instead of running past it", () => {
+  // The table ends at 100, above where the heading would sit (77 to 117): it rides up with the end.
+  assert.equal(headShift({ naturalTop: -600, headHeight: 40, stickTop: 77, boxBottom: 100 }), 660);
+  assert.equal(-600 + 660 + 40, 100);
+});
+
+test("a table scrolled right off the top leaves its heading where it was", () => {
+  assert.equal(headShift({ naturalTop: -2000, headHeight: 40, stickTop: 77, boxBottom: -1960 }), 0);
+});
+
+test("unknown sizes never move anything", () => {
+  assert.equal(headShift({ naturalTop: Number.NaN, headHeight: 40, stickTop: 77, boxBottom: 900 }), 0);
+  assert.equal(headShift({}), 0);
+});
+
+test("headings sit under the top bar, the bill tabs and Stock Inventory's pinned filters", () => {
+  for (const bar of [".topbar", ".pos-bill-tabs", ".sticky-report-filters"]) assert.ok(PINNED_BARS.includes(bar), bar);
+});
+
+test("without a page there is nothing to install", () => {
+  const stop = installStickyTableHeads(null, null);
+  assert.equal(typeof stop, "function");
+  stop();
+});
+
+test("App installs it once, and print and PDF ignore the move", () => {
+  const app = readFileSync(new URL("../App.jsx", import.meta.url), "utf8");
+  assert.match(app, /useEffect\(\(\) => installStickyTableHeads\(document, window\), \[\]\);/);
+  const css = readFileSync(new URL("../App.css", import.meta.url), "utf8");
+  assert.match(css, /\.table-wrap > table > thead th \{\n[^}]*background-color: var\(--card\);\n  transform: translateY\(var\(--head-shift, 0px\)\);/);
+  assert.match(css, /@media print \{\n  \.table-wrap > table > thead th \{\n    transform: none !important;/);
+  assert.match(css, /\.pdf-export-mode \.table-wrap > table > thead th \{\n  transform: none !important;/);
+});
