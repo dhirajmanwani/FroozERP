@@ -414,6 +414,7 @@ import { UNKNOWN_FIGURE, briefingCardFigure, customerDueCard, formatKnownFigure,
 import { UPI_BANK_PAYMENT_MODES, dayBookVoucherLabel, paymentReportTotals, saleGrossAmount, salesHistoryMoneyTotals } from "./local/salesReportTotals";
 import { checkoutFingerprint, heldApprovalFor, resolveCheckoutRef } from "./local/checkoutRetry";
 import { shouldRefreshAfterSync, shouldSyncAfterLocalSale, shouldSyncAfterPurchaseSave } from "./local/syncRefreshPolicy";
+import { POS_DISCOUNT_REFRESH_MS, keepDiscountListIfSame, shouldRefreshPosDiscounts } from "./local/posDiscountRefresh";
 import { lineAddQuantity, lineAddStart } from "./local/cartLineAdd";
 import { EMPTY_PRODUCT_SLAB_DRAFT, bestLineAutoPrice, buildProductSlabPayload, describeLineProductSlab, describeProductSlab, describeProductSlabOffer, describeProductSlabRange, findProductSlabOverlap, groupProductSlabs, lineOwnDiscount, matchProductSlab, productSlabClaim, productSlabDraftFrom, reconcileCartProductSlabs, repriceLineQuantity, validateProductSlabDraft } from "./local/productSlabs";
 import { SCALE_STATES, addScaleWeight, addedWeightMessage, createSteadiness, panEmptiedSince, scaleLineAfterWeight, describeScale, findScalePort, formatKg, isWeighedUnit, nextSteadiness, readSavedScalePort, saveScalePort, scaleLineQuantity, scaleQuantityFor, scaleTargetLine } from "./local/weighingScale";
@@ -4319,7 +4320,9 @@ function App() {
         .then(async (status) => {
           setSyncStatus(status);
           applyCanonicalIdentityFromSync(status);
-          if (!status.lastError) await refreshBusinessDataAfterSync();
+          // Same rule as the timer's sync (local/syncRefreshPolicy.js): a completed pull redraws
+          // even when the push failed.
+          if (shouldRefreshAfterSync(status)) await refreshBusinessDataAfterSync();
           const nextStatus = buildConnectionStatusModel({ backendHealth: health, cloudHealth: nextCloudHealth, deviceRegistration: cloudDeviceRegistration, syncStatus: status, internetAvailable: realInternet, currentUser: userRef.current, localServiceState: localServiceStartupStateRef.current });
           setSyncMessage(nextStatus.syncSummary);
         })
@@ -6394,9 +6397,11 @@ function App() {
   };
 
   /**
-   * POS's discounts, fresh from the server: lot discounts, bill-total slabs, and whether slabs are
-   * on. Used when checkout is refused because a discount changed under the till. Never in Local
-   * Only -- there the till keeps what it has, and nothing is sent.
+   * POS's discounts, fresh from the server: lot discounts, bill-total slabs, product slabs and
+   * whether bill slabs are on. Asked when POS opens and while it stays open (below), and when
+   * checkout is refused because a discount changed under the till. Never in Local Only -- there the
+   * till keeps what it has, and nothing is sent. A list that came back unchanged is kept as it was,
+   * so the cart is not re-priced for nothing (local/posDiscountRefresh.js).
    */
   const reloadPosDiscounts = async () => {
     if (isLocalOnlyConnectivitySelected()) return false;
@@ -6405,16 +6410,55 @@ function App() {
       axios.get(`${API_URL}/settings/discount-rules`),
       axios.get(`${API_URL}/settings`),
     ]);
-    if (lots.status === "fulfilled" && Array.isArray(lots.value.data)) setLotDiscounts(lots.value.data);
-    if (rules.status === "fulfilled" && Array.isArray(rules.value.data)) setDiscountRules(rules.value.data.filter((rule) => rule.active !== false));
+    if (lots.status === "fulfilled" && Array.isArray(lots.value.data)) setLotDiscounts((current) => keepDiscountListIfSame(current, lots.value.data));
+    if (rules.status === "fulfilled" && Array.isArray(rules.value.data)) {
+      const activeRules = rules.value.data.filter((rule) => rule.active !== false);
+      setDiscountRules((current) => keepDiscountListIfSame(current, activeRules));
+    }
     const saleRateSettings = settings.status === "fulfilled" ? settings.value.data?.saleRateSettings : null;
     const freshSlabs = settings.status === "fulfilled" ? settings.value.data?.productDiscountSlabs : null;
-    if (Array.isArray(freshSlabs)) setProductDiscountSlabs(freshSlabs.filter((slab) => slab.active !== false));
+    if (Array.isArray(freshSlabs)) {
+      const activeSlabs = freshSlabs.filter((slab) => slab.active !== false);
+      setProductDiscountSlabs((current) => keepDiscountListIfSame(current, activeSlabs));
+    }
     if (saleRateSettings && typeof saleRateSettings === "object") {
-      setSettingsData((current) => ({ ...current, saleRateSettings: { ...current.saleRateSettings, ...saleRateSettings } }));
+      setSettingsData((current) => {
+        const merged = { ...current.saleRateSettings, ...saleRateSettings };
+        const unchanged = Object.keys(merged).every((key) => merged[key] === current.saleRateSettings?.[key]);
+        return unchanged ? current : { ...current, saleRateSettings: merged };
+      });
     }
     return [lots, rules, settings].every((result) => result.status === "fulfilled");
   };
+
+  // An open POS asks for its discounts itself: when it opens and every 30 s while it stays open.
+  // Before, a discount started or stopped on another computer reached an open POS only with the
+  // refresh after a clean sync -- up to a minute late, and never while sync kept failing -- so the
+  // counter billed the old price (local/posDiscountRefresh.js). Local Only asks nothing.
+  const lastPosDiscountRefreshRef = useRef(0);
+  const reloadPosDiscountsRef = useRef(reloadPosDiscounts);
+  reloadPosDiscountsRef.current = reloadPosDiscounts;
+  useEffect(() => {
+    if (activeView !== "sales" || !user?.id) return undefined;
+    const refreshPosDiscounts = () => {
+      const now = Date.now();
+      if (!shouldRefreshPosDiscounts({
+        view: activeViewRef.current,
+        signedIn: Boolean(userRef.current?.id),
+        localOnly: isLocalOnlyConnectivitySelected(),
+        online: typeof navigator === "undefined" || navigator.onLine !== false,
+        lastRefreshedAt: lastPosDiscountRefreshRef.current,
+        now,
+      })) return;
+      lastPosDiscountRefreshRef.current = now;
+      reloadPosDiscountsRef.current().catch((error) => {
+        writeDiagnosticLog("WARN", "pos-discount-refresh-failed", describeRequestFailure(error, { url: `${API_URL}/lot-discounts` }));
+      });
+    };
+    refreshPosDiscounts();
+    const timer = window.setInterval(refreshPosDiscounts, POS_DISCOUNT_REFRESH_MS);
+    return () => window.clearInterval(timer);
+  }, [activeView, user?.id]);
 
   const loadCustomerPendingBills = async () => {
     try {
