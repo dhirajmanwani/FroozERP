@@ -193,7 +193,7 @@ import { rebateFormulaPreview } from "./local/rebateFormula";
 import { purchaseBillView, purchaseEntryPaymentStatus, purchaseEntrySummary } from "./local/purchaseBillView";
 import { showSignInExitButton } from "./local/exitControls";
 import { purchaseChargeSelections, purchaseChargesPayload, purchaseChargesProblem, typedOtherCharges } from "./local/purchaseCharges";
-import { buildInvoiceLayout, buildInvoiceText } from "./local/invoiceLayout";
+import { buildInvoiceLayout, buildInvoiceText, withTypedCustomerName } from "./local/invoiceLayout";
 import {
   DISTRIBUTION_BOARD_STATUS,
   pendingAllocationLines,
@@ -32492,7 +32492,8 @@ function PosBilling({ onOpenOrders = null, productPhotoIndex = null, canManualRa
           offline_invoice_ref: localSale.offline_invoice_ref,
           sale_date: selectedBillDate,
           bill_datetime: effectiveBillDateTime,
-          customer_name: localSale.customer?.name || "Walk-in Customer",
+          // The name the cashier typed for a walk-in bill, on the receipt only (withTypedCustomerName).
+          customer_name: withTypedCustomerName({ customer_name: localSale.customer?.name || "Walk-in Customer" }, customer).customer_name,
           customer_mobile: localSale.customer?.mobile || "",
           payment_mode: paymentMode,
           amount: localSale.net_total,
@@ -32648,8 +32649,10 @@ function PosBilling({ onOpenOrders = null, productPhotoIndex = null, canManualRa
       // layer uses to refuse a second billing, so the order stayed cancellable and re-billable.
       // The invoice first, then the refresh; a failed refresh is said as such, never as a failed bill.
       setSaveNotice("");
-      setLastInvoice(response.data.sale);
-      onInvoice(response.data.sale, { print: printAfterSave || printSettings.auto_print_after_billing === true });
+      // The receipt greets the walk-in customer by the name typed (the saved sale keeps the walk-in account).
+      const receiptSale = withTypedCustomerName(response.data.sale, customer);
+      setLastInvoice(receiptSale);
+      onInvoice(receiptSale, { print: printAfterSave || printSettings.auto_print_after_billing === true });
       try {
         await onSaved({ sale: response.data.sale });
       } catch (refreshError) {

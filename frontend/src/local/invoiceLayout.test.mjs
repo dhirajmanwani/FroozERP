@@ -10,6 +10,8 @@ import {
   billDiscountLabel,
   buildInvoiceLayout,
   buildInvoiceText,
+  receiptGreeting,
+  withTypedCustomerName,
   calcTextFor,
   formatBillMoney,
   formatBillNumber,
@@ -481,23 +483,40 @@ test("with no payment rows the mode is named and no paid figure is invented", ()
 // Plain text (WhatsApp)
 // ---------------------------------------------------------------------------------------------
 
-test("the text bill has the same structure as the printed one", () => {
+test("the text bill greets the customer and keeps the printed bill's structure", () => {
   const sale = serverSale({
     invoice_discount_amount: "20.00", total_amount: "436.00",
     payments: [{ mode: "CASH", amount: "436.00" }],
   });
   const message = buildInvoiceText(buildInvoiceLayout(sale, settings, { billDate: "27/09/2026", billTime: "10:42 am" }));
-  assert.match(message, /^\*Sample Fruit Shop\*/);
-  assert.match(message, /Bill SAMPLE-0041/);
-  assert.match(message, /Alphonso Mango \(Large\)\n {2}1\.5 Kg x ₹160\.00 = ₹240\.00\n {2}Discount 10%: -₹24\.00/);
-  assert.match(message, /Kiwi\n {2}2 Box x ₹120\.00 = ₹240\.00\n/);
+  assert.match(message, /^Namaste Sample Customer ji 🙏\nThank you for shopping at \*Sample Fruit Shop\*\. Here is your bill\.\n\n🧾 \*Bill SAMPLE-0041\*\n📅 27\/09\/2026, 10:42 am\n/);
+  assert.match(message, /\*Your items\*\n1\. Alphonso Mango \(Large\)\n {4}1\.5 Kg × ₹160\.00 = ₹240\.00\n {4}Discount 10%: -₹24\.00/);
+  assert.match(message, /\n2\. Kiwi\n {4}2 Box × ₹120\.00 = ₹240\.00\n/);
   assert.match(message, /Items total: ₹480\.00/);
   assert.match(message, /Item discount: -₹24\.00\nBill discount: -₹20\.00/);
   assert.match(message, /\*Grand total: ₹436\.00\*/);
   assert.match(message, /Paid · Cash: ₹436\.00/);
-  assert.match(message, /\*You saved ₹44\.00 on this bill\*/);
-  assert.match(message, /Thank you, come again\./);
+  assert.match(message, /🎉 \*You saved ₹44\.00 on this bill\*/);
+  assert.match(message, /The full bill is attached as a PDF\.\nThank you, come again\.\n— \*Sample Fruit Shop\*\n📞 9000000001$/);
+  assert.doesNotMatch(message, /Customer: /, "the name is in the greeting, not a form field");
   assert.doesNotMatch(message, /−/, "plain hyphen minus in text, so it copies anywhere");
+});
+
+test("the greeting uses the customer's name, typed or saved, and never 'Walk-in Customer'", () => {
+  assert.equal(receiptGreeting("Ramesh"), "Namaste Ramesh ji 🙏");
+  assert.equal(receiptGreeting("  Sunita   Sharma "), "Namaste Sunita Sharma ji 🙏");
+  assert.equal(receiptGreeting("Gupta ji"), "Namaste Gupta ji 🙏");
+  assert.equal(receiptGreeting("Walk-in Customer"), "Namaste 🙏");
+  assert.equal(receiptGreeting(""), "Namaste 🙏");
+  const named = buildInvoiceText(buildInvoiceLayout(serverSale({ customer_name: "Ramesh" }), settings));
+  assert.match(named, /^Namaste Ramesh ji 🙏\n/);
+  // A walk-in bill: the saved sale says Walk-in; the typed name is put back for the receipt only.
+  const walkIn = { invoice_no: "1", customer_name: "Walk-in Customer" };
+  assert.equal(withTypedCustomerName(walkIn, { account_id: "", name: "Ramesh" }).customer_name, "Ramesh");
+  assert.equal(walkIn.customer_name, "Walk-in Customer", "the saved sale is not changed");
+  assert.equal(withTypedCustomerName(walkIn, { account_id: "", name: "  " }), walkIn);
+  assert.equal(withTypedCustomerName({ customer_name: "Asha (saved)" }, { account_id: "7", name: "Asha (saved)" }).customer_name, "Asha (saved)");
+  assert.equal(withTypedCustomerName({ customer_name: "Asha" }, { account_id: "", name: "Ramesh" }).customer_name, "Asha", "a sale with its own customer keeps it");
 });
 
 test("a long text bill stays inside WhatsApp's caption limit and keeps its totals", () => {
@@ -600,9 +619,9 @@ test("the WhatsApp caption keeps a combo together and lists its items", () => {
   sale.item_discount_amount = 0.03;
   sale.total_amount = sale.gross_amount - 0.03 + 20;
   const text = buildInvoiceText(buildInvoiceLayout(sale, {}, {}));
-  assert.match(text, /Mixed Juice × 2 = ₹198\.00\n {2}· Orange 3 Kg\n {2}· Pomegranate 0\.5 Kg/);
-  assert.match(text, /Fruit Basket × 1 = ₹190\.00\n {2}· Apple 1 Kg/);
-  assert.doesNotMatch(text, /x ₹(33|196|190)/, "no fruit price for a combo item");
+  assert.match(text, /\d\. Mixed Juice × 2 = ₹198\.00\n {4}· Orange 3 Kg\n {4}· Pomegranate 0\.5 Kg/);
+  assert.match(text, /\d\. Fruit Basket × 1 = ₹190\.00\n {4}· Apple 1 Kg/);
+  assert.doesNotMatch(text, /[x×] ₹(33|196|190)/, "no fruit price for a combo item");
   assert.doesNotMatch(text, /Discount: -₹0\.0/);
   // Trimmed by whole blocks: a combo is never cut in half.
   const short = buildInvoiceText(buildInvoiceLayout(sale, {}, {}), { maxLength: 260 });
