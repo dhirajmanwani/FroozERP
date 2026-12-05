@@ -84,10 +84,70 @@ test("App.jsx: POS keeps its bill in tabs", () => {
   const app = readFileSync(new URL("../App.jsx", import.meta.url), "utf8");
   const pos = app.slice(app.indexOf("function PosBilling("), app.indexOf("function PosLeaveDialog("));
   assert.ok(pos.length > 0);
-  assert.match(pos, /const \[billTabs, setBillTabs\] = useState\(createPosTabs\);/);
+  assert.match(pos, /const \[billTabs, setBillTabs\] = useState\(resumedBills\.state\);/);
   assert.equal((pos.match(/finishPosTab\(/g) || []).length, 1);
   assert.equal((pos.match(/goBackToWaitingBill\(\);/g) || []).length, 2, "both checkout paths go back to the waiting bill");
   assert.match(pos, /onWorkChange\?\.\(\{ cartLines: posTabsLineCount\(billTabs, cart\), saving \}\);/);
   assert.match(pos, /className="pos-bill-tabs" role="tablist"/);
   assert.match(pos, /cart\.length > 0 && canOpenPosTab\(billTabsRef\.current\)/, "a sent order opens beside a half-made bill");
+});
+
+test("leaving POS parks every bill and coming back brings them out as they were", async () => {
+  const { parkPosTabs, parkedPosLineCount, resumePosTabs } = await import("./posTabs.js");
+  const draft = (lines, name = "") => ({ ...emptyPosBillDraft(), cart: lines.map((id) => ({ id })), customer: { ...emptyPosBillDraft().customer, name } });
+  let state = createPosTabs();
+  ({ state } = openPosTab(state, draft(["A", "B"], "Ramesh")));
+  ({ state } = openPosTab(state, draft([])));
+  const open = draft(["C"], "Suresh");
+  const parked = parkPosTabs(state, open);
+  assert.equal(parked.tabs.length, 2, "the empty tab is not kept");
+  assert.equal(parked.activeId, state.activeId);
+  assert.equal(parkedPosLineCount(parked), 3);
+
+  const back = resumePosTabs(parked);
+  assert.equal(back.load, open, "the open bill comes back on the counter");
+  assert.equal(back.state.activeId, state.activeId);
+  assert.equal(back.state.tabs.find((tab) => tab.id === back.state.activeId).draft, null);
+  assert.equal(back.state.tabs[0].draft.customer.name, "Ramesh", "the waiting bill waits in its tab");
+});
+
+test("nothing on POS parks nothing, and POS then opens with one empty tab", async () => {
+  const { parkPosTabs, parkedPosLineCount, resumePosTabs } = await import("./posTabs.js");
+  const state = createPosTabs();
+  assert.equal(parkPosTabs(state, emptyPosBillDraft()), null);
+  assert.equal(parkedPosLineCount(null), 0);
+  const fresh = resumePosTabs(null);
+  assert.equal(fresh.load, null);
+  assert.equal(fresh.state.tabs.length, 1);
+});
+
+test("a bill caught mid-save is left out, so it can never be billed twice", async () => {
+  const { parkPosTabs } = await import("./posTabs.js");
+  let state = createPosTabs();
+  ({ state } = openPosTab(state, { ...emptyPosBillDraft(), cart: [{ id: "A" }] }));
+  const parked = parkPosTabs(state, { ...emptyPosBillDraft(), cart: [{ id: "B" }] }, { dropOpen: true });
+  assert.equal(parked.tabs.length, 1);
+  assert.deepEqual(parked.tabs[0].draft.cart, [{ id: "A" }]);
+  assert.equal(parked.activeId, parked.tabs[0].id, "the waiting bill becomes the open one");
+  assert.equal(parkPosTabs(createPosTabs(), { ...emptyPosBillDraft(), cart: [{ id: "B" }] }, { dropOpen: true }), null);
+});
+
+test("a sent order arriving with POS opens in a new tab beside the parked bills", async () => {
+  const { parkPosTabs, resumePosTabs } = await import("./posTabs.js");
+  const parked = parkPosTabs(createPosTabs(), { ...emptyPosBillDraft(), cart: [{ id: "A" }] });
+  const back = resumePosTabs(parked, { openFresh: true });
+  assert.equal(back.load, null, "the counter starts empty for the order");
+  assert.equal(back.state.tabs.length, 2);
+  assert.deepEqual(back.state.tabs[0].draft.cart, [{ id: "A" }]);
+  assert.equal(back.state.tabs[1].id, back.state.activeId);
+});
+
+test("App.jsx: POS parks its bills as it closes and takes them back as it opens", () => {
+  const app = readFileSync(new URL("../App.jsx", import.meta.url), "utf8");
+  const pos = app.slice(app.indexOf("function PosBilling("), app.indexOf("function PosLeaveDialog("));
+  assert.match(pos, /useState\(\(\) => resumePosTabs\(parkedBills, \{ openFresh:/);
+  assert.match(pos, /parkPosTabs\(billTabsRef\.current, captureBillDraft\(\), \{ dropOpen: saving \}\)/);
+  assert.match(pos, /return \(\) => onPark\?\.\(parkBillsRef\.current\(\)\);/);
+  assert.match(app, /parkedBills=\{parkedPosBillsRef\.current\}\n\s+onPark=\{handlePosPark\}/);
+  assert.match(app, /parkedPosBillsRef\.current = null;\n\s+setPosWork\(\{ cartLines: 0, saving: false \}\);\n\s+\}, \[user\?\.id\]\);/, "a new sign-in never sees the last person's bills");
 });

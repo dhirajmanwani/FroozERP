@@ -98,6 +98,7 @@ const {
 } = require("./saleRateUpdate");
 const discountRules = require("./discounts");
 const purchaseRebate = require("./purchaseRebate");
+const salesMandiTaxRules = require("./salesMandiTax");
 const rebateFormula = require("./rebateFormula");
 const purchaseBillJoin = require("./purchaseBillJoin");
 const supplierDayPayment = require("./supplierDayPayment");
@@ -2827,6 +2828,8 @@ const initializeDatabase = async () => {
     ALTER TABLE payment_settings ADD COLUMN IF NOT EXISTS sales_mandi_tax_customer_scope VARCHAR(40) DEFAULT 'REGISTERED_CUSTOMERS';
     ALTER TABLE payment_settings ADD COLUMN IF NOT EXISTS sales_mandi_tax_product_scope VARCHAR(40) DEFAULT 'ALL_PRODUCTS';
     ALTER TABLE payment_settings ADD COLUMN IF NOT EXISTS sales_mandi_tax_disable_reason TEXT;
+    -- Categories unticked for sales Mandi Tax (5 Dec 2026); empty = every category is taxed.
+    ALTER TABLE payment_settings ADD COLUMN IF NOT EXISTS sales_mandi_tax_excluded_category_ids JSONB NOT NULL DEFAULT '[]'::jsonb;
 
     CREATE TABLE IF NOT EXISTS whatsapp_settings (
       id INTEGER PRIMARY KEY DEFAULT 1 CHECK (id = 1),
@@ -3162,6 +3165,8 @@ const initializeDatabase = async () => {
       created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
     );
     ALTER TABLE waste_entries ADD COLUMN IF NOT EXISTS counter_id INTEGER REFERENCES counters(id);
+    -- The lots a waste entry took its stock from (5 Dec 2026); NULL on entries saved before.
+    ALTER TABLE waste_entries ADD COLUMN IF NOT EXISTS lot_allocations JSONB;
 
     CREATE TABLE IF NOT EXISTS role_permission_settings (
       role_name VARCHAR(80) PRIMARY KEY,
@@ -6267,7 +6272,12 @@ const getSettingsBundle = async (auth, deviceId = "") => {
     businessSettings: businessResult.rows[0] || {},
     saleRateSettings: saleRateResult.rows[0] || {},
     posSettings: posResult.rows[0] || {},
-    paymentSettings: paymentResult.rows[0] || {},
+    // With the unticked categories spelled out, so a counter's POS can match its own products to
+    // them offline (backend/salesMandiTax.js).
+    paymentSettings: {
+      ...(paymentResult.rows[0] || {}),
+      sales_mandi_tax_excluded_categories: await loadMandiTaxExcludedCategories(pool, paymentResult.rows[0]?.sales_mandi_tax_excluded_category_ids),
+    },
     whatsappSettings: {
       enabled: whatsappSettings.enabled === true,
       phone_number_id: whatsappSettings.phone_number_id || "",
@@ -6505,11 +6515,13 @@ const SALES_MANDI_TAX_BASIS = new Set([
 const getSalesMandiTaxConfig = async (client) => {
   const result = await client.query(
     `SELECT enable_sales_mandi_tax, sales_mandi_tax_percent, sales_mandi_tax_basis, sales_mandi_tax_effective_date,
-            sales_mandi_tax_customer_scope, sales_mandi_tax_product_scope, sales_mandi_tax_disable_reason
+            sales_mandi_tax_customer_scope, sales_mandi_tax_product_scope, sales_mandi_tax_disable_reason,
+            sales_mandi_tax_excluded_category_ids
      FROM payment_settings
      WHERE id = 1`
   );
   const settings = result.rows[0] || {};
+  const excludedCategories = await loadMandiTaxExcludedCategories(client, settings.sales_mandi_tax_excluded_category_ids);
   const basis = String(settings.sales_mandi_tax_basis || "NET_AFTER_ALL_DISCOUNTS").toUpperCase();
   const customerScope = String(settings.sales_mandi_tax_customer_scope || "REGISTERED_CUSTOMERS").toUpperCase();
   const productScope = String(settings.sales_mandi_tax_product_scope || "ALL_PRODUCTS").toUpperCase();
@@ -6521,12 +6533,43 @@ const getSalesMandiTaxConfig = async (client) => {
     customerScope: ["REGISTERED_CUSTOMERS", "ALL_CUSTOMERS", "NONE"].includes(customerScope) ? customerScope : "REGISTERED_CUSTOMERS",
     productScope: ["ALL_PRODUCTS", "FRUIT_PRODUCTS", "CATEGORY_CONFIGURED"].includes(productScope) ? productScope : "ALL_PRODUCTS",
     disableReason: settings.sales_mandi_tax_disable_reason || null,
+    excludedCategories,
   };
 };
 
-const calculateSalesMandiTax = ({ grossAmount, itemDiscountAmount, invoiceDiscountAmount, customerAccount, config }) => {
+/**
+ * The categories unticked for sales Mandi Tax, as `{ id, global_id, category_name }` (a counter's
+ * POS matches a product by any of the three; backend/salesMandiTax.js). Ids that no longer name a
+ * category are dropped. An empty list is every category taxed.
+ */
+const loadMandiTaxExcludedCategories = async (client, rawIds) => {
+  const ids = (Array.isArray(rawIds) ? rawIds : []).map(parsePositiveInteger).filter(Boolean);
+  if (ids.length === 0) return [];
+  const result = await client.query(
+    "SELECT id, global_id, category_name FROM product_categories WHERE id = ANY($1::int[]) ORDER BY category_name",
+    [ids]
+  );
+  return result.rows;
+};
+
+const calculateSalesMandiTax = ({ grossAmount: billGross, itemDiscountAmount: billItemDiscount, invoiceDiscountAmount: billInvoiceDiscount, customerAccount, config, billDate = null, lines = [] }) => {
+  // Lines in an unticked category carry none: only the taxed lines, with their share of the bill
+  // discount, are worked on (backend/salesMandiTax.js). With every category ticked these are the
+  // bill's own figures.
+  const figures = salesMandiTaxRules.taxableBillFigures({
+    gross: billGross,
+    itemDiscount: billItemDiscount,
+    invoiceDiscount: billInvoiceDiscount,
+    lines,
+    excluded: config?.excludedCategories,
+  });
+  const grossAmount = figures.gross;
+  const itemDiscountAmount = roundCurrency(figures.gross - figures.subtotalAfterItems);
+  const invoiceDiscountAmount = figures.invoiceDiscount;
   const customerEligible = config?.customerScope === "ALL_CUSTOMERS" || (config?.customerScope === "REGISTERED_CUSTOMERS" && customerAccount && customerAccount.system_account !== true);
-  const eligible = config?.customerScope !== "NONE" && config?.enabled === true && customerEligible && Number(config.rate || 0) > 0;
+  // A bill dated before the tax's effective date carries none (backend/salesMandiTax.js).
+  const inEffect = salesMandiTaxRules.salesMandiTaxInEffect({ effectiveDate: config?.effectiveDate, billDate });
+  const eligible = config?.customerScope !== "NONE" && config?.enabled === true && customerEligible && Number(config.rate || 0) > 0 && inEffect;
   if (!eligible) {
     return {
       taxableAmount: 0,
@@ -6565,6 +6608,7 @@ const calculateSalesMandiTax = ({ grossAmount, itemDiscountAmount, invoiceDiscou
       effective_date: config.effectiveDate,
       customer_scope: config.customerScope,
       product_scope: config.productScope,
+      excluded_categories: (config.excludedCategories || []).map((category) => category.category_name),
       source: "payment_settings",
     },
   };
@@ -7519,7 +7563,7 @@ const buildSalePayload = async (
 
   const productIds = [...new Set(parsedItems.map((item) => item.productId))];
   const productResult = await client.query(
-    "SELECT id, product_name, selling_rate, unit FROM products WHERE id = ANY($1::int[]) AND (active = TRUE OR $2::BOOLEAN) ORDER BY id FOR SHARE",
+    "SELECT id, product_name, selling_rate, unit, category_id, category FROM products WHERE id = ANY($1::int[]) AND (active = TRUE OR $2::BOOLEAN) ORDER BY id FOR SHARE",
     [productIds, allowInactiveProducts]
   );
   if (productResult.rows.length !== productIds.length) {
@@ -7767,6 +7811,8 @@ const buildSalePayload = async (
     invoiceDiscountAmount,
     customerAccount,
     config: salesMandiTaxConfig,
+    billDate,
+    lines: invoiceItems.map((item) => ({ gross: item.grossAmount, discount: item.discountAmount, product: item.product })),
   });
   const taxAmount = salesMandiTax.taxAmount;
   // Charges are priced from the stored charge types, never from the amounts the request carried.
@@ -8672,6 +8718,12 @@ app.put("/settings/payment", async (req, res) => {
     if (salesMandiTaxPercent === null || !SALES_MANDI_TAX_BASIS.has(salesMandiTaxBasis)) {
       return res.status(400).json({ message: "Enter valid sales Mandi Tax settings" });
     }
+    // The categories unticked under "Mandi Tax applies". Absent from the request keeps what is
+    // saved, so an older screen that knows nothing of the ticks does not clear them.
+    const excludedCategoryIdsSent = Array.isArray(req.body.sales_mandi_tax_excluded_category_ids);
+    const excludedCategoryIds = excludedCategoryIdsSent
+      ? [...new Set(req.body.sales_mandi_tax_excluded_category_ids.map(parsePositiveInteger).filter(Boolean))]
+      : null;
     const result = await pool.query(
       `
       UPDATE payment_settings
@@ -8688,6 +8740,7 @@ app.put("/settings/payment", async (req, res) => {
           sales_mandi_tax_product_scope = $11,
           sales_mandi_tax_disable_reason = $12,
           updated_by = $13,
+          sales_mandi_tax_excluded_category_ids = COALESCE($14::jsonb, sales_mandi_tax_excluded_category_ids),
           updated_at = CURRENT_TIMESTAMP
       WHERE id = 1
       RETURNING *
@@ -8706,6 +8759,7 @@ app.put("/settings/payment", async (req, res) => {
         salesMandiTaxProductScope,
         nullableText(req.body.sales_mandi_tax_disable_reason),
         manager.id,
+        excludedCategoryIds === null ? null : JSON.stringify(excludedCategoryIds),
       ]
     );
     return res.json(result.rows[0]);
@@ -28634,7 +28688,7 @@ const createSaleHandler = async (req, res) => {
 
     const productIds = [...new Set(parsedItems.map((item) => item.productId))];
     const productResult = await client.query(
-      "SELECT id, product_name, selling_rate, unit FROM products WHERE id = ANY($1::int[]) AND active = TRUE ORDER BY id FOR SHARE",
+      "SELECT id, product_name, selling_rate, unit, category_id, category FROM products WHERE id = ANY($1::int[]) AND active = TRUE ORDER BY id FOR SHARE",
       [productIds]
     );
     if (productResult.rows.length !== productIds.length) {
@@ -28942,6 +28996,8 @@ const createSaleHandler = async (req, res) => {
       invoiceDiscountAmount,
       customerAccount,
       config: salesMandiTaxConfig,
+      billDate: transactionDate,
+      lines: invoiceItems.map((item) => ({ gross: item.grossAmount, discount: item.discountAmount, product: item.product })),
     });
     const taxAmount = salesMandiTax.taxAmount;
 
@@ -30046,6 +30102,13 @@ const createWasteEntryHandler = async (req, res) => {
     // The desktop sends the product's snapshot id (`product-12`, a uuid global id), not only the
     // server's integer; it used to be refused as "Enter valid waste details".
     const productId = await resolveProductId(client, req.body.product_id);
+    // The lot the waste came from, when one was chosen (5 Dec 2026). Without one the stock comes
+    // from the oldest lot first, as before. A counter names lots by their global id.
+    const lotChosen = req.body.inventory_batch_id !== undefined && req.body.inventory_batch_id !== null && String(req.body.inventory_batch_id).trim() !== "";
+    const chosenLotId = lotChosen ? await resolveInventoryLotId(client, req.body.inventory_batch_id) : null;
+    if (lotChosen && !chosenLotId) {
+      return res.status(404).json({ code: "WASTE_LOT_NOT_FOUND", message: "The lot chosen for this waste was not found. Choose it again." });
+    }
     const quantity = parsePositiveNumber(req.body.quantity);
     const wasteType = normalizeWasteType(req.body.waste_type);
     const branchId = parsePositiveInteger(req.body.branch_id);
@@ -30066,7 +30129,8 @@ const createWasteEntryHandler = async (req, res) => {
     const context = req.v3OperationalContext;
     const batchesResult = await client.query(
       `
-      SELECT id, remaining_qty, COALESCE(effective_cost_per_unit, purchase_rate) AS purchase_rate
+      SELECT id, remaining_qty, COALESCE(effective_cost_per_unit, purchase_rate) AS purchase_rate,
+             COALESCE(NULLIF(TRIM(lot_name), ''), batch_no) AS lot_name, global_id
       FROM inventory_batches
       WHERE product_id = $1
         AND branch_id = $2
@@ -30075,6 +30139,7 @@ const createWasteEntryHandler = async (req, res) => {
         ))
         AND remaining_qty > 0
         AND COALESCE(batch_status, 'ACTIVE') <> 'CANCELLED'
+        AND ($5::INTEGER IS NULL OR id = $5)
       ORDER BY purchase_date, created_at, id
       FOR UPDATE
       `,
@@ -30083,15 +30148,26 @@ const createWasteEntryHandler = async (req, res) => {
         branchId,
         context?.company_id || null,
         context?.operational_location_id || null,
+        chosenLotId,
       ]
     );
     const availableStock = batchesResult.rows.reduce((sum, batch) => sum + Number(batch.remaining_qty), 0);
     if (availableStock < quantity) {
       await client.query("ROLLBACK");
+      if (chosenLotId) {
+        return res.status(409).json({
+          code: "WASTE_LOT_SHORT",
+          message: batchesResult.rows.length
+            ? `That lot has only ${availableStock} left. Enter at most that, or choose another lot.`
+            : "That lot has nothing left of this product here. Choose another lot.",
+        });
+      }
       return res.status(409).json({ message: `Insufficient stock for waste entry. Available quantity: ${availableStock}` });
     }
     let quantityToDeduct = quantity;
     let costAmount = 0;
+    // Which lots the waste took its stock from, kept on the entry so the register can say so.
+    const lotAllocations = [];
     for (const batch of batchesResult.rows) {
       if (quantityToDeduct <= 0) break;
       const deductedQuantity = Math.min(quantityToDeduct, Number(batch.remaining_qty));
@@ -30099,16 +30175,24 @@ const createWasteEntryHandler = async (req, res) => {
         "UPDATE inventory_batches SET remaining_qty = remaining_qty - $1, waste_qty = COALESCE(waste_qty, 0) + $1 WHERE id = $2",
         [deductedQuantity, batch.id]
       );
-      costAmount += roundCurrency(deductedQuantity * Number(batch.purchase_rate));
+      const lotCost = roundCurrency(deductedQuantity * Number(batch.purchase_rate));
+      costAmount += lotCost;
+      lotAllocations.push({
+        inventory_batch_id: batch.id,
+        inventory_batch_global_id: batch.global_id || null,
+        lot_name: batch.lot_name || null,
+        quantity: Math.round(deductedQuantity * 1000) / 1000,
+        cost_amount: lotCost,
+      });
       quantityToDeduct -= deductedQuantity;
     }
     const result = await client.query(
       `
       INSERT INTO waste_entries (
         product_id, waste_date, quantity, waste_type, remarks,
-        cost_amount, branch_id, created_by, company_id, operational_location_id
+        cost_amount, branch_id, created_by, company_id, operational_location_id, lot_allocations
       )
-      VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)
+      VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11::jsonb)
       RETURNING *
       `,
       [
@@ -30116,6 +30200,7 @@ const createWasteEntryHandler = async (req, res) => {
         nullableText(req.body.remarks), roundCurrency(costAmount), branchId, createdBy,
         context?.company_id || null,
         context?.operational_location_id || null,
+        JSON.stringify(lotAllocations),
       ]
     );
     await client.query(

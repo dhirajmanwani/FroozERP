@@ -1,10 +1,13 @@
 /**
- * Leaving POS with a bill on the counter.
+ * Leaving POS while a bill is being saved.
  *
- * The cart lives inside the POS screen, so leaving the screen throws it away. Bills can wait in tabs
- * while POS is open (4 Dec 2026, local/posTabs.js), but not beyond it (the owner chose a question
- * over a parking feature, 24 Oct 2026): before the sidebar, Ctrl K, an Alt key or the Back button
- * takes the cashier elsewhere with fruit on any tab, the app asks. `cartLines` counts every tab.
+ * Bills no longer need a question: since 5 Dec 2026 leaving POS for another module parks every bill
+ * and brings it back on return (local/posTabs.js, parkPosTabs). The owner: "pos he agar billing
+ * chalu he aur module change krta hu toh b vo pos pr vo bill ka section on hi rhna chahiye". (On
+ * 24 Oct 2026 he had chosen a question over parking; this replaces it.)
+ *
+ * One moment still asks: a bill in the middle of being saved. Leaving then would close the screen
+ * that says whether it saved, so the sidebar, Ctrl K, an Alt key or the Back button ask first.
  *
  * The question is an in-app dialog, never a browser box.
  */
@@ -12,19 +15,19 @@
 export const POS_VIEW = "sales";
 
 export const POS_LEAVE_PROMPT = Object.freeze({
-  title: "Leave POS?",
-  message: "Every bill in progress will be cleared.",
-  stay: "Stay",
-  leave: "Leave",
+  title: "Bill is still saving",
+  message: "Wait a moment for this bill to finish saving. Your other bills stay on POS.",
+  stay: "Wait",
+  leave: "Leave anyway",
 });
 
 /**
- * True when going from `activeView` to `nextView` would clear a bill in progress. `nextView` may be
- * null for "somewhere else" (the Back and Forward buttons, which do not know where they lead).
+ * True when going from `activeView` to `nextView` would leave POS while a bill is being saved.
+ * `nextView` may be null for "somewhere else" (the Back and Forward buttons). Bills on the counter
+ * never ask: they are parked and come back.
  */
-export const shouldConfirmLeavingPos = ({ activeView, nextView = null, cartLines = 0 } = {}) => {
+export const shouldConfirmLeavingPos = ({ activeView, nextView = null, saving = false } = {}) => {
   if (activeView !== POS_VIEW) return false;
   if (nextView === POS_VIEW) return false;
-  const lines = Number(cartLines);
-  return Number.isFinite(lines) && lines > 0;
+  return saving === true;
 };

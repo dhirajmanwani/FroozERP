@@ -131,7 +131,7 @@ import { RETURN_INVOICE_DEFAULT_DAYS, buildSaleReturnDraft, filterReturnInvoices
 import { CHECKOUT_GATE, cartEntryFits, cartLineProblem, chargeRefusalProblem, checkoutDateReasonDialog, checkoutGateDialog, checkoutGateRefusal, describeMandiTaxPanel, describeSavedBillRefreshFailure, editLineAmount, editedBillDateTime, lotLeftAfterCart, lotTapQuantity, resolveDateOverrideReason, resolvePosBillDateTime, saleEditTotals } from "./local/posCheckout";
 import { billDateHint, counterQuantityWithUnit, invoiceCloseLabel, lotShortMessage, orderSavedText, ordersNeedCheckingText, posRateLabel, posTileStockLine, returnInvoiceOptionLabel, returnItemsText, shouldShowLotFilters } from "./local/counterScreens";
 import { POS_LEAVE_PROMPT, shouldConfirmLeavingPos } from "./local/posLeaveGuard";
-import { POS_TAB_LIMIT, canOpenPosTab, closePosTab, createPosTabs, emptyPosBillDraft, finishPosTab, openPosTab, posTabCloseQuestion, posTabLabel, posTabsLineCount, switchPosTab } from "./local/posTabs";
+import { POS_TAB_LIMIT, canOpenPosTab, closePosTab, emptyPosBillDraft, finishPosTab, openPosTab, parkPosTabs, parkedPosLineCount, posTabCloseQuestion, posTabLabel, posTabsLineCount, resumePosTabs, switchPosTab } from "./local/posTabs";
 import { canRetireDeviceId, normalizeMachineFingerprint, previousIdsNote, retireDeviceConfirmText, waitingIdsNote } from "./local/deviceBoxes";
 import { DASHBOARD_BLOCKS, DEFAULT_DASHBOARD_ORDER, dashboardDropIndex, isDefaultDashboardOrder, moveDashboardBlock, nudgeDashboardBlock, readDashboardOrder, writeDashboardOrder } from "./local/dashboardLayout";
 import { PRICE_LIST_SHARE_ROUTE, PRICE_LIST_SHARE_TIMEOUT_MS, PRICE_LIST_STATUS, buildPriceList, buildPriceListHeader, choosePriceListShareRoute, parseWhatsappGroupInvite, priceListCaption, priceListCopySaveOutcome, priceListFileName, priceListGroupLink, priceListGroupOutcome, readLastPreparedOn, readPriceListGroup, readPriceListSchedule, shouldPreparePriceList, writeLastPreparedOn, writePriceListGroup, writePriceListSchedule } from "./local/dailyPriceList";
@@ -407,7 +407,7 @@ import { lotBillRows, lotBillSupplierDiffers, lotEditRequest, lotFromPurchaseBil
 import { canOfferPartyLink, combinePartyRows, defaultSetOffAmount, isSetOffPayment, partyBalanceLine, partyBalanceShort, partyBalanceWords, partyLinkCandidates, partyLinkRequest, partyPaymentShortcut, setOffRefusal } from "./local/partyLinks";
 import { PENDING_BILL_MANAGER_NOTE, accountMasterTypeOptions, accountPaymentShortcut, accountTabsFor, allowedPaymentAction, branchesScreenPlan, mayReadReports, canEditAccountRow, canManagePendingPurchaseBills, canSeeCompletedBills, permissionMatrixDraft, defaultAccountMasterType, isRateManagerRole, missingArrivalRateMessage, purchaseEntryPlan, resolveAccountPermissions, resolveModuleAccess } from "./local/rolePermissions";
 import { findPurchaseSupplier, findSaleCustomer, overpaymentWarning, paymentBalancePreview, resolveOutstandingPresentation, supplierLedgerKey } from "./local/accountsPresentation";
-import { productStockKeyResolver, wasteEntryProductId } from "./local/wasteStock";
+import { describeWasteLots, productStockKeyResolver, wasteEntryProductId, wasteLotChoices } from "./local/wasteStock";
 import { UNDRAWN_TRANSFER_ACTION_NOTE, crateAllocationsForApproval, drawableTransferActions, transferActionId, transferItemsForSend } from "./local/distributionWrites";
 import { buildLocalOnlyReportsData, reportFlagsAfterServerLoad, resolveReportAvailability, shouldReloadReportsOnReconnect } from "./local/reportCenterOffline";
 import { UNKNOWN_FIGURE, briefingCardFigure, customerDueCard, formatKnownFigure, insightCardValue, formatChartRupees, pickDashboardMetric, presentSignedFigure, unavailableBriefingNote } from "./local/figurePresentation";
@@ -415,6 +415,7 @@ import { UPI_BANK_PAYMENT_MODES, dayBookVoucherLabel, paymentReportTotals, saleG
 import { checkoutFingerprint, heldApprovalFor, resolveCheckoutRef } from "./local/checkoutRetry";
 import { shouldRefreshAfterSync, shouldSyncAfterLocalSale, shouldSyncAfterPurchaseSave } from "./local/syncRefreshPolicy";
 import { POS_DISCOUNT_REFRESH_MS, keepDiscountListIfSame, shouldRefreshPosDiscounts } from "./local/posDiscountRefresh";
+import { salesMandiTaxInEffect, taxableBillFigures } from "./local/salesMandiTax";
 import { lineAddQuantity, lineAddStart } from "./local/cartLineAdd";
 import { EMPTY_PRODUCT_SLAB_DRAFT, bestLineAutoPrice, buildProductSlabPayload, describeLineProductSlab, describeProductSlab, describeProductSlabOffer, describeProductSlabRange, findProductSlabOverlap, groupProductSlabs, lineOwnDiscount, matchProductSlab, productSlabClaim, productSlabDraftFrom, reconcileCartProductSlabs, repriceLineQuantity, validateProductSlabDraft } from "./local/productSlabs";
 import { SCALE_STATES, addScaleWeight, addedWeightMessage, createSteadiness, panEmptiedSince, scaleLineAfterWeight, describeScale, findScalePort, formatKg, isWeighedUnit, nextSteadiness, readSavedScalePort, saveScalePort, scaleLineQuantity, scaleQuantityFor, scaleTargetLine } from "./local/weighingScale";
@@ -2111,6 +2112,10 @@ const defaultPaymentSettings = {
   sales_mandi_tax_customer_scope: "REGISTERED_CUSTOMERS",
   sales_mandi_tax_product_scope: "ALL_PRODUCTS",
   sales_mandi_tax_disable_reason: "",
+  // Categories unticked under "Mandi Tax applies" (server row ids); empty = every category.
+  sales_mandi_tax_excluded_category_ids: [],
+  // The same, spelled out by the server for POS to match products against (local/salesMandiTax.js).
+  sales_mandi_tax_excluded_categories: [],
 };
 
 const defaultWhatsappSettings = {
@@ -3055,9 +3060,8 @@ function App() {
    */
   const [posWork, setPosWork] = useState({ cartLines: 0, saving: false });
   /*
-   * "Leave POS? Every bill in progress will be cleared." Leaving the POS screen throws its cart away
-   * and there is no held bill, so the sidebar, Ctrl K, the Alt keys and Back/Forward ask first
-   * (local/posLeaveGuard.js). Holds where the cashier was going: { view } or { history }.
+   * Leaving POS while a bill is being saved asks first (local/posLeaveGuard.js); bills on the counter
+   * never ask, they are parked and come back. Holds where the cashier was going: { view } or { history }.
    */
   const [posLeavePrompt, setPosLeavePrompt] = useState(null);
   const [backupBusy, setBackupBusy] = useState(false);
@@ -3066,6 +3070,23 @@ function App() {
       current.cartLines === next.cartLines && current.saving === next.saving ? current : next
     ));
   }, []);
+  /*
+   * Bills parked while another module is open (owner, 5 Dec 2026; local/posTabs.js, parkPosTabs).
+   * POS hands them here as it closes and takes them back as it opens. Memory only: signing out or
+   * closing the app clears them, and they still count as work in progress for an update.
+   */
+  const parkedPosBillsRef = useRef(null);
+  const handlePosPark = useCallback((parked) => {
+    parkedPosBillsRef.current = parked;
+    const cartLines = parkedPosLineCount(parked);
+    setPosWork((current) => (current.cartLines === cartLines && current.saving === false ? current : { cartLines, saving: false }));
+  }, []);
+  // Another person signing in never finds the last person's bills waiting on POS.
+  useEffect(() => {
+    if (!parkedPosBillsRef.current) return;
+    parkedPosBillsRef.current = null;
+    setPosWork({ cartLines: 0, saving: false });
+  }, [user?.id]);
   const handleBackupBusyChange = useCallback((busy) => {
     setBackupBusy((current) => (current === busy ? current : busy));
   }, []);
@@ -10508,7 +10529,7 @@ function App() {
     // in the dialog, which comes back here with `posLeaveConfirmed`. Back/Forward (`fromHistory`)
     // has already moved the page: the top bar's arrows ask before moving, and asking again here
     // would leave the address naming one screen while another is shown.
-    if (!posLeaveConfirmed && !fromHistory && shouldConfirmLeavingPos({ activeView, nextView: view, cartLines: posWork.cartLines })) {
+    if (!posLeaveConfirmed && !fromHistory && shouldConfirmLeavingPos({ activeView, nextView: view, saving: posWork.saving })) {
       setCommandPaletteOpen(false);
       setPosLeavePrompt({ view });
       return;
@@ -11316,7 +11337,7 @@ function App() {
                 aria-label="Back"
                 className="chrome-button"
                 disabled={navPosition.index <= 0}
-                onClick={() => (shouldConfirmLeavingPos({ activeView, cartLines: posWork.cartLines }) ? setPosLeavePrompt({ history: "back" }) : window.history.back())}
+                onClick={() => (shouldConfirmLeavingPos({ activeView, saving: posWork.saving }) ? setPosLeavePrompt({ history: "back" }) : window.history.back())}
                 title="Back"
                 type="button"
               >
@@ -11326,7 +11347,7 @@ function App() {
                 aria-label="Forward"
                 className="chrome-button"
                 disabled={navPosition.index >= navPosition.max}
-                onClick={() => (shouldConfirmLeavingPos({ activeView, cartLines: posWork.cartLines }) ? setPosLeavePrompt({ history: "forward" }) : window.history.forward())}
+                onClick={() => (shouldConfirmLeavingPos({ activeView, saving: posWork.saving }) ? setPosLeavePrompt({ history: "forward" }) : window.history.forward())}
                 title="Forward"
                 type="button"
               >
@@ -12537,6 +12558,8 @@ function App() {
           {activeView === "sales" && (
             <PosBilling
               onWorkChange={handlePosWorkChange}
+              parkedBills={parkedPosBillsRef.current}
+              onPark={handlePosPark}
               productPhotoIndex={productPhotoIndex}
               chargeTypes={chargeTypes}
               // Combos are sold from the counter app only (v1); the browser POS shows no combo tabs.
@@ -23352,6 +23375,8 @@ function WasteManagementModule({ entries, inventory, loadState = { status: "idle
   const loadFailed = loadState.status === "failed";
   const [draft, setDraft] = useState({
     product_id: "",
+    // The lot the fruit came from; "" takes it from the oldest lot first, as it always has.
+    inventory_batch_id: "",
     quantity: "",
     waste_type: "DAAGI",
     waste_date: toDateKey(new Date()),
@@ -23381,6 +23406,8 @@ function WasteManagementModule({ entries, inventory, loadState = { status: "idle
   const [wasteNotice, showWasteNotice, clearWasteNotice] = useSaveNotice();
   const wasteProducts = products.filter((product) => product.active !== false);
   const draftProduct = wasteProducts.find((product) => String(product.id) === String(draft.product_id)) || null;
+  // The chosen product's lots with stock, oldest first (local/wasteStock.js).
+  const draftLots = wasteLotChoices({ inventory, products, productId: draft.product_id, unit: draftProduct?.unit });
   // One save at a time: a double click used to record the same waste twice and take the stock twice.
   const [wasteSaving, runWasteSave] = useSaveInFlight();
   const saveWaste = () => runWasteSave(async () => {
@@ -23404,12 +23431,14 @@ function WasteManagementModule({ entries, inventory, loadState = { status: "idle
         // The id exactly as picked: the snapshot's "product-12" was NaN under Number(). The server
         // resolves a global id or alias to its row.
         product_id: wasteEntryProductId(draft.product_id),
+        // Only a lot the cashier chose is sent; none takes the oldest lot first on the server.
+        inventory_batch_id: draft.inventory_batch_id || undefined,
         quantity: Number(draft.quantity || 0),
         branch_id: user.branch_id,
         created_by: user.id,
       });
       await axios.post(`${API_URL}/api/v3/waste-entries`, wasteWrite.body, wasteWrite.config);
-      setDraft({ product_id: "", quantity: "", waste_type: "DAAGI", waste_date: toDateKey(new Date()), remarks: "" });
+      setDraft({ product_id: "", inventory_batch_id: "", quantity: "", waste_type: "DAAGI", waste_date: toDateKey(new Date()), remarks: "" });
       // Saved; a list that does not refresh afterwards is a warning, not a failed save.
       const refresh = await onReload().then(() => "", (error) => getErrorMessage(error, "the list did not refresh"));
       const saved = `${savedWords} recorded as ${savedType}. The stock is reduced.`;
@@ -23420,13 +23449,19 @@ function WasteManagementModule({ entries, inventory, loadState = { status: "idle
   });
   return (
     <section className="settings-layout">
-      <ModuleCard eyebrow="Record waste" title="Fruit taken off the shelf" onChange={clearWasteNotice} subtitle="Daagi, sampling, personal use or anything else. Stock goes down straight away, from the oldest lot first.">
+      <ModuleCard eyebrow="Record waste" title="Fruit taken off the shelf" onChange={clearWasteNotice} subtitle="Daagi, sampling, personal use or anything else. Stock goes down straight away, from the lot you choose (oldest lot first when none is chosen).">
         <div className="form-grid supplier-form-grid">
           <Field label={<RequiredLabel>Product</RequiredLabel>}>
-            <select autoFocus id="waste-product" value={draft.product_id} onChange={(event) => setDraft({ ...draft, product_id: event.target.value })}>
+            <select autoFocus id="waste-product" value={draft.product_id} onChange={(event) => setDraft({ ...draft, product_id: event.target.value, inventory_batch_id: "" })}>
               <option value="">Choose a product</option>
               {/* "—" when this product's stock is not known here, never "Stock 0" (logic E). */}
               {wasteProducts.map((product) => <option key={product.id} value={product.id}>{wasteProductOptionLabel(product, stockByProduct.get(canonicalInventoryId(product.id)))}</option>)}
+            </select>
+          </Field>
+          <Field label="Lot">
+            <select disabled={!draft.product_id} id="waste-lot" value={draft.inventory_batch_id} onChange={(event) => setDraft({ ...draft, inventory_batch_id: event.target.value })}>
+              <option value="">{draft.product_id && draftLots.length === 0 ? "No lot with stock here" : "Oldest lot first"}</option>
+              {draftLots.map((lot) => <option key={lot.id} value={lot.id}>{lot.label}</option>)}
             </select>
           </Field>
           <Field label={<RequiredLabel>{draftProduct ? `Quantity (${unitDisplayName(draftProduct.unit)})` : "Quantity"}</RequiredLabel>}><input id="waste-quantity" min="0" step="0.001" type="number" value={draft.quantity} onChange={(event) => setDraft({ ...draft, quantity: event.target.value })} /></Field>
@@ -23453,25 +23488,30 @@ function WasteManagementModule({ entries, inventory, loadState = { status: "idle
           )) : loadFailed ? <div className="empty-inline">{MISSING_VALUE}</div> : <div className="empty-inline">No waste entries yet.</div>}
         </div>
       </ModuleCard>
-      <ModuleCard eyebrow="History" title="Waste register" subtitle="Each entry's quantity and what that fruit cost to buy. The waste reports are built from these.">
+      <ModuleCard eyebrow="History" title="Waste register" subtitle="Each entry's lot, quantity and what that fruit cost to buy. The waste reports are built from these.">
         {loadFailed && (
           <div className="error-banner" role="alert">
             {loadState.message || "The waste entries could not be loaded."}{" "}
             <button className="secondary-button" onClick={() => onReload().catch(() => null)}>Try again</button>
           </div>
         )}
-        <DataTable headers={markNumericColumns(["Date", "Product", "Type", "Quantity", "Cost", "Notes"])}>
-          {entries.map((entry) => (
+        <DataTable headers={markNumericColumns(["Date", "Product", "Lot", "Type", "Quantity", "Cost", "Notes"])}>
+          {entries.map((entry) => {
+            // Entries saved before 5 Dec 2026 never recorded their lot: "Not recorded", never a guess.
+            const lots = describeWasteLots(entry, entry.unit);
+            return (
             <tr key={entry.id}>
               <td>{formatDisplayDate(entry.waste_date)}</td>
               <td className="primary-cell">{entry.product_name}</td>
+              <td className={lots.recorded ? undefined : "waste-lot-unrecorded"}>{lots.text}</td>
               <td><span className="tag">{labelFor("wasteType", entry.waste_type)}</span></td>
               <td>{formatQuantityWithUnit(entry.quantity, entry.unit)}</td>
               <td>{currency.format(Number(entry.cost_amount || 0))}</td>
               <td>{entry.remarks || MISSING_VALUE}</td>
             </tr>
-          ))}
-          {entries.length === 0 && !loadFailed && <tr><td className="empty-cell" colSpan={6}>No waste entries yet. Record one above.</td></tr>}
+            );
+          })}
+          {entries.length === 0 && !loadFailed && <tr><td className="empty-cell" colSpan={7}>No waste entries yet. Record one above.</td></tr>}
         </DataTable>
       </ModuleCard>
     </section>
@@ -27404,6 +27444,23 @@ function PaymentSettingsSection({ canManage, onReload, paymentSettings: storedPa
     : storedPaymentSettings), [storedPaymentSettings]);
   const { draft, updateDraft, resetDraft } = useSettingsDraft(paymentSettings, defaultPaymentSettings);
   const paymentSave = useSettingsSave();
+  // Every category with a "Mandi Tax applies" tick (owner, 5 Dec 2026). Read from the server, whose
+  // row ids the setting stores; a counter's own list names categories by other ids.
+  const [taxCategories, setTaxCategories] = useState({ status: "loading", rows: [], message: "" });
+  const loadTaxCategories = useCallback(() => {
+    setTaxCategories((current) => ({ ...current, status: "loading", message: "" }));
+    return axios.get(`${API_URL}/product-categories`).then(
+      (response) => setTaxCategories({ status: "ready", rows: Array.isArray(response.data) ? response.data : [], message: "" }),
+      (error) => setTaxCategories({ status: "failed", rows: [], message: getErrorMessage(error, "The categories could not be loaded.") }),
+    );
+  }, []);
+  useEffect(() => { loadTaxCategories(); }, [loadTaxCategories]);
+  const excludedCategoryIds = (Array.isArray(draft.sales_mandi_tax_excluded_category_ids) ? draft.sales_mandi_tax_excluded_category_ids : []).map(String);
+  const toggleTaxCategory = (categoryId, taxed) => {
+    const id = String(categoryId);
+    const next = taxed ? excludedCategoryIds.filter((value) => value !== id) : [...new Set([...excludedCategoryIds, id])];
+    updateDraft("sales_mandi_tax_excluded_category_ids", next.map(Number).filter((value) => Number.isInteger(value) && value > 0));
+  };
   const save = () => paymentSave.run(async () => {
     await axios.put(`${API_URL}/settings/payment`, { ...draft, updated_by: user.id });
     return settingsSavedNotice("Payment and tax settings", await settleSettingsSave(onReload, resetDraft));
@@ -27431,13 +27488,6 @@ function PaymentSettingsSection({ canManage, onReload, paymentSettings: storedPa
             <option value="NONE">Not Applicable</option>
           </select>
         </Field>
-        <Field label="Product / Category Applicability">
-          <select disabled={!canManage} value={draft.sales_mandi_tax_product_scope || "ALL_PRODUCTS"} onChange={(event) => updateDraft("sales_mandi_tax_product_scope", event.target.value)}>
-            <option value="ALL_PRODUCTS">All Products</option>
-            <option value="FRUIT_PRODUCTS">Fruit Products Only</option>
-            <option value="CATEGORY_CONFIGURED">Category configured separately</option>
-          </select>
-        </Field>
         <Field label="Sales Mandi Tax Basis">
           <select disabled={!canManage} value={draft.sales_mandi_tax_basis || "NET_AFTER_ALL_DISCOUNTS"} onChange={(event) => updateDraft("sales_mandi_tax_basis", event.target.value)}>
             <option value="GROSS_BEFORE_DISCOUNTS">Gross item value before discounts</option>
@@ -27446,6 +27496,27 @@ function PaymentSettingsSection({ canManage, onReload, paymentSettings: storedPa
           </select>
         </Field>
         <Field label="Effective Date"><input disabled={!canManage} type="date" value={draft.sales_mandi_tax_effective_date ? toDateKey(draft.sales_mandi_tax_effective_date) : ""} onChange={(event) => updateDraft("sales_mandi_tax_effective_date", event.target.value)} /></Field>
+        <div className="mandi-tax-categories" role="group" aria-label="Mandi Tax applies to these categories">
+          <span className="field-label">Mandi Tax applies to these categories</span>
+          {taxCategories.status === "loading" && <p className="form-note">Loading categories…</p>}
+          {taxCategories.status === "failed" && (
+            <p className="form-note inline-error" role="alert">
+              {taxCategories.message} <button className="secondary-button compact-button" onClick={loadTaxCategories} type="button">Try again</button>
+            </p>
+          )}
+          {taxCategories.status === "ready" && taxCategories.rows.length === 0 && <p className="form-note">No categories yet. Every item is taxed.</p>}
+          {taxCategories.status === "ready" && taxCategories.rows.length > 0 && (
+            <div className="mandi-tax-category-list">
+              {taxCategories.rows.map((category) => (
+                <label className="check-field" key={category.id}>
+                  <input checked={!excludedCategoryIds.includes(String(category.id))} disabled={!canManage} type="checkbox" onChange={(event) => toggleTaxCategory(category.id, event.target.checked)} />
+                  <span>{category.category_name}{category.active === false ? " (inactive)" : ""}</span>
+                </label>
+              ))}
+            </div>
+          )}
+          <p className="form-note">Untick a category and its items carry no Mandi Tax on a bill. Items with no category are taxed.</p>
+        </div>
         <Field label="Disable / Not Applicable Reason"><textarea disabled={!canManage || draft.enable_sales_mandi_tax === true} placeholder="Required when Mandi Tax is not applicable for this business." value={draft.sales_mandi_tax_disable_reason || ""} onChange={(event) => updateDraft("sales_mandi_tax_disable_reason", event.target.value)} /></Field>
         {draft.enable_upi_qr_on_invoice === true && !draft.business_upi_id && <p className="form-note stock-low">Please add UPI ID in Settings to show QR code.</p>}
         {draft.enable_sales_mandi_tax === true && Number(draft.sales_mandi_tax_percent || 0) <= 0 && <p className="form-note stock-low">Enter a Mandi Tax rate before saving registered-customer sales with tax.</p>}
@@ -31233,7 +31304,7 @@ const newCartLineId = () => {
   return `pos-line-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
 };
 
-function PosBilling({ onOpenOrders = null, productPhotoIndex = null, canManualRateOverride = false, canPosDateOverride = false, chargeTypes = [], combos = null, comboProblems = null, packing = null, onPackingShortages, connectivityMode, counterScope = null, customers = [], deviceInfo = {}, discountRules = [], lotDiscounts = [], productSlabs = [], inventory, onConfigureMandiTax, onDiscountsStale, onInvoice, onSaved, onSeedConsumed, onWorkChange, offlineMode = false, orders = [], paymentSettings = {}, posSettings = {}, printSettings = {}, products, refreshToken = 0, saleRateSettings = {}, seedCart = null, shortcutsPaused = false, syncInBackground, user }) {
+function PosBilling({ onOpenOrders = null, productPhotoIndex = null, canManualRateOverride = false, canPosDateOverride = false, chargeTypes = [], combos = null, comboProblems = null, packing = null, onPackingShortages, connectivityMode, counterScope = null, customers = [], deviceInfo = {}, discountRules = [], lotDiscounts = [], productSlabs = [], inventory, onConfigureMandiTax, onDiscountsStale, onInvoice, onPark, onSaved, onSeedConsumed, onWorkChange, offlineMode = false, orders = [], parkedBills = null, paymentSettings = {}, posSettings = {}, printSettings = {}, products, refreshToken = 0, saleRateSettings = {}, seedCart = null, shortcutsPaused = false, syncInBackground, user }) {
   /**
    * The charges this bill has picked: which charge, how much of it, and how many.
    *
@@ -31370,7 +31441,10 @@ function PosBilling({ onOpenOrders = null, productPhotoIndex = null, canManualRa
   // Bill tabs (owner, 4 Dec 2026; local/posTabs.js): one bill per tab, like a browser. The open
   // bill stays in this screen's state; the others wait as drafts. Every bill counts as work in
   // progress, so leaving POS still asks while any tab has fruit on it.
-  const [billTabs, setBillTabs] = useState(createPosTabs);
+  // Bills parked when POS was left for another module come back as they were (local/posTabs.js).
+  // A sent order arriving with POS opens in a new tab beside them. Read once, as POS opens.
+  const [resumedBills] = useState(() => resumePosTabs(parkedBills, { openFresh: Array.isArray(seedCart?.lines) && seedCart.lines.length > 0 }));
+  const [billTabs, setBillTabs] = useState(resumedBills.state);
   const billTabsRef = useRef(billTabs);
   const commitBillTabs = (state) => {
     billTabsRef.current = state;
@@ -31496,6 +31570,18 @@ function PosBilling({ onOpenOrders = null, productPhotoIndex = null, canManualRa
     commitBillTabs(state);
     applyBillDraft(load);
   };
+  /*
+   * Another module opened: every bill on POS is parked with the app and comes back when POS opens
+   * again (owner, 5 Dec 2026; local/posTabs.js). A bill caught mid-save is left out, so it can never
+   * come back and be billed twice; leaving while it saves is asked first (local/posLeaveGuard.js).
+   */
+  const parkBillsRef = useRef(null);
+  parkBillsRef.current = () => parkPosTabs(billTabsRef.current, captureBillDraft(), { dropOpen: saving });
+  useEffect(() => {
+    if (resumedBills.load) applyBillDraft(resumedBills.load);
+    return () => onPark?.(parkBillsRef.current());
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   /**
    * Load a cart prepared from a sent order.
@@ -31733,7 +31819,6 @@ function PosBilling({ onOpenOrders = null, productPhotoIndex = null, canManualRa
     // Line by line, each rounded to the paisa, the way the server adds the bill up.
     const gross = billGross(cart);
     const itemDiscount = cart.reduce((sum, item) => sum + Number(item.discount_amount || 0), 0);
-    const subtotalAfterItemDiscounts = Math.max(gross - itemDiscount, 0);
     // One matching rule shared with the server (local/discounts.js): measured on the bill before
     // item discounts, capped at the bill after them, the most money off wins. A FIXED combo is
     // already an offer at its own price, so its lines are left out of both (`slabBase`).
@@ -31763,14 +31848,25 @@ function PosBilling({ onOpenOrders = null, productPhotoIndex = null, canManualRa
     const basis = String(paymentSettings.sales_mandi_tax_basis || "NET_AFTER_ALL_DISCOUNTS").toUpperCase();
     const customerScope = String(paymentSettings.sales_mandi_tax_customer_scope || "REGISTERED_CUSTOMERS").toUpperCase();
     const customerEligible = customerScope === "ALL_CUSTOMERS" || (customerScope === "REGISTERED_CUSTOMERS" && Boolean(customer.account_id) && customer.system_account !== true);
-    const taxEligible = customerScope !== "NONE" && paymentSettings.enable_sales_mandi_tax === true && customerEligible && Number(paymentSettings.sales_mandi_tax_percent || 0) > 0;
+    // A bill dated before the tax's effective date carries none (local/salesMandiTax.js).
+    const taxInEffect = salesMandiTaxInEffect({ effectiveDate: paymentSettings.sales_mandi_tax_effective_date, billDate: billDateKey });
+    const taxEligible = customerScope !== "NONE" && paymentSettings.enable_sales_mandi_tax === true && customerEligible && Number(paymentSettings.sales_mandi_tax_percent || 0) > 0 && taxInEffect;
+    // Lines in a category unticked for Mandi Tax carry none (local/salesMandiTax.js); with every
+    // category ticked these are the bill's own figures.
+    const taxFigures = taxableBillFigures({
+      gross,
+      itemDiscount,
+      invoiceDiscount: invoiceDiscountAmount,
+      lines: cart.map((item) => ({ gross: lineGross(item), discount: item.discount_amount, product: findInventoryProduct(products, item.product_id) })),
+      excluded: paymentSettings.sales_mandi_tax_excluded_categories,
+    });
     const taxableAmount = taxEligible
       ? Math.max(
           basis === "GROSS_BEFORE_DISCOUNTS"
-            ? gross
+            ? taxFigures.gross
             : basis === "AFTER_ITEM_DISCOUNT"
-              ? subtotalAfterItemDiscounts
-              : subtotalAfterItemDiscounts - invoiceDiscountAmount,
+              ? taxFigures.subtotalAfterItems
+              : taxFigures.subtotalAfterItems - taxFigures.invoiceDiscount,
           0
         )
       : 0;
@@ -31812,7 +31908,7 @@ function PosBilling({ onOpenOrders = null, productPhotoIndex = null, canManualRa
       itemCount: cartItemCount(cart),
       discountRule,
     };
-  }, [billDiscountInput.mode, billDiscountInput.value, cart, chargeSelections, chargeTypes, customer.account_id, customer.system_account, discountRules, mixedPayments, paymentMode, paymentSettings.enable_sales_mandi_tax, paymentSettings.sales_mandi_tax_basis, paymentSettings.sales_mandi_tax_percent, saleRateSettings.bill_level_slab_discount_enabled]);
+  }, [billDateKey, billDiscountInput.mode, billDiscountInput.value, cart, chargeSelections, chargeTypes, customer.account_id, customer.system_account, discountRules, mixedPayments, paymentMode, paymentSettings.enable_sales_mandi_tax, paymentSettings.sales_mandi_tax_basis, paymentSettings.sales_mandi_tax_effective_date, paymentSettings.sales_mandi_tax_excluded_categories, paymentSettings.sales_mandi_tax_percent, products, saleRateSettings.bill_level_slab_discount_enabled]);
 
   // More than 5% off an item, or the bill discount taking the whole bill over 5%, needs an Owner or
   // Admin (local/discounts.js). Worked out from the cart and the bill discount as they are now.
@@ -31848,6 +31944,9 @@ function PosBilling({ onOpenOrders = null, productPhotoIndex = null, canManualRa
     percent: Number(paymentSettings.sales_mandi_tax_percent || 0),
     registered: registeredCustomerSelected,
     appliedRate: totals.mandiTaxRate,
+    startsOn: salesMandiTaxInEffect({ effectiveDate: paymentSettings.sales_mandi_tax_effective_date, billDate: billDateKey })
+      ? ""
+      : formatDisplayDate(paymentSettings.sales_mandi_tax_effective_date),
   });
 
   const getLotLabel = (lot) => lot ? [lot.lot_name || lot.batch_no, lot.lot_size].filter(Boolean).join(" / ") : "Oldest lot first";
@@ -33725,6 +33824,7 @@ function PosBilling({ onOpenOrders = null, productPhotoIndex = null, canManualRa
             </span>
           </div>
           {mandiTaxPanel.walkInNote && <p className="form-note">Mandi Tax is not applicable for the official Walk-in Customer by default.</p>}
+          {mandiTaxPanel.notYet && <p className="form-note">Mandi Tax starts from {formatDisplayDate(paymentSettings.sales_mandi_tax_effective_date)} (Settings). This bill is dated before that, so it carries none.</p>}
           {mandiTaxPanel.disabled && <p className="form-note">Mandi Tax is disabled in Settings for {mandiTaxPanel.salesLabel}. Enable it only if this business rule applies.</p>}
           {mandiTaxPanel.needsConfiguration && (
             <div className="warning-action-row">
@@ -34061,8 +34161,8 @@ function PosBilling({ onOpenOrders = null, productPhotoIndex = null, canManualRa
 }
 
 /**
- * "Leave POS?" asked before a bill in progress is thrown away (local/posLeaveGuard.js). An in-app
- * dialog, never a browser box. Stay is focused, so Enter or Esc keeps the bill.
+ * Asked when POS is left while a bill is being saved (local/posLeaveGuard.js). An in-app dialog,
+ * never a browser box. Wait is focused, so Enter or Esc stays on POS.
  */
 function PosLeaveDialog({ onLeave, onStay }) {
   return (
@@ -34508,14 +34608,23 @@ function SaleEditModal({ canSaleDateEdit = false, chargeTypes = [], connectivity
   const basis = String(paymentSettings.sales_mandi_tax_basis || "NET_AFTER_ALL_DISCOUNTS").toUpperCase();
   const editCustomerScope = String(paymentSettings.sales_mandi_tax_customer_scope || "REGISTERED_CUSTOMERS").toUpperCase();
   const editCustomerTaxEligible = editCustomerScope === "ALL_CUSTOMERS" || (editCustomerScope === "REGISTERED_CUSTOMERS" && Boolean(customer.account_id) && customer.system_account !== true);
-  const editTaxEligible = editCustomerScope !== "NONE" && paymentSettings.enable_sales_mandi_tax === true && editCustomerTaxEligible && Number(paymentSettings.sales_mandi_tax_percent || 0) > 0;
+  const editTaxEligible = editCustomerScope !== "NONE" && paymentSettings.enable_sales_mandi_tax === true && editCustomerTaxEligible && Number(paymentSettings.sales_mandi_tax_percent || 0) > 0
+    && salesMandiTaxInEffect({ effectiveDate: paymentSettings.sales_mandi_tax_effective_date, billDate });
+  // Lines in a category unticked for Mandi Tax carry none, as on POS (local/salesMandiTax.js).
+  const editTaxFigures = taxableBillFigures({
+    gross,
+    itemDiscount,
+    invoiceDiscount: Number(invoiceDiscount || 0),
+    lines: items.map((item) => ({ gross: lineGross(item), discount: item.discount_amount, product: findInventoryProduct(products, item.product_id) })),
+    excluded: paymentSettings.sales_mandi_tax_excluded_categories,
+  });
   const taxableAmount = editTaxEligible
     ? Math.max(
         basis === "GROSS_BEFORE_DISCOUNTS"
-          ? gross
+          ? editTaxFigures.gross
           : basis === "AFTER_ITEM_DISCOUNT"
-            ? subtotalAfterItemDiscounts
-            : subtotalAfterItemDiscounts - Number(invoiceDiscount || 0),
+            ? editTaxFigures.subtotalAfterItems
+            : editTaxFigures.subtotalAfterItems - editTaxFigures.invoiceDiscount,
         0
       )
     : 0;
