@@ -14676,6 +14676,12 @@ td.wrap-cell {
   white-space: nowrap;
 }
 
+/* A quantity like "100.000 Kg" never splits mid-number, even at Extra Large text. */
+.purchase-finder-table td.purchase-items-cell span {
+  word-break: normal;
+  overflow-wrap: break-word;
+}
+
 .purchase-finder-table tr.is-cancelled td {
   color: var(--ink-faint);
 }

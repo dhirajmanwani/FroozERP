@@ -411,7 +411,7 @@ import { describeWasteLots, productStockKeyResolver, wasteEntryProductId, wasteL
 import { UNDRAWN_TRANSFER_ACTION_NOTE, crateAllocationsForApproval, drawableTransferActions, transferActionId, transferItemsForSend } from "./local/distributionWrites";
 import { buildLocalOnlyReportsData, reportFlagsAfterServerLoad, resolveReportAvailability, shouldReloadReportsOnReconnect } from "./local/reportCenterOffline";
 import { UNKNOWN_FIGURE, briefingCardFigure, customerDueCard, formatKnownFigure, insightCardValue, formatChartRupees, pickDashboardMetric, presentSignedFigure, unavailableBriefingNote } from "./local/figurePresentation";
-import { UPI_BANK_PAYMENT_MODES, dayBookVoucherLabel, paymentReportTotals, saleGrossAmount, salesHistoryMoneyTotals } from "./local/salesReportTotals";
+import { UPI_BANK_PAYMENT_MODES, dayBookVoucherLabel, paymentModeInOut, paymentReportTotals, reportExpensesOrUnknown, reportWasteCostOrUnknown, saleGrossAmount, salePaymentAmountIn, salesCashAfterExpenses, salesHistoryMoneyTotals } from "./local/salesReportTotals";
 import { checkoutFingerprint, heldApprovalFor, resolveCheckoutRef } from "./local/checkoutRetry";
 import { shouldRefreshAfterSync, shouldSyncAfterLocalSale, shouldSyncAfterPurchaseSave } from "./local/syncRefreshPolicy";
 import { POS_DISCOUNT_REFRESH_MS, keepDiscountListIfSame, shouldRefreshPosDiscounts } from "./local/posDiscountRefresh";
@@ -4769,6 +4769,7 @@ function App() {
     const profitTile = todayProfitTile({
       profit: metrics.todayProfit,
       expenses: metrics.todayExpenses,
+      waste: metrics.todayWaste,
       profitNote: supplierDashboard.profitNote,
       missingNote: missing,
       format: (number) => currency.format(number),
@@ -12216,7 +12217,7 @@ function App() {
                           {canManagePendingPurchaseBills(user.role) ? (
                             <div className="button-row table-actions-row">
                               <button className="table-action" disabled={purchase.purchase_status === "CANCELLED" || Boolean(changeBlock)} onClick={() => editPurchase(purchase)} title={changeBlock || undefined}>{itemCount > 1 ? "Edit bill" : "Edit"}</button>
-                              {purchase.purchase_bill_status === "BILL_PENDING" && <button className="primary-button compact-button" disabled={purchase.purchase_status === "CANCELLED"} onClick={() => completePendingPurchase(purchase)}>Complete bill</button>}
+                              {purchase.purchase_bill_status === "BILL_PENDING" && <button className="primary-button compact-button" disabled={purchase.purchase_status === "CANCELLED"} onClick={() => completePendingPurchase(purchase)}>Bill received</button>}
                               {itemCount > 1 && <button aria-label={`Cancel only ${purchase.product_name || "this fruit"} on bill #${purchase.id}`} className="danger-text-button" disabled={purchase.purchase_status === "CANCELLED"} onClick={() => cancelPurchaseFruit(purchase)} title="The other fruits stay on the bill">Cancel this fruit</button>}
                               <button className="danger-text-button" disabled={purchase.purchase_status === "CANCELLED"} onClick={() => cancelPurchase(purchase)}>{itemCount > 1 ? "Cancel whole bill" : "Cancel"}</button>
                             </div>
@@ -12458,7 +12459,7 @@ function App() {
                     {purchaseSaveBusy
                       ? "Saving…"
                       : purchaseCompleting
-                        ? "Complete bill"
+                        ? "Save bill received"
                         : purchaseBillStatus === "BILL_PENDING"
                           ? editingPurchaseId ? "Save arrival changes" : "Save stock arrival"
                           : editingPurchaseId ? "Save correction" : "Save purchase"}
@@ -16812,7 +16813,7 @@ const matchesPendingBillSearch = (values, search) => {
 
 // A pending arrival with several fruits is corrected through Complete bill (a rate, quantity or
 // Take off per fruit); Edit is for a bill that is complete.
-const PENDING_SEVERAL_FRUITS_NOTE = "Use Complete bill to correct each fruit or take one off.";
+const PENDING_SEVERAL_FRUITS_NOTE = "Use Bill received to correct each fruit or take one off.";
 
 const CUSTOMER_PAYMENT_MODES = Object.freeze([["CASH", "Cash"], ["UPI", "UPI"], ["CARD", "Card"], ["BANK_TRANSFER", "Bank transfer"]]);
 
@@ -16979,11 +16980,14 @@ function PurchaseFinder({
                 {bill.value === null ? MISSING_VALUE : currency.format(bill.value)}
                 {bill.value !== null && bill.valueIsEstimate && <small className="cell-note">Estimate</small>}
               </td>
-              <td><span className={cancelled ? "stock-low" : pending ? "origin-rate" : "stock-ok"}>{bill.statusWords}</span></td>
+              <td>
+                <span className={cancelled ? "stock-low" : bill.status === "COMPLETED" ? "stock-ok" : "origin-rate"}>{bill.statusWords}</span>
+                {bill.paymentNote && <small className="cell-note">{bill.paymentNote}</small>}
+              </td>
               <td>
                 <div className="button-row table-actions-row">
                   {!pending && <button className="table-action" onClick={() => setViewingBill(bill)} type="button">View bill</button>}
-                  {canManage && pending && <button className="primary-button compact-button" onClick={() => act(onComplete, bill)} type="button">Complete bill</button>}
+                  {canManage && pending && <button className="primary-button compact-button" onClick={() => act(onComplete, bill)} type="button">Bill received</button>}
                   {canManage && !cancelled && <button className="table-action" disabled={Boolean(changeBlock)} onClick={() => act(onEdit, bill)} title={changeBlock || undefined} type="button">{bill.itemCount > 1 ? "Edit bill" : "Edit"}</button>}
                   {canManage && !cancelled && <button className="table-action" onClick={() => act(onAddItem, bill)} type="button">Add item</button>}
                   {canManage && !cancelled && <button className="danger-text-button" onClick={() => onCancel(bill.items[0])} type="button">Cancel</button>}
@@ -20437,15 +20441,9 @@ function ReportsModule({ accounts = [], loadPackingStock = null, canCancelSales,
   const saleCustomerLabel = (row) => isWalkInSaleRow(row) ? officialWalkInCustomerName : (row.customer_name || "Unassigned Customer");
   const saleUserKey = (row) => String(row.created_by_user_id || row.created_by || row.user_id || row.sold_by_user_id || row.created_by_name || row.sold_by || "UNKNOWN");
   const saleUserLabel = (row) => row.created_by_name || row.sold_by || (saleUserKey(row) === "UNKNOWN" ? "Unknown User" : saleUserKey(row));
-  const salePayments = (row) => {
-    if (Array.isArray(row.payments) && row.payments.length) return row.payments;
-    if (Array.isArray(row.payment_allocations) && row.payment_allocations.length) return row.payment_allocations;
-    return [{ mode: row.payment_mode || "UNKNOWN", amount: Number(row.total_amount || row.net_total || 0) }];
-  };
-  const salePaymentAmount = (row, modes) => salePayments(row).reduce((sum, payment) => {
-    const mode = String(payment.mode || payment.payment_mode || "").toUpperCase();
-    return modes.has(mode) ? sum + Number(payment.amount || payment.payment_amount || 0) : sum;
-  }, 0);
+  // One rule for every money total on this screen (local/salesReportTotals.js): reversed payments
+  // of an offline-edited bill are left out.
+  const salePaymentAmount = (row, modes) => salePaymentAmountIn(row, [...modes]);
   const saleItemNarration = (item) => {
     const lot = item.lot_name || "No Lot Number";
     const qty = Number(item.quantity || 0).toLocaleString("en-IN", { maximumFractionDigits: 3 });
@@ -20565,7 +20563,8 @@ function ReportsModule({ accounts = [], loadPackingStock = null, canCancelSales,
       if (salesFilters.customerMode === "CUSTOM" && salesFilters.selectedCustomers.length > 0 && !salesFilters.selectedCustomers.includes(customerKey)) return false;
       if (salesFilters.product && String(item.product_id || item.product_name || "") !== salesFilters.product) return false;
       if (salesFilters.lot && String(item.inventory_batch_id || item.lot_name || "") !== salesFilters.lot) return false;
-      if (salesFilters.paymentMode && row.payment_mode !== salesFilters.paymentMode) return false;
+      // A mixed bill is kept when any part of it was paid this way (it was dropped, and its cash with it).
+      if (salesFilters.paymentMode && row.payment_mode !== salesFilters.paymentMode && !(salePaymentAmountIn(row, [salesFilters.paymentMode]) > 0)) return false;
       const userKey = saleUserKey(row);
       if (salesFilters.userMode === "SINGLE" && salesFilters.user && userKey !== salesFilters.user) return false;
       if (salesFilters.userMode === "CUSTOM" && salesFilters.selectedUsers.length > 0 && !salesFilters.selectedUsers.includes(userKey)) return false;
@@ -20660,12 +20659,16 @@ function ReportsModule({ accounts = [], loadPackingStock = null, canCancelSales,
         };
         group.invoices.add(row.id);
         group.item_lines += itemRows.length;
-        group.gross_total += saleGrossAmount(row);
-        group.net_total += Number(row.net_total || row.total_amount || 0);
-        group.cash_total += salePaymentAmount(row, new Set(["CASH"]));
-        group.upi_bank_total += salePaymentAmount(row, new Set(UPI_BANK_PAYMENT_MODES));
-        if (String(row.payment_mode || "").toUpperCase() === "CREDIT") {
-          group.credit_total += Number(row.net_total || row.total_amount || 0);
+        // A cancelled bill is listed (Status "All bills" or "Cancelled") but is no money: the header
+        // agrees with the tiles above it, which leave cancelled bills out.
+        if (saleStatusLabel(row) !== "Cancelled") {
+          group.gross_total += saleGrossAmount(row);
+          group.net_total += Number(row.net_total || row.total_amount || 0);
+          group.cash_total += salePaymentAmount(row, new Set(["CASH"]));
+          group.upi_bank_total += salePaymentAmount(row, new Set(UPI_BANK_PAYMENT_MODES));
+          if (String(row.payment_mode || "").toUpperCase() === "CREDIT") {
+            group.credit_total += Number(row.net_total || row.total_amount || 0);
+          }
         }
         for (const item of itemRows) {
           const unit = normalizeSaleUnit(item.unit);
@@ -20999,10 +21002,14 @@ function ReportsModule({ accounts = [], loadPackingStock = null, canCancelSales,
         // days' profit against the whole period's expenses.
         const profit = totalOf(rows, "total_profit");
         const tiles = [["Sales", money(totalOf(rows, "total_sales")), true], ["Cash", money(totalOf(rows, "cash_sales"))], ["UPI", money(totalOf(rows, "upi_sales"))], ["Profit before expenses", money(profit)]];
-        const wholePeriod = Array.isArray(data.salesReport) && rows.length === data.salesReport.length && Array.isArray(data.expenseReport);
+        const expenseRows = reportExpensesOrUnknown(data);
+        const wholePeriod = Array.isArray(data.salesReport) && rows.length === data.salesReport.length && Array.isArray(expenseRows);
         if (!wholePeriod) return tiles;
-        const expenses = totalOf(data.expenseReport.filter((row) => row.status !== "CANCELLED"), "amount");
-        return [...tiles, ["Expenses", money(expenses)], ["Profit after expenses", money(profit - expenses), true]];
+        const expenses = totalOf(expenseRows.filter((row) => row.status !== "CANCELLED"), "amount");
+        // Waste at cost comes off too, the same rule as Profit & Loss (local/salesReportTotals.js).
+        const waste = reportWasteCostOrUnknown(data);
+        if (waste === undefined) return [...tiles, ["Expenses", money(expenses)], ["Waste", UNKNOWN_FIGURE], ["Profit after expenses and waste", UNKNOWN_FIGURE, true]];
+        return [...tiles, ["Expenses", money(expenses)], ["Waste", money(waste)], ["Profit after expenses and waste", money(profit - expenses - waste), true]];
       },
       headers: ["Date", "Transactions", "Sales", "Cash", "UPI", "Bank/Card", "Cost", "Profit before expenses"],
       render: (row) => <tr key={row.sale_date}><td>{formatDisplayDate(row.sale_date)}</td><td>{row.transaction_count}</td><td>{money(row.total_sales)}</td><td>{money(row.cash_sales)}</td><td>{money(row.upi_sales)}</td><td>{money(row.bank_card_sales)}</td><td>{money(row.total_cost)}</td><ProfitCell format={money} value={row.total_profit} /></tr>,
@@ -21033,11 +21040,21 @@ function ReportsModule({ accounts = [], loadPackingStock = null, canCancelSales,
         // `gross_amount` (it read the net figure) -- over the invoices on screen, and for one shown
         // only in part, over the items shown (local/salesReportTotals.js).
         const { cash: totalCash, upiBank: totalUpiBank, gross: grossTotal } = salesHistoryMoneyTotals(activeInvoices, { itemGross: saleItemGross });
+        // Cash from sales less cash expenses over the same dates, only when every sale of the period is
+        // on screen (local/salesReportTotals.js).
+        const narrowed = Boolean(search.trim() || salesFilters.date || salesFilters.status !== "ACTIVE" || salesFilters.customerMode !== "ALL" || salesFilters.userMode !== "ALL" || salesFilters.product || salesFilters.lot || salesFilters.paymentMode);
+        const afterExpenses = salesCashAfterExpenses({ cashFromSales: totalCash, expenses: reportExpensesOrUnknown(data), narrowed });
+        const cashTiles = afterExpenses.narrowed
+          ? [["Cash after expenses", "Clear filters to see"]]
+          : afterExpenses.unknown
+            ? [["Cash after expenses", data.offlineUnavailable ? "Expenses need internet" : "Expenses not loaded"]]
+            : [["Cash expenses", money(afterExpenses.cashExpenses)], ["Cash after expenses", money(afterExpenses.cashAfter), true]];
         return [
           ["Total Quantity", combineSaleQuantityGroups(activeRows), true],
           ["Invoices", invoiceCount],
           ["Item Lines", number(itemLineCount)],
-          ["Total Cash", money(totalCash)],
+          ["Cash from sales", money(totalCash)],
+          ...cashTiles,
           ["Total UPI / Bank", money(totalUpiBank)],
           ["Gross Total", money(grossTotal)],
         ];
@@ -21286,7 +21303,7 @@ function ReportsModule({ accounts = [], loadPackingStock = null, canCancelSales,
       summary: (rows) => {
         const totals = paymentReportTotals(rows);
         // A set-off (customer and supplier of one firm settled against each other) moved no money.
-        return [["Payments", money(totals.payments), true], ["Rebates", money(totals.rebates)], ["Cancelled", money(totals.cancelled)], ...(totals.setOff ? [["Set-off (no cash)", money(totals.setOff)]] : []), ["Entries", totals.entries]];
+        return [["Received from customers", money(totals.received), true], ["Paid to suppliers", money(totals.paid), true], ["Rebates", money(totals.rebates)], ["Cancelled", money(totals.cancelled)], ...(totals.setOff ? [["Set-off (no cash)", money(totals.setOff)]] : []), ["Entries", totals.entries]];
       },
       headers: ["Date", "Type", "Party", "Payment", "Rebate", "Mode", "Status", "Reference"],
       render: (row, index) => <tr key={`${row.payment_date}-${index}`}><td>{row.payment_date}</td><td>{labelFor("transactionType", row.payment_type)}</td><td className="primary-cell">{row.party_name}</td><td>{money(row.payment_amount)}</td><td>{money(row.rebate_amount)}</td><td>{labelFor("paymentMode", row.payment_mode)}</td><td>{row.cancelled ? "Cancelled" : "Active"}</td><td>{row.reference_number || MISSING_VALUE}</td></tr>,
@@ -21294,7 +21311,10 @@ function ReportsModule({ accounts = [], loadPackingStock = null, canCancelSales,
     paymentModeSummary: {
       title: "Payment Mode Summary",
       rows: filterRows(data.paymentModeSummary),
-      summary: (rows) => [["Total Amount", money(totalOf(rows, "total_amount")), true], ["Transactions", number(totalOf(rows, "transaction_count"))], ["Modes", new Set(rows.map((row) => row.payment_mode)).size]],
+      summary: (rows) => {
+        const flow = paymentModeInOut(rows);
+        return [["Money in", money(flow.moneyIn), true], ["Money out", money(flow.moneyOut), true], ["In minus out", money(flow.net)], ["Transactions", number(totalOf(rows, "transaction_count"))], ["Modes", new Set(rows.map((row) => row.payment_mode)).size]];
+      },
       headers: ["Date", "Source", "Payment Mode", "Transactions", "Total Amount"],
       render: (row, index) => <tr key={`${row.transaction_date}-${row.source}-${row.payment_mode}-${index}`}><td>{formatDisplayDate(row.transaction_date)}</td><td>{labelFor("transactionType", row.source)}</td><td><span className="tag">{labelFor("paymentMode", row.payment_mode)}</span></td><td>{row.transaction_count}</td><td className="primary-cell">{money(row.total_amount)}</td></tr>,
     },
@@ -21413,12 +21433,15 @@ function ReportsModule({ accounts = [], loadPackingStock = null, canCancelSales,
         })(),
         { section: "Result", particular: "Gross Profit", amount: Number(data.profitLoss?.grossProfit || 0), emphasis: true },
         ...(Array.isArray(data.profitLoss?.expenseCategories) ? data.profitLoss.expenseCategories : []).map((row) => ({ section: "Expenses", particular: row.category, amount: -Number(row.amount || 0) })),
+        // Fruit thrown away, at what it cost: a loss taken off net profit (5 Dec 2026).
+        ...(Number(data.profitLoss?.wasteLoss || 0) ? [{ section: "Expenses", particular: "Waste (stock thrown away)", amount: -Number(data.profitLoss.wasteLoss) }] : []),
         { section: "Result", particular: Number(data.profitLoss?.netProfit || 0) < 0 ? "Net Loss" : "Net Profit", amount: Number(data.profitLoss?.netProfit || 0), emphasis: true },
       ].filter(matchesSearch),
       summary: () => [
         ["Sales Revenue", money(data.profitLoss?.salesRevenue), true],
         ["Gross Profit", money(data.profitLoss?.grossProfit)],
         ["Total Expenses", money(data.profitLoss?.expenses)],
+        ["Waste", money(data.profitLoss?.wasteLoss)],
         [Number(data.profitLoss?.netProfit || 0) < 0 ? "Net Loss" : "Net Profit", money(Math.abs(Number(data.profitLoss?.netProfit || 0)))],
       ],
       headers: ["Section", "Particulars", "Amount"],
@@ -21463,7 +21486,7 @@ function ReportsModule({ accounts = [], loadPackingStock = null, canCancelSales,
     expenseReport: {
       title: "Expense Report",
       rows: filterRows(data.expenseReport),
-      summary: (rows) => [["Total Expenses", money(totalOf(rows.filter((row) => row.status !== "CANCELLED"), "amount")), true], ["Cash", money(totalOf(rows.filter((row) => row.payment_mode === "CASH" && row.status !== "CANCELLED"), "amount"))], ["UPI", money(totalOf(rows.filter((row) => row.payment_mode === "UPI" && row.status !== "CANCELLED"), "amount"))], ["Cancelled", money(totalOf(rows.filter((row) => row.status === "CANCELLED"), "amount"))]],
+      summary: (rows) => [["Total Expenses", money(totalOf(rows.filter((row) => row.status !== "CANCELLED"), "amount")), true], ["Cash", money(totalOf(rows.filter((row) => row.payment_mode === "CASH" && row.status !== "CANCELLED"), "amount"))], ["UPI", money(totalOf(rows.filter((row) => row.payment_mode === "UPI" && row.status !== "CANCELLED"), "amount"))], ["Bank / Card", money(totalOf(rows.filter((row) => !["CASH", "UPI"].includes(row.payment_mode) && row.status !== "CANCELLED"), "amount"))], ["Cancelled", money(totalOf(rows.filter((row) => row.status === "CANCELLED"), "amount"))]],
       headers: ["Date", "Category", "Paid To", "Payment Mode", "Amount", "Reference", "Remarks", "Status"],
       render: (row) => <tr className={row.status === "CANCELLED" ? "muted-row" : ""} key={row.id}><td>{formatDisplayDate(row.expense_date)}</td><td className="primary-cell">{row.category}</td><td>{row.paid_to || row.vendor_name || MISSING_VALUE}</td><td>{labelFor("paymentMode", row.payment_mode)}</td><td>{money(row.amount)}</td><td>{row.reference_number || MISSING_VALUE}</td><td>{row.remarks || row.cancellation_reason || MISSING_VALUE}</td><td><span className={row.status === "CANCELLED" ? "stock-low" : "stock-ok"}>{labelFor("recordStatus", row.status || "ACTIVE")}</span></td></tr>,
     },
@@ -21516,7 +21539,9 @@ function ReportsModule({ accounts = [], loadPackingStock = null, canCancelSales,
     const cogs = costOfGoods.cogs;
     const grossProfit = Number(pl.grossProfit ?? (totalIncome - cogs));
     const totalExpenses = amount("expenses");
-    const netProfit = Number(pl.netProfit ?? (grossProfit - totalExpenses));
+    // Fruit thrown away, at cost: taken off net profit after the expenses (5 Dec 2026).
+    const wasteLoss = amount("wasteLoss");
+    const netProfit = Number(pl.netProfit ?? (grossProfit - totalExpenses - wasteLoss));
     const expenseCategories = Array.isArray(pl.expenseCategories) ? pl.expenseCategories : [];
     const knownExpenseLabels = [
       ["Rent", ["rent"]],
@@ -21544,7 +21569,7 @@ function ReportsModule({ accounts = [], loadPackingStock = null, canCancelSales,
     if (otherExpenses > 0) {
       expenseRows.push({ category: "Other Expenses", amount: otherExpenses });
     }
-    const hasTransactions = [salesRevenue, otherIncome, purchaseCost, mandiTax, freightCharges, labourCharges, otherPurchaseCharges, supplierRebateReceived, totalExpenses].some((value) => Math.abs(Number(value || 0)) > 0);
+    const hasTransactions = [salesRevenue, otherIncome, purchaseCost, mandiTax, freightCharges, labourCharges, otherPurchaseCharges, supplierRebateReceived, totalExpenses, wasteLoss].some((value) => Math.abs(Number(value || 0)) > 0);
     const periodFrom = data.dateFrom || customRange.date_from || MISSING_VALUE;
     const periodTo = data.dateTo || customRange.date_to || MISSING_VALUE;
     return (
@@ -21579,6 +21604,10 @@ function ReportsModule({ accounts = [], loadPackingStock = null, canCancelSales,
           <h3>LESS: EXPENSES</h3>
           {expenseRows.length > 0 ? expenseRows.map((row) => profitLossLine(row.category, row.amount, { indent: true })) : <div className="pl-empty-note" data-report-note="">No expenses recorded for this period.</div>}
           {profitLossLine("TOTAL EXPENSES", totalExpenses, { total: true })}
+        </section>
+        <section className="pl-section">
+          <h3>LESS: WASTE</h3>
+          {profitLossLine("Stock thrown away (at cost)", wasteLoss, { total: true })}
         </section>
         <section className={`pl-section pl-net-section ${netProfit >= 0 ? "pl-net-profit" : "pl-net-loss"}`}>
           {profitLossLine(netProfit >= 0 ? "NET PROFIT" : "NET LOSS", netProfit, { highlight: true, positive: netProfit >= 0 })}

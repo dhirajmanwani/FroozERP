@@ -17,21 +17,52 @@ import { formatQuantityWithUnit } from "./stockScreens.js";
 export const PURCHASE_FINDER_STATUSES = Object.freeze([
   Object.freeze({ value: "ALL", label: "All" }),
   Object.freeze({ value: "PENDING", label: "Bill pending" }),
-  Object.freeze({ value: "COMPLETED", label: "Completed" }),
+  Object.freeze({ value: "RECEIVED", label: "Bill received" }),
+  Object.freeze({ value: "COMPLETED", label: "Completed (paid)" }),
   Object.freeze({ value: "CANCELLED", label: "Cancelled" }),
 ]);
 
 const text = (value) => String(value ?? "").trim();
 const upper = (value) => text(value).toUpperCase();
 
-/** "PENDING", "COMPLETED" or "CANCELLED" for one bill (its first row carries the header). */
-export const purchaseFinderStatus = (bill) => {
-  if (upper(bill?.purchase_status) === "CANCELLED") return "CANCELLED";
-  return upper(bill?.purchase_bill_status) === "BILL_PENDING" ? "PENDING" : "COMPLETED";
+const finiteOrNull = (value) => {
+  if (value === null || value === undefined || value === "") return null;
+  const number = Number(value);
+  return Number.isFinite(number) ? number : null;
 };
 
-const STATUS_WORDS = Object.freeze({ PENDING: "Bill pending", COMPLETED: "Completed", CANCELLED: "Cancelled" });
-export const purchaseFinderStatusWords = (status) => STATUS_WORDS[status] || STATUS_WORDS.COMPLETED;
+/**
+ * What is still to pay on a bill: a number (0 = fully paid), or null when it cannot be told (the
+ * list came from this computer while offline, or the server could not read the supplier's bills).
+ * `bill_open_amount` comes from `GET /purchases`.
+ */
+export const purchaseBillOpenAmount = (bill) => finiteOrNull(bill?.bill_open_amount);
+
+/**
+ * "PENDING", "RECEIVED", "COMPLETED" or "CANCELLED" for one bill (its first row carries the header).
+ *
+ * Three steps (5 Dec 2026, the owner: "complete bill ka matlab hota hai ki jo payment liya vo poora
+ * ho gaya"): Bill pending = the fruit came, the supplier's bill has not; Bill received = the bill
+ * is in, money is still to pay (or not known); Completed = fully paid. A bill whose payment cannot
+ * be told stays "Bill received", never "Completed".
+ */
+export const purchaseFinderStatus = (bill) => {
+  if (upper(bill?.purchase_status) === "CANCELLED") return "CANCELLED";
+  if (upper(bill?.purchase_bill_status) === "BILL_PENDING") return "PENDING";
+  return purchaseBillOpenAmount(bill) === 0 ? "COMPLETED" : "RECEIVED";
+};
+
+const STATUS_WORDS = Object.freeze({ PENDING: "Bill pending", RECEIVED: "Bill received", COMPLETED: "Completed (paid)", CANCELLED: "Cancelled" });
+export const purchaseFinderStatusWords = (status) => STATUS_WORDS[status] || STATUS_WORDS.RECEIVED;
+
+const rupees = (value) => `₹${Number(value).toLocaleString("en-IN", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+
+/** The line under "Bill received": how much is left to pay, or that it is not known. */
+export const purchaseBillPaymentNote = (bill) => {
+  if (purchaseFinderStatus(bill) !== "RECEIVED") return "";
+  const open = purchaseBillOpenAmount(bill);
+  return open === null ? "Payment not known (offline or not loaded)" : `${rupees(open)} to pay`;
+};
 
 const lotOf = (row) => text(row?.lot_name || row?.item_lot_name);
 const gradeOf = (row) => text(row?.lot_size || row?.item_lot_size);
@@ -106,7 +137,7 @@ export const findPurchaseBills = (rows = [], {
   to = "",
   dateOf = (value) => String(value || "").slice(0, 10),
 } = {}) => {
-  const counts = { ALL: 0, PENDING: 0, COMPLETED: 0, CANCELLED: 0 };
+  const counts = { ALL: 0, PENDING: 0, RECEIVED: 0, COMPLETED: 0, CANCELLED: 0 };
   const bills = [];
   for (const bill of groupPurchaseBills(rows)) {
     const day = bill.purchase_date ? dateOf(bill.purchase_date) : "";
@@ -123,6 +154,7 @@ export const findPurchaseBills = (rows = [], {
       day,
       status: billStatus,
       statusWords: purchaseFinderStatusWords(billStatus),
+      paymentNote: purchaseBillPaymentNote(bill),
       fruits: purchaseBillFruits(bill),
       value: value.amount,
       valueIsEstimate: value.estimate,

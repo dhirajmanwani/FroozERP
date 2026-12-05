@@ -41,6 +41,8 @@ export const PAYMENT_TOTAL_UNREADABLE_ERROR = "The bill total could not be read,
 const PAYMENT_TOLERANCE = 0.01;
 
 /** Payment rows that no longer count (same rule as invoiceLayout's `buildPayment`). */
+// `status` on a cloud payment; `posting_type` on this computer's postings, where an offline edit
+// keeps the old payment as a PAYMENT_REVERSAL row (local_db.rs replace_local_payment_postings).
 const VOID_PAYMENT = /CANCEL|VOID|REVERS|FAIL/i;
 
 const text = (value) => (value === null || value === undefined ? "" : String(value).trim());
@@ -93,7 +95,7 @@ export const buildPosPayments = ({ paymentMode, mixedPayments, total } = {}) => 
 
 /** Live rows with their mode upper-cased; `mode` (POS draft) or `payment_mode` (saved invoice). */
 const liveRows = (payments) => (Array.isArray(payments) ? payments : [])
-  .filter((payment) => payment && !VOID_PAYMENT.test(text(payment.status)))
+  .filter((payment) => payment && !VOID_PAYMENT.test(text(payment.status)) && !VOID_PAYMENT.test(text(payment.posting_type)))
   .map((payment) => ({ mode: modeOf(payment.mode || payment.payment_mode), amount: readAmount(payment.amount) }))
   .filter((payment) => payment.mode);
 

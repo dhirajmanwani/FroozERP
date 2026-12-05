@@ -5111,6 +5111,10 @@ const buildCustomerSummaryPayload = (rows) => {
  *
  * A rebate taken when paying the supplier (`supplier_payments.rebate_amount`) is in no lot's cost,
  * so it still reduces the cost of goods sold.
+ *
+ * Waste (`waste_entries.cost_amount`, what the thrown-away fruit cost to buy) is a loss: the stock is
+ * gone from the inventory figure, so profit must fall by the same amount or the balance sheet hides
+ * it in the owner's capital (owner, 5 Dec 2026: "waste ... profit me nhi judh rha").
  */
 const profitAndLossFromTotals = (row = {}) => {
   const figure = (key) => Number(row[key] || 0);
@@ -5120,6 +5124,7 @@ const profitAndLossFromTotals = (row = {}) => {
   const costOfGoodsSold = purchaseCost - supplierRebateReceived;
   const grossProfit = salesRevenue - costOfGoodsSold;
   const expenses = figure("expenses");
+  const wasteLoss = figure("waste_cost");
   return {
     salesRevenue,
     purchaseCost,
@@ -5127,7 +5132,8 @@ const profitAndLossFromTotals = (row = {}) => {
     costOfGoodsSold,
     grossProfit,
     expenses,
-    netProfit: grossProfit - expenses,
+    wasteLoss,
+    netProfit: grossProfit - expenses - wasteLoss,
     includedInPurchaseCost: {
       mandiTax: figure("mandi_tax"),
       freightCharges: figure("freight_charges"),
@@ -5173,7 +5179,8 @@ const getBalanceSheetSnapshot = async ({ dateTo = toDateKey(new Date()), branchI
         COALESCE((SELECT SUM(other_charges) FROM purchases WHERE branch_id = $2 AND COALESCE(purchase_status, 'ACTIVE') <> 'CANCELLED' AND purchase_date <= $1), 0) AS other_purchase_charges,
         COALESCE((SELECT SUM(amount) FROM expenses WHERE branch_id = $2 AND active IS DISTINCT FROM FALSE AND COALESCE(status, 'ACTIVE') <> 'CANCELLED' AND expense_date <= $1), 0) AS expenses,
         COALESCE((SELECT SUM(rebate_amount) FROM purchases WHERE branch_id = $2 AND COALESCE(purchase_status, 'ACTIVE') <> 'CANCELLED' AND purchase_date <= $1), 0) AS purchase_bill_rebate,
-        COALESCE((SELECT SUM(rebate_amount) FROM supplier_payments WHERE branch_id = $2 AND cancelled = FALSE AND payment_date <= $1), 0) AS supplier_rebate_received
+        COALESCE((SELECT SUM(rebate_amount) FROM supplier_payments WHERE branch_id = $2 AND cancelled = FALSE AND payment_date <= $1), 0) AS supplier_rebate_received,
+        COALESCE((SELECT SUM(cost_amount) FROM waste_entries WHERE branch_id = $2 AND waste_date <= $1), 0) AS waste_cost
       `,
       [asAtDate, branchId]
     ),
@@ -5209,6 +5216,7 @@ const getBalanceSheetSnapshot = async ({ dateTo = toDateKey(new Date()), branchI
       costOfGoodsSold: roundCurrency(costOfGoodsSold),
       grossProfit: roundCurrency(grossProfit),
       expenses: roundCurrency(figures.expenses),
+      wasteLoss: roundCurrency(figures.wasteLoss),
       netProfit: roundCurrency(netProfit),
     },
     supplierRows,
@@ -5883,6 +5891,21 @@ const getDashboardProfitTrend = async (dateFrom, dateTo, branchId) => {
   return result.rows.map((row) => ({ date: row.date, grossProfit: Number(row.grossProfit || 0) }));
 };
 
+/** What the fruit thrown away cost, day by day (taken off the net-profit trend, 5 Dec 2026). */
+const getDashboardWasteTrend = async (dateFrom, dateTo, branchId) => {
+  const result = await pool.query(
+    `
+    SELECT TO_CHAR(waste_date::date, 'YYYY-MM-DD') AS date, SUM(cost_amount) AS waste
+    FROM waste_entries
+    WHERE branch_id = $3 AND waste_date BETWEEN $1 AND $2
+    GROUP BY waste_date::date
+    ORDER BY waste_date::date
+    `,
+    [dateFrom, dateTo, branchId]
+  );
+  return result.rows.map((row) => ({ date: row.date, waste: Number(row.waste || 0) }));
+};
+
 const getDashboardExpenseTrend = async (dateFrom, dateTo, branchId) => {
   const result = await pool.query(
     `
@@ -6042,6 +6065,8 @@ const dashboardAnalyticsFallbacks = [
   [],
   [],
   [],
+  // Waste by day: null when it could not be read, so the net-profit trend says waste is not in it.
+  null,
 ];
 
 const resolveDashboardAnalyticsTask = async (task, index) => {
@@ -6066,6 +6091,7 @@ const getDashboardAnalyticsPayload = async (query = {}, branchId) => {
     purchaseSalesComparison,
     topSellingProducts,
     lowStockItems,
+    wasteTrend,
   ] = await Promise.all([
     getDashboardSummary(branchId),
     getDashboardSalesTrend(range.dateFrom, range.dateTo, branchId),
@@ -6074,17 +6100,19 @@ const getDashboardAnalyticsPayload = async (query = {}, branchId) => {
     getDashboardPurchaseSalesComparison(range.dateFrom, range.dateTo, branchId),
     getDashboardTopSellingProducts(range.dateFrom, range.dateTo, branchId),
     getDashboardLowStockItems(branchId),
+    getDashboardWasteTrend(range.dateFrom, range.dateTo, branchId),
   ].map(resolveDashboardAnalyticsTask));
-  // Every day with a sale or an expense: a day with only an expense is a loss and is shown, not
-  // skipped (it was, when this walked the profit days alone).
+  // Every day with a sale, an expense or waste: a day with only an expense is a loss and is shown,
+  // not skipped (it was, when this walked the profit days alone). Waste at cost is a loss too.
   const netProfitDays = new Map();
   const netProfitDay = (date) => {
     const key = String(date || "").slice(0, 10);
-    if (!netProfitDays.has(key)) netProfitDays.set(key, { date: key, grossProfit: 0, expenses: 0 });
+    if (!netProfitDays.has(key)) netProfitDays.set(key, { date: key, grossProfit: 0, expenses: 0, waste: 0 });
     return netProfitDays.get(key);
   };
   profitTrend.forEach((row) => { netProfitDay(row.date).grossProfit += Number(row.grossProfit || 0); });
   expenseTrend.forEach((row) => { netProfitDay(row.date).expenses += Number(row.expenses || 0); });
+  (Array.isArray(wasteTrend) ? wasteTrend : []).forEach((row) => { netProfitDay(row.date).waste += Number(row.waste || 0); });
   const netProfitTrend = [...netProfitDays.values()]
     .filter((row) => row.date)
     .sort((a, b) => a.date.localeCompare(b.date))
@@ -6092,7 +6120,8 @@ const getDashboardAnalyticsPayload = async (query = {}, branchId) => {
       date: row.date,
       grossProfit: roundCurrency(row.grossProfit),
       expenses: roundCurrency(row.expenses),
-      netProfit: roundCurrency(row.grossProfit - row.expenses),
+      waste: roundCurrency(row.waste),
+      netProfit: roundCurrency(row.grossProfit - row.expenses - row.waste),
     }));
   return {
     dateFrom: range.dateFrom,
@@ -6102,6 +6131,7 @@ const getDashboardAnalyticsPayload = async (query = {}, branchId) => {
     salesTrend,
     profitTrend,
     expenseTrend,
+    wasteTrend,
     netProfitTrend,
     purchaseSalesComparison,
     topSellingProducts,
@@ -22757,12 +22787,15 @@ app.get("/reports/balance-sheet/details/:lineKey", async (req, res) => {
           ib.supplier_name
         FROM inventory_batches ib
         JOIN products p ON p.id = ib.product_id
-        WHERE COALESCE(ib.batch_status, 'ACTIVE') <> 'CANCELLED'
+        -- This shop's lots only, as the headline figure (getBalanceSheetSnapshot) counts them; the
+        -- detail listed every shop's lots under one shop's total.
+        WHERE ib.branch_id = $2
+          AND COALESCE(ib.batch_status, 'ACTIVE') <> 'CANCELLED'
           AND COALESCE(ib.remaining_qty, 0) <> 0
           AND ib.created_at::date <= $1
         ORDER BY p.product_name, ib.created_at, ib.id
         `,
-        [dateTo]
+        [dateTo, req.auth.branchId]
       );
       return res.json({
         lineKey,
@@ -22869,12 +22902,14 @@ app.get("/reports/balance-sheet/details/:lineKey", async (req, res) => {
           { particular: "Cost of Goods Sold", amount: -snapshot.profitLoss.costOfGoodsSold },
           { particular: "Gross Profit", amount: snapshot.profitLoss.grossProfit },
           { particular: "Expenses", amount: -snapshot.profitLoss.expenses },
+          { particular: "Waste (stock thrown away)", amount: -snapshot.profitLoss.wasteLoss },
           { particular: "Net Profit", amount: snapshot.netProfit },
         ],
         breakdown: [
           { label: "Sales Revenue", value: snapshot.profitLoss.salesRevenue },
           { label: "Cost of Goods Sold", value: snapshot.profitLoss.costOfGoodsSold },
           { label: "Expenses", value: snapshot.profitLoss.expenses },
+          { label: "Waste", value: snapshot.profitLoss.wasteLoss },
           { label: "Net Profit", value: snapshot.netProfit },
         ],
       });
@@ -23131,14 +23166,32 @@ app.get("/reports/day-book", async (req, res) => {
   }
 });
 
-const resolveReportTask = async (task, index) => {
+const resolveReportTask = async (task, index, failed = null) => {
   try {
     return await task;
   } catch (error) {
     console.warn(`Report section ${index + 1} returned an empty result: ${error.code || error.message}`);
+    // Named, so the report that reads it says it could not be loaded instead of showing ₹0
+    // ("errors must never render as zero"). `failed` collects the indexes; see REPORT_SUMMARY_SECTIONS.
+    if (Array.isArray(failed)) failed.push(index);
     return [6, 7].includes(index) ? [] : { rows: [] };
   }
 };
+
+/**
+ * The `/reports/summary` sections in the order its Promise.all reads them, named by the response
+ * key each fills. A failed section is sent back in `failedSections` (5 Dec 2026): before, a failed
+ * query became an empty list and its report showed zero.
+ */
+const REPORT_SUMMARY_SECTIONS = Object.freeze([
+  "salesReport", "pendingPurchaseBillsReport", "stockWithoutBillReport", "provisionalProfitSalesReport",
+  "purchaseReport", "purchaseHistoryReport", "supplierOutstandingReport", "customerOutstandingReport",
+  "discountReport", "expenseReport", "paymentReport", "returnReport", "returnReasonReport", "wasteReport",
+  "wasteProductReport", "stockReport", "ledgerReport", "dayToDayReport", "salesProductReport",
+  "salesCustomerReport", "salesHistoryReport", "salesChangeReport", "purchaseProductReport",
+  "purchaseSupplierReport", "purchaseChangeReport", "returnHistoryReport", "stockMovementReport",
+  "profitLoss", "paymentModeSummary",
+]);
 
 /**
  * A supplier's ledger entries for the Report Center: one statement, read twice by
@@ -23315,6 +23368,7 @@ app.get("/reports/summary", async (req, res) => {
     const reportRange = getReportDateRange(req.query);
     const dateFrom = req.query.date_from || reportRange.dateFrom || "1900-01-01";
     const dateTo = req.query.date_to || reportRange.dateTo || "2999-12-31";
+    const failedSectionIndexes = [];
     const [
       salesResult,
       pendingPurchaseResult,
@@ -24240,6 +24294,8 @@ app.get("/reports/summary", async (req, res) => {
           -- rebate taken when paying the supplier reduces the cost of goods sold.
           COALESCE((SELECT SUM(rebate_amount) FROM purchases WHERE purchase_date BETWEEN $1 AND $2 AND COALESCE(purchase_status, 'ACTIVE') <> 'CANCELLED' AND branch_id = $3), 0) AS purchase_bill_rebate,
           COALESCE((SELECT SUM(rebate_amount) FROM supplier_payments WHERE cancelled = FALSE AND payment_date BETWEEN $1 AND $2 AND branch_id = $3), 0) AS supplier_rebate_received,
+          -- What the fruit thrown away cost to buy: a loss, taken off net profit (profitAndLossFromTotals).
+          COALESCE((SELECT SUM(cost_amount) FROM waste_entries WHERE waste_date BETWEEN $1 AND $2 AND branch_id = $3), 0) AS waste_cost,
           COALESCE((
             SELECT JSON_AGG(JSON_BUILD_OBJECT('category', category, 'amount', total_amount) ORDER BY category)
             FROM (
@@ -24289,7 +24345,7 @@ app.get("/reports/summary", async (req, res) => {
         `,
         [dateFrom, dateTo, req.auth.branchId]
       ),
-    ].map(resolveReportTask));
+    ].map((task, index) => resolveReportTask(task, index, failedSectionIndexes)));
     const balanceSheetSnapshot = await getBalanceSheetSnapshot({ dateTo, branchId: req.auth.branchId }).catch((error) => {
       console.warn(`Report balance sheet returned zero defaults: ${error.code || error.message}`);
       return EMPTY_BALANCE_SHEET;
@@ -24308,6 +24364,7 @@ app.get("/reports/summary", async (req, res) => {
     return res.json({
       dateFrom,
       dateTo,
+      failedSections: failedSectionIndexes.map((index) => REPORT_SUMMARY_SECTIONS[index] || `section-${index + 1}`),
       salesReport: salesResult.rows,
       purchaseReport: purchaseResult.rows,
       supplierOutstandingReport: supplierRows,
@@ -24373,6 +24430,8 @@ app.get("/reports/summary", async (req, res) => {
         costOfGoodsSold: roundCurrency(costOfGoodsSold),
         expenses: roundCurrency(Number(profitLoss.expenses || 0)),
         expenseCategories: Array.isArray(profitLoss.expense_categories) ? profitLoss.expense_categories : [],
+        // Waste at cost, taken off net profit with the expenses.
+        wasteLoss: roundCurrency(figures.wasteLoss),
         // Already taken off salesRevenue and purchaseCost above; reported so the netting is visible.
         salesReturns: roundCurrency(Number(profitLoss.sales_returns || 0)),
         salesReturnCost: roundCurrency(Number(profitLoss.sales_return_cost || 0)),
@@ -25792,7 +25851,10 @@ const recalculateSalesForBatch = async (client, batchId) => {
       UPDATE sales s
       SET
         total_cost = COALESCE(costs.total_cost, 0),
-        profit = ROUND((s.total_amount - COALESCE(costs.total_cost, 0))::NUMERIC, 2),
+        -- A bill's crate/delivery charges are not profit on the fruit: left out, as when the bill was
+        -- made (buildSalePayload: profit = netBeforeCharges - totalCost). Recomputing without them
+        -- raised a bill's profit by its charges once a pending bill was completed (5 Dec 2026).
+        profit = ROUND((s.total_amount - COALESCE(s.other_charges_amount, 0) - COALESCE(costs.total_cost, 0))::NUMERIC, 2),
         profit_status = CASE WHEN COALESCE(costs.has_provisional, FALSE) THEN 'PROVISIONAL' ELSE 'FINAL' END
       FROM (
         SELECT
@@ -25808,6 +25870,48 @@ const recalculateSalesForBatch = async (client, batchId) => {
       [saleId]
     );
   }
+};
+
+/**
+ * What is still to pay on each completed bill in a purchase list (5 Dec 2026, the owner: a bill is
+ * "Completed" only once it is fully paid; a bill that has arrived but is not paid is "Bill
+ * received"). The same open amount Pay Supplier uses (`getSupplierOpenBills`: bill payments, rebates
+ * and general payments shared oldest first), read once per supplier on the list.
+ *
+ * Returns Map(supplierId -> Map(purchaseId -> open amount)), or Map(supplierId -> null) for a
+ * supplier whose bills could not be read: such a bill's payment is unknown, never "paid".
+ */
+const readPurchaseBillsOpen = async (rows, companyId) => {
+  const scopedCompanyId = parsePositiveInteger(companyId);
+  const supplierIds = new Set();
+  for (const row of Array.isArray(rows) ? rows : []) {
+    if (String(row.purchase_bill_status || "BILL_COMPLETED").toUpperCase() !== "BILL_COMPLETED") continue;
+    if (String(row.purchase_status || "ACTIVE").toUpperCase() === "CANCELLED") continue;
+    const supplierId = parsePositiveInteger(row.supplier_id);
+    if (supplierId) supplierIds.add(supplierId);
+  }
+  const bySupplier = new Map();
+  if (!scopedCompanyId) return bySupplier;
+  await Promise.all([...supplierIds].map(async (supplierId) => {
+    try {
+      const bills = await getSupplierOpenBills(pool, { supplierId, companyId: scopedCompanyId });
+      bySupplier.set(supplierId, new Map(bills.map((bill) => [Number(bill.id), roundCurrency(Number(bill.open_amount || 0))])));
+    } catch (error) {
+      console.error("purchase list: supplier bills could not be read", supplierId, error?.message || error);
+      bySupplier.set(supplierId, null);
+    }
+  }));
+  return bySupplier;
+};
+
+/** One row's open amount: a number (0 = fully paid), or null when it cannot be told. */
+const billOpenAmountFor = (row, openBySupplier) => {
+  if (String(row.purchase_bill_status || "BILL_COMPLETED").toUpperCase() !== "BILL_COMPLETED") return null;
+  if (String(row.purchase_status || "ACTIVE").toUpperCase() === "CANCELLED") return null;
+  const bills = openBySupplier.get(parsePositiveInteger(row.supplier_id));
+  if (!bills) return null;
+  const open = bills.get(Number(row.id));
+  return open === undefined || open <= 0.005 ? 0 : open;
 };
 
 app.get("/purchases", async (req, res) => {
@@ -25909,7 +26013,8 @@ app.get("/purchases", async (req, res) => {
       `,
       searchClause ? searchClause.params : [req.auth.branchId]
     );
-    return res.json(result.rows);
+    const openBySupplier = await readPurchaseBillsOpen(result.rows, req.auth.companyId);
+    return res.json(result.rows.map((row) => ({ ...row, bill_open_amount: billOpenAmountFor(row, openBySupplier) })));
   } catch (error) {
     console.error(error);
     return res.status(500).json({ message: "Error Loading Purchases" });
@@ -27617,12 +27722,13 @@ const rewritePurchaseBillLines = async (client, { req, purchaseId, oldPurchase, 
       ]
     );
     updatedLots.push(lotResult.rows[0]);
-    // Sold stock is repriced at the basic purchase rate, as a sale made after completion is costed
-    // (batch.purchase_rate). The P&L adds Mandi Tax, freight, labour and other charges and takes off
-    // rebates from the purchase itself, so costing at the landed rate counted them twice.
+    // Sold stock is repriced at the lot's landed cost, as every sale is costed
+    // (`COALESCE(effective_cost_per_unit, purchase_rate)` in buildSalePayload) and as the P&L reads it:
+    // since UI-1 it no longer adds the bill's charges itself. Repricing at the basic rate left the
+    // charges out of the cost of what sold before the bill came, so profit read too high (5 Dec 2026).
     await client.query(
       "UPDATE sale_batch_allocations SET purchase_rate = $1, cost_amount = ROUND((quantity * $1)::NUMERIC, 2) WHERE inventory_batch_id = $2",
-      [entry.purchaseRate, lot.id]
+      [financials.effectiveCostPerUnit, lot.id]
     );
     await recalculateSalesForBatch(client, lot.id);
     if (entry.quantity !== oldQuantity) {
@@ -27857,10 +27963,10 @@ const completePurchaseBillHandler = async (req, res) => {
       ]
     );
     const completedCharges = await replacePurchaseCharges(client, purchaseId, pricedCharges.lines);
-    // At the basic purchase rate, as in rewritePurchaseBillLines: the P&L adds the charges itself.
+    // At the lot's landed cost, as in rewritePurchaseBillLines and as every sale is costed.
     await client.query(
       "UPDATE sale_batch_allocations SET purchase_rate = $1, cost_amount = ROUND((quantity * $1)::NUMERIC, 2) WHERE inventory_batch_id = $2",
-      [entry.purchaseRate, batch.id]
+      [financials.effectiveCostPerUnit, batch.id]
     );
     await recalculateSalesForBatch(client, batch.id);
     if (entry.quantity !== oldQuantity) {
@@ -30111,7 +30217,13 @@ const createWasteEntryHandler = async (req, res) => {
     }
     const quantity = parsePositiveNumber(req.body.quantity);
     const wasteType = normalizeWasteType(req.body.waste_type);
-    const branchId = parsePositiveInteger(req.body.branch_id);
+    // The session's shop, never one named in the body: a waste entry is a loss in that shop's P&L,
+    // and `req.auth` is the only identity (CLAUDE.md). A body naming another shop is refused.
+    const branchId = parsePositiveInteger(req.auth.branchId);
+    const bodyBranchId = req.body.branch_id === undefined || req.body.branch_id === null || req.body.branch_id === "" ? null : parsePositiveInteger(req.body.branch_id);
+    if (bodyBranchId && branchId && bodyBranchId !== branchId) {
+      return res.status(403).json({ code: "WASTE_OTHER_SHOP", message: "Waste can only be entered for the shop you are signed in to." });
+    }
     const createdBy = req.auth.userId;
     if (!productId || !quantity || !branchId || !WASTE_TYPES.has(wasteType)) {
       return res.status(400).json({ message: "Enter valid waste details" });

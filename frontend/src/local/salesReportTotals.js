@@ -30,9 +30,19 @@ const pickFinite = (...values) => {
 };
 
 /** The payments a sale was settled with: its own split when it has one, else its single mode. */
+/**
+ * A payment row that no longer stands: cancelled or reversed. On this computer an offline edit
+ * keeps the old payment as a `PAYMENT_REVERSAL` posting (local_db.rs
+ * replace_local_payment_postings), so a ₹500 cash bill edited to ₹450 showed ₹950 cash (5 Dec 2026).
+ */
+const VOID_PAYMENT = /CANCEL|VOID|REVERS|FAIL/i;
+export const isLivePayment = (payment) => Boolean(payment)
+  && !VOID_PAYMENT.test(String(payment.status ?? ""))
+  && !VOID_PAYMENT.test(String(payment.posting_type ?? ""));
+
 export const salePaymentParts = (row = {}) => {
-  if (Array.isArray(row.payments) && row.payments.length) return row.payments;
-  if (Array.isArray(row.payment_allocations) && row.payment_allocations.length) return row.payment_allocations;
+  if (Array.isArray(row.payments) && row.payments.length) return row.payments.filter(isLivePayment);
+  if (Array.isArray(row.payment_allocations) && row.payment_allocations.length) return row.payment_allocations.filter(isLivePayment);
   return [{ mode: row.payment_mode || "UNKNOWN", amount: amountOf(row.total_amount || row.net_total) }];
 };
 
@@ -69,6 +79,54 @@ export const salesHistoryMoneyTotals = (invoices = [], { itemGross = () => 0 } =
   return { cash, upiBank, gross };
 };
 
+/**
+ * Cash from sales less the expenses paid in cash, over the same dates (5 Dec 2026, the owner:
+ * "expense ... sale history par total cash me ghatta hi nahi"). Only for the whole period: with a
+ * customer, product, payment, user, day, status or search filter on, the sales on screen are a part
+ * and taking every expense off them would be wrong, so `narrowed` returns `{ narrowed: true }`.
+ * Expenses that could not be read (`expenses` not an array) return `{ unknown: true }`, never 0.
+ * Cancelled expenses are left out, as in the Expense Report.
+ */
+/**
+ * The Report Center's expense rows, or undefined when they are not this period's real list: an
+ * offline load blanks them to [] (local/reportCenterOffline.js), and a failed server load leaves
+ * whatever was there. Undefined makes `salesCashAfterExpenses` say "unknown", never take ₹0 off.
+ */
+export const reportExpensesOrUnknown = (data = {}) => (
+  data?.offlineUnavailable || data?.serverReportsError || !Array.isArray(data?.expenseReport)
+    || (Array.isArray(data?.failedSections) && data.failedSections.includes("expenseReport"))
+    ? undefined
+    : data.expenseReport
+);
+
+/**
+ * The period's waste at cost from the Report Center's `wasteReport` rows, the same rule P&L uses
+ * (waste comes off net profit). Unknown (undefined) offline, after a failed load, or when any row's
+ * cost is missing: never a silent 0.
+ */
+export const reportWasteCostOrUnknown = (data = {}) => {
+  if (data?.offlineUnavailable || data?.serverReportsError || !Array.isArray(data?.wasteReport)) return undefined;
+  if (Array.isArray(data?.failedSections) && data.failedSections.includes("wasteReport")) return undefined;
+  let total = 0;
+  for (const row of data.wasteReport) {
+    const cost = row?.waste_cost === null || row?.waste_cost === undefined || row?.waste_cost === "" ? NaN : Number(row.waste_cost);
+    if (!Number.isFinite(cost)) return undefined;
+    total += cost;
+  }
+  return Number(total.toFixed(2));
+};
+
+export const salesCashAfterExpenses = ({ cashFromSales, expenses, narrowed = false } = {}) => {
+  if (narrowed) return { narrowed: true };
+  if (!Array.isArray(expenses)) return { unknown: true };
+  const cashExpenses = expenses
+    .filter((row) => String(row?.status || "ACTIVE").toUpperCase() !== "CANCELLED" && row?.active !== false)
+    .filter((row) => String(row?.payment_mode || "").trim().toUpperCase() === "CASH")
+    .reduce((sum, row) => sum + amountOf(row?.amount), 0);
+  const round = (value) => Math.round((value + Number.EPSILON) * 100) / 100;
+  return { cashExpenses: round(cashExpenses), cashAfter: round(amountOf(cashFromSales) - cashExpenses) };
+};
+
 const isCancelledPayment = (row) => row?.cancelled === true || String(row?.status || "").toUpperCase() === "CANCELLED";
 
 const isSetOffPayment = (row) => String(row?.payment_mode || "").trim().toUpperCase() === "SET_OFF";
@@ -82,8 +140,14 @@ export const paymentReportTotals = (rows = []) => {
   const list = Array.isArray(rows) ? rows : [];
   const active = list.filter((row) => !isCancelledPayment(row));
   const cancelled = list.filter(isCancelledPayment);
+  const moneyRows = active.filter((row) => !isSetOffPayment(row));
+  const isSupplierSide = (row) => /SUPPLIER|PURCHASE/i.test(String(row?.payment_type || ""));
   return {
-    payments: active.filter((row) => !isSetOffPayment(row)).reduce((sum, row) => sum + amountOf(row.payment_amount), 0),
+    payments: moneyRows.reduce((sum, row) => sum + amountOf(row.payment_amount), 0),
+    // Money in and money out apart (5 Dec 2026): "Payments" added a customer's ₹1,000 and a
+    // supplier's ₹800 into ₹1,800, a figure that is neither.
+    received: moneyRows.filter((row) => !isSupplierSide(row)).reduce((sum, row) => sum + amountOf(row.payment_amount), 0),
+    paid: moneyRows.filter(isSupplierSide).reduce((sum, row) => sum + amountOf(row.payment_amount), 0),
     rebates: active.reduce((sum, row) => sum + amountOf(row.rebate_amount), 0),
     cancelled: cancelled.reduce((sum, row) => sum + amountOf(row.payment_amount), 0),
     setOff: active.filter(isSetOffPayment).reduce((sum, row) => sum + amountOf(row.payment_amount), 0),
@@ -111,4 +175,21 @@ export const dayBookVoucherLabel = (row = {}) => {
   if (raw.includes("capital")) return "Owner Capital";
   if (raw.includes("drawing")) return "Drawings";
   return original || "-";
+};
+
+/**
+ * Payment Mode Summary in and out (5 Dec 2026): its "Total Amount" added sales and customer
+ * receipts to supplier payments and expenses. Rows carry `source`: Sales, Customer Receipt (in),
+ * Supplier Payment, Expense, Purchase Payment (out).
+ */
+export const paymentModeInOut = (rows = []) => {
+  let moneyIn = 0;
+  let moneyOut = 0;
+  for (const row of Array.isArray(rows) ? rows : []) {
+    const source = String(row?.source || "").toUpperCase();
+    if (/SUPPLIER|EXPENSE|PURCHASE/.test(source)) moneyOut += amountOf(row?.total_amount);
+    else moneyIn += amountOf(row?.total_amount);
+  }
+  const round = (value) => Math.round((value + Number.EPSILON) * 100) / 100;
+  return { moneyIn: round(moneyIn), moneyOut: round(moneyOut), net: round(moneyIn - moneyOut) };
 };

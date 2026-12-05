@@ -140,3 +140,15 @@ test("a cash book that failed to load is an error, never a book of ₹0.00", () 
   // Only the cash book is affected.
   assert.equal(resolveReportAvailability("profitLoss", { cashBookLoadError: "x" }).available, true);
 });
+
+test("a report whose server section failed says so, never shows zero (5 Dec 2026)", () => {
+  const data = { failedSections: ["profitLoss", "expenseReport"], profitLoss: {}, expenseReport: [] };
+  const pnl = resolveReportAvailability("profitLoss", data);
+  assert.equal(pnl.available, false);
+  assert.equal(pnl.tone, "error");
+  assert.equal(resolveReportAvailability("salesByDate", data).available, false, "Sales by Date reads the expenses too");
+  assert.equal(resolveReportAvailability("returnHistory", data).available, true, "other reports are unaffected");
+  assert.equal(resolveReportAvailability("profitLoss", { failedSections: [] }).available, true);
+  const server = readFileSync(new URL("../../../backend/server.js", import.meta.url), "utf8");
+  assert.match(server, /failedSections: failedSectionIndexes\.map\(\(index\) => REPORT_SUMMARY_SECTIONS\[index\]/);
+});
