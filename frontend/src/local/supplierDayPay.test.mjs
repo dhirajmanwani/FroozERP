@@ -58,7 +58,7 @@ test("the receipt of a day payment shows the totals", () => {
 });
 
 test("join is offered only on bills the server can join: same kind, open, unpaid", () => {
-  const bill = (id, extra = {}) => ({ id, supplier_id: 4, supplier_name: "Neeraj", day: "2026-12-03", status: "COMPLETED", purchase_type: "CREDIT", paid_amount: "0", ...extra });
+  const bill = (id, extra = {}) => ({ id, supplier_id: 4, supplier_name: "Neeraj", day: "2026-12-03", status: "RECEIVED", purchase_type: "CREDIT", paid_amount: "0", ...extra });
   const bills = [
     bill(41),
     bill(42, { supplier_id: "4" }),
@@ -70,6 +70,8 @@ test("join is offered only on bills the server can join: same kind, open, unpaid
     bill(48, { status: "PENDING", purchase_type: "PENDING_BILL" }),
     bill(49, { status: "PENDING", purchase_type: "PENDING_BILL" }),
     bill(50, { status: "PENDING", purchase_type: "PENDING_BILL", supplier_id: 5 }),
+    // Fully paid (5 Dec 2026: "Completed" now means paid) is never offered.
+    bill(51, { status: "COMPLETED" }),
   ];
   const groups = joinableDayGroups(bills);
   assert.deepEqual([...groups.keys()], ["4|2026-12-03|COMPLETED", "4|2026-12-03|PENDING"]);

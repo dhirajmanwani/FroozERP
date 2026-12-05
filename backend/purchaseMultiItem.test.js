@@ -96,15 +96,15 @@ test("completing several fruits names every fruit once, prices each, and keeps e
   assert.doesNotMatch(helper, /SET product_id/, "a fruit cannot be swapped for another while completing");
 });
 
-test("completing a pending bill reprices sold stock at the basic rate, never the landed cost", () => {
-  // Ordinary sales are costed at batch.purchase_rate and the P&L adds Mandi Tax, freight, labour and
-  // other charges (less rebates) from the purchase itself. Repricing the allocations of a completed
-  // pending bill at effective_cost_per_unit counted those charges a second time.
-  const reprice = /UPDATE sale_batch_allocations SET purchase_rate = \$1, cost_amount = ROUND\(\(quantity \* \$1\)::NUMERIC, 2\) WHERE inventory_batch_id = \$2",\s*\[entry\.purchaseRate, (lot|batch)\.id\]/;
+test("completing or editing a bill reprices sold stock at the landed cost, as every sale is costed", () => {
+  // A sale is costed at COALESCE(effective_cost_per_unit, purchase_rate) and, since UI-1, the P&L no
+  // longer adds the bill's charges. Repricing at the basic rate left the charges out of the cost of
+  // stock sold before the bill came, so profit read too high (5 Dec 2026).
+  const reprice = /UPDATE sale_batch_allocations SET purchase_rate = \$1, cost_amount = ROUND\(\(quantity \* \$1\)::NUMERIC, 2\) WHERE inventory_batch_id = \$2",\s*\[financials\.effectiveCostPerUnit, (lot|batch)\.id\]/;
   for (const start of ["const rewritePurchaseBillLines = async", "const completePurchaseBillHandler"]) {
     const body = between(start, "\n};\n");
     assert.match(body, reprice, start);
-    assert.doesNotMatch(body, /\[financials\.effectiveCostPerUnit, (lot|batch)\.id\]/, start);
+    assert.doesNotMatch(body, /\[entry\.purchaseRate, (lot|batch)\.id\]\s*\);\s*await recalculateSalesForBatch/, start);
   }
 });
 

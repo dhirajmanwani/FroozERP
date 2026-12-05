@@ -462,11 +462,13 @@ const buildTotals = (sale, lines, settings) => {
 // Payment
 // ---------------------------------------------------------------------------------------------
 
+// `status` on a cloud payment; `posting_type` on this computer's postings, where an offline edit
+// keeps the old payment as a PAYMENT_REVERSAL row (local_db.rs replace_local_payment_postings).
 const VOID_PAYMENT = /CANCEL|VOID|REVERS|FAIL/i;
 
 const buildPayment = (sale) => {
   const rows = (Array.isArray(sale.payments) ? sale.payments : [])
-    .filter((payment) => payment && !VOID_PAYMENT.test(text(payment.status)))
+    .filter((payment) => payment && !VOID_PAYMENT.test(text(payment.status)) && !VOID_PAYMENT.test(text(payment.posting_type)))
     .map((payment) => ({ mode: text(payment.mode || payment.payment_mode).toUpperCase(), amount: readAmount(payment.amount) }))
     .filter((payment) => payment.mode);
 

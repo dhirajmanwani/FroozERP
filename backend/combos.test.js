@@ -1021,7 +1021,7 @@ test("batch cost recalculation shares the bill discount over loose lines only, a
     await db.exec(`
       CREATE TABLE sales (
         id INTEGER PRIMARY KEY, invoice_discount_amount NUMERIC(14,2), total_amount NUMERIC(14,2),
-        total_cost NUMERIC(14,2), profit NUMERIC(14,2), profit_status TEXT
+        total_cost NUMERIC(14,2), profit NUMERIC(14,2), profit_status TEXT, other_charges_amount NUMERIC(14,2) DEFAULT 0
       );
       CREATE TABLE inventory_batches (id INTEGER PRIMARY KEY, purchase_bill_status TEXT);
       CREATE TABLE sale_items (

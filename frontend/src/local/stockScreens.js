@@ -66,9 +66,9 @@ export const purchaseEntryHeadings = ({ completing = false, editing = false, pen
   const supplier = text(supplierName);
   if (completing) {
     return {
-      eyebrow: "Complete a pending bill",
-      title: supplier ? `Complete the bill from ${supplier}` : "Complete the pending bill",
-      subtitle: "Enter the supplier's bill: the final rate and charges. The rebate is worked out from the payment date. The stock is already in the shop.",
+      eyebrow: "Bill received",
+      title: supplier ? `Bill received from ${supplier}` : "Supplier's bill received",
+      subtitle: "Enter the supplier's bill: the final rate and charges. Pay now here, or later in Accounts > Pay Supplier; the bill shows as Completed once it is fully paid. The stock is already in the shop.",
       itemsEyebrow: "Final rates",
       itemsTitle: multiFruit > 1 ? "Final rate for each fruit" : "Final rate",
       itemsSubtitle: multiFruit > 1
@@ -121,7 +121,8 @@ export const purchaseSavedMessage = ({ completing = false, editing = false, pend
   const from = supplier ? ` from ${supplier}` : "";
   const forSupplier = supplier ? ` for ${supplier}` : "";
   if (queuedOffline) return `Purchase${forSupplier} saved on this computer. It is sent to the cloud when the connection is back.`;
-  if (completing) return `Bill completed${forSupplier}.`;
+  // "Bill received" (5 Dec 2026): the supplier's bill is in; "Completed" is kept for a bill fully paid.
+  if (completing) return `Bill received${forSupplier}.`;
   if (editing) return `Purchase${forSupplier} corrected.`;
   const billId = text(billJoin?.billId);
   if (billJoin?.joined === true && billId) {
@@ -168,7 +169,7 @@ export const paidNowShortfallQuestion = ({ shortfall, supplierName = "", money =
 };
 
 /**
- * Added to the "Bill completed" message: what the supplier is still owed on this bill, and where it
+ * Added to the "Bill received" message: what the supplier is still owed on this bill, and where it
  * is paid. A bill completed on credit is owed in full, and that is what the outstanding figures show.
  */
 export const completedBillOwedNote = ({ owed, supplierName = "", money = (value) => `₹${Number(value).toFixed(2)}` } = {}) => {

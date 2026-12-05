@@ -64,7 +64,7 @@ test("completing a pending bill is recognised, and nothing else is", () => {
 
 test("Purchase Entry's headings say what is being done, in plain words", () => {
   const completing = purchaseEntryHeadings({ completing: true, editing: true, multiFruit: 2, supplierName: "Ramesh Fruits" });
-  assert.equal(completing.title, "Complete the bill from Ramesh Fruits");
+  assert.equal(completing.title, "Bill received from Ramesh Fruits");
   assert.equal(completing.itemsTitle, "Final rate for each fruit");
   assert.match(completing.itemsSubtitle, /2 fruits/);
   const editing = purchaseEntryHeadings({ editing: true });
@@ -84,7 +84,7 @@ test("Purchase Entry's headings say what is being done, in plain words", () => {
 
 test("a saved purchase is reported with what was saved and for whom", () => {
   assert.equal(purchaseSavedMessage({ supplierName: "Ramesh" }), "Purchase saved for Ramesh.");
-  assert.equal(purchaseSavedMessage({ completing: true, editing: true, supplierName: "Ramesh" }), "Bill completed for Ramesh.");
+  assert.equal(purchaseSavedMessage({ completing: true, editing: true, supplierName: "Ramesh" }), "Bill received for Ramesh.");
   assert.equal(purchaseSavedMessage({ editing: true, supplierName: "Ramesh" }), "Purchase for Ramesh corrected.");
   assert.match(purchaseSavedMessage({ pending: true, supplierName: "Ramesh" }), /^Stock arrival from Ramesh saved\. The bill is waiting in All purchases\.$/);
   assert.match(purchaseSavedMessage({ queuedOffline: true, supplierName: "Ramesh" }), /saved on this computer/);

@@ -292,7 +292,7 @@ export const AUDIT_ACTION_LABELS = freeze({
   ADDED_ITEMS: "Items added",
   // A purchase entry added to the supplier's open bill for the day (one bill per supplier per day).
   JOINED_ENTRY: "Added to the day's bill",
-  COMPLETE_BILL: "Bill completed",
+  COMPLETE_BILL: "Bill received",
   EDIT_PENDING_ARRIVAL: "Pending arrival edited",
   APPROVE: "Approved",
   REJECT: "Rejected",

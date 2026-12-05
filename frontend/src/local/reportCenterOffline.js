@@ -81,6 +81,50 @@ export const BALANCE_SHEET_UNAVAILABLE_NOTE =
  * Report ids not built from `reportsData` (the order reports) are always available here — they
  * carry their own state.
  */
+/**
+ * Which `/reports/summary` sections each report reads. The server names a section it could not
+ * read in `failedSections` (5 Dec 2026); the report then says so instead of showing an empty list
+ * or ₹0.
+ */
+export const REPORT_SECTION_KEYS = Object.freeze({
+  salesHistory: ["salesHistoryReport"],
+  salesByDate: ["salesReport", "expenseReport"],
+  salesByProduct: ["salesProductReport"],
+  salesByCustomer: ["salesCustomerReport"],
+  discountReport: ["discountReport"],
+  editedBills: ["salesChangeReport"],
+  cancelledBills: ["salesChangeReport"],
+  purchaseHistory: ["purchaseHistoryReport"],
+  purchasesByDate: ["purchaseReport"],
+  purchasesByProduct: ["purchaseProductReport"],
+  purchasesBySupplier: ["purchaseSupplierReport"],
+  pendingPurchaseBills: ["pendingPurchaseBillsReport"],
+  purchaseEditCancel: ["purchaseChangeReport"],
+  stockWithoutBill: ["stockWithoutBillReport"],
+  provisionalProfitSales: ["provisionalProfitSalesReport"],
+  customerLedger: ["ledgerReport"],
+  supplierLedger: ["ledgerReport"],
+  accountStatement: ["ledgerReport"],
+  paymentReport: ["paymentReport"],
+  paymentModeSummary: ["paymentModeSummary"],
+  receivableReport: ["customerOutstandingReport"],
+  payableReport: ["supplierOutstandingReport"],
+  purchaseOutstanding: ["supplierOutstandingReport"],
+  returnHistory: ["returnHistoryReport"],
+  returnValue: ["returnReport"],
+  returnReason: ["returnReasonReport"],
+  wasteReport: ["wasteReport", "wasteProductReport"],
+  stockMovement: ["stockMovementReport"],
+  profitLoss: ["profitLoss"],
+  expenseReport: ["expenseReport"],
+});
+
+/** The sections of `reportId` the server could not read, or []. */
+export const failedReportSections = (reportId, data = {}) => {
+  const failed = new Set(Array.isArray(data?.failedSections) ? data.failedSections : []);
+  return (REPORT_SECTION_KEYS[reportId] || []).filter((key) => failed.has(key));
+};
+
 export const resolveReportAvailability = (reportId, data = {}, { selfContained = [] } = {}) => {
   if (!reportId || selfContained.includes(reportId)) return { available: true };
   if (reportId === "salesHistory" && String(data?.salesHistoryLoadError || "").trim()) {
@@ -91,6 +135,10 @@ export const resolveReportAvailability = (reportId, data = {}, { selfContained =
   }
   if (String(data?.serverReportsError || "").trim() && !OFFLINE_COMPUTED_REPORTS.includes(reportId)) {
     return { available: false, tone: "error", message: `This report could not be loaded from the server: ${data.serverReportsError}` };
+  }
+  // Online, but part of this report did not come back from the server: never shown as zero.
+  if (data?.offlineUnavailable !== true && failedReportSections(reportId, data).length) {
+    return { available: false, tone: "error", message: "Part of this report could not be read on the server just now, so no figures are shown. Refresh to try again." };
   }
   if (reportId === "cashBook" && String(data?.cashBookLoadError || "").trim()) {
     return { available: false, tone: "error", message: `The cash book could not be loaded from the server: ${String(data.cashBookLoadError).trim().replace(/\.$/, "")}. Refresh to try again.` };

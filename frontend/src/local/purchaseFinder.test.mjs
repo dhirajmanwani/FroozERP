@@ -6,6 +6,7 @@ import {
   mergePurchaseRows,
   purchaseBillFruits,
   purchaseBillMatches,
+  purchaseBillPaymentNote,
   purchaseFinderNote,
   purchaseFinderStatus,
   wantsPurchaseSearch,
@@ -13,21 +14,38 @@ import {
 
 // Rows as GET /purchases sends them: one per fruit, each carrying its bill's header.
 const rows = [
-  { id: 41, supplier_name: "CHOTU", firm_name: "KMT", purchase_date: "2026-12-02", purchase_status: "ACTIVE", purchase_bill_status: "BILL_COMPLETED", net_payable: "471.87", bill_number: "K-77", product_name: "Singoda", quantity: "10.5", unit: "KG", lot_name: "1" },
+  { id: 41, supplier_name: "CHOTU", firm_name: "KMT", purchase_date: "2026-12-02", purchase_status: "ACTIVE", purchase_bill_status: "BILL_COMPLETED", net_payable: "471.87", bill_number: "K-77", product_name: "Singoda", quantity: "10.5", unit: "KG", lot_name: "1", bill_open_amount: 171.87 },
   { id: 40, supplier_name: "Ramesh", purchase_date: "2026-12-01", purchase_status: "ACTIVE", purchase_bill_status: "BILL_PENDING", net_payable: "0", product_name: "Singhada", quantity: "10", unit: "KG", purchase_rate: "40", item_lot_name: "S1" },
   { id: 40, supplier_name: "Ramesh", purchase_date: "2026-12-01", purchase_status: "ACTIVE", purchase_bill_status: "BILL_PENDING", net_payable: "0", product_name: "Desi Kela", quantity: "12", unit: "KG", purchase_rate: "45", item_lot_size: "Big" },
   { id: 39, supplier_name: "CHOTU", purchase_date: "2026-11-30", purchase_status: "CANCELLED", purchase_bill_status: "BILL_COMPLETED", net_payable: "300", product_name: "Papaya", quantity: "6", unit: "KG", created_by_name: "Raju" },
   { id: "42", supplier_name: "Ramesh", purchase_date: "2026-12-02", purchase_status: "ACTIVE", purchase_bill_status: "BILL_PENDING", net_payable: "0", product_name: "Kiwi", quantity: "3", unit: "BOX" },
 ];
 
-test("the chips are All, Bill pending, Completed, Cancelled", () => {
-  assert.deepEqual(PURCHASE_FINDER_STATUSES.map((chip) => chip.label), ["All", "Bill pending", "Completed", "Cancelled"]);
+test("the chips are All, Bill pending, Bill received, Completed (paid), Cancelled", () => {
+  assert.deepEqual(PURCHASE_FINDER_STATUSES.map((chip) => chip.label), ["All", "Bill pending", "Bill received", "Completed (paid)", "Cancelled"]);
+});
+
+test("a bill is Completed only when fully paid; received with money to pay, or not known, is Bill received", () => {
+  const received = { purchase_bill_status: "BILL_COMPLETED", bill_open_amount: 171.87 };
+  assert.equal(purchaseFinderStatus(received), "RECEIVED");
+  assert.equal(purchaseBillPaymentNote(received), "₹171.87 to pay");
+  assert.equal(purchaseFinderStatus({ purchase_bill_status: "BILL_COMPLETED", bill_open_amount: 0 }), "COMPLETED");
+  assert.equal(purchaseFinderStatus({ purchase_bill_status: "BILL_COMPLETED", bill_open_amount: "0.00" }), "COMPLETED");
+  // Offline, or the server could not tell: never "Completed".
+  const unknown = { purchase_bill_status: "BILL_COMPLETED", bill_open_amount: null };
+  assert.equal(purchaseFinderStatus(unknown), "RECEIVED");
+  assert.equal(purchaseBillPaymentNote(unknown), "Payment not known (offline or not loaded)");
+  assert.equal(purchaseFinderStatus({ purchase_bill_status: "BILL_COMPLETED" }), "RECEIVED");
+  assert.equal(purchaseBillPaymentNote({ purchase_bill_status: "BILL_PENDING" }), "");
+  const paid = findPurchaseBills([{ ...rows[0], bill_open_amount: 0 }], { status: "COMPLETED" });
+  assert.deepEqual(paid.counts, { ALL: 1, PENDING: 0, RECEIVED: 0, COMPLETED: 1, CANCELLED: 0 });
+  assert.equal(paid.bills[0].statusWords, "Completed (paid)");
 });
 
 test("one row per bill, newest day first, with every fruit and a status in words", () => {
   const { bills, counts } = findPurchaseBills(rows);
   assert.deepEqual(bills.map((bill) => bill.id), [41, "42", 40, 39]);
-  assert.deepEqual(counts, { ALL: 4, PENDING: 2, COMPLETED: 1, CANCELLED: 1 });
+  assert.deepEqual(counts, { ALL: 4, PENDING: 2, RECEIVED: 1, COMPLETED: 0, CANCELLED: 1 });
   const arrival = bills.find((bill) => bill.id === 40);
   assert.equal(arrival.itemCount, 2);
   assert.equal(arrival.statusWords, "Bill pending");
@@ -61,7 +79,7 @@ test("search finds a bill by any of its words, every word typed must match", () 
 test("the chip narrows the list, the counts follow the search but not the chip", () => {
   const { bills, counts } = findPurchaseBills(rows, { search: "chotu", status: "CANCELLED" });
   assert.deepEqual(bills.map((bill) => bill.id), [39]);
-  assert.deepEqual(counts, { ALL: 2, PENDING: 0, COMPLETED: 1, CANCELLED: 1 });
+  assert.deepEqual(counts, { ALL: 2, PENDING: 0, RECEIVED: 1, COMPLETED: 0, CANCELLED: 1 });
 });
 
 test("dates are the purchase day, both ends included, read with the screen's day key", () => {
@@ -76,7 +94,8 @@ test("dates are the purchase day, both ends included, read with the screen's day
 test("status of a bill", () => {
   assert.equal(purchaseFinderStatus({ purchase_status: "CANCELLED", purchase_bill_status: "BILL_PENDING" }), "CANCELLED");
   assert.equal(purchaseFinderStatus({ purchase_bill_status: "bill_pending" }), "PENDING");
-  assert.equal(purchaseFinderStatus({ purchase_status: "EDITED" }), "COMPLETED");
+  assert.equal(purchaseFinderStatus({ purchase_status: "EDITED" }), "RECEIVED", "payment not known");
+  assert.equal(purchaseFinderStatus({ purchase_status: "EDITED", bill_open_amount: 0 }), "COMPLETED");
   assert.equal(purchaseBillMatches({ items: [] }, "  "), true);
   assert.equal(purchaseBillFruits({ items: [{ product_name: "Apple" }] }), "Apple");
 });

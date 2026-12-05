@@ -114,7 +114,9 @@ export const dayPaymentReceipt = (data) => {
 const joinKind = (bill) => {
   const type = text(bill?.purchase_type).toUpperCase();
   if (bill?.status === "PENDING") return type === "" || type === "PENDING_BILL" ? "PENDING" : "";
-  if (bill?.status !== "COMPLETED" || type !== "CREDIT") return "";
+  // A bill with its supplier's bill in is "RECEIVED" while money is still to pay on it, and
+  // "COMPLETED" once fully paid (5 Dec 2026); a fully paid bill is never offered for joining.
+  if (bill?.status !== "RECEIVED" || type !== "CREDIT") return "";
   const paid = Number(bill?.paid_amount);
   return Number.isFinite(paid) && paid > 0.005 ? "" : "COMPLETED";
 };
