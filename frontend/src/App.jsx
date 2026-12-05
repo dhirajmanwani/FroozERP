@@ -134,7 +134,7 @@ import { POS_LEAVE_PROMPT, shouldConfirmLeavingPos } from "./local/posLeaveGuard
 import { POS_TAB_LIMIT, canOpenPosTab, closePosTab, emptyPosBillDraft, finishPosTab, openPosTab, parkPosTabs, parkedPosLineCount, posTabCloseQuestion, posTabLabel, posTabsLineCount, resumePosTabs, switchPosTab } from "./local/posTabs";
 import { canRetireDeviceId, normalizeMachineFingerprint, previousIdsNote, retireDeviceConfirmText, waitingIdsNote } from "./local/deviceBoxes";
 import { DASHBOARD_BLOCKS, DEFAULT_DASHBOARD_ORDER, dashboardDropIndex, isDefaultDashboardOrder, moveDashboardBlock, nudgeDashboardBlock, readDashboardOrder, writeDashboardOrder } from "./local/dashboardLayout";
-import { PRICE_LIST_SHARE_ROUTE, PRICE_LIST_SHARE_TIMEOUT_MS, PRICE_LIST_STATUS, buildPriceList, buildPriceListHeader, choosePriceListShareRoute, parseWhatsappGroupInvite, priceListCaption, priceListCopySaveOutcome, priceListFileName, priceListGroupLink, priceListGroupOutcome, readLastPreparedOn, readPriceListGroup, readPriceListSchedule, shouldPreparePriceList, writeLastPreparedOn, writePriceListGroup, writePriceListSchedule } from "./local/dailyPriceList";
+import { PRICE_LIST_SHARE_ROUTE, PRICE_LIST_SHARE_TIMEOUT_MS, PRICE_LIST_STATUS, buildPriceList, buildPriceListHeader, choosePriceListShareRoute, parseWhatsappGroupInvite, priceListCaption, priceListCopySaveOutcome, priceListFileName, priceListGroupLink, priceListBaseline, priceListGroupOutcome, priceListSinceLabel, readLastPreparedOn, readPriceListRateDays, rememberPriceListRates, withPriceListChanges, localDateString as priceListToday, readPriceListGroup, readPriceListSchedule, shouldPreparePriceList, writeLastPreparedOn, writePriceListGroup, writePriceListSchedule } from "./local/dailyPriceList";
 import { buildPosPayments, buildUpiPayload, describePaymentConfirmation, invoiceUpiNote, resolveInvoiceUpiQr } from "./local/posPaymentConfirmation";
 import { buildOrderNotifications } from "./local/orderNotifications";
 import { COUNTER_STOCK, buildReservedIndex, describeCounterStock, reservedForProduct, reservedNote } from "./local/reservedStock";
@@ -35993,6 +35993,18 @@ function DailyPriceListPanel({ businessSettings = {}, branchName = "", canSchedu
     ? { ...built, status: loadError ? PRICE_LIST_STATUS.UNAVAILABLE : "loading", rows: [], message: loadError }
     : built;
   const header = buildPriceListHeader({ businessSettings, branchName });
+  // Each day's rates are remembered on this computer, so tomorrow's list can say what moved
+  // (local/dailyPriceList.js). Read once; today's own rates never count as "before".
+  const today = priceListToday();
+  const [rateDays] = useState(() => readPriceListRateDays(deviceStorage()));
+  const changes = useMemo(
+    () => withPriceListChanges(list.rows, priceListBaseline(rateDays, today)),
+    [list.rows, rateDays, today],
+  );
+  const sinceLabel = changes.changed ? priceListSinceLabel(changes.since) : "";
+  useEffect(() => {
+    if (list.status === PRICE_LIST_STATUS.READY) rememberPriceListRates(deviceStorage(), list.rows, today);
+  }, [list.rows, list.status, today]);
   const cardRef = useRef(null);
   const [expanded, setExpanded] = useState(false);
   const [capturing, setCapturing] = useState(false);
@@ -36000,8 +36012,8 @@ function DailyPriceListPanel({ businessSettings = {}, branchName = "", canSchedu
   const [groupNote, setGroupNote] = useState(null);
   const [busy, setBusy] = useState(false);
   const [outcome, setOutcome] = useState(null);
-  const hiddenCount = Math.max(list.rows.length - PRICE_LIST_PREVIEW_ROWS, 0);
-  const rows = expanded ? list.rows : list.rows.slice(0, PRICE_LIST_PREVIEW_ROWS);
+  const hiddenCount = Math.max(changes.rows.length - PRICE_LIST_PREVIEW_ROWS, 0);
+  const rows = expanded ? changes.rows : changes.rows.slice(0, PRICE_LIST_PREVIEW_ROWS);
 
   const share = async () => {
     if (busy || list.rows.length === 0) return;
@@ -36017,7 +36029,7 @@ function DailyPriceListPanel({ businessSettings = {}, branchName = "", canSchedu
       });
       const blob = await exportElementToPngBlob(cardRef.current);
       const fileName = priceListFileName();
-      const caption = priceListCaption({ header, rows: list.rows });
+      const caption = priceListCaption({ header, rows: changes.rows, since: changes.since });
       const file = typeof File === "function" ? new File([blob], fileName, { type: "image/png" }) : null;
       const route = choosePriceListShareRoute({
         appShell: isDesktopShell(),
@@ -36092,7 +36104,7 @@ function DailyPriceListPanel({ businessSettings = {}, branchName = "", canSchedu
 
   const copyText = async () => {
     try {
-      await navigator.clipboard.writeText(priceListCaption({ header, rows: list.rows }));
+      await navigator.clipboard.writeText(priceListCaption({ header, rows: changes.rows, since: changes.since }));
       setOutcome({ tone: "ok", text: "The list is copied as text. Paste it into your WhatsApp group." });
     } catch {
       setOutcome({ tone: "error", text: "The clipboard refused the text, so nothing was copied." });
@@ -36132,6 +36144,11 @@ function DailyPriceListPanel({ businessSettings = {}, branchName = "", canSchedu
               </div>
               <time>{header.dateLabel}</time>
             </header>
+            {sinceLabel && (
+              <p className="price-list-since">
+                Change since {sinceLabel}: <span className="price-list-change is-up">▲ up</span> <span className="price-list-change is-down">▼ down</span>
+              </p>
+            )}
             <ul className="price-list-grid">
               {rows.map((row) => (
                 <li className="price-list-item" key={row.id}>
@@ -36139,7 +36156,14 @@ function DailyPriceListPanel({ businessSettings = {}, branchName = "", canSchedu
                     ? <img alt="" className="price-list-photo" src={row.photo} />
                     : <span aria-hidden="true" className="price-list-photo price-list-initial" style={{ background: row.tint }}>{row.initial}</span>}
                   <span className="price-list-name">{row.name}</span>
-                  <strong className="price-list-rate">{row.rateLabel}</strong>
+                  <strong className="price-list-rate">
+                    {row.rateLabel}
+                    {row.changeLabel && (
+                      <span className={`price-list-change ${row.change.direction === "UP" ? "is-up" : "is-down"}`}>
+                        {row.change.direction === "UP" ? "▲" : "▼"} {row.changeLabel}
+                      </span>
+                    )}
+                  </strong>
                 </li>
               ))}
             </ul>

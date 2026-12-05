@@ -192,6 +192,10 @@
   --price-list-band: #102f20;
   --price-list-band-2: #153525;
   --price-list-gold: #eab43f;
+  --price-list-up: #166534;
+  --price-list-up-wash: #bbf7d0;
+  --price-list-down: #7f1d1d;
+  --price-list-down-wash: #fecaca;
   --price-list-cream: #f6f4e5;
   /* The green tile the shipped mark sits in on a light page: the logo's own ground, so the light
      theme shows the original mustard-and-cream logo instead of a recoloured cut. Owner's choice,

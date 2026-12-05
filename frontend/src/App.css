@@ -4866,6 +4866,40 @@ tbody tr:has(> .empty-cell):hover {
   font-variant-numeric: tabular-nums;
 }
 
+/* Share-market style: how much a rate moved since the last day's list. Fixed paper colours, so
+   the picture reads the same from a dark-mode screen. */
+.price-list-rate {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  column-gap: 8px;
+}
+
+.price-list-change {
+  padding: 1px 7px;
+  border-radius: var(--radius-pill);
+  font-size: 12px;
+  font-weight: 800;
+  white-space: nowrap;
+}
+
+.price-list-change.is-up {
+  color: var(--price-list-up);
+  background: var(--price-list-up-wash);
+}
+
+.price-list-change.is-down {
+  color: var(--price-list-down);
+  background: var(--price-list-down-wash);
+}
+
+.price-list-since {
+  margin: 12px 16px 0;
+  color: var(--paper-ink-muted);
+  font-size: 12px;
+  font-weight: 600;
+}
+
 .price-list-card-foot {
   padding: 10px 20px 14px;
   color: var(--paper-ink-muted);
