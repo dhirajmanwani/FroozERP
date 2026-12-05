@@ -137,6 +137,11 @@ const classifyBusinessIntent = (question = "") => {
   // The sales ranking is what answers it, and PROFIT_RANKING is where that query lives. The two
   // hyphenated spellings the suggested questions use are left to INVENTORY on purpose.
   if (/(in demand|more demand|most demand|high demand|demanding|fast moving|fast-moving|fastest selling|best selling|top selling|most sold|sabse zyada bik)/.test(text)) return "PROFIT_RANKING";
+  // "kitna stock bika", "kitne kg kinnow bike", "how much stock sold": a quantity, not rupees
+  // (owner, 5 Dec 2026). Rankings ("highest-selling products") stay with the rankings above and below.
+  if (/\bsales\b/.test(text)
+    && /(stock|inventory|\bkg\b|kilo|quantity|\bqty\b|peti|crate|dozen|\bpcs\b|pieces|how many)/.test(text)
+    && !/(highest|lowest|top|best|most|revenue|profit|rupee|amount|\bworth\b)/.test(text)) return "STOCK_SOLD";
   if (/(today.*sale|sales|revenue|profit|compare|month|last month|gross profit)/.test(text)) return "SALES_FINANCE";
   if (/(supplier.*bill|purchase bill|payment|pending|receivable|outstanding|ledger|customer.*pay|supplier.*pay)/.test(text)) return "PAYMENTS";
   // `inactive customer` as a literal never matched FROST's own suggested question, "Which customers

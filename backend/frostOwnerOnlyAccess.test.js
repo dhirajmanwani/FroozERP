@@ -114,7 +114,7 @@ test("the financial and inventory intent lists are the ones the gate uses", () =
     "LOSS_REVIEW",
     "SALE_RATE_REVIEW",
   ]);
-  assert.deepEqual(INVENTORY_INTENTS, ["INVENTORY", "INVENTORY_EXPIRY", "PURCHASE_PLANNING"]);
+  assert.deepEqual(INVENTORY_INTENTS, ["INVENTORY", "INVENTORY_EXPIRY", "PURCHASE_PLANNING", "STOCK_SOLD"]);
 });
 
 test("FROST memory writes cannot reach another branch's row", () => {

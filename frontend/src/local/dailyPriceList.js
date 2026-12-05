@@ -403,18 +403,136 @@ export const shouldPreparePriceList = ({ now = new Date(), schedule, lastPrepare
   return { due: true, today, reason: `It is past ${time} and today's list has not been prepared.` };
 };
 
+// ---- Rate changes, like a share-market board (owner, 5 Dec 2026) --------------------------------
+//
+// "jo change hue he rates k pass me +jitna b badha green me ya - jitna b gata red me": beside each
+// rate, how much it went up (green) or down (red) since the last day's list, and the items whose
+// rate changed first. The last day's rates are what this computer's list showed on an earlier
+// day: each day's list is remembered here (latest rates of that day win), so a change made
+// during the morning still compares with yesterday, not with this morning. No earlier day kept
+// (a new computer, the first day) means no arrows at all, never "+₹0".
+
+export const PRICE_LIST_RATES_KEY = "froozerp.priceList.ratesByDay";
+const RATE_DAYS_KEPT = 7;
+
+const validRate = (value) => {
+  const number = finiteOrNull(value);
+  return number !== null && number > 0 ? number : null;
+};
+
+/** The remembered days, oldest first: `[{ date: "YYYY-MM-DD", rates: { id: { min, max } } }]`. */
+export const readPriceListRateDays = (storage) => {
+  try {
+    const raw = storage?.getItem?.(PRICE_LIST_RATES_KEY);
+    if (typeof raw !== "string" || !raw) return [];
+    const parsed = JSON.parse(raw);
+    if (!isList(parsed)) return [];
+    const days = [];
+    for (const day of parsed) {
+      if (!day || !DATE_PATTERN.test(String(day.date ?? "")) || !day.rates || typeof day.rates !== "object") continue;
+      const rates = {};
+      for (const [id, rate] of Object.entries(day.rates)) {
+        const min = validRate(rate?.min);
+        const max = validRate(rate?.max);
+        if (min !== null && max !== null) rates[id] = { min, max };
+      }
+      days.push({ date: day.date, rates });
+    }
+    return days.sort((left, right) => left.date.localeCompare(right.date));
+  } catch {
+    return [];
+  }
+};
+
+/** Keeps today's rates (replacing today's earlier ones) and the last few days. False if not stored. */
+export const rememberPriceListRates = (storage, rows, today) => {
+  try {
+    if (typeof storage?.setItem !== "function" || !DATE_PATTERN.test(String(today ?? "")) || !isList(rows) || rows.length === 0) return false;
+    const rates = {};
+    for (const row of rows) {
+      const min = validRate(row?.minRate);
+      const max = validRate(row?.maxRate);
+      if (row?.id && min !== null && max !== null) rates[row.id] = { min, max };
+    }
+    const days = readPriceListRateDays(storage).filter((day) => day.date !== today);
+    days.push({ date: today, rates });
+    days.sort((left, right) => left.date.localeCompare(right.date));
+    storage.setItem(PRICE_LIST_RATES_KEY, JSON.stringify(days.slice(-RATE_DAYS_KEPT)));
+    return true;
+  } catch {
+    return false;
+  }
+};
+
+/** The latest remembered day before today, or null. */
+export const priceListBaseline = (days, today) => {
+  const earlier = (isList(days) ? days : []).filter((day) => day?.date && day.date < String(today ?? ""));
+  return earlier.length ? earlier[earlier.length - 1] : null;
+};
+
+/** `{ direction: "UP" | "DOWN" | "SAME", amount }`, or null when the item was not on that day's list. */
+export const priceListRateChange = (row, before) => {
+  const min = validRate(before?.min);
+  const max = validRate(before?.max);
+  if (min === null || max === null) return null;
+  const minMove = roundMoney(Number(row?.minRate) - min);
+  const maxMove = roundMoney(Number(row?.maxRate) - max);
+  if (!Number.isFinite(minMove) || !Number.isFinite(maxMove)) return null;
+  // A range is read by its starting price; only when that held does the top of the range speak.
+  const move = minMove !== 0 ? minMove : maxMove;
+  if (move === 0) return { direction: "SAME", amount: 0 };
+  return { direction: move > 0 ? "UP" : "DOWN", amount: Math.abs(move) };
+};
+
+/** "+₹10" / "−₹5" for a change, "" for none. */
+export const priceListChangeLabel = (change) => {
+  if (!change || change.direction === "SAME" || !(change.amount > 0)) return "";
+  return `${change.direction === "UP" ? "+" : "−"}${formatPriceListMoney(change.amount)}`;
+};
+
+/**
+ * The list's rows with `change` and `changeLabel`, and the items whose rate moved first (in their
+ * name order), then the rest. `since` is the earlier day compared with, or "" when there is none.
+ */
+export const withPriceListChanges = (rows, baseline) => {
+  const list = isList(rows) ? rows : [];
+  if (!baseline?.rates) {
+    return { rows: list.map((row) => ({ ...row, change: null, changeLabel: "" })), since: "", changed: 0 };
+  }
+  const marked = list.map((row) => {
+    const change = priceListRateChange(row, baseline.rates[row?.id]);
+    return { ...row, change, changeLabel: priceListChangeLabel(change) };
+  });
+  const moved = marked.filter((row) => row.changeLabel);
+  const still = marked.filter((row) => !row.changeLabel);
+  return { rows: [...moved, ...still], since: baseline.date, changed: moved.length };
+};
+
+/** "Fri, 4 Dec" for a remembered "2026-12-04". */
+export const priceListSinceLabel = (dateString) => {
+  const match = DATE_PATTERN.test(String(dateString ?? "")) ? String(dateString).split("-").map(Number) : null;
+  if (!match) return "";
+  const [year, month, day] = match;
+  const weekday = WEEKDAYS[new Date(Date.UTC(year, month - 1, day)).getUTCDay()];
+  return `${weekday}, ${day} ${MONTHS[month - 1]}`;
+};
+
 // ---- Sharing --------------------------------------------------------------------------------
 
 /** The text sent with the picture: shop, day, then one line per item. */
-export const priceListCaption = ({ header = {}, rows = [] } = {}) => {
+export const priceListCaption = ({ header = {}, rows = [], since = "" } = {}) => {
   const list = isList(rows) ? rows : [];
   const lines = [
     text(header?.title) || "THE PEP",
     `Today's prices – ${text(header?.dateLabel) || priceListDateLabel(new Date())}`,
-    "",
   ];
+  const sinceLabel = priceListSinceLabel(since);
+  if (sinceLabel && list.some((row) => row?.changeLabel)) lines.push(`Change since ${sinceLabel}: 🟢 up, 🔴 down`);
+  lines.push("");
   for (const row of list.slice(0, PRICE_LIST_CAPTION_MAX_ROWS)) {
-    lines.push(`${row?.name ?? ""} – ${row?.rateLabel ?? ""}`);
+    // WhatsApp text has no colours, so the green and red come from the dots.
+    const mark = row?.changeLabel ? ` ${row.change?.direction === "UP" ? "🟢" : "🔴"} ${row.changeLabel}` : "";
+    lines.push(`${row?.name ?? ""} – ${row?.rateLabel ?? ""}${mark}`);
   }
   if (list.length > PRICE_LIST_CAPTION_MAX_ROWS) {
     lines.push(`+${list.length - PRICE_LIST_CAPTION_MAX_ROWS} more`);

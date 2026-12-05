@@ -134,7 +134,7 @@ import { POS_LEAVE_PROMPT, shouldConfirmLeavingPos } from "./local/posLeaveGuard
 import { POS_TAB_LIMIT, canOpenPosTab, closePosTab, emptyPosBillDraft, finishPosTab, openPosTab, parkPosTabs, parkedPosLineCount, posTabCloseQuestion, posTabLabel, posTabsLineCount, resumePosTabs, switchPosTab } from "./local/posTabs";
 import { canRetireDeviceId, normalizeMachineFingerprint, previousIdsNote, retireDeviceConfirmText, waitingIdsNote } from "./local/deviceBoxes";
 import { DASHBOARD_BLOCKS, DEFAULT_DASHBOARD_ORDER, dashboardDropIndex, isDefaultDashboardOrder, moveDashboardBlock, nudgeDashboardBlock, readDashboardOrder, writeDashboardOrder } from "./local/dashboardLayout";
-import { PRICE_LIST_SHARE_ROUTE, PRICE_LIST_SHARE_TIMEOUT_MS, PRICE_LIST_STATUS, buildPriceList, buildPriceListHeader, choosePriceListShareRoute, parseWhatsappGroupInvite, priceListCaption, priceListCopySaveOutcome, priceListFileName, priceListGroupLink, priceListGroupOutcome, readLastPreparedOn, readPriceListGroup, readPriceListSchedule, shouldPreparePriceList, writeLastPreparedOn, writePriceListGroup, writePriceListSchedule } from "./local/dailyPriceList";
+import { PRICE_LIST_SHARE_ROUTE, PRICE_LIST_SHARE_TIMEOUT_MS, PRICE_LIST_STATUS, buildPriceList, buildPriceListHeader, choosePriceListShareRoute, parseWhatsappGroupInvite, priceListCaption, priceListCopySaveOutcome, priceListFileName, priceListGroupLink, priceListBaseline, priceListGroupOutcome, priceListSinceLabel, readLastPreparedOn, readPriceListRateDays, rememberPriceListRates, withPriceListChanges, localDateString as priceListToday, readPriceListGroup, readPriceListSchedule, shouldPreparePriceList, writeLastPreparedOn, writePriceListGroup, writePriceListSchedule } from "./local/dailyPriceList";
 import { buildPosPayments, buildUpiPayload, describePaymentConfirmation, invoiceUpiNote, resolveInvoiceUpiQr } from "./local/posPaymentConfirmation";
 import { buildOrderNotifications } from "./local/orderNotifications";
 import { COUNTER_STOCK, buildReservedIndex, describeCounterStock, reservedForProduct, reservedNote } from "./local/reservedStock";
@@ -266,6 +266,7 @@ import { COMBO_EDIT_REFUSAL, COMBO_IN_USE_NOTE, COMBO_KINDS, COMBO_KIND_LABELS, 
 import { PACKING_PAYMENT_MODES, PACKING_QUICK_START_TYPES, PACKING_SIZE_LABELS, PACKING_SIZE_NAMES, advancePackingPurchaseLine, applyPackingToPurchaseLine, backPackingDrill, buildPackingAdjustmentPayload, checkPackingNodeForm, newPackingPurchaseClientRef, packingSetupStart, startPackingNodeForm, buildPackingPurchasePayload, buildPackingSetupPayload, buildSalePackingUsage, createPackingDrill, createPackingPurchaseLine, createPackingSetupDraft, enterPackingDrill, packingCostOf, packingDrillView, packingEmptyPickerMessage, packingManageView, packingPurchaseDraftTotal, packingPurchaseLineAmount, packingQuickStartOffered, packingSetupChoices, packingSetupPickRow, packingDeletable, PACKING_IN_USE_NOTE, packingPathLabel, packingShortageNotifications, packingShortages, packingSizeLabel, readPackingCatalogue, resolvePackAvailability, PACKING_STATE_WORDS, packingAddHereLabel, packingCountAfter, packingHasPickableSize, applyPackingToTransferLine, buildPackingTransferPayload, changePackingTransferFrom, createPackingTransferDraft, createPackingTransferLine, packingCatalogueAtShop, packingMovementText, packingShopName, packingShopPlace, packingTransferDestinations, packingTransferDoneText, packingTransferLineView, packingTransferOffered, packingTransferSummary, PACKING_TRANSFER_NOTE_MAX, readPackingShops } from "./local/froozPack";
 import { XLSX_MIME, buildReportWorkbook, renderXlsx, reportWorkbookHasContent, reportXlsxFileName } from "./local/reportXlsx";
 import { createPurchaseSubmissionTracker } from "./local/purchaseSubmission";
+import { STOCK_FLOW_STATUS, formatStockFlowQuantity, resolveStockFlow } from "./local/stockFlow";
 import { buildReportRefreshParams, describeReportRefreshFailures, filterRowsForReportRange, formatIndianReportDate, normalizeReportDate, reportLoadParams, resolveReportDateRange } from "./local/reportRefresh";
 import { approvedDeviceCredentialMessage, normalizeDeviceBootstrapStatus } from "./local/freshDeviceOnboarding";
 import { NAME_TITLES, getUserDisplayName, getUserGreetingName, getUserInitial, getUserRoleLabel, joinPersonName, splitPersonName } from "./local/userPresentation";
@@ -21624,7 +21625,19 @@ function ReportsModule({ accounts = [], loadPackingStock = null, canCancelSales,
   );
   const renderFilters = () => selectedReport === "stockInventory" ? (
     <div className="ledger-toolbar">
-      {showReportButton("Refresh stock", { tracksFilters: false })}
+      {/* The stock is as it is now; the dates choose the Sold / Returned / Wasted figures. */}
+      <div aria-label="Dates for sold, returned and wasted" className="report-date-chips" role="radiogroup">
+        {REPORT_DATE_CHIPS.map((chip) => (
+          <button aria-checked={range === chip.value} className={range === chip.value ? "purchase-chip is-chosen" : "purchase-chip"} key={chip.value} onClick={() => chooseReportDates(chip.value)} role="radio" type="button">{chip.label}</button>
+        ))}
+      </div>
+      {range === "custom" && (
+        <>
+          <Field label="Date From"><input type="date" value={customRange.date_from} onChange={(event) => setCustomRange({ ...customRange, date_from: event.target.value })} /></Field>
+          <Field label="Date To"><input type="date" value={customRange.date_to} onChange={(event) => setCustomRange({ ...customRange, date_to: event.target.value })} /></Field>
+        </>
+      )}
+      {showReportButton("Refresh stock")}
       {refreshError && <div className="error-banner" role="alert">{refreshError}</div>}
     </div>
   ) : (
@@ -22224,7 +22237,7 @@ function ReportsModule({ accounts = [], loadPackingStock = null, canCancelSales,
     // "0 rows"), and says which dates and search it shows, or that new ones are waiting.
     const resultsHeading = reportResultsHeading({ title: currentReport.title, selectedReport, rowCount: rows.length });
     const resultsSubtitle = selectedReport === "stockInventory"
-      ? "Stock as it is now. The filters are just below."
+      ? `Stock as it is now. Sold, returned and wasted for ${formatIndianReportDate(appliedQuery.date_from)} to ${formatIndianReportDate(appliedQuery.date_to)}.`
       : filtersPending
         ? "Still showing the last report. Press Show report for the new dates or search."
         : `${formatIndianReportDate(appliedQuery.date_from)} to ${formatIndianReportDate(appliedQuery.date_to)}${appliedSearch ? `, search "${appliedSearch}"` : ""}.`;
@@ -22373,6 +22386,8 @@ function ReportsModule({ accounts = [], loadPackingStock = null, canCancelSales,
                   lots={data.stockLotReport}
                   onLotAction={onOpenLotAction}
                   products={data.stockReport}
+                  flow={resolveStockFlow(data)}
+                  flowDates={`${formatIndianReportDate(data.dateFrom || appliedQuery.date_from)} to ${formatIndianReportDate(data.dateTo || appliedQuery.date_to)}`}
                 />
               ) : null}
               {selectedReport === "stockInventory" && loadPackingStock && <PackingStockPanel loadPacking={loadPackingStock} />}
@@ -22457,7 +22472,7 @@ function ReportsModule({ accounts = [], loadPackingStock = null, canCancelSales,
   );
 }
 
-export function StockInventoryReport({ auditEndpoint, auditUnavailableMessage = "", canManageStock, loadError = "", loadState = "idle", lots = [], onLotAction, products = [] }) {
+export function StockInventoryReport({ auditEndpoint, auditUnavailableMessage = "", canManageStock, flow = null, flowDates = "", loadError = "", loadState = "idle", lots = [], onLotAction, products = [] }) {
   const [viewMode, setViewMode] = useState(() => normalizeStockViewMode(localStorage.getItem("froozerp-stock-view-mode")));
   const [filters, setFilters] = useState(createStockFilters);
   const [sortBy, setSortBy] = useState("PRODUCT_ASC");
@@ -22825,6 +22840,7 @@ export function StockInventoryReport({ auditEndpoint, auditUnavailableMessage = 
         <SummaryMetric label="Products" value={inventoryPresentation.countLabel} />
         <SummaryMetric label="Active lots" value={inventoryUnavailable ? MISSING_VALUE : filteredLots.filter((lot) => ["Active", "Low Stock"].includes(lotStatus(lot))).length} />
         <SummaryMetric label="Stock" value={inventoryUnavailable ? MISSING_VALUE : formatUnitGroups(filteredUnitGroups)} />
+        {flow && <SummaryMetric featured label="Sold (these dates)" value={flow.status === STOCK_FLOW_STATUS.READY ? formatStockFlowQuantity(flow.totals.netSold) : MISSING_VALUE} />}
         <SummaryMetric label="Sold-out lots" value={inventoryUnavailable ? MISSING_VALUE : filteredLots.filter((lot) => lotStatus(lot) === "Sold Out").length} />
         <SummaryMetric label="Low-stock items" value={inventoryUnavailable ? MISSING_VALUE : lowStockItems} />
         <SummaryMetric label="Stock corrections" value={auditUnavailableMessage ? "Local only" : auditLoading ? "Loading" : auditError ? MISSING_VALUE : adjustmentCount} />
@@ -22834,6 +22850,30 @@ export function StockInventoryReport({ auditEndpoint, auditUnavailableMessage = 
       {stockDateRangeError && <div className="error-banner" role="alert">{stockDateRangeError}</div>}
       {auditUnavailableMessage && <div className="cart-empty" role="status" data-report-note="">{auditUnavailableMessage}</div>}
       {auditError && <div className="error-banner" role="alert" data-report-note="">{auditError}</div>}
+      {/* Sold, returned, wasted and what came in for the chosen dates (local/stockFlow.js). Offline or
+          after a failed load it says so; it never shows a table of zeros. */}
+      {flow && (
+        <div className="stock-flow-block" data-report-note="">
+          <h3 className="stock-flow-title">Sold, returned and wasted, {flowDates}</h3>
+          {flow.status !== STOCK_FLOW_STATUS.READY ? (
+            <div className="cart-empty" role="status">{flow.message}</div>
+          ) : (
+            <DataTable className="stock-flow-table" headers={markNumericColumns(["Product", "Came in", "Sold", "Returned", "Net sold", "Wasted"], { also: ["Came in", "Sold", "Returned", "Net sold", "Wasted"] })}>
+              {flow.rows.map((row) => (
+                <tr key={`${row.productId ?? row.productName}-${row.unit}`}>
+                  <td className="primary-cell">{row.productName}</td>
+                  <td>{`${qty(row.in)} ${row.unitLabel}`}</td>
+                  <td>{`${qty(row.sold)} ${row.unitLabel}`}</td>
+                  <td>{`${qty(row.returned)} ${row.unitLabel}`}</td>
+                  <td><strong>{`${qty(row.netSold)} ${row.unitLabel}`}</strong></td>
+                  <td>{`${qty(row.wasted)} ${row.unitLabel}`}</td>
+                </tr>
+              ))}
+              {flow.rows.length === 0 && <tr><td className="empty-cell" colSpan="6">Nothing came in, was sold, returned or wasted on these dates.</td></tr>}
+            </DataTable>
+          )}
+        </div>
+      )}
       <div className="stock-inventory-toolbar sticky-report-filters no-print">
         <div className="stock-filter-row stock-filter-row-primary">
           <Field label="Product">
@@ -35993,6 +36033,18 @@ function DailyPriceListPanel({ businessSettings = {}, branchName = "", canSchedu
     ? { ...built, status: loadError ? PRICE_LIST_STATUS.UNAVAILABLE : "loading", rows: [], message: loadError }
     : built;
   const header = buildPriceListHeader({ businessSettings, branchName });
+  // Each day's rates are remembered on this computer, so tomorrow's list can say what moved
+  // (local/dailyPriceList.js). Read once; today's own rates never count as "before".
+  const today = priceListToday();
+  const [rateDays] = useState(() => readPriceListRateDays(deviceStorage()));
+  const changes = useMemo(
+    () => withPriceListChanges(list.rows, priceListBaseline(rateDays, today)),
+    [list.rows, rateDays, today],
+  );
+  const sinceLabel = changes.changed ? priceListSinceLabel(changes.since) : "";
+  useEffect(() => {
+    if (list.status === PRICE_LIST_STATUS.READY) rememberPriceListRates(deviceStorage(), list.rows, today);
+  }, [list.rows, list.status, today]);
   const cardRef = useRef(null);
   const [expanded, setExpanded] = useState(false);
   const [capturing, setCapturing] = useState(false);
@@ -36000,8 +36052,8 @@ function DailyPriceListPanel({ businessSettings = {}, branchName = "", canSchedu
   const [groupNote, setGroupNote] = useState(null);
   const [busy, setBusy] = useState(false);
   const [outcome, setOutcome] = useState(null);
-  const hiddenCount = Math.max(list.rows.length - PRICE_LIST_PREVIEW_ROWS, 0);
-  const rows = expanded ? list.rows : list.rows.slice(0, PRICE_LIST_PREVIEW_ROWS);
+  const hiddenCount = Math.max(changes.rows.length - PRICE_LIST_PREVIEW_ROWS, 0);
+  const rows = expanded ? changes.rows : changes.rows.slice(0, PRICE_LIST_PREVIEW_ROWS);
 
   const share = async () => {
     if (busy || list.rows.length === 0) return;
@@ -36017,7 +36069,7 @@ function DailyPriceListPanel({ businessSettings = {}, branchName = "", canSchedu
       });
       const blob = await exportElementToPngBlob(cardRef.current);
       const fileName = priceListFileName();
-      const caption = priceListCaption({ header, rows: list.rows });
+      const caption = priceListCaption({ header, rows: changes.rows, since: changes.since });
       const file = typeof File === "function" ? new File([blob], fileName, { type: "image/png" }) : null;
       const route = choosePriceListShareRoute({
         appShell: isDesktopShell(),
@@ -36092,7 +36144,7 @@ function DailyPriceListPanel({ businessSettings = {}, branchName = "", canSchedu
 
   const copyText = async () => {
     try {
-      await navigator.clipboard.writeText(priceListCaption({ header, rows: list.rows }));
+      await navigator.clipboard.writeText(priceListCaption({ header, rows: changes.rows, since: changes.since }));
       setOutcome({ tone: "ok", text: "The list is copied as text. Paste it into your WhatsApp group." });
     } catch {
       setOutcome({ tone: "error", text: "The clipboard refused the text, so nothing was copied." });
@@ -36132,6 +36184,11 @@ function DailyPriceListPanel({ businessSettings = {}, branchName = "", canSchedu
               </div>
               <time>{header.dateLabel}</time>
             </header>
+            {sinceLabel && (
+              <p className="price-list-since">
+                Change since {sinceLabel}: <span className="price-list-change is-up">▲ up</span> <span className="price-list-change is-down">▼ down</span>
+              </p>
+            )}
             <ul className="price-list-grid">
               {rows.map((row) => (
                 <li className="price-list-item" key={row.id}>
@@ -36139,7 +36196,14 @@ function DailyPriceListPanel({ businessSettings = {}, branchName = "", canSchedu
                     ? <img alt="" className="price-list-photo" src={row.photo} />
                     : <span aria-hidden="true" className="price-list-photo price-list-initial" style={{ background: row.tint }}>{row.initial}</span>}
                   <span className="price-list-name">{row.name}</span>
-                  <strong className="price-list-rate">{row.rateLabel}</strong>
+                  <strong className="price-list-rate">
+                    {row.rateLabel}
+                    {row.changeLabel && (
+                      <span className={`price-list-change ${row.change.direction === "UP" ? "is-up" : "is-down"}`}>
+                        {row.change.direction === "UP" ? "▲" : "▼"} {row.changeLabel}
+                      </span>
+                    )}
+                  </strong>
                 </li>
               ))}
             </ul>

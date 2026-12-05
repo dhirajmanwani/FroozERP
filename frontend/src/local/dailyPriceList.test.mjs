@@ -448,3 +448,57 @@ test("a price list from an untouched seeded settings row is headed THE PEP", () 
   assert.equal(buildPriceListHeader({ businessSettings: seeded, now: NOW }).title, "THE PEP");
   assert.equal(buildPriceListHeader({ businessSettings: { business_name: "Sardar Fruits" }, now: NOW }).title, "Sardar Fruits");
 });
+
+// ---- Rate changes since the last day's list (owner, 5 Dec 2026) ------------------------------
+
+test("rate changes: up in green, down in red, moved items first, compared with an earlier day only", async () => {
+  const { rememberPriceListRates, readPriceListRateDays, priceListBaseline, withPriceListChanges, priceListCaption } = await import("./dailyPriceList.js");
+  const storage = memoryStorage();
+  const yesterday = [
+    { id: "1", name: "Apple", minRate: 100, maxRate: 100 },
+    { id: "2", name: "Banana", minRate: 60, maxRate: 60 },
+    { id: "3", name: "Kinnow", minRate: 80, maxRate: 80 },
+  ];
+  assert.equal(rememberPriceListRates(storage, yesterday, "2026-12-04"), true);
+  // This morning's first look, then a rate change at 10: both are today, neither is "before".
+  rememberPriceListRates(storage, [{ id: "1", name: "Apple", minRate: 999, maxRate: 999 }], "2026-12-05");
+  const today = [
+    { id: "1", name: "Apple", minRate: 110, maxRate: 110, rateLabel: "₹110 / kg" },
+    { id: "2", name: "Banana", minRate: 60, maxRate: 60, rateLabel: "₹60 / dozen" },
+    { id: "3", name: "Kinnow", minRate: 75, maxRate: 75, rateLabel: "₹75 / kg" },
+    { id: "4", name: "Mango", minRate: 200, maxRate: 200, rateLabel: "₹200 / kg" },
+  ];
+  rememberPriceListRates(storage, today, "2026-12-05");
+  const days = readPriceListRateDays(storage);
+  const baseline = priceListBaseline(days, "2026-12-05");
+  assert.equal(baseline.date, "2026-12-04");
+  const marked = withPriceListChanges(today, baseline);
+  assert.deepEqual(marked.rows.map((row) => [row.name, row.changeLabel]), [["Apple", "+₹10"], ["Kinnow", "−₹5"], ["Banana", ""], ["Mango", ""]]);
+  assert.equal(marked.changed, 2);
+  assert.equal(marked.rows[0].change.direction, "UP");
+  assert.equal(marked.rows[1].change.direction, "DOWN");
+  assert.equal(marked.rows[3].change, null, "not on yesterday's list: no arrow, not +₹0");
+  const caption = priceListCaption({ header: { title: "THE PEP", dateLabel: "Sat, 5 Dec 2026" }, rows: marked.rows, since: marked.since });
+  assert.match(caption, /Change since Fri, 4 Dec: 🟢 up, 🔴 down/);
+  assert.match(caption, /Apple – ₹110 \/ kg 🟢 \+₹10/);
+  assert.match(caption, /Kinnow – ₹75 \/ kg 🔴 −₹5/);
+  assert.match(caption, /Banana – ₹60 \/ dozen$/m);
+});
+
+test("rate changes: no earlier day, a range read by its starting price, and bad storage are quiet", async () => {
+  const { priceListBaseline, withPriceListChanges, priceListRateChange, readPriceListRateDays, rememberPriceListRates, priceListCaption } = await import("./dailyPriceList.js");
+  const first = withPriceListChanges([{ id: "1", name: "Apple", minRate: 100, maxRate: 100, rateLabel: "₹100 / kg" }], priceListBaseline([], "2026-12-05"));
+  assert.equal(first.since, "");
+  assert.equal(first.rows[0].changeLabel, "");
+  assert.doesNotMatch(priceListCaption({ rows: first.rows }), /Change since/);
+  assert.deepEqual(priceListRateChange({ minRate: 100, maxRate: 130 }, { min: 100, max: 120 }), { direction: "UP", amount: 10 });
+  assert.deepEqual(priceListRateChange({ minRate: 90, maxRate: 130 }, { min: 100, max: 120 }), { direction: "DOWN", amount: 10 });
+  assert.deepEqual(priceListRateChange({ minRate: 100, maxRate: 100 }, { min: 100, max: 100 }), { direction: "SAME", amount: 0 });
+  assert.deepEqual(readPriceListRateDays({ getItem: () => "not json" }), []);
+  assert.deepEqual(readPriceListRateDays({ getItem: () => { throw new Error("blocked"); } }), []);
+  assert.equal(rememberPriceListRates(null, [{ id: "1", minRate: 1, maxRate: 1 }], "2026-12-05"), false);
+  // Only the last 7 days are kept.
+  const storage = memoryStorage();
+  for (let day = 1; day <= 9; day += 1) rememberPriceListRates(storage, [{ id: "1", minRate: day, maxRate: day }], `2026-12-0${day}`);
+  assert.deepEqual(readPriceListRateDays(storage).map((entry) => entry.date), ["2026-12-03", "2026-12-04", "2026-12-05", "2026-12-06", "2026-12-07", "2026-12-08", "2026-12-09"]);
+});

@@ -11,6 +11,7 @@ const { ANSWER_FORMAT_VERSION, buildDeterministicAnswer } = require("./frostAnsw
 const { detectReminderDueDate, detectSmallTalk, detectSpokenRange, reminderTitleFrom } = require("./frostLanguage");
 const { CUSTOMER_CREDIT_REFUND_TYPES_SQL } = require("./saleReturns");
 const { CONTACT_STATUS, normalizeReminderDueAt, prepareCustomerDueReminder, reminderDueAtWallClock } = require("./frostReminders");
+const { matchProductsInQuestion } = require("./frostProductMatch");
 const {
   buildCustomerLedger,
   buildDuesAnswer,
@@ -324,7 +325,7 @@ const requireAiPermission = async ({ req, res, getPermissionUser, getCanonicalId
 // bundle -- sales, gross profit, expenses, collections -- that the non-streaming route refuses
 // them. Two copies of a security rule is one copy too many, so there is now one.
 const FINANCIAL_INTENTS = ["SALES_FINANCE", "CASH_DRAWER", "SUPPLIER_MARGIN", "PROFIT_RANKING", "LOSS_REVIEW", "SALE_RATE_REVIEW"];
-const INVENTORY_INTENTS = ["INVENTORY", "INVENTORY_EXPIRY", "PURCHASE_PLANNING"];
+const INVENTORY_INTENTS = ["INVENTORY", "INVENTORY_EXPIRY", "PURCHASE_PLANNING", "STOCK_SOLD"];
 
 const enforceIntentPermission = async ({ classification, user, getPermissionUser, res }) => {
   if (FINANCIAL_INTENTS.includes(classification)) {
@@ -1083,6 +1084,59 @@ const getProductSalesRanking = async (pool, branchId, range) => {
   return buildFact("product_sales_ranking", "Sales History", range.label, rows, {
     highestSelling: rows.slice(0, 5),
     lowestSelling: rows.slice(-5).reverse(),
+  });
+};
+
+/**
+ * How much of each product was sold in the period, from the books (owner, 5 Dec 2026): sold,
+ * returned and net quantity per product and unit, with no LIMIT, for every product this shop
+ * stocks or sold. When the question names products ("kinnow kitna bika"), `summary.named` holds
+ * just those, including the ones that sold nothing, because "nothing sold" is the answer then.
+ */
+const getStockSoldByProduct = async (pool, branchId, range, question = "") => {
+  const branch = requireBranchScope(branchId);
+  const result = await pool.query(`
+    WITH sold AS (
+      SELECT si.product_id, SUM(si.quantity) AS qty
+      FROM sale_items si
+      JOIN sales s ON s.id = si.sale_id
+      WHERE s.sale_date BETWEEN $1 AND $2
+        AND COALESCE(s.sale_status, 'COMPLETED') <> 'CANCELLED'
+        AND s.branch_id = $3
+      GROUP BY si.product_id
+    ),
+    returned AS (
+      SELECT sri.product_id, SUM(sri.return_quantity) AS qty
+      FROM sale_return_items sri
+      JOIN sale_returns sr ON sr.id = sri.sale_return_id
+      WHERE sr.return_date BETWEEN $1 AND $2 AND sr.branch_id = $3
+      GROUP BY sri.product_id
+    )
+    SELECT p.id AS product_id, p.product_name, p.unit,
+           COALESCE(sold.qty, 0) AS quantity_sold,
+           COALESCE(returned.qty, 0) AS quantity_returned
+    FROM products p
+    LEFT JOIN sold ON sold.product_id = p.id
+    LEFT JOIN returned ON returned.product_id = p.id
+    WHERE sold.product_id IS NOT NULL OR returned.product_id IS NOT NULL
+       OR EXISTS (SELECT 1 FROM inventory_batches ib WHERE ib.product_id = p.id AND ib.branch_id = $3)
+    ORDER BY quantity_sold DESC, p.product_name
+  `, [range.dateFrom, range.dateTo, branch]);
+  const rows = result.rows.map((row) => {
+    const sold = Number(row.quantity_sold || 0);
+    const returned = Number(row.quantity_returned || 0);
+    return { ...row, quantity_sold: sold, quantity_returned: returned, quantity_net: Math.round((sold - returned) * 1000) / 1000 };
+  });
+  const named = matchProductsInQuestion(rows, question);
+  const totals = {};
+  for (const row of rows) {
+    const unit = String(row.unit || "units").toUpperCase();
+    totals[unit] = Math.round(((totals[unit] || 0) + row.quantity_sold) * 1000) / 1000;
+  }
+  return buildFact("stock_sold_by_product", "Sales History", range.label, rows.filter((row) => row.quantity_sold || row.quantity_returned), {
+    named,
+    askedForProduct: named.length > 0,
+    totalsByUnit: totals,
   });
 };
 
@@ -2370,7 +2424,7 @@ const factsForQuestion = async (pool, branchId, classification, settings, range)
 // the grounding check cannot fail, which is exactly where an invented figure would come from.
 const FACTLESS_INTENTS = ["SMALL_TALK", "UNCLEAR", "REMINDER_CREATE"];
 
-const factsForBusinessIntent = async (pool, branchId, intent, settings, range) => {
+const factsForBusinessIntent = async (pool, branchId, intent, settings, range, question = "") => {
   // A greeting reads no books at all. Fetching six queries to answer "hi there" is both the wrong
   // answer and six needless round trips to the cloud.
   if (FACTLESS_INTENTS.includes(intent)) return [];
@@ -2383,7 +2437,13 @@ const factsForBusinessIntent = async (pool, branchId, intent, settings, range) =
   if (intent === "CUSTOMER_ACTIVITY") return [await getCustomerActivitySummary(pool, branchId), await getCustomerOutstanding(pool, branchId, settings)];
   if (intent === "INVENTORY_EXPIRY") return [await getInventoryNearingExpiry(pool, branchId, settings), await getLowStockProducts(pool, branchId)];
   if (intent === "SUPPLIER_MARGIN") return [await getSupplierMarginSummary(pool, branchId, range), await getSupplierOutstanding(pool, branchId)];
-  if (intent === "SALES_FINANCE") return [await getDailySalesSummary(pool, branchId, range), await getGrossProfitSummary(pool, branchId, range), await getExpenseSummary(pool, branchId, range), await getCollectionSummary(pool, branchId, range), await getProductSalesRanking(pool, branchId, range)];
+  if (intent === "STOCK_SOLD") return [await getStockSoldByProduct(pool, branchId, range, question)];
+  if (intent === "SALES_FINANCE") {
+    // "kinnow kitna bika" names a product: how much of it sold leads the answer.
+    const sold = await getStockSoldByProduct(pool, branchId, range, question);
+    const named = sold.summary.askedForProduct ? [sold] : [];
+    return [...named, await getDailySalesSummary(pool, branchId, range), await getGrossProfitSummary(pool, branchId, range), await getExpenseSummary(pool, branchId, range), await getCollectionSummary(pool, branchId, range), await getProductSalesRanking(pool, branchId, range)];
+  }
   if (intent === "INVENTORY") return [await getLowStockProducts(pool, branchId), await getInventoryNearingExpiry(pool, branchId, settings), await getWasteSummary(pool, branchId, range), await getProductSalesRanking(pool, branchId, range)];
   return [await getDailySalesSummary(pool, branchId, range), await getCustomerOutstanding(pool, branchId, settings), await getSupplierOutstanding(pool, branchId), await getLowStockProducts(pool, branchId), await getInventoryNearingExpiry(pool, branchId, settings), await getProductSalesRanking(pool, branchId, range)];
 };
@@ -2963,7 +3023,7 @@ const registerAiBusinessAssistantRoutes = ({ app, pool, getPermissionUser, getCa
     const range = getRange(rangeQueryFor(question, req.body));
     const classification = classifyBusinessIntent(question);
     if (!(await enforceIntentPermission({ classification, user, getPermissionUser, res }))) return;
-    const facts = await factsForBusinessIntent(pool, req.auth.branchId, classification, settings, range);
+    const facts = await factsForBusinessIntent(pool, req.auth.branchId, classification, settings, range, question);
     // A dues question is answered per account -- "Ramesh owes you the most: ₹12,000" -- and the fact
     // holding those accounts joins the others before the cache key is built, so an answer is never
     // served against facts it was not written from.
@@ -3117,7 +3177,7 @@ const registerAiBusinessAssistantRoutes = ({ app, pool, getPermissionUser, getCa
     if (!(await enforceIntentPermission({ classification, user, getPermissionUser, res }))) return;
     const settings = await getAiSettings(pool, frost);
     const range = getRange(rangeQueryFor(question, req.body));
-    const facts = await factsForBusinessIntent(pool, req.auth.branchId, classification, settings, range);
+    const facts = await factsForBusinessIntent(pool, req.auth.branchId, classification, settings, range, question);
     // The same per-account dues answer as `/api/ai/query`, so the two routes cannot word one
     // question two ways.
     const dues = classification === "PAYMENTS" ? await answerDuesQuestion(pool, req.auth.branchId, question) : null;
@@ -3374,6 +3434,7 @@ module.exports = {
   FROST_DEFAULT_ROLES,
   FINANCIAL_INTENTS,
   INVENTORY_INTENTS,
+  getStockSoldByProduct,
   SUGGESTED_QUESTIONS,
   // Exported for the FROST tests that drive them against a scripted database.
   getCustomerOutstanding,

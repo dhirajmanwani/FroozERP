@@ -39,7 +39,8 @@
  * entry unreachable instead of stale.
  */
 // 6: PAYMENTS answers per account ("Ramesh owes you the most: ...") with no period prefix.
-const ANSWER_FORMAT_VERSION = 6;
+// 7: "how much sold" answers in quantities per product ("Desi Kinnow: 42.5 kg sold").
+const ANSWER_FORMAT_VERSION = 7;
 
 /**
  * What FROST says to a question it did not recognise.
@@ -124,6 +125,7 @@ const FACT_LABELS = Object.freeze({
   supplier_margin_summary: "suppliers with margin data",
   profit_advisor: "products in the profit advisor",
   margin_risks: "products on thin margin or wasting",
+  stock_sold_by_product: "sold quantities",
 });
 
 const isUnavailable = (fact) => Boolean(fact?.summary?.unavailable || fact?.summary?.error);
@@ -200,6 +202,24 @@ const SENTENCES = Object.freeze({
     const { cashIn = 0, cashOut = 0, expectedDrawerCash = 0 } = fact.summary || {};
     return `Cash in ${money(cashIn)}, cash out ${money(cashOut)}, so the drawer should hold ${money(expectedDrawerCash)}.`;
   },
+  stock_sold_by_product: (fact) => {
+    const unitOf = (row) => String(row.unit || "units").toLowerCase();
+    const describe = (row) => {
+      if (!Number(row.quantity_sold) && !Number(row.quantity_returned)) return `${nameOf(row)}: nothing sold`;
+      const returned = Number(row.quantity_returned) ? ` (${quantity(row.quantity_returned)} ${unitOf(row)} came back, so ${quantity(row.quantity_net)} net)` : "";
+      return `${nameOf(row)}: ${quantity(row.quantity_sold)} ${unitOf(row)} sold${returned}`;
+    };
+    const named = (fact.summary?.named || []).filter(Boolean);
+    if (named.length) return `${named.map(describe).join(". ")}.`;
+    const rows = (Array.isArray(fact.rows) ? fact.rows : []).filter((row) => Number(row?.quantity_sold) > 0);
+    if (!rows.length) return "";
+    const totals = Object.entries(fact.summary?.totalsByUnit || {})
+      .filter(([, value]) => Number(value) !== 0)
+      .map(([unit, value]) => `${quantity(value)} ${unit.toLowerCase()}`);
+    const shown = rows.slice(0, 5).map((row) => `${nameOf(row)} ${quantity(row.quantity_sold)} ${unitOf(row)}`);
+    const more = rows.length > shown.length ? ` and ${plural(rows.length - shown.length, "more product", "more products")}` : "";
+    return `Sold ${listOf(totals)} in all. ${listOf(shown)}${more}.`;
+  },
   product_sales_ranking: (fact) => {
     const top = (fact.summary?.highestSelling || []).filter(Boolean).slice(0, 3);
     if (!top.length) return "";
@@ -255,7 +275,8 @@ const genericSentence = (fact) => {
 // The fact each intent is actually about, leading. Anything not named here keeps the order the
 // query layer produced, after the named ones.
 const LEAD_ORDER = Object.freeze({
-  SALES_FINANCE: ["daily_sales_summary", "product_sales_ranking", "collection_summary", "expense_summary"],
+  SALES_FINANCE: ["stock_sold_by_product", "daily_sales_summary", "product_sales_ranking", "collection_summary", "expense_summary"],
+  STOCK_SOLD: ["stock_sold_by_product"],
   PROFIT_RANKING: ["product_sales_ranking", "product_margin_summary"],
   PAYMENTS: ["customer_outstanding", "supplier_outstanding", "pending_purchase_bills"],
   CASH_DRAWER: ["cash_drawer_summary", "collection_summary"],
@@ -321,6 +342,7 @@ const ZERO_SENTENCES = Object.freeze({
   waste_summary: "no waste recorded.",
   collection_summary: "nothing collected.",
   product_sales_ranking: "nothing sold to rank.",
+  stock_sold_by_product: "nothing sold.",
 });
 
 const zeroSentenceFor = (fact) => {
@@ -332,6 +354,7 @@ const zeroSentenceFor = (fact) => {
 
 const NOTHING_FOUND = Object.freeze({
   SALES_FINANCE: "no sales recorded.",
+  STOCK_SOLD: "nothing sold.",
   PROFIT_RANKING: "no sales to rank.",
   PAYMENTS: "nothing outstanding either way.",
   CASH_DRAWER: "no cash movement recorded.",
