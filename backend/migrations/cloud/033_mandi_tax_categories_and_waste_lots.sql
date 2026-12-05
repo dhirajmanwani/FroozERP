@@ -1,0 +1,27 @@
+-- 033 (5 Dec 2026): which categories carry sales Mandi Tax, and which lots a waste came from.
+--
+-- ## What this carries
+--
+-- payment_settings.sales_mandi_tax_excluded_category_ids (JSONB array of product_categories.id,
+-- default empty): the categories the owner unticked under "Mandi Tax applies" in Settings >
+-- Payment & Tax. A bill line whose product is in one of them carries no Mandi Tax. Empty means every
+-- category is taxed, which is exactly what every bill did before this, so nothing changes until the
+-- owner unticks one.
+--
+-- waste_entries.lot_allocations (JSONB, nullable): the lots a waste entry took its stock from,
+-- [{ inventory_batch_id, lot_name, quantity, cost_amount }], written when the entry is saved. Every
+-- existing row reads NULL ("not recorded"): which lots older entries came from was never stored and
+-- is not guessed.
+--
+-- ## Why this file exists
+--
+-- Both columns are declared in `initializeDatabase()`, and the startup bootstrap is switched off on
+-- a hosted deployment. Without this file `verifyDeclaredSchema` refuses to start the backend, and
+-- once it did every bill would 500 reading the payment settings and every waste save on the
+-- missing column.
+--
+-- Additive only: no existing row is inserted, updated or deleted. IF NOT EXISTS throughout, so the
+-- runner can replay it. Forward-only. Never edit this file once it has been applied anywhere. Needs
+-- only baseline tables (payment_settings, waste_entries).
+ALTER TABLE payment_settings ADD COLUMN IF NOT EXISTS sales_mandi_tax_excluded_category_ids JSONB NOT NULL DEFAULT '[]'::jsonb;
+ALTER TABLE waste_entries ADD COLUMN IF NOT EXISTS lot_allocations JSONB;

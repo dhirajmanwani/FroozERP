@@ -127,19 +127,22 @@ export const describeSavedBillRefreshFailure = (invoiceNo, error, { edited = fal
  * only at "is a registered customer picked", so with the scope set to every customer a walk-in bill
  * showed "Not Applicable" next to a total that was charging it.
  */
-export const describeMandiTaxPanel = ({ scope = "REGISTERED_CUSTOMERS", enabled = false, percent = 0, registered = false, appliedRate = 0 } = {}) => {
+export const describeMandiTaxPanel = ({ scope = "REGISTERED_CUSTOMERS", enabled = false, percent = 0, registered = false, appliedRate = 0, startsOn = "" } = {}) => {
   const customerScope = text(scope).toUpperCase() || "REGISTERED_CUSTOMERS";
   const relevant = customerScope === "ALL_CUSTOMERS" || (customerScope === "REGISTERED_CUSTOMERS" && registered === true);
   const applied = Number(appliedRate) > 0;
   // Scope "NONE" is Mandi Tax switched off for every sale.
   const disabled = !applied && (customerScope === "NONE" || (relevant && enabled !== true));
   const needsConfiguration = !applied && relevant && enabled === true && !(Number(percent) > 0);
-  const badge = applied ? "Applied" : disabled ? "Disabled" : needsConfiguration ? "Configuration Required" : "Not Applicable";
+  // Switched on, but this bill is dated before the tax's effective date (local/salesMandiTax.js).
+  const notYet = !applied && !disabled && !needsConfiguration && relevant && enabled === true && text(startsOn) !== "";
+  const badge = applied ? "Applied" : disabled ? "Disabled" : needsConfiguration ? "Configuration Required" : notYet ? `Starts ${text(startsOn)}` : "Not Applicable";
   return {
     badge,
     applied,
     disabled,
     needsConfiguration,
+    notYet,
     // The walk-in note only where the walk-in is the reason: registered-customer scope.
     walkInNote: !applied && customerScope === "REGISTERED_CUSTOMERS" && registered !== true,
     salesLabel: customerScope === "REGISTERED_CUSTOMERS" ? "registered-customer sales" : "all sales",

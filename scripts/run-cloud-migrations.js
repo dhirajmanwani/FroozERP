@@ -159,6 +159,12 @@ const migrationFiles = [
   // file `verifyDeclaredSchema` refuses to start the backend, and once it did every bill would 500
   // on the missing columns. Needs only baseline tables.
   "backend/migrations/cloud/032_product_discount_slabs.sql",
+  // 033 (5 Dec 2026) adds `payment_settings.sales_mandi_tax_excluded_category_ids` (categories the
+  // owner unticked for sales Mandi Tax; empty = every category, as before) and
+  // `waste_entries.lot_allocations` (which lots a waste took its stock from; NULL on older rows).
+  // Both are declared in `initializeDatabase()`, which never runs on a hosted deployment, so
+  // without this file `verifyDeclaredSchema` refuses to start the backend. Additive only.
+  "backend/migrations/cloud/033_mandi_tax_categories_and_waste_lots.sql",
 ];
 
 module.exports = { migrationFiles, deliberatelyNotRun };

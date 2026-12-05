@@ -15038,3 +15038,33 @@ td.wrap-cell {
 .discount-form .discount-inline-fields {
   max-width: 660px;
 }
+
+/* Settings > Payment & Tax: one "Mandi Tax applies" tick per category (5 Dec 2026). Spans the whole
+   form row so the ticks wrap instead of squeezing into one grid cell. */
+.mandi-tax-categories {
+  grid-column: 1 / -1;
+  display: grid;
+  gap: 7px;
+}
+
+.mandi-tax-categories .field-label {
+  color: var(--ink-body);
+  font-size: 12px;
+  font-weight: 700;
+}
+
+.mandi-tax-category-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 20px;
+}
+
+.mandi-tax-category-list .check-field {
+  min-height: 32px;
+  overflow-wrap: anywhere;
+}
+
+/* Waste register: an entry saved before lots were recorded says so, quietly. */
+.waste-lot-unrecorded {
+  color: var(--ink-muted);
+}

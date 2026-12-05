@@ -16,7 +16,10 @@
  *   - a waiting bill holds no stock: the fruit stays on the shelf until its bill is saved, and the
  *     usual stock checks run at its checkout.
  *
- * Tabs live while POS is open. Leaving POS asks first, as before, and clears them.
+ * Tabs outlive the POS screen (owner, 5 Dec 2026: "pos he agar billing chalu he aur module change
+ * krta hu toh b vo pos pr vo bill ka section on hi rhna chahiye"). Leaving POS for another module
+ * parks every bill (`parkPosTabs`); coming back brings them out as they were (`resumePosTabs`).
+ * Parked bills live in the app's memory only: signing out or closing the app still clears them.
  */
 
 export const POS_TAB_LIMIT = 6;
@@ -136,5 +139,48 @@ export const posTabCloseQuestion = (draft, number) => {
     message: `${items} item${items === 1 ? "" : "s"} on this bill will be cleared. Nothing is saved.`,
     confirmLabel: "Close bill",
     cancelLabel: "Keep it",
+  };
+};
+
+/**
+ * Every bill on POS as POS is left for another module. `openDraft` is the open bill as it stands.
+ * Empty bills are not kept. `dropOpen` leaves the open bill out (it was being saved as POS closed,
+ * so keeping it could bill it twice). Returns `{ tabs, activeId }` with every tab's draft filled
+ * in, or null when there is nothing to keep.
+ */
+export const parkPosTabs = (state, openDraft, { dropOpen = false } = {}) => {
+  const tabs = (state?.tabs || [])
+    .map((tab) => (tab.id === state.activeId ? { ...tab, draft: dropOpen ? null : openDraft } : tab))
+    .filter((tab) => lineCount(tab.draft) > 0);
+  if (tabs.length === 0) return null;
+  const activeId = tabs.some((tab) => tab.id === state.activeId) ? state.activeId : tabs[0].id;
+  return { tabs, activeId };
+};
+
+/** How many bill lines parked bills hold. */
+export const parkedPosLineCount = (parked) => (parked?.tabs || []).reduce((sum, tab) => sum + lineCount(tab.draft), 0);
+
+/**
+ * POS opens again with the bills it parked. `load` is the bill to bring out on the counter.
+ * `openFresh` (a sent order arriving with POS) keeps every parked bill waiting in its tab and opens
+ * a new, empty one for the order; with every tab taken the order lands on the open bill, as it did
+ * before tabs. With nothing parked POS starts as it always has: one empty tab.
+ */
+export const resumePosTabs = (parked, { openFresh = false } = {}) => {
+  const tabs = (parked?.tabs || []).filter((tab) => tab && tab.id && lineCount(tab.draft) > 0);
+  if (tabs.length === 0) return { state: createPosTabs(), load: null };
+  const activeId = tabs.some((tab) => tab.id === parked.activeId) ? parked.activeId : tabs[0].id;
+  const parkedState = { tabs: tabs.map((tab) => ({ ...tab })), activeId };
+  if (openFresh) {
+    const { state, load } = openPosTab(
+      { ...parkedState, tabs: parkedState.tabs.map((tab) => (tab.id === activeId ? { ...tab, draft: null } : tab)) },
+      tabs.find((tab) => tab.id === activeId).draft,
+    );
+    if (load) return { state, load: null };
+  }
+  const load = tabs.find((tab) => tab.id === activeId).draft;
+  return {
+    state: { tabs: parkedState.tabs.map((tab) => (tab.id === activeId ? { ...tab, draft: null } : tab)), activeId },
+    load,
   };
 };

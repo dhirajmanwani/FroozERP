@@ -244,9 +244,9 @@ const inactiveMasterClient = async () => {
   const { PGlite } = require("@electric-sql/pglite");
   const db = new PGlite();
   await db.exec(`
-    CREATE TABLE products (id INTEGER PRIMARY KEY, product_name TEXT, selling_rate NUMERIC, unit TEXT, active BOOLEAN, deleted_at TIMESTAMP);
+    CREATE TABLE products (id INTEGER PRIMARY KEY, product_name TEXT, selling_rate NUMERIC, unit TEXT, active BOOLEAN, deleted_at TIMESTAMP, category_id INTEGER, category TEXT);
     CREATE TABLE customers (id INTEGER PRIMARY KEY, customer_name TEXT, active BOOLEAN, company_id INTEGER);
-    INSERT INTO products VALUES (11, 'Mango', 100, 'KG', FALSE, CURRENT_TIMESTAMP);
+    INSERT INTO products VALUES (11, 'Mango', 100, 'KG', FALSE, CURRENT_TIMESTAMP, NULL, NULL);
     INSERT INTO customers VALUES (5, 'Ravi', FALSE, 1), (6, 'Sita', TRUE, NULL), (7, 'Other shop', FALSE, 2);
   `);
   const fallback = rateClient();
