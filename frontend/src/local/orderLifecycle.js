@@ -190,6 +190,24 @@ export const reservedQuantityByProduct = (orders = [], nowMs = Date.now()) => {
 };
 
 /**
+ * Quantity held per lot, for order lines that name a lot (owner, 5 Dec 2026: the lot is chosen when
+ * the order is taken). Lines with no lot hold against the product only. Keyed by the lot id as
+ * written, trimmed; callers compare canonically.
+ */
+export const reservedQuantityByLot = (orders = [], nowMs = Date.now()) => {
+  const totals = new Map();
+  for (const order of Array.isArray(orders) ? orders : []) {
+    if (!isHoldingStock(order, nowMs)) continue;
+    for (const line of Array.isArray(order?.items) ? order.items : []) {
+      const lotId = String(line?.inventory_lot_id ?? line?.inventory_lot_global_id ?? "").trim();
+      if (!lotId) continue;
+      totals.set(lotId, (totals.get(lotId) || 0) + asQty(line?.quantity));
+    }
+  }
+  return totals;
+};
+
+/**
  * What the counter may still sell.
  *
  * Clamped at zero, and the clamp is reported rather than hidden. A negative here means reservations

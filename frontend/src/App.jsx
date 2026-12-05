@@ -139,7 +139,7 @@ import { buildPosPayments, buildUpiPayload, describePaymentConfirmation, invoice
 import { buildOrderNotifications } from "./local/orderNotifications";
 import { COUNTER_STOCK, buildReservedIndex, describeCounterStock, reservedForProduct, reservedNote } from "./local/reservedStock";
 import { buildOrderCartSeed, describeOrderBillingProblems, seedLinesToCart } from "./local/orderBilling";
-import { ORDER_SHELF_STATUS, buildOrderPickList, checkOrderAgainstShelf, checkOrderQuantity, heldForOrdersNote, posLotRate, searchOrderPickList } from "./local/orderStock";
+import { ORDER_SHELF_STATUS, buildOrderPickList, checkOrderAgainstShelf, checkOrderQuantity, heldForOrdersNote, orderLineLotLabel, orderLotNameIndex, orderLotOptionLabel, posLotRate, searchOrderPickList } from "./local/orderStock";
 import { NEXT_STEP_KIND, ORDER_COLUMN_LABEL, orderAgeLabel, orderCountChips, orderItemSummary, orderNextStep, orderPaymentChip, splitFinishedToday } from "./local/ordersScreen";
 import { bannerForState } from "./local/entitlementState";
 import { sessionAuthHeaders, shouldAttachSessionAuth } from "./local/authHeaders";
@@ -24001,6 +24001,8 @@ function OrdersModule({ branches = [], busy = false, counterScope = null, delive
     () => buildOrderPickList({ shelf, load: shelfLoad, orders: state.orders, scope: counterScope }),
     [counterScope, shelf, shelfLoad, state.orders],
   );
+  // Lot names by id, for the lot an order line names (local/orderStock.js, orderLineLotLabel).
+  const shelfLotNames = useMemo(() => orderLotNameIndex(shelf?.inventoryLots), [shelf]);
 
   const submitOrder = async () => {
     // Validated here rather than only in the store, so the operator is told which field is missing
@@ -24288,6 +24290,7 @@ function OrdersModule({ branches = [], busy = false, counterScope = null, delive
           onPayment={(paymentState, paymentReference) => recordPayment(selected, paymentState, paymentReference)}
           order={selected}
           paymentProblem={paymentProblem[selected.id] || ""}
+          lotNames={shelfLotNames}
           raw={rawOf(selected)}
           user={user}
         />
@@ -24441,7 +24444,7 @@ function OrderCard({ age = "", busy = false, finished = false, onOpen, onStep, o
  * Everything an order card used to carry: contact, payment answer and reference, the items, who is
  * carrying it, the delivery panel and every move the lifecycle allows (cancel included).
  */
-function OrderDetailSheet({ busy = false, carrier = "", delivery = null, deliverySettings, focus = "", onAction, onCarrierChange, onClose, onPayment, order, paymentProblem = "", raw = null, user }) {
+function OrderDetailSheet({ busy = false, carrier = "", delivery = null, deliverySettings, focus = "", lotNames = null, onAction, onCarrierChange, onClose, onPayment, order, paymentProblem = "", raw = null, user }) {
   const money = (value) => currency.format(Number(value || 0));
   const actions = Array.isArray(order.actions) ? order.actions : [];
   // Cancel and Came back first, quiet moves next, the step forward last, at the right hand.
@@ -24520,10 +24523,12 @@ function OrderDetailSheet({ busy = false, carrier = "", delivery = null, deliver
 
       <section className="orders-detail-section">
         <h3>Items <span className="orders-detail-total">{money(order.value)}</span></h3>
-        <DataTable className="orders-detail-items" headers={markNumericColumns(["Item", "Quantity", "Rate agreed", "Amount"])}>
+        <DataTable className="orders-detail-items" headers={markNumericColumns(["Item", "Lot", "Quantity", "Rate agreed", "Amount"])}>
           {order.items.map((line) => (
             <tr key={line.id || `${order.id}-${line.line_index}`}>
               <td>{line.product_name}</td>
+              {/* The lot chosen when the order was taken is the lot it is billed from. */}
+              <td>{orderLineLotLabel(line, lotNames)}</td>
               {/* Quantities carry three decimals and rates always carry their unit: a produce
                   price with no unit beside it is the commonest confusion in this trade. */}
               <td>{counterQuantityWithUnit(line.quantity, line.unit)}</td>
@@ -24610,12 +24615,23 @@ function NewOrderSheet({ busy = false, draft, error = "", onChange, onClear, onC
     }
     // Today's rate, as POS would charge it, prefilled. Most orders are quoted at the rate on the
     // board, and a blank left blank became an order worth Rs 0.
-    onChange({ ...draft, items: [...draft.items, { product_id: String(item.productId), quantity: "", agreed_rate: item.rate ? String(item.rate) : "" }] });
+    onChange({ ...draft, items: [...draft.items, { product_id: String(item.productId), inventory_lot_id: "", quantity: "", agreed_rate: item.rate ? String(item.rate) : "" }] });
     setFocusLine((current) => ({ index: draft.items.length, seq: (current?.seq || 0) + 1 }));
   };
   const otherLinesOf = (index, productId) => draft.items
     .filter((line, position) => position !== index && canonicalInventoryId(line.product_id) === canonicalInventoryId(productId))
     .reduce((total, line) => total + (Number(line.quantity) || 0), 0);
+  // What the draft's other lines already ask of the same chosen lot.
+  const otherLotLinesOf = (index, lotId) => (canonicalInventoryId(lotId) ? draft.items
+    .filter((line, position) => position !== index && canonicalInventoryId(line.inventory_lot_id) === canonicalInventoryId(lotId))
+    .reduce((total, line) => total + (Number(line.quantity) || 0), 0) : 0);
+  // Choosing a lot fills in that lot's rate, the rate POS charges for it (owner, 5 Dec 2026: the
+  // lot chosen on the order and its rate go on the bill). The rate stays editable.
+  const chooseLot = (index, item, lotId) => {
+    const lot = (item?.lots || []).find((entry) => entry.id === canonicalInventoryId(lotId)) || null;
+    const rate = lot?.rate ?? item?.rate ?? null;
+    setLine(index, { inventory_lot_id: lot ? String(lot.lotId) : "", ...(rate ? { agreed_rate: String(rate) } : {}) });
+  };
   const total = draft.items.reduce((sum, line) => sum + (Number(line.quantity) || 0) * (Number(line.agreed_rate) || 0), 0);
 
   return (
@@ -24675,13 +24691,26 @@ function NewOrderSheet({ busy = false, draft, error = "", onChange, onClear, onC
             {draft.items.length === 0 && <p className="orders-lines-empty">Tap an item on the right to add it.</p>}
             {draft.items.map((line, index) => {
               const item = itemFor(line);
-              const check = checkOrderQuantity({ item, quantity: line.quantity, otherLines: otherLinesOf(index, line.product_id) });
+              const check = checkOrderQuantity({ item, quantity: line.quantity, otherLines: otherLinesOf(index, line.product_id), lotId: line.inventory_lot_id, otherLotLines: otherLotLinesOf(index, line.inventory_lot_id) });
               const unit = item ? unitDisplayName(item.unit) : "";
               return (
                 <div className={check.ok ? "orders-line" : "orders-line orders-line-problem"} key={`${line.product_id}-${index}`}>
                   <span className="orders-line-name">
                     <strong>{item?.name || "Item no longer on the shelf"}</strong>
                     {item && <small>{counterQuantityWithUnit(item.available, item.unit)} free{unit && unit !== MISSING_VALUE ? ` · rate per ${unit}` : ""}</small>}
+                    {item && (
+                      <select
+                        aria-label={`Lot of ${item.name}`}
+                        className="orders-line-lot"
+                        onChange={(event) => chooseLot(index, item, event.target.value)}
+                        value={canonicalInventoryId(line.inventory_lot_id)}
+                      >
+                        <option value="">Lot: oldest first</option>
+                        {(item.lots || []).filter((lot) => lot.free > 0 || lot.id === canonicalInventoryId(line.inventory_lot_id)).map((lot) => (
+                          <option key={lot.id} value={lot.id}>{orderLotOptionLabel(lot, item.unit)}</option>
+                        ))}
+                      </select>
+                    )}
                   </span>
                   <span className="orders-line-input">
                     <input

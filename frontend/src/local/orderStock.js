@@ -22,7 +22,7 @@
  */
 
 import { counterMaySell, resolveScopedLots } from "./locationScope.js";
-import { availableQuantity } from "./orderLifecycle.js";
+import { availableQuantity, reservedQuantityByLot } from "./orderLifecycle.js";
 import { counterQuantityWithUnit } from "./counterScreens.js";
 import { filterSellableProducts, lotAvailableQuantity } from "./posInventory.js";
 import { buildReservedIndex, reservedForProduct } from "./reservedStock.js";
@@ -73,6 +73,18 @@ export const firstLotForSale = (lots = []) => [...rows(lots)].sort((left, right)
   return text(left?.id).localeCompare(text(right?.id), undefined, { numeric: true });
 })[0] || null;
 
+/** Every lot in the order POS offers them (oldest first), the same sort `firstLotForSale` takes the top of. */
+const lotsInSaleOrder = (lots = []) => {
+  const remaining = [...rows(lots)];
+  const sorted = [];
+  while (remaining.length) {
+    const next = firstLotForSale(remaining);
+    sorted.push(next);
+    remaining.splice(remaining.indexOf(next), 1);
+  }
+  return sorted;
+};
+
 const shelfMessage = (status, detail = "") => {
   if (status === ORDER_SHELF_STATUS.UNAVAILABLE) {
     return "Stock is read from this computer's own database, which only the FroozERP desktop app can open. Orders can't be checked against the shelf here.";
@@ -122,6 +134,12 @@ export const buildOrderPickList = ({
 
   const lots = resolution.lots;
   const index = buildReservedIndex(orders, nowMs);
+  // Lots named on open orders (5 Dec 2026). Keyed canonically so "lot-7" and " lot-7" are one lot.
+  const heldByLot = new Map();
+  for (const [lotId, quantity] of reservedQuantityByLot(orders, nowMs)) {
+    const key = canonicalInventoryId(lotId);
+    if (key) heldByLot.set(key, (heldByLot.get(key) || 0) + quantity);
+  }
   const lotsByProduct = new Map();
   for (const lot of lots) {
     if (lotAvailableQuantity(lot, now) <= 0) continue;
@@ -139,6 +157,22 @@ export const buildOrderPickList = ({
     const free = availableQuantity({ onHand, reserved });
     const rates = productLots.map((lot) => finitePositive(posLotRate(lot, product))).filter((rate) => rate !== null);
     const first = firstLotForSale(productLots);
+    const productFree = round3(free.available);
+    // The lots the order taker may choose from, oldest first: each one's own stock, less what other
+    // orders named it for, and never more than the product itself has free.
+    const lotChoices = lotsInSaleOrder(productLots).map((lot) => {
+      const left = round3(lotAvailableQuantity(lot, now));
+      const held = round3(heldByLot.get(canonicalInventoryId(lot.id)) || 0);
+      return {
+        id: canonicalInventoryId(lot.id),
+        lotId: lot.id,
+        name: lotName(lot),
+        left,
+        held,
+        free: round3(Math.max(0, Math.min(left - held, productFree))),
+        rate: finitePositive(posLotRate(lot, product)),
+      };
+    });
     return {
       id,
       productId: product.id,
@@ -155,6 +189,7 @@ export const buildOrderPickList = ({
       rate: finitePositive(posLotRate(first, product)),
       minRate: rates.length ? Math.min(...rates) : null,
       maxRate: rates.length ? Math.max(...rates) : null,
+      lots: lotChoices,
     };
   }).sort((left, right) => left.name.localeCompare(right.name, undefined, { sensitivity: "base" }));
 
@@ -191,7 +226,7 @@ export const searchOrderPickList = (items = [], query = "") => {
  * lines of Apple are checked together. Returns `{ ok, level, message }`; `level` is "" when fine,
  * "error" when it must not be saved.
  */
-export const checkOrderQuantity = ({ item = null, quantity, otherLines = 0 } = {}) => {
+export const checkOrderQuantity = ({ item = null, quantity, otherLines = 0, lotId = "", otherLotLines = 0 } = {}) => {
   if (!item) return { ok: false, level: "error", message: "This item is no longer on the shelf. Remove the line." };
   const typed = text(quantity);
   if (typed === "") return { ok: true, level: "", message: "" };
@@ -206,6 +241,17 @@ export const checkOrderQuantity = ({ item = null, quantity, otherLines = 0 } = {
       level: "error",
       message: `Only ${free} of ${item.name} is free${heldNote}.`,
     };
+  }
+  // A chosen lot (5 Dec 2026): this lot must have it, not just the product.
+  const lotKey = canonicalInventoryId(lotId);
+  if (lotKey) {
+    const lot = rows(item.lots).find((entry) => entry.id === lotKey);
+    if (!lot) return { ok: false, level: "error", message: `That lot of ${item.name} has no stock left. Choose another lot.` };
+    const askedOfLot = round3(wanted + (Number(otherLotLines) || 0));
+    if (askedOfLot > lot.free + 1e-9) {
+      const heldNote = lot.held > 0 ? ` (${counterQuantityWithUnit(lot.held, item.unit)} of it is held for other orders)` : "";
+      return { ok: false, level: "error", message: `Lot ${lot.name} has only ${counterQuantityWithUnit(lot.free, item.unit)} of ${item.name} free${heldNote}.` };
+    }
   }
   return { ok: true, level: "", message: "" };
 };
@@ -222,9 +268,12 @@ export const checkOrderAgainstShelf = (lines = [], pickList = null) => {
   }
   const byId = new Map(rows(pickList.items).map((item) => [item.id, item]));
   const totals = new Map();
+  const lotTotals = new Map();
   for (const line of rows(lines)) {
     const key = canonicalInventoryId(line?.product_id);
     totals.set(key, round3((totals.get(key) || 0) + (Number(line?.quantity) || 0)));
+    const lotKey = canonicalInventoryId(line?.inventory_lot_id);
+    if (lotKey) lotTotals.set(`${key}|${lotKey}`, round3((lotTotals.get(`${key}|${lotKey}`) || 0) + (Number(line?.quantity) || 0)));
   }
   for (const [key, quantity] of totals) {
     const item = byId.get(key);
@@ -233,6 +282,11 @@ export const checkOrderAgainstShelf = (lines = [], pickList = null) => {
       return { ok: false, message: `${name} is no longer free on the shelf (sold, or held for another order). Remove it from the order.` };
     }
     const checked = checkOrderQuantity({ item, quantity });
+    if (!checked.ok) return { ok: false, message: checked.message };
+  }
+  for (const [pair, quantity] of lotTotals) {
+    const [key, lotKey] = pair.split("|");
+    const checked = checkOrderQuantity({ item: byId.get(key), quantity, lotId: lotKey });
     if (!checked.ok) return { ok: false, message: checked.message };
   }
   return { ok: true, message: "" };
@@ -251,4 +305,38 @@ export const heldForOrdersNote = ({ onHand = 0, reserved = 0, unit = "" } = {}) 
     return `Orders hold ${counterQuantityWithUnit(held, unit)}, more than is here`;
   }
   return `${counterQuantityWithUnit(round3(free.available), unit)} free · ${counterQuantityWithUnit(held, unit)} held for orders`;
+};
+
+/**
+ * The order form's lot option: "SG · 10 Kg free · ₹120". Rate left out when the lot has none.
+ */
+export const orderLotOptionLabel = (lot, unit = "") => {
+  const rate = finitePositive(lot?.rate);
+  return [`Lot ${text(lot?.name) || "?"}`, `${counterQuantityWithUnit(lot?.free ?? 0, unit)} free`, rate ? `₹${rate.toLocaleString("en-IN", { maximumFractionDigits: 2 })}` : ""]
+    .filter(Boolean).join(" · ");
+};
+
+/** Lot names by canonical id (and global id), from the shelf's lots. */
+export const orderLotNameIndex = (lots = []) => {
+  const index = new Map();
+  for (const lot of rows(lots)) {
+    const name = lotName(lot);
+    for (const id of [lot?.id, lot?.global_id, lot?.cloud_id]) {
+      const key = canonicalInventoryId(id);
+      if (key && !index.has(key)) index.set(key, name);
+    }
+  }
+  return index;
+};
+
+/**
+ * What an order line says about its lot: the lot's name, "Oldest first" when none was chosen, or
+ * "Chosen lot (no stock left)" when the lot named is no longer on this counter's shelf. Never a
+ * guessed lot.
+ */
+export const orderLineLotLabel = (line, names = null) => {
+  const lotId = canonicalInventoryId(line?.inventory_lot_id ?? line?.inventory_lot_global_id);
+  if (!lotId) return "Oldest first";
+  const name = names instanceof Map ? names.get(lotId) : "";
+  return name ? `Lot ${name}` : "Chosen lot (no stock left)";
 };
