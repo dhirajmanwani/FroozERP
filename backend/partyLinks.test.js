@@ -333,6 +333,9 @@ const SCHEMA = `
     vendor_name TEXT, paid_to TEXT, remarks TEXT, branch_id INTEGER, active BOOLEAN DEFAULT TRUE, status TEXT DEFAULT 'ACTIVE',
     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
   );
+  CREATE TABLE waste_entries (
+    id SERIAL PRIMARY KEY, product_id INTEGER, waste_date DATE, quantity NUMERIC(14,3), cost_amount NUMERIC(14,2) DEFAULT 0, branch_id INTEGER
+  );
   CREATE TABLE contra_entries (
     id SERIAL PRIMARY KEY, contra_date DATE, contra_type TEXT, amount NUMERIC(14,2), cash_account TEXT, bank_account TEXT,
     reference_number TEXT, remarks TEXT, branch_id INTEGER, cancelled BOOLEAN DEFAULT FALSE, created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP

@@ -7,7 +7,7 @@ import { buildLocalDashboardSnapshot } from "./dashboardSnapshot.js";
 const rupees = (n) => `₹${n.toFixed(2)}`;
 
 test("Today's Profit takes today's expenses off and says how", () => {
-  const tile = todayProfitTile({ profit: 1200, expenses: 777, format: rupees });
+  const tile = todayProfitTile({ profit: 1200, expenses: 777, waste: 0, format: rupees });
   assert.equal(tile.value, 423);
   assert.equal(tile.afterExpenses, true);
   assert.equal(tile.note, "Sales profit ₹1200.00 − expenses ₹777.00");
@@ -31,7 +31,7 @@ test("unknown profit stays unknown", () => {
 });
 
 test("the provisional-cost caveat is kept after the breakdown", () => {
-  const tile = todayProfitTile({ profit: 10, expenses: 2, profitNote: "2 lines left out.", format: rupees });
+  const tile = todayProfitTile({ profit: 10, expenses: 2, waste: 0, profitNote: "2 lines left out.", format: rupees });
   assert.equal(tile.note, "Sales profit ₹10.00 − expenses ₹2.00. 2 lines left out.");
 });
 
@@ -41,9 +41,51 @@ test("net profit trend covers days with only an expense", () => {
     [{ date: "2026-12-03", expenses: 200 }, { date: "2026-12-04", expenses: 777 }],
   );
   assert.deepEqual(rows, [
-    { date: "2026-12-03", grossProfit: 500, expenses: 200, netProfit: 300 },
-    { date: "2026-12-04", grossProfit: 0, expenses: 777, netProfit: -777 },
+    { date: "2026-12-03", grossProfit: 500, expenses: 200, waste: 0, netProfit: 300 },
+    { date: "2026-12-04", grossProfit: 0, expenses: 777, waste: 0, netProfit: -777 },
   ]);
+});
+
+test("waste at cost comes off Today's Profit with the expenses, and the note says so", () => {
+  const tile = todayProfitTile({ profit: 1200, expenses: 777, waste: 32.13, format: rupees });
+  assert.equal(tile.value, 390.87);
+  assert.equal(tile.note, "Sales profit ₹1200.00 − expenses ₹777.00 − waste ₹32.13");
+});
+
+test("waste that could not be read is not taken as zero silently: the note says it is not counted", () => {
+  const tile = todayProfitTile({ profit: 1200, expenses: 777, waste: null, format: rupees });
+  assert.equal(tile.value, 423);
+  assert.equal(tile.note, "Sales profit ₹1200.00 − expenses ₹777.00. Waste not counted (not loaded)");
+});
+
+test("net profit trend takes each day's waste off, including a day with only waste", () => {
+  const rows = netProfitTrend(
+    [{ date: "2026-12-05", grossProfit: 500 }],
+    [{ date: "2026-12-05", expenses: 100 }],
+    [{ date: "2026-12-05", waste: 32.13 }, { date: "2026-12-06", waste: 10 }],
+  );
+  assert.deepEqual(rows, [
+    { date: "2026-12-05", grossProfit: 500, expenses: 100, waste: 32.13, netProfit: 367.87 },
+    { date: "2026-12-06", grossProfit: 0, expenses: 0, waste: 10, netProfit: -10 },
+  ]);
+});
+
+test("the server's waste trend reaches the desktop net profit chart", () => {
+  const merged = mergeServerExpenses({ profitTrend: [{ date: "2026-12-05", grossProfit: 100 }] }, {
+    expenseTrend: [],
+    wasteTrend: [{ date: "2026-12-05", waste: 40 }],
+  });
+  assert.equal(merged.netProfitTrend[0].netProfit, 60);
+});
+
+test("the server takes waste off net profit in P&L, balance sheet and the dashboard chart", () => {
+  const server = readFileSync(new URL("../../../backend/server.js", import.meta.url), "utf8");
+  assert.match(server, /const wasteLoss = figure\("waste_cost"\);/);
+  assert.match(server, /netProfit: grossProfit - expenses - wasteLoss/);
+  // Both the P&L report and the balance sheet read waste at cost from waste_entries.
+  const wasteSums = server.match(/SUM\(cost_amount\) FROM waste_entries WHERE[^)]*\), 0\) AS waste_cost/g) || [];
+  assert.ok(wasteSums.length >= 2, `expected waste_cost in P&L and balance sheet SQL, found ${wasteSums.length}`);
+  assert.match(server, /wasteTrend/);
 });
 
 test("the server's expenses and purchases are merged into the desktop's own analytics", () => {

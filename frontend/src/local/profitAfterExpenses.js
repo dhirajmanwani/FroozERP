@@ -9,6 +9,9 @@
  *
  * An expense figure this computer could not get is never read as zero: the profit is then shown as
  * it is, labelled "before expenses", and the net-profit chart says it needs the expenses.
+ *
+ * Waste at cost is a loss too (5 Dec 2026, "waste ... profit me nhi judh rha"): taken off with the
+ * expenses when known; when it could not be read the note says waste is not in the figure.
  */
 
 const finite = (value) => {
@@ -25,7 +28,7 @@ const dateKey = (value) => String(value || "").trim().slice(0, 10);
  * The "Today's Profit" tile: `{ value, note }`. `value` is `null` when the profit itself is unknown.
  * `format` turns a number into money text for the note.
  */
-export const todayProfitTile = ({ profit, expenses, profitNote = "", missingNote = "", format = (n) => String(n) } = {}) => {
+export const todayProfitTile = ({ profit, expenses, waste, profitNote = "", missingNote = "", format = (n) => String(n) } = {}) => {
   const knownProfit = finite(profit);
   if (knownProfit === null) return { value: null, note: missingNote, afterExpenses: false };
   const knownExpenses = finite(expenses);
@@ -38,9 +41,15 @@ export const todayProfitTile = ({ profit, expenses, profitNote = "", missingNote
       afterExpenses: false,
     };
   }
+  const knownWaste = finite(waste);
+  const wastePart = knownWaste === null ? "" : knownWaste > 0 ? ` − waste ${format(knownWaste)}` : "";
   return {
-    value: roundMoney(knownProfit - knownExpenses),
-    note: [`Sales profit ${format(knownProfit)} − expenses ${format(knownExpenses)}`, caveat].filter(Boolean).join(". "),
+    value: roundMoney(knownProfit - knownExpenses - (knownWaste ?? 0)),
+    note: [
+      `Sales profit ${format(knownProfit)} − expenses ${format(knownExpenses)}${wastePart}`,
+      knownWaste === null ? "Waste not counted (not loaded)" : "",
+      caveat,
+    ].filter(Boolean).join(". "),
     afterExpenses: true,
   };
 };
@@ -49,13 +58,17 @@ export const todayProfitTile = ({ profit, expenses, profitNote = "", missingNote
  * Day by day: sales profit less that day's expenses, for every day that has either. A day with an
  * expense and no sale is a loss and is shown, not skipped.
  */
-export const netProfitTrend = (profitTrend = [], expenseTrend = []) => {
+export const netProfitTrend = (profitTrend = [], expenseTrend = [], wasteTrend = []) => {
   const days = new Map();
   const row = (date) => {
     const key = dateKey(date);
-    if (!days.has(key)) days.set(key, { date: key, grossProfit: 0, expenses: 0 });
+    if (!days.has(key)) days.set(key, { date: key, grossProfit: 0, expenses: 0, waste: 0 });
     return days.get(key);
   };
+  for (const entry of Array.isArray(wasteTrend) ? wasteTrend : []) {
+    if (!dateKey(entry?.date)) continue;
+    row(entry.date).waste += finite(entry.waste) ?? 0;
+  }
   for (const entry of Array.isArray(profitTrend) ? profitTrend : []) {
     if (!dateKey(entry?.date)) continue;
     row(entry.date).grossProfit += finite(entry.grossProfit) ?? 0;
@@ -70,7 +83,8 @@ export const netProfitTrend = (profitTrend = [], expenseTrend = []) => {
       date: day.date,
       grossProfit: roundMoney(day.grossProfit),
       expenses: roundMoney(day.expenses),
-      netProfit: roundMoney(day.grossProfit - day.expenses),
+      waste: roundMoney(day.waste),
+      netProfit: roundMoney(day.grossProfit - day.expenses - day.waste),
     }));
 };
 
@@ -99,7 +113,7 @@ export const mergeServerExpenses = (local = {}, server = null) => {
   return {
     ...local,
     expenseTrend: expenseTrend.map((entry) => ({ date: dateKey(entry.date), expenses: finite(entry.expenses) ?? 0 })),
-    netProfitTrend: netProfitTrend(local.profitTrend, expenseTrend),
+    netProfitTrend: netProfitTrend(local.profitTrend, expenseTrend, server?.wasteTrend),
     purchaseSalesComparison: [...comparisonDays.values()].sort((a, b) => a.date.localeCompare(b.date)),
     expensesUnavailable: false,
   };

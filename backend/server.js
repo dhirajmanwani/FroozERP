@@ -5111,6 +5111,10 @@ const buildCustomerSummaryPayload = (rows) => {
  *
  * A rebate taken when paying the supplier (`supplier_payments.rebate_amount`) is in no lot's cost,
  * so it still reduces the cost of goods sold.
+ *
+ * Waste (`waste_entries.cost_amount`, what the thrown-away fruit cost to buy) is a loss: the stock is
+ * gone from the inventory figure, so profit must fall by the same amount or the balance sheet hides
+ * it in the owner's capital (owner, 5 Dec 2026: "waste ... profit me nhi judh rha").
  */
 const profitAndLossFromTotals = (row = {}) => {
   const figure = (key) => Number(row[key] || 0);
@@ -5120,6 +5124,7 @@ const profitAndLossFromTotals = (row = {}) => {
   const costOfGoodsSold = purchaseCost - supplierRebateReceived;
   const grossProfit = salesRevenue - costOfGoodsSold;
   const expenses = figure("expenses");
+  const wasteLoss = figure("waste_cost");
   return {
     salesRevenue,
     purchaseCost,
@@ -5127,7 +5132,8 @@ const profitAndLossFromTotals = (row = {}) => {
     costOfGoodsSold,
     grossProfit,
     expenses,
-    netProfit: grossProfit - expenses,
+    wasteLoss,
+    netProfit: grossProfit - expenses - wasteLoss,
     includedInPurchaseCost: {
       mandiTax: figure("mandi_tax"),
       freightCharges: figure("freight_charges"),
@@ -5173,7 +5179,8 @@ const getBalanceSheetSnapshot = async ({ dateTo = toDateKey(new Date()), branchI
         COALESCE((SELECT SUM(other_charges) FROM purchases WHERE branch_id = $2 AND COALESCE(purchase_status, 'ACTIVE') <> 'CANCELLED' AND purchase_date <= $1), 0) AS other_purchase_charges,
         COALESCE((SELECT SUM(amount) FROM expenses WHERE branch_id = $2 AND active IS DISTINCT FROM FALSE AND COALESCE(status, 'ACTIVE') <> 'CANCELLED' AND expense_date <= $1), 0) AS expenses,
         COALESCE((SELECT SUM(rebate_amount) FROM purchases WHERE branch_id = $2 AND COALESCE(purchase_status, 'ACTIVE') <> 'CANCELLED' AND purchase_date <= $1), 0) AS purchase_bill_rebate,
-        COALESCE((SELECT SUM(rebate_amount) FROM supplier_payments WHERE branch_id = $2 AND cancelled = FALSE AND payment_date <= $1), 0) AS supplier_rebate_received
+        COALESCE((SELECT SUM(rebate_amount) FROM supplier_payments WHERE branch_id = $2 AND cancelled = FALSE AND payment_date <= $1), 0) AS supplier_rebate_received,
+        COALESCE((SELECT SUM(cost_amount) FROM waste_entries WHERE branch_id = $2 AND waste_date <= $1), 0) AS waste_cost
       `,
       [asAtDate, branchId]
     ),
@@ -5209,6 +5216,7 @@ const getBalanceSheetSnapshot = async ({ dateTo = toDateKey(new Date()), branchI
       costOfGoodsSold: roundCurrency(costOfGoodsSold),
       grossProfit: roundCurrency(grossProfit),
       expenses: roundCurrency(figures.expenses),
+      wasteLoss: roundCurrency(figures.wasteLoss),
       netProfit: roundCurrency(netProfit),
     },
     supplierRows,
@@ -5883,6 +5891,21 @@ const getDashboardProfitTrend = async (dateFrom, dateTo, branchId) => {
   return result.rows.map((row) => ({ date: row.date, grossProfit: Number(row.grossProfit || 0) }));
 };
 
+/** What the fruit thrown away cost, day by day (taken off the net-profit trend, 5 Dec 2026). */
+const getDashboardWasteTrend = async (dateFrom, dateTo, branchId) => {
+  const result = await pool.query(
+    `
+    SELECT TO_CHAR(waste_date::date, 'YYYY-MM-DD') AS date, SUM(cost_amount) AS waste
+    FROM waste_entries
+    WHERE branch_id = $3 AND waste_date BETWEEN $1 AND $2
+    GROUP BY waste_date::date
+    ORDER BY waste_date::date
+    `,
+    [dateFrom, dateTo, branchId]
+  );
+  return result.rows.map((row) => ({ date: row.date, waste: Number(row.waste || 0) }));
+};
+
 const getDashboardExpenseTrend = async (dateFrom, dateTo, branchId) => {
   const result = await pool.query(
     `
@@ -6042,6 +6065,8 @@ const dashboardAnalyticsFallbacks = [
   [],
   [],
   [],
+  // Waste by day: null when it could not be read, so the net-profit trend says waste is not in it.
+  null,
 ];
 
 const resolveDashboardAnalyticsTask = async (task, index) => {
@@ -6066,6 +6091,7 @@ const getDashboardAnalyticsPayload = async (query = {}, branchId) => {
     purchaseSalesComparison,
     topSellingProducts,
     lowStockItems,
+    wasteTrend,
   ] = await Promise.all([
     getDashboardSummary(branchId),
     getDashboardSalesTrend(range.dateFrom, range.dateTo, branchId),
@@ -6074,17 +6100,19 @@ const getDashboardAnalyticsPayload = async (query = {}, branchId) => {
     getDashboardPurchaseSalesComparison(range.dateFrom, range.dateTo, branchId),
     getDashboardTopSellingProducts(range.dateFrom, range.dateTo, branchId),
     getDashboardLowStockItems(branchId),
+    getDashboardWasteTrend(range.dateFrom, range.dateTo, branchId),
   ].map(resolveDashboardAnalyticsTask));
-  // Every day with a sale or an expense: a day with only an expense is a loss and is shown, not
-  // skipped (it was, when this walked the profit days alone).
+  // Every day with a sale, an expense or waste: a day with only an expense is a loss and is shown,
+  // not skipped (it was, when this walked the profit days alone). Waste at cost is a loss too.
   const netProfitDays = new Map();
   const netProfitDay = (date) => {
     const key = String(date || "").slice(0, 10);
-    if (!netProfitDays.has(key)) netProfitDays.set(key, { date: key, grossProfit: 0, expenses: 0 });
+    if (!netProfitDays.has(key)) netProfitDays.set(key, { date: key, grossProfit: 0, expenses: 0, waste: 0 });
     return netProfitDays.get(key);
   };
   profitTrend.forEach((row) => { netProfitDay(row.date).grossProfit += Number(row.grossProfit || 0); });
   expenseTrend.forEach((row) => { netProfitDay(row.date).expenses += Number(row.expenses || 0); });
+  (Array.isArray(wasteTrend) ? wasteTrend : []).forEach((row) => { netProfitDay(row.date).waste += Number(row.waste || 0); });
   const netProfitTrend = [...netProfitDays.values()]
     .filter((row) => row.date)
     .sort((a, b) => a.date.localeCompare(b.date))
@@ -6092,7 +6120,8 @@ const getDashboardAnalyticsPayload = async (query = {}, branchId) => {
       date: row.date,
       grossProfit: roundCurrency(row.grossProfit),
       expenses: roundCurrency(row.expenses),
-      netProfit: roundCurrency(row.grossProfit - row.expenses),
+      waste: roundCurrency(row.waste),
+      netProfit: roundCurrency(row.grossProfit - row.expenses - row.waste),
     }));
   return {
     dateFrom: range.dateFrom,
@@ -6102,6 +6131,7 @@ const getDashboardAnalyticsPayload = async (query = {}, branchId) => {
     salesTrend,
     profitTrend,
     expenseTrend,
+    wasteTrend,
     netProfitTrend,
     purchaseSalesComparison,
     topSellingProducts,
@@ -22869,12 +22899,14 @@ app.get("/reports/balance-sheet/details/:lineKey", async (req, res) => {
           { particular: "Cost of Goods Sold", amount: -snapshot.profitLoss.costOfGoodsSold },
           { particular: "Gross Profit", amount: snapshot.profitLoss.grossProfit },
           { particular: "Expenses", amount: -snapshot.profitLoss.expenses },
+          { particular: "Waste (stock thrown away)", amount: -snapshot.profitLoss.wasteLoss },
           { particular: "Net Profit", amount: snapshot.netProfit },
         ],
         breakdown: [
           { label: "Sales Revenue", value: snapshot.profitLoss.salesRevenue },
           { label: "Cost of Goods Sold", value: snapshot.profitLoss.costOfGoodsSold },
           { label: "Expenses", value: snapshot.profitLoss.expenses },
+          { label: "Waste", value: snapshot.profitLoss.wasteLoss },
           { label: "Net Profit", value: snapshot.netProfit },
         ],
       });
@@ -24240,6 +24272,8 @@ app.get("/reports/summary", async (req, res) => {
           -- rebate taken when paying the supplier reduces the cost of goods sold.
           COALESCE((SELECT SUM(rebate_amount) FROM purchases WHERE purchase_date BETWEEN $1 AND $2 AND COALESCE(purchase_status, 'ACTIVE') <> 'CANCELLED' AND branch_id = $3), 0) AS purchase_bill_rebate,
           COALESCE((SELECT SUM(rebate_amount) FROM supplier_payments WHERE cancelled = FALSE AND payment_date BETWEEN $1 AND $2 AND branch_id = $3), 0) AS supplier_rebate_received,
+          -- What the fruit thrown away cost to buy: a loss, taken off net profit (profitAndLossFromTotals).
+          COALESCE((SELECT SUM(cost_amount) FROM waste_entries WHERE waste_date BETWEEN $1 AND $2 AND branch_id = $3), 0) AS waste_cost,
           COALESCE((
             SELECT JSON_AGG(JSON_BUILD_OBJECT('category', category, 'amount', total_amount) ORDER BY category)
             FROM (
@@ -24373,6 +24407,8 @@ app.get("/reports/summary", async (req, res) => {
         costOfGoodsSold: roundCurrency(costOfGoodsSold),
         expenses: roundCurrency(Number(profitLoss.expenses || 0)),
         expenseCategories: Array.isArray(profitLoss.expense_categories) ? profitLoss.expense_categories : [],
+        // Waste at cost, taken off net profit with the expenses.
+        wasteLoss: roundCurrency(figures.wasteLoss),
         // Already taken off salesRevenue and purchaseCost above; reported so the netting is visible.
         salesReturns: roundCurrency(Number(profitLoss.sales_returns || 0)),
         salesReturnCost: roundCurrency(Number(profitLoss.sales_return_cost || 0)),

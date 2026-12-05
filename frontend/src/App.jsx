@@ -4769,6 +4769,7 @@ function App() {
     const profitTile = todayProfitTile({
       profit: metrics.todayProfit,
       expenses: metrics.todayExpenses,
+      waste: metrics.todayWaste,
       profitNote: supplierDashboard.profitNote,
       missingNote: missing,
       format: (number) => currency.format(number),
@@ -21413,12 +21414,15 @@ function ReportsModule({ accounts = [], loadPackingStock = null, canCancelSales,
         })(),
         { section: "Result", particular: "Gross Profit", amount: Number(data.profitLoss?.grossProfit || 0), emphasis: true },
         ...(Array.isArray(data.profitLoss?.expenseCategories) ? data.profitLoss.expenseCategories : []).map((row) => ({ section: "Expenses", particular: row.category, amount: -Number(row.amount || 0) })),
+        // Fruit thrown away, at what it cost: a loss taken off net profit (5 Dec 2026).
+        ...(Number(data.profitLoss?.wasteLoss || 0) ? [{ section: "Expenses", particular: "Waste (stock thrown away)", amount: -Number(data.profitLoss.wasteLoss) }] : []),
         { section: "Result", particular: Number(data.profitLoss?.netProfit || 0) < 0 ? "Net Loss" : "Net Profit", amount: Number(data.profitLoss?.netProfit || 0), emphasis: true },
       ].filter(matchesSearch),
       summary: () => [
         ["Sales Revenue", money(data.profitLoss?.salesRevenue), true],
         ["Gross Profit", money(data.profitLoss?.grossProfit)],
         ["Total Expenses", money(data.profitLoss?.expenses)],
+        ["Waste", money(data.profitLoss?.wasteLoss)],
         [Number(data.profitLoss?.netProfit || 0) < 0 ? "Net Loss" : "Net Profit", money(Math.abs(Number(data.profitLoss?.netProfit || 0)))],
       ],
       headers: ["Section", "Particulars", "Amount"],
@@ -21516,7 +21520,9 @@ function ReportsModule({ accounts = [], loadPackingStock = null, canCancelSales,
     const cogs = costOfGoods.cogs;
     const grossProfit = Number(pl.grossProfit ?? (totalIncome - cogs));
     const totalExpenses = amount("expenses");
-    const netProfit = Number(pl.netProfit ?? (grossProfit - totalExpenses));
+    // Fruit thrown away, at cost: taken off net profit after the expenses (5 Dec 2026).
+    const wasteLoss = amount("wasteLoss");
+    const netProfit = Number(pl.netProfit ?? (grossProfit - totalExpenses - wasteLoss));
     const expenseCategories = Array.isArray(pl.expenseCategories) ? pl.expenseCategories : [];
     const knownExpenseLabels = [
       ["Rent", ["rent"]],
@@ -21544,7 +21550,7 @@ function ReportsModule({ accounts = [], loadPackingStock = null, canCancelSales,
     if (otherExpenses > 0) {
       expenseRows.push({ category: "Other Expenses", amount: otherExpenses });
     }
-    const hasTransactions = [salesRevenue, otherIncome, purchaseCost, mandiTax, freightCharges, labourCharges, otherPurchaseCharges, supplierRebateReceived, totalExpenses].some((value) => Math.abs(Number(value || 0)) > 0);
+    const hasTransactions = [salesRevenue, otherIncome, purchaseCost, mandiTax, freightCharges, labourCharges, otherPurchaseCharges, supplierRebateReceived, totalExpenses, wasteLoss].some((value) => Math.abs(Number(value || 0)) > 0);
     const periodFrom = data.dateFrom || customRange.date_from || MISSING_VALUE;
     const periodTo = data.dateTo || customRange.date_to || MISSING_VALUE;
     return (
@@ -21579,6 +21585,10 @@ function ReportsModule({ accounts = [], loadPackingStock = null, canCancelSales,
           <h3>LESS: EXPENSES</h3>
           {expenseRows.length > 0 ? expenseRows.map((row) => profitLossLine(row.category, row.amount, { indent: true })) : <div className="pl-empty-note" data-report-note="">No expenses recorded for this period.</div>}
           {profitLossLine("TOTAL EXPENSES", totalExpenses, { total: true })}
+        </section>
+        <section className="pl-section">
+          <h3>LESS: WASTE</h3>
+          {profitLossLine("Stock thrown away (at cost)", wasteLoss, { total: true })}
         </section>
         <section className={`pl-section pl-net-section ${netProfit >= 0 ? "pl-net-profit" : "pl-net-loss"}`}>
           {profitLossLine(netProfit >= 0 ? "NET PROFIT" : "NET LOSS", netProfit, { highlight: true, positive: netProfit >= 0 })}
