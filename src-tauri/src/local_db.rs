@@ -2709,8 +2709,9 @@ pub fn save_customer_order_at(
         }
         tx.execute(
             "INSERT INTO local_customer_order_items (
-               id, order_id, line_index, product_id, product_name, unit, quantity, agreed_rate
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+               id, order_id, line_index, product_id, product_name, unit, quantity, agreed_rate,
+               inventory_lot_id
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
             rusqlite::params![
                 // Derived from the order and the line's position, not from the clock.
                 // `unique_local_id` is a pure function of the current millisecond, and these are
@@ -2725,6 +2726,9 @@ pub fn save_customer_order_at(
                 order_text(item, "unit"),
                 quantity,
                 item.get("agreed_rate").and_then(|value| value.as_f64()),
+                // The lot chosen when the order was taken (owner, 5 Dec 2026), or NULL to leave it
+                // to billing, oldest first. An opaque id like every other, kept as text.
+                order_text(item, "inventory_lot_id"),
             ],
         )
         .map_err(to_error)?;
@@ -11749,13 +11753,16 @@ mod tests {
             "customer_name": "Ram",
             "items": [
                 { "product_id": "004", "product_name": "Apple", "quantity": 2.5, "agreed_rate": 180 },
-                { "product_id": "005", "product_name": "Banana", "quantity": 1.5, "agreed_rate": 60 },
+                { "product_id": "005", "product_name": "Banana", "quantity": 1.5, "agreed_rate": 60, "inventory_lot_id": "purchase-lot-abc-2" },
                 { "product_id": "006", "product_name": "Pomegranate", "quantity": 1.0, "agreed_rate": 240 }
             ]
         });
         let saved = save_customer_order_at(&path, &order).expect("a three-line order must save");
         let items = saved["items"].as_array().expect("items come back as an array");
         assert_eq!(items.len(), 3, "every line must survive");
+        // The lot chosen when the order was taken is kept; a line with none stays open to billing.
+        assert_eq!(items[1]["inventory_lot_id"], "purchase-lot-abc-2");
+        assert!(items[0]["inventory_lot_id"].is_null());
 
         let ids: std::collections::HashSet<&str> =
             items.iter().filter_map(|item| item["id"].as_str()).collect();

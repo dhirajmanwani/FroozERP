@@ -139,3 +139,22 @@ test("seedLinesToCart: ids compare as text, and an unknown lot keeps the order's
   const [lowLot] = seedLinesToCart([{ product_id: "004", inventory_batch_id: "7", quantity: 2, selling_rate: 1 }], { lots: [{ id: "7", remaining_qty: 1 }] });
   assert.equal(lowLot.available_qty, 2, "never below what the order already put on the line");
 });
+
+test("a lot chosen on the order is the lot billed, at the order's rate", () => {
+  const seed = buildOrderCartSeed(order({ items: [{ product_id: "004", product_name: "Apple", quantity: 6, agreed_rate: 180, inventory_lot_id: "lot-new" }] }), { products, lots });
+  assert.deepEqual(seed.lines.map((line) => [line.inventory_batch_id, line.quantity, line.selling_rate]), [["lot-new", 6, 180]]);
+  assert.equal(seed.complete, true);
+});
+
+test("a chosen lot that is short is said, and no other lot is used in its place", () => {
+  const seed = buildOrderCartSeed(order({ items: [{ product_id: "004", product_name: "Apple", quantity: 6, agreed_rate: 180, inventory_lot_id: "lot-old" }] }), { products, lots });
+  assert.deepEqual(seed.lines.map((line) => [line.inventory_batch_id, line.quantity]), [["lot-old", 4]]);
+  assert.equal(seed.problems[0].code, ORDER_BILLING_PROBLEM.NOT_ENOUGH_STOCK);
+  assert.match(seed.problems[0].message, /^2 kg of Apple is short in lot A-1, the lot chosen on the order\.$/);
+});
+
+test("a chosen lot with no stock left is a problem, never billed from another lot", () => {
+  const seed = buildOrderCartSeed(order({ items: [{ product_id: "004", product_name: "Apple", quantity: 2, agreed_rate: 180, inventory_lot_global_id: "lot-gone" }] }), { products, lots });
+  assert.equal(seed.lines.length, 0);
+  assert.match(seed.problems[0].message, /lot chosen for Apple on this order has no stock left/);
+});

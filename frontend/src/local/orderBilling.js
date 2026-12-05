@@ -13,8 +13,9 @@
  *
  * ## What it must refuse to guess
  *
- * An order is taken against a product; a lot is only chosen when it is billed. Allocation here is
- * oldest-lot-first, which is what the shop does with produce anyway. Where it cannot allocate — the
+ * An order is taken against a product, and since 5 Dec 2026 optionally against a lot (the owner: the
+ * lot chosen on the order is the lot billed). A line that names a lot is billed from that lot only;
+ * a line that does not is allocated oldest-lot-first, which is what the shop does with produce anyway. Where it cannot allocate — the
  * product is gone, or the stock is no longer there — it produces a **problem**, never a short line.
  * Silently billing 6kg of an 8kg order would under-charge the customer and leave the order looking
  * complete, which is worse than refusing.
@@ -86,7 +87,21 @@ export const buildOrderCartSeed = (order, { products = [], lots = [] } = {}) => 
 
     let outstanding = qty(orderLine?.quantity);
     const rate = Number(orderLine?.agreed_rate);
-    for (const lot of sellableLotsFor(lots, productId)) {
+    const chosenLotId = String(orderLine?.inventory_lot_id ?? orderLine?.inventory_lot_global_id ?? "").trim();
+    const candidates = sellableLotsFor(lots, productId);
+    // A lot chosen on the order is the only lot this line bills from: falling back to another lot
+    // would bill fruit the customer was not shown. Matched by the lot's own id or its global id.
+    const chosenLot = chosenLotId
+      ? candidates.find((lot) => [lot?.id, lot?.global_id, lot?.cloud_id].some((id) => id !== undefined && id !== null && inventoryIdsEqual(id, chosenLotId)))
+      : null;
+    if (chosenLotId && !chosenLot) {
+      problems.push({
+        code: ORDER_BILLING_PROBLEM.NOT_ENOUGH_STOCK,
+        message: `The lot chosen for ${product.product_name} on this order has no stock left. Bill it from another lot in POS, or change the order.`,
+      });
+      continue;
+    }
+    for (const lot of chosenLot ? [chosenLot] : candidates) {
       if (outstanding <= 0) break;
       const already = taken.get(String(lot.id)) || 0;
       const free = qty(lot.remaining_qty ?? lot.balance_qty) - already;
@@ -107,7 +122,12 @@ export const buildOrderCartSeed = (order, { products = [], lots = [] } = {}) => 
       });
     }
 
-    if (outstanding > 0) {
+    if (outstanding > 0 && chosenLot) {
+      problems.push({
+        code: ORDER_BILLING_PROBLEM.NOT_ENOUGH_STOCK,
+        message: `${format(outstanding)} ${product.unit || ""} of ${product.product_name} is short in lot ${chosenLot.lot_name || chosenLot.batch_no || chosenLot.id}, the lot chosen on the order.`.replace(/\s+/g, " "),
+      });
+    } else if (outstanding > 0) {
       problems.push({
         code: ORDER_BILLING_PROBLEM.NOT_ENOUGH_STOCK,
         message: `${format(outstanding)} ${product.unit || ""} of ${product.product_name} is short. The stock held for this order may have been sold while it was waiting.`.replace(/\s+/g, " "),

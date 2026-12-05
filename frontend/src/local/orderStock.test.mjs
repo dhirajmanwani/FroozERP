@@ -185,3 +185,46 @@ test("the POS tile's note: held and free, nothing when nothing is held, and over
   assert.equal(heldForOrdersNote({ onHand: 14.5, reserved: 0, unit: "KG" }), "");
   assert.equal(heldForOrdersNote({ onHand: 5, reserved: 12, unit: "KG" }), "Orders hold 12 Kg, more than is here");
 });
+
+test("each item lists its lots oldest first, free after other orders that named them", async () => {
+  const { orderLotOptionLabel } = await import("./orderStock.js");
+  const orders = [openOrder([{ product_id: "004", quantity: 2, inventory_lot_id: "L1" }])];
+  const apple = buildOrderPickList({ shelf, orders, now: NOW, nowMs: NOW_MS }).items.find((item) => item.name === "Apple");
+  assert.deepEqual(apple.lots.map((lot) => [lot.id, lot.left, lot.held, lot.free, lot.rate]), [
+    ["L1", 6, 2, 4, 160],
+    ["L2", 4, 0, 4, 170],
+  ]);
+  assert.equal(orderLotOptionLabel(apple.lots[0], "KG"), "Lot L1 · 4 Kg free · ₹160");
+});
+
+test("a chosen lot must have the quantity itself, not just the product", () => {
+  const list = buildOrderPickList({ shelf, orders: [], now: NOW, nowMs: NOW_MS });
+  const apple = list.items.find((item) => item.name === "Apple");
+  assert.equal(checkOrderQuantity({ item: apple, quantity: 5, lotId: "L1" }).ok, true);
+  const short = checkOrderQuantity({ item: apple, quantity: 5, lotId: "L2" });
+  assert.equal(short.ok, false);
+  assert.match(short.message, /^Lot L2 has only 4 Kg of Apple free\.$/);
+  assert.equal(checkOrderQuantity({ item: apple, quantity: 3, lotId: "L2", otherLotLines: 2 }).ok, false, "two lines of one lot add up");
+  assert.equal(checkOrderQuantity({ item: apple, quantity: 1, lotId: "L-gone" }).ok, false);
+  assert.equal(checkOrderAgainstShelf([{ product_id: "004", quantity: 5, inventory_lot_id: "L2" }], list).ok, false);
+  assert.equal(checkOrderAgainstShelf([{ product_id: "004", quantity: 4, inventory_lot_id: "L2" }], list).ok, true);
+});
+
+test("an order line says its lot, oldest first when none, and never guesses a sold-out one", async () => {
+  const { orderLineLotLabel, orderLotNameIndex } = await import("./orderStock.js");
+  const names = orderLotNameIndex([{ id: "purchase-lot-1", lot_name: "SG" }]);
+  assert.equal(orderLineLotLabel({ inventory_lot_id: "purchase-lot-1" }, names), "Lot SG");
+  assert.equal(orderLineLotLabel({ inventory_lot_id: null }, names), "Oldest first");
+  assert.equal(orderLineLotLabel({ inventory_lot_global_id: "purchase-lot-9" }, names), "Chosen lot (no stock left)");
+});
+
+test("App.jsx: the order form offers a lot per line and the order shows it", async () => {
+  const { readFileSync } = await import("node:fs");
+  const app = readFileSync(new URL("../App.jsx", import.meta.url), "utf8");
+  assert.match(app, /aria-label=\{`Lot of \$\{item\.name\}`\}/);
+  assert.match(app, /lotId: line\.inventory_lot_id, otherLotLines: otherLotLinesOf\(index, line\.inventory_lot_id\)/);
+  assert.match(app, /setLine\(index, \{ inventory_lot_id: lot \? String\(lot\.lotId\) : "", \.\.\.\(rate \? \{ agreed_rate: String\(rate\) \} : \{\}\) \}\)/);
+  assert.match(app, /\["Item", "Lot", "Quantity", "Rate agreed", "Amount"\]/);
+  const rust = readFileSync(new URL("../../../src-tauri/src/local_db.rs", import.meta.url), "utf8");
+  assert.match(rust, /agreed_rate,\n\s+inventory_lot_id\n\s+\) VALUES \(\?1, \?2, \?3, \?4, \?5, \?6, \?7, \?8, \?9\)/, "the counter keeps the lot it was given");
+});

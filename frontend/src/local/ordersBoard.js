@@ -293,6 +293,8 @@ export const buildOrderDraftLines = (items = [], products = []) => {
       unit: product.unit || "",
       quantity,
       agreed_rate: agreedRate,
+      // The lot chosen when the order was taken (5 Dec 2026); null leaves it to billing, oldest first.
+      inventory_lot_id: blank(line.inventory_lot_id) ? null : String(line.inventory_lot_id).trim(),
     });
   }
   if (lines.length === 0) return { ok: false, lines: [], message: "Add at least one item with a quantity." };

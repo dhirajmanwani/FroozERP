@@ -13627,6 +13627,17 @@ td.wrap-cell {
   font-size: 11px;
 }
 
+/* The lot chosen for an order line (5 Dec 2026): a small select under the item's name. */
+.orders-line-name .orders-line-lot {
+  width: 100%;
+  min-width: 0;
+  margin-top: 4px;
+  padding-top: 4px;
+  padding-bottom: 4px;
+  font-size: var(--font-size-sm);
+  text-overflow: ellipsis;
+}
+
 .orders-line-input {
   display: flex;
   align-items: center;

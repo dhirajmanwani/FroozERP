@@ -304,10 +304,10 @@ test("a new order refuses a half-filled line by name instead of dropping it (BO-
   assert.match(buildOrderDraftLines([apple, { product_id: "004", quantity: "3", agreed_rate: "0" }], products).message, /^Kiwi: enter the rate you quoted/);
   assert.equal(buildOrderDraftLines([apple, { product_id: "", quantity: "1", agreed_rate: "" }], products).message, "Line 2: choose an item, or remove the line.");
   assert.equal(buildOrderDraftLines([{ product_id: "", quantity: "", agreed_rate: "" }], products).message, "Add at least one item with a quantity.");
-  const built = buildOrderDraftLines([apple, { product_id: "", quantity: "", agreed_rate: "" }, { product_id: "004", quantity: "1.5", agreed_rate: "40" }], products);
+  const built = buildOrderDraftLines([apple, { product_id: "", quantity: "", agreed_rate: "" }, { product_id: "004", quantity: "1.5", agreed_rate: "40", inventory_lot_id: " purchase-lot-9 " }], products);
   assert.equal(built.ok, true);
   assert.deepEqual(built.lines, [
-    { product_id: "4", product_name: "Apple", unit: "KG", quantity: 2, agreed_rate: 120 },
-    { product_id: "004", product_name: "Kiwi", unit: "PCS", quantity: 1.5, agreed_rate: 40 },
-  ], "\"004\" and 4 stay different items");
+    { product_id: "4", product_name: "Apple", unit: "KG", quantity: 2, agreed_rate: 120, inventory_lot_id: null },
+    { product_id: "004", product_name: "Kiwi", unit: "PCS", quantity: 1.5, agreed_rate: 40, inventory_lot_id: "purchase-lot-9" },
+  ], "\"004\" and 4 stay different items; the chosen lot travels with its line");
 });
