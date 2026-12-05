@@ -44,7 +44,7 @@ const HINGLISH_HINTS = Object.freeze([
   { pattern: /\b(golak|gullak|rokad|rokda|rokdaa|nagad|nakad|tijori|counter\s*me)\b/, hints: "cash drawer" },
 
   // Sales.
-  { pattern: /\b(bikri|bikree|becha|bechi|bechu|bika|bike|bikta|dhandha|dhanda|sale|sales|vyapar|vyaapar)\b/, hints: "sales" },
+  { pattern: /\b(bikri|bikree|becha|bechi|bechu|bika|bike|biki|bikta|bik\s*gaya|bik\s*gaye|bik\s*gayi|dhandha|dhanda|sale|sales|vyapar|vyaapar)\b/, hints: "sales" },
 
   // Profit and loss.
   { pattern: /\b(nafa|nafaa|munafa|munaafa|faida|fayda|faayda|labh|profit)\b/, hints: "profit" },

@@ -15119,3 +15119,15 @@ td.wrap-cell {
 .waste-lot-unrecorded {
   color: var(--ink-muted);
 }
+
+/* Sold, returned and wasted for the chosen dates, above the stock list (owner, 5 Dec 2026). */
+.stock-flow-block {
+  display: grid;
+  gap: 10px;
+  margin: 8px 0 16px;
+}
+
+.stock-flow-title {
+  margin: 0;
+  font-size: 16px;
+}

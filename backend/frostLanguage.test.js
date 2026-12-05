@@ -33,6 +33,12 @@ const HINGLISH_QUESTIONS = [
   ["golak me kitna cash hai", "CASH_DRAWER"],
   ["bhav badalna chahiye kya", "SALE_RATE_REVIEW"],
   ["kaun sa grahak nahi aa raha", "CUSTOMER_ACTIVITY"],
+  // How much stock sold, in quantities (owner, 5 Dec 2026).
+  ["kitna stock bika", "STOCK_SOLD"],
+  ["aaj kitne kg kinnow bike", "STOCK_SOLD"],
+  ["stock sold kitne hue", "STOCK_SOLD"],
+  ["kitni peti biki", "STOCK_SOLD"],
+  ["how much stock sold this month", "STOCK_SOLD"],
 ];
 
 for (const [question, expected] of HINGLISH_QUESTIONS) {

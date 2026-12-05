@@ -134,7 +134,8 @@ test("App.jsx opens no browser alert, confirm or prompt boxes", () => {
 test("Reports: Show report is the primary button and says when filters wait for it", () => {
   assert.match(app, /const filtersPending = reportDraftPending\(\{ range, customRange, search \}, appliedQuery, resolveReportDateRange\);/);
   assert.match(app, /Filters changed — press \{label\}/);
-  assert.match(app, /showReportButton\("Refresh stock", \{ tracksFilters: false \}\)/);
+  // The stock report's dates choose its Sold / Returned / Wasted figures (5 Dec 2026), so it waits too.
+  assert.match(app, /showReportButton\("Refresh stock"\)/);
   assert.match(app, /const resultsHeading = reportResultsHeading\(\{ title: currentReport\.title, selectedReport, rowCount: rows\.length \}\);/);
   assert.match(app, /emptyReason=\{reportHasContent\(/);
   assert.match(app, /<ModuleCard\s+eyebrow="Report Center"\s+title="Choose a report"/);

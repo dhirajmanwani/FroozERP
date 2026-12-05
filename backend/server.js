@@ -23190,7 +23190,7 @@ const REPORT_SUMMARY_SECTIONS = Object.freeze([
   "wasteProductReport", "stockReport", "ledgerReport", "dayToDayReport", "salesProductReport",
   "salesCustomerReport", "salesHistoryReport", "salesChangeReport", "purchaseProductReport",
   "purchaseSupplierReport", "purchaseChangeReport", "returnHistoryReport", "stockMovementReport",
-  "profitLoss", "paymentModeSummary",
+  "profitLoss", "paymentModeSummary", "stockFlowReport",
 ]);
 
 /**
@@ -23399,6 +23399,7 @@ app.get("/reports/summary", async (req, res) => {
       stockMovementResult,
       profitLossResult,
       paymentModeSummaryResult,
+      stockFlowResult,
     ] = await Promise.all([
       pool.query(
         `
@@ -24345,6 +24346,58 @@ app.get("/reports/summary", async (req, res) => {
         `,
         [dateFrom, dateTo, req.auth.branchId]
       ),
+      // Stock flow per product for the dates (owner, 5 Dec 2026: "stock report me ye nhi dikha rha
+      // he ki stock sold kitne hue"): sold, returned, wasted and what came in, by product id with no
+      // LIMIT, so the Stock Inventory report can show every product's figures beside its stock.
+      pool.query(
+        `
+        WITH sold AS (
+          SELECT si.product_id, SUM(si.quantity) AS qty
+          FROM sale_items si
+          JOIN sales s ON s.id = si.sale_id
+          WHERE s.sale_status <> 'CANCELLED' AND s.branch_id = $3 AND s.sale_date BETWEEN $1 AND $2
+          GROUP BY si.product_id
+        ),
+        returned AS (
+          SELECT sri.product_id, SUM(sri.return_quantity) AS qty
+          FROM sale_return_items sri
+          JOIN sale_returns sr ON sr.id = sri.sale_return_id
+          WHERE sr.branch_id = $3 AND sr.return_date BETWEEN $1 AND $2
+          GROUP BY sri.product_id
+        ),
+        wasted AS (
+          SELECT we.product_id, SUM(we.quantity) AS qty
+          FROM waste_entries we
+          WHERE we.branch_id = $3 AND we.waste_date BETWEEN $1 AND $2
+          GROUP BY we.product_id
+        ),
+        came_in AS (
+          SELECT ib.product_id, SUM(ib.purchase_qty) AS qty
+          FROM inventory_batches ib
+          WHERE ib.branch_id = $3 AND COALESCE(ib.batch_status, 'ACTIVE') <> 'CANCELLED'
+            AND COALESCE(ib.purchase_date, ib.created_at::date) BETWEEN $1 AND $2
+          GROUP BY ib.product_id
+        )
+        SELECT
+          p.id AS product_id,
+          p.global_id AS product_global_id,
+          p.product_name,
+          p.unit,
+          ROUND(COALESCE(sold.qty, 0)::NUMERIC, 3) AS sold_qty,
+          ROUND(COALESCE(returned.qty, 0)::NUMERIC, 3) AS returned_qty,
+          ROUND(COALESCE(wasted.qty, 0)::NUMERIC, 3) AS wasted_qty,
+          ROUND(COALESCE(came_in.qty, 0)::NUMERIC, 3) AS in_qty
+        FROM products p
+        LEFT JOIN sold ON sold.product_id = p.id
+        LEFT JOIN returned ON returned.product_id = p.id
+        LEFT JOIN wasted ON wasted.product_id = p.id
+        LEFT JOIN came_in ON came_in.product_id = p.id
+        WHERE sold.product_id IS NOT NULL OR returned.product_id IS NOT NULL
+          OR wasted.product_id IS NOT NULL OR came_in.product_id IS NOT NULL
+        ORDER BY sold_qty DESC, p.product_name
+        `,
+        [dateFrom, dateTo, req.auth.branchId]
+      ),
     ].map((task, index) => resolveReportTask(task, index, failedSectionIndexes)));
     const balanceSheetSnapshot = await getBalanceSheetSnapshot({ dateTo, branchId: req.auth.branchId }).catch((error) => {
       console.warn(`Report balance sheet returned zero defaults: ${error.code || error.message}`);
@@ -24373,6 +24426,7 @@ app.get("/reports/summary", async (req, res) => {
       expenseReport: expenseResult.rows,
       paymentReport: paymentResult.rows,
       paymentModeSummary: paymentModeSummaryResult.rows,
+      stockFlowReport: stockFlowResult.rows,
       returnReport: returnResult.rows,
       returnReasonReport: returnReasonResult.rows,
       wasteReport: wasteResult.rows,

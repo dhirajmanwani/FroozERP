@@ -266,6 +266,7 @@ import { COMBO_EDIT_REFUSAL, COMBO_IN_USE_NOTE, COMBO_KINDS, COMBO_KIND_LABELS, 
 import { PACKING_PAYMENT_MODES, PACKING_QUICK_START_TYPES, PACKING_SIZE_LABELS, PACKING_SIZE_NAMES, advancePackingPurchaseLine, applyPackingToPurchaseLine, backPackingDrill, buildPackingAdjustmentPayload, checkPackingNodeForm, newPackingPurchaseClientRef, packingSetupStart, startPackingNodeForm, buildPackingPurchasePayload, buildPackingSetupPayload, buildSalePackingUsage, createPackingDrill, createPackingPurchaseLine, createPackingSetupDraft, enterPackingDrill, packingCostOf, packingDrillView, packingEmptyPickerMessage, packingManageView, packingPurchaseDraftTotal, packingPurchaseLineAmount, packingQuickStartOffered, packingSetupChoices, packingSetupPickRow, packingDeletable, PACKING_IN_USE_NOTE, packingPathLabel, packingShortageNotifications, packingShortages, packingSizeLabel, readPackingCatalogue, resolvePackAvailability, PACKING_STATE_WORDS, packingAddHereLabel, packingCountAfter, packingHasPickableSize, applyPackingToTransferLine, buildPackingTransferPayload, changePackingTransferFrom, createPackingTransferDraft, createPackingTransferLine, packingCatalogueAtShop, packingMovementText, packingShopName, packingShopPlace, packingTransferDestinations, packingTransferDoneText, packingTransferLineView, packingTransferOffered, packingTransferSummary, PACKING_TRANSFER_NOTE_MAX, readPackingShops } from "./local/froozPack";
 import { XLSX_MIME, buildReportWorkbook, renderXlsx, reportWorkbookHasContent, reportXlsxFileName } from "./local/reportXlsx";
 import { createPurchaseSubmissionTracker } from "./local/purchaseSubmission";
+import { STOCK_FLOW_STATUS, formatStockFlowQuantity, resolveStockFlow } from "./local/stockFlow";
 import { buildReportRefreshParams, describeReportRefreshFailures, filterRowsForReportRange, formatIndianReportDate, normalizeReportDate, reportLoadParams, resolveReportDateRange } from "./local/reportRefresh";
 import { approvedDeviceCredentialMessage, normalizeDeviceBootstrapStatus } from "./local/freshDeviceOnboarding";
 import { NAME_TITLES, getUserDisplayName, getUserGreetingName, getUserInitial, getUserRoleLabel, joinPersonName, splitPersonName } from "./local/userPresentation";
@@ -21624,7 +21625,19 @@ function ReportsModule({ accounts = [], loadPackingStock = null, canCancelSales,
   );
   const renderFilters = () => selectedReport === "stockInventory" ? (
     <div className="ledger-toolbar">
-      {showReportButton("Refresh stock", { tracksFilters: false })}
+      {/* The stock is as it is now; the dates choose the Sold / Returned / Wasted figures. */}
+      <div aria-label="Dates for sold, returned and wasted" className="report-date-chips" role="radiogroup">
+        {REPORT_DATE_CHIPS.map((chip) => (
+          <button aria-checked={range === chip.value} className={range === chip.value ? "purchase-chip is-chosen" : "purchase-chip"} key={chip.value} onClick={() => chooseReportDates(chip.value)} role="radio" type="button">{chip.label}</button>
+        ))}
+      </div>
+      {range === "custom" && (
+        <>
+          <Field label="Date From"><input type="date" value={customRange.date_from} onChange={(event) => setCustomRange({ ...customRange, date_from: event.target.value })} /></Field>
+          <Field label="Date To"><input type="date" value={customRange.date_to} onChange={(event) => setCustomRange({ ...customRange, date_to: event.target.value })} /></Field>
+        </>
+      )}
+      {showReportButton("Refresh stock")}
       {refreshError && <div className="error-banner" role="alert">{refreshError}</div>}
     </div>
   ) : (
@@ -22224,7 +22237,7 @@ function ReportsModule({ accounts = [], loadPackingStock = null, canCancelSales,
     // "0 rows"), and says which dates and search it shows, or that new ones are waiting.
     const resultsHeading = reportResultsHeading({ title: currentReport.title, selectedReport, rowCount: rows.length });
     const resultsSubtitle = selectedReport === "stockInventory"
-      ? "Stock as it is now. The filters are just below."
+      ? `Stock as it is now. Sold, returned and wasted for ${formatIndianReportDate(appliedQuery.date_from)} to ${formatIndianReportDate(appliedQuery.date_to)}.`
       : filtersPending
         ? "Still showing the last report. Press Show report for the new dates or search."
         : `${formatIndianReportDate(appliedQuery.date_from)} to ${formatIndianReportDate(appliedQuery.date_to)}${appliedSearch ? `, search "${appliedSearch}"` : ""}.`;
@@ -22373,6 +22386,8 @@ function ReportsModule({ accounts = [], loadPackingStock = null, canCancelSales,
                   lots={data.stockLotReport}
                   onLotAction={onOpenLotAction}
                   products={data.stockReport}
+                  flow={resolveStockFlow(data)}
+                  flowDates={`${formatIndianReportDate(data.dateFrom || appliedQuery.date_from)} to ${formatIndianReportDate(data.dateTo || appliedQuery.date_to)}`}
                 />
               ) : null}
               {selectedReport === "stockInventory" && loadPackingStock && <PackingStockPanel loadPacking={loadPackingStock} />}
@@ -22457,7 +22472,7 @@ function ReportsModule({ accounts = [], loadPackingStock = null, canCancelSales,
   );
 }
 
-export function StockInventoryReport({ auditEndpoint, auditUnavailableMessage = "", canManageStock, loadError = "", loadState = "idle", lots = [], onLotAction, products = [] }) {
+export function StockInventoryReport({ auditEndpoint, auditUnavailableMessage = "", canManageStock, flow = null, flowDates = "", loadError = "", loadState = "idle", lots = [], onLotAction, products = [] }) {
   const [viewMode, setViewMode] = useState(() => normalizeStockViewMode(localStorage.getItem("froozerp-stock-view-mode")));
   const [filters, setFilters] = useState(createStockFilters);
   const [sortBy, setSortBy] = useState("PRODUCT_ASC");
@@ -22825,6 +22840,7 @@ export function StockInventoryReport({ auditEndpoint, auditUnavailableMessage = 
         <SummaryMetric label="Products" value={inventoryPresentation.countLabel} />
         <SummaryMetric label="Active lots" value={inventoryUnavailable ? MISSING_VALUE : filteredLots.filter((lot) => ["Active", "Low Stock"].includes(lotStatus(lot))).length} />
         <SummaryMetric label="Stock" value={inventoryUnavailable ? MISSING_VALUE : formatUnitGroups(filteredUnitGroups)} />
+        {flow && <SummaryMetric featured label="Sold (these dates)" value={flow.status === STOCK_FLOW_STATUS.READY ? formatStockFlowQuantity(flow.totals.netSold) : MISSING_VALUE} />}
         <SummaryMetric label="Sold-out lots" value={inventoryUnavailable ? MISSING_VALUE : filteredLots.filter((lot) => lotStatus(lot) === "Sold Out").length} />
         <SummaryMetric label="Low-stock items" value={inventoryUnavailable ? MISSING_VALUE : lowStockItems} />
         <SummaryMetric label="Stock corrections" value={auditUnavailableMessage ? "Local only" : auditLoading ? "Loading" : auditError ? MISSING_VALUE : adjustmentCount} />
@@ -22834,6 +22850,30 @@ export function StockInventoryReport({ auditEndpoint, auditUnavailableMessage = 
       {stockDateRangeError && <div className="error-banner" role="alert">{stockDateRangeError}</div>}
       {auditUnavailableMessage && <div className="cart-empty" role="status" data-report-note="">{auditUnavailableMessage}</div>}
       {auditError && <div className="error-banner" role="alert" data-report-note="">{auditError}</div>}
+      {/* Sold, returned, wasted and what came in for the chosen dates (local/stockFlow.js). Offline or
+          after a failed load it says so; it never shows a table of zeros. */}
+      {flow && (
+        <div className="stock-flow-block" data-report-note="">
+          <h3 className="stock-flow-title">Sold, returned and wasted, {flowDates}</h3>
+          {flow.status !== STOCK_FLOW_STATUS.READY ? (
+            <div className="cart-empty" role="status">{flow.message}</div>
+          ) : (
+            <DataTable className="stock-flow-table" headers={markNumericColumns(["Product", "Came in", "Sold", "Returned", "Net sold", "Wasted"], { also: ["Came in", "Sold", "Returned", "Net sold", "Wasted"] })}>
+              {flow.rows.map((row) => (
+                <tr key={`${row.productId ?? row.productName}-${row.unit}`}>
+                  <td className="primary-cell">{row.productName}</td>
+                  <td>{`${qty(row.in)} ${row.unitLabel}`}</td>
+                  <td>{`${qty(row.sold)} ${row.unitLabel}`}</td>
+                  <td>{`${qty(row.returned)} ${row.unitLabel}`}</td>
+                  <td><strong>{`${qty(row.netSold)} ${row.unitLabel}`}</strong></td>
+                  <td>{`${qty(row.wasted)} ${row.unitLabel}`}</td>
+                </tr>
+              ))}
+              {flow.rows.length === 0 && <tr><td className="empty-cell" colSpan="6">Nothing came in, was sold, returned or wasted on these dates.</td></tr>}
+            </DataTable>
+          )}
+        </div>
+      )}
       <div className="stock-inventory-toolbar sticky-report-filters no-print">
         <div className="stock-filter-row stock-filter-row-primary">
           <Field label="Product">
