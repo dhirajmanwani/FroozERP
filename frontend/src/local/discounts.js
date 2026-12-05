@@ -195,10 +195,21 @@ const newestFirst = (left, right) => compareIds(right?.id, left?.id);
  * lot is the rule (a new one replaces the old on the server); if two ever overlap, the newest id
  * wins, the same way on the till and on the server.
  */
+/**
+ * Is this discount on this lot? A counter's own database names a lot by its cloud global id
+ * (`inventory-lot-48`, or the id the device minted for it), the server's discount list by the row
+ * id (48), so both are tried. Matching the row id alone gave no lot discount on any desktop POS
+ * (4 Dec 2026).
+ */
+export const lotDiscountOnLot = (discount, lotId) => (
+  inventoryIdsEqual(discount?.inventory_batch_id, lotId)
+  || inventoryIdsEqual(discount?.inventory_batch_global_id, lotId)
+);
+
 export const activeLotDiscount = (discounts, lotId, dateKey) => {
   if (canonicalInventoryId(lotId) === "") return null;
   return (Array.isArray(discounts) ? discounts : [])
-    .filter((discount) => inventoryIdsEqual(discount?.inventory_batch_id, lotId)
+    .filter((discount) => lotDiscountOnLot(discount, lotId)
       && lotDiscountStatus(discount, dateKey) === LOT_DISCOUNT_STATUS.RUNNING)
     .sort(newestFirst)[0] || null;
 };
@@ -211,7 +222,7 @@ export const currentLotDiscount = (discounts, lotId, today) => {
   const running = activeLotDiscount(discounts, lotId, today);
   if (running) return running;
   return (Array.isArray(discounts) ? discounts : [])
-    .filter((discount) => inventoryIdsEqual(discount?.inventory_batch_id, lotId)
+    .filter((discount) => lotDiscountOnLot(discount, lotId)
       && lotDiscountStatus(discount, today) === LOT_DISCOUNT_STATUS.UPCOMING)
     .sort((left, right) => toDateKey(left.start_date).localeCompare(toDateKey(right.start_date)) || newestFirst(left, right))[0] || null;
 };

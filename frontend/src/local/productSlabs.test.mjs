@@ -141,3 +141,23 @@ test("App.jsx: POS prices lines through the slab helpers and sends the claim", (
   assert.equal((app.match(/\.\.\.productSlabClaim\(item\),/g) || []).length, 4, "desktop checkout, browser checkout and both bill-edit payloads");
   assert.match(app, /productSlabs=\{productDiscountSlabs\}/);
 });
+
+test("a counter's POS names the product by its global id, and the offer still fits (4 Dec 2026)", async () => {
+  const { matchProductSlab, productSlabOnProduct } = await import("./productSlabs.js");
+  const slab = { id: 12, product_id: 35, product_global_id: "product-35", min_qty: "10.000", max_qty: "20.000", discount_type: "PER_UNIT_AMOUNT", discount_value: "20.00", active: true };
+  assert.equal(productSlabOnProduct(slab, "product-35"), true);
+  assert.equal(productSlabOnProduct(slab, "35"), true);
+  assert.equal(productSlabOnProduct(slab, "product-36"), false);
+  const hit = matchProductSlab([slab], { productId: "product-35", quantity: 10, rate: 200 });
+  assert.equal(hit.slab?.id, 12);
+  assert.equal(hit.amount, 200);
+  // A newer product's global id is a uuid, not the row id with a prefix.
+  const uuidSlab = { ...slab, product_global_id: "product-8f1c2d" };
+  assert.equal(matchProductSlab([uuidSlab], { productId: "product-8f1c2d", quantity: 10, rate: 200 }).amount, 200);
+  assert.equal(matchProductSlab([uuidSlab], { productId: "product-35", quantity: 10, rate: 200 }).slab, null);
+});
+
+test("the server sends each offer's product global id, so a counter can match it", () => {
+  const server = readFileSync(new URL("../../../backend/server.js", import.meta.url), "utf8");
+  assert.equal((server.match(/SELECT s\.id, s\.product_id, p\.global_id AS product_global_id,/g) || []).length, 2);
+});

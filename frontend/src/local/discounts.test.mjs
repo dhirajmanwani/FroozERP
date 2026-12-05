@@ -1148,3 +1148,15 @@ test("the bill discount is for loose items only: combos neither widen its room n
   assert.equal(assessBillManualDiscount({ lines: [combo, loose], manualBill: 11 }).needsApproval, true);
   assert.equal(assessBillManualDiscount({ lines: [combo, loose], manualBill: 11 }).base, 200);
 });
+
+test("a counter's POS names the lot by its global id, and the lot discount still applies (4 Dec 2026)", async () => {
+  const { activeLotDiscount, currentLotDiscount, lotDiscountOnLot } = await import("./discounts.js");
+  const discount = { id: 7, inventory_batch_id: 48, inventory_batch_global_id: "inventory-lot-48", discount_type: "FIXED_AMOUNT", discount_value: "7.00", active: true, start_date: "2026-12-04", end_date: null };
+  assert.equal(lotDiscountOnLot(discount, "inventory-lot-48"), true);
+  assert.equal(lotDiscountOnLot(discount, 48), true);
+  assert.equal(lotDiscountOnLot(discount, "inventory-lot-49"), false);
+  assert.equal(activeLotDiscount([discount], "inventory-lot-48", "2026-12-04")?.id, 7);
+  assert.equal(currentLotDiscount([discount], "inventory-lot-48", "2026-12-04")?.id, 7);
+  const server = readFileSync(new URL("../../../backend/server.js", import.meta.url), "utf8");
+  assert.match(server, /ib\.global_id AS inventory_batch_global_id,/);
+});
