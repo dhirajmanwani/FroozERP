@@ -254,6 +254,7 @@ import { appDialogQueue, useAskReason, useConfirm, useSaveInFlight, useSaveNotic
 import { errorNotice, successNotice, warningNotice } from "./local/feedback";
 import { errorOrDash, formatFileSize, isNegativeFigure, isZeroFigure, reportDraftPending, reportHasContent, reportResultsHeading, scopeChangeDialog, settingsSavedNotice, tidyStoredDecimal } from "./local/backOfficeScreens";
 import { completedBillOwedNote, paidNowDefault, paidNowShortfall, paidNowShortfallQuestion, costPerUnitSummary, distributionLotOptions, distributionStatusClass, formatQuantityWithUnit, isPendingBillCompletion, purchaseEntryHeadings, purchaseSavedMessage, stockLotName, wasteProductOptionLabel } from "./local/stockScreens";
+import { CLOUD_HEALTH_CLIENT_TIMEOUT_MS } from "./local/cloudProbeTimeouts";
 import { buildReportPdfModel, renderReportPdf, reportPdfHasContent } from "./local/reportPdf";
 import { adminWritePayload } from "./local/adminWritePayload";
 import { checkProductPhoto, imageFromTransfer, indexProductPhotos, photoForProduct, readCachedProductPhotos, shrinkProductPhoto, withProductPhoto, writeCachedProductPhotos } from "./local/productPhotos";
@@ -3631,7 +3632,7 @@ function App() {
     return status;
   };
 
-  const checkCloudBackendHealth = async (reason = "manual", timeoutMs = 5000) => {
+  const checkCloudBackendHealth = async (reason = "manual", timeoutMs = CLOUD_HEALTH_CLIENT_TIMEOUT_MS) => {
     // "Not configured" and "paused by the Owner" are different facts and must not both
     // render as a failed check. An unconfigured build reports not_configured and makes no
     // request at all -- not even to the local gateway's cloud-health route.
@@ -4137,7 +4138,7 @@ function App() {
         if (localOnlyFrost.shouldLoad && frostDrawerOpen) await loadAiAssistant(aiRange).catch(() => null);
         return nextMode;
       }
-      const health = await performConnectivityCheck("connectivity-mode-auto", { force: true, timeoutMs: 5000 });
+      const health = await performConnectivityCheck("connectivity-mode-auto", { force: true, timeoutMs: CLOUD_HEALTH_CLIENT_TIMEOUT_MS });
       if (health?.online) {
         await runSyncNow({ force: true }).catch((error) => {
           writeDiagnosticLog("WARN", "connectivity-mode-auto-sync-failed", describeRequestFailure(error, { url: `${SYNC_API_URL}/api/sync/push` }));
@@ -4321,7 +4322,12 @@ function App() {
     // This decides what the screen may *say*, not what the app may *do*: the background-sync gate
     // below is untouched, and `guardCloudCall` still refuses on its own terms.
     const nextCloudHealth = CLOUD_CONFIGURED && !localOnly
-      ? await checkCloudBackendHealth(reason, options.timeoutMs || 5000)
+      // Clamped, not merely defaulted. A caller's own timeout is right for the LOCAL backend leg
+      // above -- that one answers in milliseconds -- and wrong here, where the gateway it is
+      // calling waits 8 s on the cloud. "Retry Failed" passed 4000 and "Check connection" 3500:
+      // the two buttons a person presses precisely when the cloud looks wrong had the shortest
+      // waits in the app, so both could only ever report their own impatience on a cold database.
+      ? await checkCloudBackendHealth(reason, Math.max(options.timeoutMs || 0, CLOUD_HEALTH_CLIENT_TIMEOUT_MS))
       : cloudHealth;
     if (generation !== connectivityGenerationRef.current) return backendHealthRef.current;
     applyConnectivityState(health, realInternet, syncStatusRef.current);
@@ -8402,7 +8408,9 @@ function App() {
         deviceInfo: latestDevice,
         snapshot: cachedIdentitySnapshot,
       });
-      await performConnectivityCheck("login", { force: true, timeoutMs: 4000 });
+      // Sign-in waited the least of anything here (4 s), and sign-in is where a wrong verdict
+      // costs the most: an offline session with no cloud token, for the whole morning.
+      await performConnectivityCheck("login", { force: true, timeoutMs: CLOUD_HEALTH_CLIENT_TIMEOUT_MS });
       // The canonical-cloud-login probe is the call that was firing at a dead production
       // host on an unconfigured device. It is refused here, before the request is built,
       // rather than being allowed to fail at the network layer.
