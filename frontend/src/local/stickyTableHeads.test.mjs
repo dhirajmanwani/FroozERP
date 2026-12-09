@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import { PINNED_BARS, headShift, installStickyTableHeads } from "./stickyTableHeads.js";
+import { PINNED_BARS, bodyHasDataRows, headShift, installStickyTableHeads } from "./stickyTableHeads.js";
 
 test("a heading still on screen below the top bar is not moved", () => {
   assert.equal(headShift({ naturalTop: 300, headHeight: 40, stickTop: 77, boxBottom: 900 }), 0);
@@ -29,6 +29,18 @@ test("unknown sizes never move anything", () => {
 
 test("headings sit under the top bar, the bill tabs and Stock Inventory's pinned filters", () => {
   for (const bar of [".topbar", ".pos-bill-tabs", ".sticky-report-filters"]) assert.ok(PINNED_BARS.includes(bar), bar);
+});
+
+test("a table holding only a message row (or nothing) keeps its heading in place", () => {
+  const row = (...spans) => ({ cells: spans.map((colSpan) => ({ colSpan })) });
+  assert.equal(bodyHasDataRows(null), false);
+  assert.equal(bodyHasDataRows({ rows: [] }), false);
+  assert.equal(bodyHasDataRows({ rows: [row(6)] }), false);
+  assert.equal(bodyHasDataRows({ rows: [row(1, 1, 1)] }), true);
+  // A drill-down row spans every column but sits among real rows.
+  assert.equal(bodyHasDataRows({ rows: [row(1, 1), row(2)] }), true);
+  // A one-column table's rows are data.
+  assert.equal(bodyHasDataRows({ rows: [row(1)] }), true);
 });
 
 test("without a page there is nothing to install", () => {

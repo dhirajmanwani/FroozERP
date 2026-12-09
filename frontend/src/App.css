@@ -456,7 +456,9 @@ input[type="number"] {
   justify-content: space-between;
   padding: 0 32px;
   border-bottom: 1px solid var(--line);
-  background: var(--veil-solid);
+  /* The same veil, laid on the page colour so it is fully opaque: on its own the veil let bold
+     table text scrolled under the bar show through as a faint ghost (5 Dec 2026). */
+  background: linear-gradient(var(--veil-solid), var(--veil-solid)), var(--ground);
 }
 
 .topbar h1 {
@@ -3890,10 +3892,78 @@ tbody tr:has(> .empty-cell):hover {
   margin-bottom: 8px;
 }
 
+/* The pinned search row: one line of controls of the same height, wrapping only when the window is
+   too narrow, with the filters in effect under it. Nothing else is pinned, so it stays slim. */
+.stock-search-bar {
+  display: grid;
+  gap: 8px;
+  padding: 8px 10px;
+  margin-bottom: 8px;
+  border-radius: 12px;
+  /* Opaque, so rows scrolling under it do not show through. */
+  background: linear-gradient(var(--veil-solid), var(--veil-solid)), var(--card);
+  /* Closes the hairline between the row and the pinned table heading under it. */
+  box-shadow: 0 5px 0 var(--card);
+}
+
+/* Fills the gap between the top bar and the pinned row with the card's own colour, so rows do not
+   peek through it either. Hidden against the card while the row sits in its place. */
+.stock-search-bar::before {
+  content: "";
+  position: absolute;
+  z-index: -1;
+  top: -11px;
+  right: -1px;
+  left: -1px;
+  height: 11px;
+  background: var(--card);
+}
+
+.stock-search-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.stock-search-row > input,
+.stock-search-row > select {
+  min-width: 0;
+  margin: 0;
+}
+
+.stock-search-row .stock-search-input {
+  flex: 2 1 220px;
+}
+
+.stock-search-row .stock-product-select {
+  flex: 1 1 170px;
+}
+
+.stock-search-row .stock-view-select {
+  flex: 0 1 150px;
+}
+
+.stock-search-row .stock-filter-actions {
+  flex: 0 0 auto;
+  align-items: center;
+}
+
+.stock-inventory-report .stock-search-bar .active-filter-chip-row {
+  margin: 0;
+}
+
+/* A text box draws a couple of pixels shorter than a dropdown; one floor keeps a row level. */
+.stock-search-row > input,
+.stock-search-row > select,
+.stock-filter-row-secondary input,
+.stock-filter-row-secondary select {
+  min-height: 42px;
+}
+
 .stock-inventory-toolbar {
   display: grid;
   gap: 8px;
-  padding: 10px;
   margin-bottom: 8px;
 }
 
@@ -3903,20 +3973,17 @@ tbody tr:has(> .empty-cell):hover {
   gap: 8px;
 }
 
-.stock-filter-row-primary {
-  /* search, view mode, disclosure actions */
-  grid-template-columns: minmax(240px, 2fr) minmax(140px, 0.8fr) auto;
-}
-
 .stock-filter-row-secondary {
   /* auto-fit so the collapsed panel reflows without a hardcoded column count */
   grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
 }
 
-.stacked-control {
+/* Each field's box fills its row, label on top and control below at the row's full height, so a
+   text box beside a dropdown no longer sits a little lower with its label. */
+.stock-filter-row-secondary > label {
   display: grid;
-  grid-template-columns: minmax(0, 1fr);
-  gap: 5px;
+  grid-template-rows: auto 1fr;
+  align-self: stretch;
 }
 
 .stock-toggle-row {
@@ -5944,7 +6011,6 @@ tbody tr:has(> .empty-cell):hover {
     grid-template-columns: 1fr;
   }
 
-  .stock-filter-row-primary,
   .stock-filter-row-secondary {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
@@ -5959,7 +6025,6 @@ tbody tr:has(> .empty-cell):hover {
     grid-template-columns: 1fr;
   }
 
-  .stock-filter-row-primary,
   .stock-filter-row-secondary {
     grid-template-columns: 1fr;
   }

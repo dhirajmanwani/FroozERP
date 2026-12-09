@@ -31,6 +31,20 @@ export const headShift = ({ naturalTop, headHeight, stickTop, boxBottom }) => {
   return shift > 0.5 ? Math.round(shift) : 0;
 };
 
+/**
+ * Whether a table body holds rows worth keeping the heading over. A body that is empty, or holds
+ * only a one-cell message such as "Nothing came in on these dates", is not: its heading stays where
+ * it is. (A heading moved over such a message also let bits of the message show beside each column
+ * name, 5 Dec 2026.)
+ */
+export const bodyHasDataRows = (body) => {
+  for (const row of Array.from(body?.rows ?? [])) {
+    const cells = Array.from(row.cells ?? []);
+    if (!(cells.length === 1 && Number(cells[0].colSpan) > 1)) return true;
+  }
+  return false;
+};
+
 /** Things pinned to the top of the page (or of a dialog) that a heading must sit under. */
 export const PINNED_BARS = ".topbar, .pos-bill-tabs, .sticky-report-filters, .invoice-toolbar-bill, .lot-selector-toolbar, .lot-selector-controls";
 
@@ -73,7 +87,8 @@ const updateWrap = (wrap, doc, view) => {
   if (headRect.height <= 0) return;
   const wrapRect = wrap.getBoundingClientRect();
   const tableRect = head.parentElement.getBoundingClientRect();
-  const shift = headShift({
+  const follows = bodyHasDataRows(wrap.querySelector(":scope > table > tbody"));
+  const shift = !follows ? 0 : headShift({
     naturalTop: headRect.top - current,
     headHeight: headRect.height,
     stickTop: stickLineFor(wrap, doc, view),
