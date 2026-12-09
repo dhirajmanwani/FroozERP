@@ -28,20 +28,67 @@ const harness = ({ pushRegular, replayPurchase } = {}) => {
         return { pendingOperations: 0, serverTime };
       },
       release: async (ids, message) => { released.push(...ids.map((id) => ({ id, message }))); },
+      // syncService passes the connectivity classifier here; in these tests "the cloud is still
+      // answering" is the interesting case, so the default is to carry on. The tests that want the
+      // old stop-at-the-first-throw behaviour override it.
+      continueAfterReplayFailure: () => true,
     },
   };
 };
 
 const sessionRefused = () => Object.assign(new Error("Request failed with status code 403"), { response: { status: 403 } });
 
-test("sales the server accepted stay synced when a purchase replay then throws", async () => {
+test("sales the server accepted stay synced when every purchase replay throws", async () => {
   const h = harness({ replayPurchase: async () => { throw sessionRefused(); } });
   await assert.rejects(
     runPushCycle({ ...h.io, operations: [sale("s1"), sale("s2"), purchase("p1"), purchase("p2")] }),
     /403/,
   );
-  assert.deepEqual(h.applied, ["s1", "s2"], "the sale acks are applied before any purchase is replayed");
+  assert.deepEqual(h.applied, ["s1", "s2"], "the sales still go up, and their acks are kept");
   assert.deepEqual(h.released.map((entry) => entry.id), ["p1", "p2"], "only the purchases go back to pending");
+});
+
+test("a purchase is replayed before the bills, so a bill's new lot already exists", async () => {
+  const order = [];
+  const h = harness({
+    pushRegular: async (ops) => {
+      order.push("push");
+      return { acknowledgements: ops.map((op) => accepted(op.operation_id)), serverTime: "t1" };
+    },
+    replayPurchase: async (op) => {
+      order.push(`replay:${op.operation_id}`);
+      return { acknowledgement: accepted(op.operation_id), serverTime: "t2" };
+    },
+  });
+  await runPushCycle({ ...h.io, operations: [sale("s1"), purchase("p1"), sale("s2")] });
+  // The whole point of the 2026-12-08 fix: the lot an offline purchase created reaches the cloud
+  // before the bill that sells from it, so the cloud can resolve it instead of refusing the bill.
+  assert.deepEqual(order, ["replay:p1", "push"]);
+});
+
+test("a replay that fails does not hold the bills back, but is still reported", async () => {
+  const h = harness({ replayPurchase: async () => { throw sessionRefused(); } });
+  await assert.rejects(
+    runPushCycle({ ...h.io, operations: [purchase("p1"), sale("s1")] }),
+    /403/,
+    "the purchase failure is still handed back to be shown to the owner",
+  );
+  assert.deepEqual(h.applied, ["s1"], "one stuck purchase must not keep every bill on this device");
+  assert.deepEqual(h.released.map((entry) => entry.id), ["p1"]);
+});
+
+test("while the cloud is unreachable the cycle stops at the first replay failure", async () => {
+  const h = harness({ replayPurchase: async () => { throw new Error("Network Error"); } });
+  await assert.rejects(
+    runPushCycle({
+      ...h.io,
+      continueAfterReplayFailure: () => false,
+      operations: [purchase("p1"), purchase("p2"), sale("s1")],
+    }),
+    /Network Error/,
+  );
+  assert.deepEqual(h.applied, [], "nothing is sent into a wall after the first refusal");
+  assert.deepEqual(h.released.map((entry) => entry.id).sort(), ["p1", "p2", "s1"]);
 });
 
 test("a purchase accepted before a later one throws is not released", async () => {
@@ -54,15 +101,20 @@ test("a purchase accepted before a later one throws is not released", async () =
     },
   });
   await assert.rejects(runPushCycle({ ...h.io, operations: [purchase("p1"), purchase("p2"), purchase("p3")] }));
-  assert.deepEqual(h.applied, ["p1"]);
-  assert.deepEqual(h.released.map((entry) => entry.id), ["p2", "p3"]);
+  // p3 is attempted now where it used to be abandoned: the cloud answered p2, so it is one
+  // purchase it will not take, not an outage. Only p2 goes back to pending.
+  assert.deepEqual(h.applied, ["p1", "p3"]);
+  assert.deepEqual(h.released.map((entry) => entry.id), ["p2"]);
 });
 
-test("a failed /api/sync/push releases everything, as before", async () => {
+test("a failed /api/sync/push releases the bills but keeps an accepted purchase", async () => {
   const h = harness({ pushRegular: async () => { throw new Error("Network Error"); } });
   await assert.rejects(runPushCycle({ ...h.io, operations: [sale("s1"), purchase("p1")] }));
-  assert.deepEqual(h.applied, []);
-  assert.deepEqual(h.released.map((entry) => entry.id).sort(), ["p1", "s1"]);
+  // Before the purchases moved to the front this released both. p1 is now genuinely accepted by
+  // the time the push fails, and releasing an accepted operation is the first failure this module
+  // was written to stop -- it re-sends for ever something the server already has.
+  assert.deepEqual(h.applied, ["p1"]);
+  assert.deepEqual(h.released.map((entry) => entry.id), ["s1"]);
 });
 
 test("an operation a 200 response did not acknowledge is released, not left syncing", async () => {
@@ -77,10 +129,10 @@ test("an operation a 200 response did not acknowledge is released, not left sync
 test("a clean push settles everything and releases nothing", async () => {
   const h = harness();
   const result = await runPushCycle({ ...h.io, operations: [sale("s1"), purchase("p1")] });
-  assert.deepEqual(h.applied, ["s1", "p1"]);
+  assert.deepEqual(h.applied, ["p1", "s1"], "the purchase is settled first");
   assert.deepEqual(h.released, []);
   assert.equal(result.acknowledgementCount, 2);
-  assert.equal(result.serverTime, "t2");
+  assert.equal(result.serverTime, "t1", "the regular push answers last, so its server time stands");
 });
 
 test("a replayed purchase carries no identity of its own; the session is the only identity", () => {
@@ -133,6 +185,9 @@ test("syncService wires these in, and LOCAL_ONLY still stops before any of it", 
   assert.match(source, /await runPushCycle\(\{/);
   assert.match(source, /await runPushThenPull\(\{/);
   assert.match(source, /pullAfterPushFailure: \(error\) => !error\?\.froozConnectivity && classifySyncError\(error, apiUrl\)\.online/);
+  // Without this the cycle falls back to stopping at the first replay failure, and one purchase
+  // the cloud refuses keeps every queued bill on the device.
+  assert.match(source, /continueAfterReplayFailure:/);
   const syncNow = source.slice(source.indexOf("export async function syncNow"), source.indexOf("export async function initialPullForApprovedDevice"));
   assert.ok(
     syncNow.indexOf("cloudAccessDisabledByOwner()") < syncNow.indexOf("runPushThenPull"),

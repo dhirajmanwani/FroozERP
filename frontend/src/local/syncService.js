@@ -339,6 +339,10 @@ export async function pushPendingOperations({ apiUrl, user, deviceInfo, branchId
   const result = await runPushCycle({
     operations,
     now: authoritativeUtcNowIso,
+    // One purchase the cloud will not take must not keep every queued bill on this device, so the
+    // cycle carries on past a replay the cloud actually answered. While the cloud is unreachable
+    // there is nothing to carry on to, and the same classifier that decides whether to pull says so.
+    continueAfterReplayFailure: (error) => !error?.froozConnectivity && classifySyncError(error, apiUrl).online,
     pushRegular: async (regularOperations) => {
       const pushStartedAt = Date.now();
       const response = await axios.post(endpointUrl(apiUrl, "/api/sync/push"), {
