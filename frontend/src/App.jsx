@@ -130,6 +130,7 @@ import { SALE_EDIT_CATALOG_SOURCE, buildSaleEditCatalog, failedSaleEditCatalog, 
 import { RETURN_INVOICE_DEFAULT_DAYS, buildSaleReturnDraft, filterReturnInvoices, refundPerUnit, returnInvoiceListParams, saleReturnFingerprint, saleReturnPayload } from "./local/saleReturnDraft";
 import { CHECKOUT_GATE, cartEntryFits, cartLineProblem, chargeRefusalProblem, checkoutDateReasonDialog, checkoutGateDialog, checkoutGateRefusal, describeMandiTaxPanel, describeSavedBillRefreshFailure, editLineAmount, editedBillDateTime, lotLeftAfterCart, lotTapQuantity, resolveDateOverrideReason, resolvePosBillDateTime, saleEditTotals } from "./local/posCheckout";
 import { billDateHint, counterQuantityWithUnit, invoiceCloseLabel, lotShortMessage, orderSavedText, ordersNeedCheckingText, posRateLabel, posTileStockLine, returnInvoiceOptionLabel, returnItemsText, shouldShowLotFilters } from "./local/counterScreens";
+import { billStockDateFloorMessage, resolveBillStockDateFloor } from "./local/billStockDateFloor";
 import { POS_LEAVE_PROMPT, shouldConfirmLeavingPos } from "./local/posLeaveGuard";
 import { POS_TAB_LIMIT, canOpenPosTab, closePosTab, emptyPosBillDraft, finishPosTab, openPosTab, parkPosTabs, parkedPosLineCount, posTabCloseQuestion, posTabLabel, posTabsLineCount, resumePosTabs, switchPosTab } from "./local/posTabs";
 import { canRetireDeviceId, normalizeMachineFingerprint, previousIdsNote, retireDeviceConfirmText, waitingIdsNote } from "./local/deviceBoxes";
@@ -32828,6 +32829,18 @@ function PosBilling({ onOpenOrders = null, productPhotoIndex = null, canManualRa
     const selectedBillDate = effectiveBillDateTime ? effectiveBillDateTime.slice(0, 10) : today;
     if (!canPosDateOverride && selectedBillDate !== today) {
       showCheckoutNotice(errorNotice("You do not have permission to change the bill date."));
+      return;
+    }
+    // Gate 0: a bill may not be dated before the stock it sells arrived in the shop.
+    //
+    // Asked before the back-dating prompt on purpose. The Owner should not be made to type a
+    // reason for a date the bill cannot carry, and the refusal below is more useful than the
+    // confirmation would have been: it names the fruit, the day it came in, and the one thing
+    // that fixes it. The rule, and the two silences it deliberately does not refuse on, are in
+    // local/billStockDateFloor.js.
+    const stockDateFloor = resolveBillStockDateFloor({ lines: cart, lots: inventory, billDate: selectedBillDate });
+    if (!stockDateFloor.allowed) {
+      showCheckoutNotice(errorNotice(billStockDateFloorMessage(stockDateFloor)));
       return;
     }
     const dateConfirmations = {};
