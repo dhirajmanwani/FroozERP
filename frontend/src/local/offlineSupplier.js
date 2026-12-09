@@ -71,3 +71,43 @@ export const resolvePurchaseSupplier = ({ choice = "", typedName = "", suppliers
 /** Said under the box, so nobody types a new name expecting a full account. */
 export const NEW_SUPPLIER_HINT =
   "Only the name is saved now. When the internet returns this purchase creates the supplier, and you can fill in the mobile number and the rest in Accounts.";
+
+const asName = (value) => text(value);
+
+/**
+ * Suppliers the cloud created because a queued purchase named one.
+ *
+ * The cloud reports `supplier: { id, name, created }` on every purchase it accepts; `created` is
+ * true only when that request made the account. Collecting them is the other half of the risk this
+ * file opens: a name typed slightly differently on two days makes two suppliers, and the only
+ * moment that is cheap to fix is the moment it happens.
+ *
+ * Deduplicated by id, because a day's queue can hold several purchases from the same new supplier
+ * and the owner needs to be told about the supplier, not about each bill.
+ */
+export const suppliersCreatedByReplay = (acknowledgements = []) => {
+  const byId = new Map();
+  for (const ack of Array.isArray(acknowledgements) ? acknowledgements : []) {
+    const supplier = ack?.result_payload?.supplier;
+    if (!supplier || supplier.created !== true) continue;
+    const id = text(supplier.id);
+    const name = asName(supplier.name);
+    if (!id && !name) continue;
+    if (!byId.has(id || name)) byId.set(id || name, { id, name });
+  }
+  return [...byId.values()];
+};
+
+/**
+ * What the owner is told. Names them, says where they came from, and says what to check -- a
+ * duplicate is only obvious to the person who knows which supplier they meant.
+ */
+export const newSupplierNotice = (suppliers = []) => {
+  const list = Array.isArray(suppliers) ? suppliers : [];
+  if (list.length === 0) return "";
+  const names = list.map((supplier) => asName(supplier.name) || "a supplier").slice(0, 3).join(", ");
+  const more = list.length > 3 ? ` and ${list.length - 3} more` : "";
+  return `${list.length === 1 ? "A new supplier account was" : `${list.length} new supplier accounts were`} created from `
+    + `${list.length === 1 ? "a purchase" : "purchases"} entered while the internet was down: ${names}${more}. `
+    + `Check Accounts for a second account of the same firm under a slightly different spelling, and fill in the mobile number and the rest.`;
+};

@@ -133,7 +133,7 @@ import { billDateHint, counterQuantityWithUnit, invoiceCloseLabel, lotShortMessa
 import { billStockDateFloorMessage, resolveBillStockDateFloor } from "./local/billStockDateFloor";
 import { AUTO_PRINT_CLOSE_DELAY_MS, PDF_VIEWER_PRINT_NOTE, goesThroughPdfViewer } from "./local/silentPrinting";
 import { offlineWorkMessage, summariseOfflineWork } from "./local/offlineBillLedger";
-import { NEW_SUPPLIER_CHOICE, NEW_SUPPLIER_HINT, canNameNewSupplier, resolvePurchaseSupplier } from "./local/offlineSupplier";
+import { NEW_SUPPLIER_CHOICE, NEW_SUPPLIER_HINT, canNameNewSupplier, newSupplierNotice, resolvePurchaseSupplier } from "./local/offlineSupplier";
 import { withProductUnits } from "./local/stockInventory";
 import { POS_LEAVE_PROMPT, shouldConfirmLeavingPos } from "./local/posLeaveGuard";
 import { POS_TAB_LIMIT, canOpenPosTab, closePosTab, emptyPosBillDraft, finishPosTab, openPosTab, parkPosTabs, parkedPosLineCount, posTabCloseQuestion, posTabLabel, posTabsLineCount, resumePosTabs, switchPosTab } from "./local/posTabs";
@@ -4029,7 +4029,28 @@ function App() {
     return { refreshed: refreshes.length - failures.length, failed: failures.length };
   };
 
+  /**
+   * Say so when the cloud created a supplier because a queued purchase named one.
+   *
+   * Every sync result passes through `applyCanonicalIdentityFromSync`, so this is said once per
+   * supplier wherever the push happened from -- the timer, Sync Now or Retry Failed. Sticky and
+   * keyed on the supplier, because the thing it is warning about (a second account for one firm,
+   * under a slightly different spelling) is cheap to fix today and expensive to find in a month.
+   */
+  const announceSuppliersCreatedOffline = (status) => {
+    const created = Array.isArray(status?.createdSuppliers) ? status.createdSuppliers : [];
+    if (created.length === 0) return;
+    notify({
+      severity: NOTIFICATION_SEVERITY.WARNING,
+      title: created.length === 1 ? "A new supplier account was created" : "New supplier accounts were created",
+      message: newSupplierNotice(created),
+      source: "Purchases",
+      dedupeKey: `offline-supplier-created-${created.map((supplier) => supplier.id || supplier.name).join("-")}`,
+      sticky: true,
+    });
+  };
   const applyCanonicalIdentityFromSync = (status) => {
+    announceSuppliersCreatedOffline(status);
     if (!status?.canonicalIdentity || !userRef.current) return userRef.current;
     const canonicalUser = reconcileCanonicalIdentity({
       authenticatedUser: userRef.current,

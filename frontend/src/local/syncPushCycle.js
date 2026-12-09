@@ -85,6 +85,10 @@ export async function runPushCycle({
   };
 
   let replayError = null;
+  // Suppliers the cloud created because a queued purchase named one. Collected here, where the
+  // answers arrive, and handed up so somebody can be told; see local/offlineSupplier.js for why
+  // the moment it happens is the only cheap moment to catch a duplicate.
+  const createdSupplierAcks = [];
 
   try {
     // Purchases are replayed *before* the regular push, because the dependency runs one way only:
@@ -108,6 +112,7 @@ export async function runPushCycle({
       try {
         const result = await replayPurchase(operation);
         serverTime = result.serverTime || serverTime;
+        createdSupplierAcks.push(result.acknowledgement);
         await settle([result.acknowledgement]);
       } catch (error) {
         if (!continueAfterReplayFailure(error)) throw error;
@@ -145,7 +150,7 @@ export async function runPushCycle({
     await releaseUnsettled(replayError.message || "Network interruption; purchase remains queued");
     throw replayError;
   }
-  return { status, serverTime, acknowledgementCount, unacknowledged };
+  return { status, serverTime, acknowledgementCount, unacknowledged, purchaseAcknowledgements: createdSupplierAcks };
 }
 
 /**

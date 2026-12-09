@@ -6,7 +6,9 @@ import {
   NEW_SUPPLIER_CHOICE,
   SUPPLIER_NAME_MAX_LENGTH,
   canNameNewSupplier,
+  newSupplierNotice,
   resolvePurchaseSupplier,
+  suppliersCreatedByReplay,
 } from "./offlineSupplier.js";
 
 const suppliers = [{ id: "4", supplier_name: "Ramesh Traders" }, { id: "9", supplier_name: "Mandi Fruits" }];
@@ -63,4 +65,49 @@ test("the purchase screen offers this, and only while offline", () => {
   assert.match(app, /NEW_SUPPLIER_CHOICE/, "the option must be wired in, not merely written");
   assert.match(app, /resolvePurchaseSupplier\(/);
   assert.match(app, /canNameNewSupplier\(/, "the option is hidden while the cloud is reachable");
+});
+
+test("only suppliers this reply actually created are reported", () => {
+  const acks = [
+    { result_payload: { supplier: { id: "51", name: "Krishna Fruit Co", created: true } } },
+    { result_payload: { supplier: { id: "4", name: "Ramesh Traders", created: false } } },
+    { result_payload: { supplier: { id: "51", name: "Krishna Fruit Co", created: true } } },
+    { result_payload: {} },
+    {},
+    null,
+  ];
+  const created = suppliersCreatedByReplay(acks);
+  // Deduplicated: a day's queue can hold several bills from the same new supplier, and the owner
+  // needs to be told about the supplier, not about each bill.
+  assert.deepEqual(created, [{ id: "51", name: "Krishna Fruit Co" }]);
+  assert.deepEqual(suppliersCreatedByReplay([]), []);
+  assert.deepEqual(suppliersCreatedByReplay(), []);
+  assert.deepEqual(suppliersCreatedByReplay(null), []);
+});
+
+test("the notice names them and says what to check", () => {
+  const one = newSupplierNotice([{ id: "51", name: "Krishna Fruit Co" }]);
+  assert.match(one, /A new supplier account was created/);
+  assert.match(one, /Krishna Fruit Co/);
+  assert.match(one, /while the internet was down/);
+  assert.match(one, /slightly different spelling/, "the risk it exists to catch");
+  assert.match(one, /mobile number/, "and the account is still only a name");
+
+  const many = newSupplierNotice([{ name: "A" }, { name: "B" }, { name: "C" }, { name: "D" }]);
+  assert.match(many, /4 new supplier accounts were created/);
+  assert.match(many, /A, B, C and 1 more/, "long lists are trimmed, not dumped");
+  assert.equal(newSupplierNotice([]), "");
+  assert.equal(newSupplierNotice(), "");
+});
+
+test("the sync result carries them, and the app says so once", () => {
+  const service = fs.readFileSync(new URL("./syncService.js", import.meta.url), "utf8");
+  assert.match(service, /createdSuppliers: suppliersCreatedByReplay\(result\.purchaseAcknowledgements\)/);
+  const cycle = fs.readFileSync(new URL("./syncPushCycle.js", import.meta.url), "utf8");
+  assert.match(cycle, /purchaseAcknowledgements: createdSupplierAcks/);
+  const app = fs.readFileSync(new URL("../App.jsx", import.meta.url), "utf8");
+  // Said from `applyCanonicalIdentityFromSync`, which every sync result passes through, so the
+  // timer, Sync Now and Retry Failed all report it and none of them reports it twice.
+  assert.match(app, /announceSuppliersCreatedOffline\(status\);/);
+  assert.match(app, /dedupeKey: `offline-supplier-created-/);
 });
