@@ -133,6 +133,10 @@ import { billDateHint, counterQuantityWithUnit, invoiceCloseLabel, lotShortMessa
 import { billStockDateFloorMessage, resolveBillStockDateFloor } from "./local/billStockDateFloor";
 import { AUTO_PRINT_CLOSE_DELAY_MS, PDF_VIEWER_PRINT_NOTE, goesThroughPdfViewer } from "./local/silentPrinting";
 import { offlineWorkMessage, summariseOfflineWork } from "./local/offlineBillLedger";
+import { REMINDER_LAST_SHOWN_KEY, REMINDER_TIME_STORAGE_KEY, normalizeReminderTime, pendingRateMessage, shouldRemindNow, summarisePendingRateEntries } from "./local/pendingRateReminder";
+
+/** The one standing reminder about rates still to enter; retracted the moment none are. */
+const PENDING_RATE_NOTICE_KEY = "purchases-awaiting-rate";
 import { NEW_SUPPLIER_CHOICE, NEW_SUPPLIER_HINT, canNameNewSupplier, newSupplierNotice, resolvePurchaseSupplier } from "./local/offlineSupplier";
 import { withProductUnits } from "./local/stockInventory";
 import { POS_LEAVE_PROMPT, shouldConfirmLeavingPos } from "./local/posLeaveGuard";
@@ -5654,6 +5658,79 @@ function App() {
   const clearNotice = useCallback((dedupeKey) => {
     setNotifications((current) => resolveNotification(current, dedupeKey));
   }, []);
+
+  /*
+   * Purchases whose rate was never entered.
+   *
+   * On credit the fruit arrives before anyone knows what it cost, the rate is settled later and
+   * entered in the evening -- and the evening is when the shop is busiest. So it does not get
+   * entered, and they pile up. The app already counted them: "Pending Bills: 7" sat on the Reports
+   * summary beside five other numbers and was walked past for weeks. A number that asks for
+   * nothing is read as scenery.
+   *
+   * Both of the things the owner asked for, because he asked for both. One stays in the way while
+   * anything is waiting and retracts itself the moment nothing is. The other arrives at the hour
+   * he actually does this work. local/pendingRateReminder.js holds the counting and the rules.
+   */
+  const pendingRateSummary = useMemo(
+    () => summarisePendingRateEntries(purchases, { today: toDateKey(new Date()) }),
+    [purchases],
+  );
+  useEffect(() => {
+    const message = pendingRateMessage(pendingRateSummary);
+    if (!message) {
+      // Retracted, not left standing: a reminder that survives the work being done teaches people
+      // to ignore the next one.
+      clearNotice(PENDING_RATE_NOTICE_KEY);
+      return;
+    }
+    notify({
+      severity: NOTIFICATION_SEVERITY.WARNING,
+      title: pendingRateSummary.count === 1 ? "A purchase is waiting for its rate" : `${pendingRateSummary.count} purchases are waiting for their rates`,
+      message,
+      source: "Purchases",
+      dedupeKey: PENDING_RATE_NOTICE_KEY,
+      sticky: true,
+    });
+  }, [pendingRateSummary, clearNotice, notify]);
+  useEffect(() => {
+    const readStored = (key) => {
+      try {
+        return window.localStorage?.getItem(key) || "";
+      } catch {
+        // A private window or blocked site data: the standing reminder above still works, and the
+        // evening one simply behaves as though it had never been shown.
+        return "";
+      }
+    };
+    const check = () => {
+      const now = new Date();
+      const todayKey = toDateKey(now);
+      if (!shouldRemindNow({
+        now,
+        reminderTime: normalizeReminderTime(readStored(REMINDER_TIME_STORAGE_KEY)),
+        lastShownOn: readStored(REMINDER_LAST_SHOWN_KEY),
+        pendingCount: pendingRateSummary.count,
+      })) return;
+      try {
+        window.localStorage?.setItem(REMINDER_LAST_SHOWN_KEY, todayKey);
+      } catch {
+        // Then it may be said twice today, which is better than never being said at all.
+      }
+      notify({
+        severity: NOTIFICATION_SEVERITY.WARNING,
+        title: "Evening check: rates still to enter",
+        message: pendingRateMessage(pendingRateSummary),
+        source: "Purchases",
+        dedupeKey: `${PENDING_RATE_NOTICE_KEY}-evening-${todayKey}`,
+        sticky: true,
+      });
+    };
+    check();
+    // Every minute, because the hour can pass while the app is open and nobody reloads a counter.
+    const timer = window.setInterval(check, 60_000);
+    return () => window.clearInterval(timer);
+  }, [pendingRateSummary, notify]);
 
   /**
    * Ring the bell for orders that need somebody.
