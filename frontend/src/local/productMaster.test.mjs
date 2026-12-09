@@ -14,6 +14,7 @@ import {
   pickQuantity,
   pickRate,
   productCode,
+  productCodeListText,
   productCountSummary,
   productInCategory,
   productListEmptyMessage,
@@ -230,4 +231,50 @@ test("the Products table shows the code column", () => {
   const app = readFileSync(new URL("../App.jsx", import.meta.url), "utf8");
   assert.match(app, /key="code">Code<\/span>/, "the column header");
   assert.match(app, /productCode\(product\) \|\| MISSING_VALUE/, "and the cell, which says — rather than blank, when there is none");
+});
+
+test("the code list copies as text a shopkeeper can read and paste", () => {
+  const text = productCodeListText([
+    { id: "23", product_name: "MATIRA", unit: "KG" },
+    { id: "7", product_name: "Imported apple", unit: "KG" },
+    { id: "4", product_name: "Mix Fruit Juice Can", unit: "PIECE" },
+  ]);
+  const lines = text.split("\n");
+  assert.equal(lines[0], "Product codes (3)");
+  assert.equal(lines[1], "");
+  // Ordered by code, because a list you read to look something up is ordered by what you look up.
+  assert.deepEqual(lines.slice(2), [
+    " 4  Mix Fruit Juice Can (Piece)",
+    " 7  Imported apple (Kg)",
+    "23  MATIRA (Kg)",
+  ]);
+  // Padded so the names line up when pasted into a monospaced box.
+  assert.ok(lines[2].startsWith(" 4"), "a shorter code is padded to the longest");
+});
+
+test("the code list copies what is on screen, and nothing when there is nothing", () => {
+  assert.equal(productCodeListText([]), "", "an empty list copies nothing rather than a bare heading");
+  assert.equal(productCodeListText(), "");
+  assert.equal(productCodeListText(null), "");
+  const oneOnly = productCodeListText([{ id: "7", product_name: "Imported apple", unit: "KG" }]);
+  assert.match(oneOnly, /^Product codes \(1\)/, "the count is of what was handed in, not of the shop");
+});
+
+test("a product with no code or no name is listed, not dropped", () => {
+  // A missing product is harder to notice than an odd-looking one.
+  const text = productCodeListText([
+    { id: "", product_name: "Nameless lot item", unit: "KG" },
+    { id: "7", product_name: "   ", unit: "KG" },
+  ]);
+  const lines = text.split("\n").slice(2);
+  assert.equal(lines.length, 2);
+  assert.ok(lines.some((line) => line.includes("Unnamed product")));
+  assert.ok(lines[lines.length - 1].trim().startsWith("-"), "a product with no code sorts last under a dash");
+});
+
+test("the Products screen offers the list and copies only what is filtered", () => {
+  const app = readFileSync(new URL("../App.jsx", import.meta.url), "utf8");
+  assert.match(app, /Copy code list/, "the button");
+  assert.match(app, /productCodeListText\(filteredProducts/, "it copies the filtered list, not every product");
+  assert.match(app, /clipboard refused the text/, "a copy that did nothing must say so");
 });

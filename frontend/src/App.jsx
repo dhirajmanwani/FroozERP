@@ -263,7 +263,7 @@ import { adminWritePayload } from "./local/adminWritePayload";
 import { checkProductPhoto, imageFromTransfer, indexProductPhotos, photoForProduct, readCachedProductPhotos, shrinkProductPhoto, withProductPhoto, writeCachedProductPhotos } from "./local/productPhotos";
 import { findDuplicateProductName, isSameProduct, isServerProductId, productGlobalIdFrom, productIdentityKeys, resolveServerProductId } from "./local/productIdentity";
 import { expenseRecordStatus, expenseTotalExcludingCancelled } from "./local/expenses";
-import { MISSING_VALUE, PRODUCT_STATUS_FILTERS, PRODUCT_UNITS, filterProductMasterList, formatOptionalCount, formatOptionalMoney, formatOptionalQuantity, isActiveRecord, isLowStock, lotListEmptyMessage, lotPanelMatchesEdit, pickQuantity, pickRate, productCategoryLabel, productCode, productCountSummary, productListEmptyMessage, unitDisplayName } from "./local/productMaster";
+import { MISSING_VALUE, PRODUCT_STATUS_FILTERS, PRODUCT_UNITS, filterProductMasterList, formatOptionalCount, formatOptionalMoney, formatOptionalQuantity, isActiveRecord, isLowStock, lotListEmptyMessage, lotPanelMatchesEdit, pickQuantity, pickRate, productCategoryLabel, productCode, productCodeListText, productCountSummary, productListEmptyMessage, unitDisplayName } from "./local/productMaster";
 import { DEFAULT_BRAND_IDENTITY, checkBrandLogo, createBrandIdentityStore, hasUnusableLogo, resolveBrandIdentity, shrinkBrandLogo } from "./local/brandIdentity";
 import { posTabFor, posTabsFor, posTileBadge, readPosTab, writePosTab } from "./local/posSections";
 import { COMBO_EDIT_REFUSAL, COMBO_IN_USE_NOTE, COMBO_KINDS, COMBO_KIND_LABELS, COMBO_RETURN_REFUSAL, COMBO_TAB_FOR_KIND, COMBO_TYPES, COMBO_TYPE_LABELS, buildComboPayload, cartItemCount, comboAvailability, comboDeletable, comboGroupTitle, comboItemProductNote, comboPickableProducts, comboStockNotifications, comboStockProblems, describeComboStockProblem, emptyComboTabMessage, comboGroupTotal, comboItemsValue, comboLineFields, comboProductsNotOnSale, comboDraftFrom, customComboPrice, customComboTag, describeCustomPricing, expandFixedCombo, findComboProduct, newComboDraft, productListRate, resolveComboAvailability, groupComboLines, isComboLine, isFixedComboLine, readCombos, repriceCustomCombo, saleHasCombos, sortCombos, suggestComboPrice, validateComboCart, validateComboDraft, COMBO_TYPE_FORM_LABELS, applyComboDraftChange, comboActiveTogglePayload, comboFieldId, comboInvalidFields, comboKindMenuLabel, comboMarginNote, comboPriceComparison, comboSectionHeading, orderComboErrors, posTabCountText } from "./local/combos";
@@ -10997,6 +10997,27 @@ function App() {
     category: productCategoryFilterRecord,
     status: productStatusFilter,
   });
+  /**
+   * The code list, out of the screen and into the clipboard.
+   *
+   * Copies `filteredProducts`, not every product: a search for "juice" copies the juices. What is
+   * on screen is what is copied, which is the only rule a person does not have to be told.
+   * `local/productMaster.js` builds the text and says why text rather than a file.
+   */
+  const copyProductCodes = async () => {
+    const text = productCodeListText(filteredProducts, { title: "Product codes" });
+    if (!text) {
+      showProductListNotice(errorNotice("There are no products in this list to copy."));
+      return;
+    }
+    try {
+      await navigator.clipboard.writeText(text);
+      showProductListNotice(successNotice(`${filteredProducts.length} product ${filteredProducts.length === 1 ? "code" : "codes"} copied. Paste them into WhatsApp or Notepad.`));
+    } catch {
+      // The clipboard can refuse, and a copy that silently did nothing is worse than a refusal.
+      showProductListNotice(errorNotice("The clipboard refused the text, so nothing was copied."));
+    }
+  };
   const productListFiltered = Boolean(productCategoryFilterRecord) || productStatusFilter !== "all";
   const productCounts = productCountSummary(products);
   const activeProductCategories = productCategories.filter(isActiveRecord);
@@ -11674,7 +11695,13 @@ function App() {
               {/* Adding or switching off a product, categories and sale prices are Owner/Admin on the
                   server (`requireRateManager`), so nobody else is handed a button that can only fail. */}
               <ModuleCard
-                actions={canManageRates ? <button className="primary-button" onClick={startNewProduct} type="button"><Icon name="add" size={16} />Add product</button> : null}
+                actions={(
+                  <>
+                    {/* Open to anyone who can see the list: reading a code out of it changes nothing. */}
+                    <button className="secondary-button" disabled={filteredProducts.length === 0} onClick={copyProductCodes} type="button">Copy code list</button>
+                    {canManageRates && <button className="primary-button" onClick={startNewProduct} type="button"><Icon name="add" size={16} />Add product</button>}
+                  </>
+                )}
                 eyebrow="Product Master"
                 subtitle="Everything you sell: its price, unit, photo and stock."
                 title="Products"
