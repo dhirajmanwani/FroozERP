@@ -9,7 +9,7 @@ use tauri::{AppHandle, Manager};
 use crate::entitlement::{self, EntitlementState};
 use crate::machine_identity::{self, AnchorOutcome, AnchorWritePolicy, MachineContext};
 
-const CURRENT_SCHEMA_VERSION: &str = "033_inventory_lot_unit";
+const CURRENT_SCHEMA_VERSION: &str = "034_offline_purchase_supplier_name";
 const LOCAL_DB_FILE: &str = "froozerp-local.sqlite3";
 const MIGRATION_001: &str = include_str!("../migrations/sqlite/001_local_foundation.sql");
 const MIGRATION_002: &str = include_str!("../migrations/sqlite/002_sync_engine_foundation.sql");
@@ -43,6 +43,7 @@ const MIGRATION_030: &str = include_str!("../migrations/sqlite/030_dedupe_cached
 const MIGRATION_031: &str = include_str!("../migrations/sqlite/031_local_bill_no.sql");
 const MIGRATION_032: &str = include_str!("../migrations/sqlite/032_deliveries.sql");
 const MIGRATION_033: &str = include_str!("../migrations/sqlite/033_inventory_lot_unit.sql");
+const MIGRATION_034: &str = include_str!("../migrations/sqlite/034_offline_purchase_supplier_name.sql");
 
 #[derive(Debug, Serialize)]
 pub struct LocalDbStatus {
@@ -1723,6 +1724,31 @@ fn list_local_pos_sales_between_at(
         .collect()
 }
 
+/// The `supplier_id` an offline purchase holds when the supplier did not exist on this device
+/// (migration 034).
+///
+/// Creating a supplier is a cloud-only screen, so an offline purchase from an unknown farmer or
+/// trader can only name one. `local_purchase_intents.supplier_id` is NOT NULL and SQLite cannot
+/// drop that without rebuilding a table full of unsent purchases, so the intent stores a
+/// placeholder in the shape this module already uses for a locally-made identity the cloud has not
+/// seen -- `offline-purchase-{operation_id}`, `offline-lot-{operation_id}-{line_index}` -- and the
+/// name beside it. One per purchase, because a purchase has one supplier.
+///
+/// The prefix is the whole point: it is what lets the replay tell "this id is mine, send the name
+/// instead" from "this is a real supplier id, send it unchanged", rather than guessing from the
+/// shape of an opaque id. A placeholder never leaves the device as a `supplier_id`.
+const OFFLINE_SUPPLIER_ID_PREFIX: &str = "offline-supplier-";
+
+fn placeholder_supplier_id(operation_id: &str) -> String {
+    format!("{OFFLINE_SUPPLIER_ID_PREFIX}{operation_id}")
+}
+
+/// Is this id one of ours rather than the cloud's? Also applied to ids arriving in a payload, so a
+/// placeholder echoed back by a caller is never mistaken for a real supplier.
+fn is_placeholder_supplier_id(candidate: &str) -> bool {
+    candidate.trim().starts_with(OFFLINE_SUPPLIER_ID_PREFIX)
+}
+
 pub fn queue_local_purchase(app: &AppHandle, purchase: serde_json::Value) -> Result<LocalPurchaseIntentResult, String> {
     let path = database_path(app)?;
     queue_local_purchase_at(&path, purchase)
@@ -1751,7 +1777,43 @@ fn queue_local_purchase_at(path: &Path, mut purchase: serde_json::Value) -> Resu
     let intent_checksum = checksum(&submitted_payload);
     let provisional_reference = optional_text(&purchase, "provisional_reference")
         .unwrap_or_else(|| format!("OFF-PUR-{operation_id}"));
-    let supplier_id = required_text(&purchase, "supplier_id")?;
+    // Migration 034. A purchase whose supplier this device has never seen can only name it: the
+    // supplier screen is cloud-only, so there is no id to give. `supplier_id` stays NOT NULL and
+    // takes a recognisable placeholder; the name rides beside it and is what the replay sends.
+    //
+    // A `supplier_id` in the placeholder shape is not accepted as a real one -- a caller echoing a
+    // queued intent back in must not be able to turn the device's own placeholder into the
+    // identity the cloud is asked to match.
+    let supplied_supplier_id = optional_text(&purchase, "supplier_id")
+        .filter(|candidate| !is_placeholder_supplier_id(candidate));
+    let (supplier_id, offline_supplier_name) = match (supplied_supplier_id, optional_text(&purchase, "supplier_name")) {
+        // The overwhelmingly common path. A real id wins outright, and any name sent alongside it
+        // (the entry screen may carry one for display) is dropped rather than stored: two answers
+        // to "who was this bought from" is how the replay would end up choosing between them.
+        (Some(id), _) => (id, None),
+        (None, Some(name)) => (placeholder_supplier_id(&operation_id), Some(name)),
+        (None, None) => return Err("supplier_id is required".to_string()),
+    };
+    {
+        let payload_object = purchase
+            .as_object_mut()
+            .ok_or_else(|| "Offline purchase payload is invalid".to_string())?;
+        match offline_supplier_name.as_ref() {
+            // No usable id: the cloud finds the supplier by name within the company or creates it.
+            // The placeholder is removed from the payload rather than sent -- as a `supplier_id` it
+            // would be refused, or worse, matched against something.
+            Some(name) => {
+                payload_object.remove("supplier_id");
+                payload_object.insert("supplier_name".to_string(), serde_json::Value::String(name.clone()));
+            }
+            // Identical on the wire to before this change: `supplier_id` is left exactly as the
+            // caller wrote it (not re-encoded through `optional_text`'s string form), and no
+            // `supplier_name` goes out at all.
+            None => {
+                payload_object.remove("supplier_name");
+            }
+        }
+    }
     let purchase_date = required_text(&purchase, "purchase_date")?;
     let purchase_bill_status = required_text(&purchase, "purchase_bill_status")?.to_uppercase();
     let purchase_type = required_text(&purchase, "purchase_type")?.to_uppercase();
@@ -1805,8 +1867,8 @@ fn queue_local_purchase_at(path: &Path, mut purchase: serde_json::Value) -> Resu
         "INSERT INTO local_purchase_intents (
             id, operation_id, provisional_reference, provisional_purchase_id,
             supplier_id, purchase_date, purchase_bill_status, purchase_type,
-            intent_checksum, payload_json, state
-         ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,'pending')",
+            intent_checksum, payload_json, state, supplier_name
+         ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,'pending',?11)",
         params![
             intent_id,
             operation_id,
@@ -1818,6 +1880,9 @@ fn queue_local_purchase_at(path: &Path, mut purchase: serde_json::Value) -> Resu
             purchase_type,
             intent_checksum,
             submitted_payload,
+            // Migration 034. NULL on every purchase that named a real supplier id, which is the
+            // normal case; a name only when `supplier_id` above is this operation's placeholder.
+            offline_supplier_name,
         ],
     )
     .map_err(to_error)?;
@@ -1906,8 +1971,8 @@ fn queue_local_purchase_at(path: &Path, mut purchase: serde_json::Value) -> Resu
                 id, cloud_id, branch_id, device_id, product_id, product_name, supplier_id,
                 lot_no, size_grade, opening_date, opening_qty, purchased_qty, balance_qty,
                 cost_rate, sale_rate, status, purchase_bill_status, remarks, created_by, version,
-                sync_status, company_id, operational_location_id, unit
-             ) VALUES (?1,?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?10,?10,?11,?12,'ACTIVE',?17,?13,?14,1,'pending',?15,?16,?18)
+                sync_status, company_id, operational_location_id, unit, supplier_name
+             ) VALUES (?1,?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?10,?10,?11,?12,'ACTIVE',?17,?13,?14,1,'pending',?15,?16,?18,?19)
              ON CONFLICT(id) DO NOTHING",
             params![
                 provisional_lot_id,
@@ -1936,6 +2001,11 @@ fn queue_local_purchase_at(path: &Path, mut purchase: serde_json::Value) -> Resu
                 // rewriting this lot's history. NULL when neither the line nor the product names
                 // one: "not known" stays its own case rather than defaulting to a unit.
                 optional_text(&normalized, "unit"),
+                // Migration 034. NULL on the common path, exactly as before this change: a lot
+                // bought from a known supplier states only the id and the name is looked up. A lot
+                // whose `supplier_id` above is this operation's placeholder would otherwise have
+                // nothing to show on the Inventory screen but the placeholder itself.
+                offline_supplier_name.clone(),
             ],
         )
         .map_err(to_error)?;
@@ -1993,7 +2063,7 @@ fn load_local_purchase_intent_with_conn(conn: &Connection, operation_id: &str) -
     conn.query_row(
         "SELECT operation_id, provisional_reference, supplier_id, purchase_date,
                 purchase_bill_status, purchase_type, state, server_purchase_ids_json,
-                last_error, retry_count, created_at, updated_at, completed_at
+                last_error, retry_count, created_at, updated_at, completed_at, supplier_name
          FROM local_purchase_intents WHERE operation_id = ?1",
         [operation_id],
         |row| {
@@ -2014,6 +2084,9 @@ fn load_local_purchase_intent_with_conn(conn: &Connection, operation_id: &str) -
                 "created_at": row.get::<_, String>(10)?,
                 "updated_at": row.get::<_, String>(11)?,
                 "completed_at": row.get::<_, Option<String>>(12)?,
+                // Migration 034. NULL unless `supplier_id` above is this operation's placeholder,
+                // in which case it is the only thing that says who the purchase was from.
+                "supplier_name": row.get::<_, Option<String>>(13)?,
             }))
         },
     )
@@ -2028,7 +2101,7 @@ fn list_local_purchase_intents_with_conn(conn: &Connection) -> Result<Vec<serde_
                     i.created_at, l.provisional_purchase_id, l.provisional_lot_id,
                     l.product_id, p.product_name, l.quantity, l.unit, l.purchase_rate,
                     l.expected_purchase_rate, l.temporary_sale_rate, l.lot_name, l.lot_size,
-                    l.server_purchase_id, l.server_lot_id
+                    l.server_purchase_id, l.server_lot_id, i.supplier_name
              FROM local_purchase_intents i
              JOIN local_purchase_intent_lines l ON l.intent_id = i.id
              LEFT JOIN local_products p ON p.id = l.product_id
@@ -2061,6 +2134,9 @@ fn list_local_purchase_intents_with_conn(conn: &Connection) -> Result<Vec<serde_
                 "lot_size": row.get::<_, Option<String>>(19)?,
                 "server_purchase_id": row.get::<_, Option<String>>(20)?,
                 "server_lot_id": row.get::<_, Option<String>>(21)?,
+                // Migration 034. NULL unless this purchase named its supplier by name because the
+                // device had no id for it; the screen has nothing else to show for one of those.
+                "supplier_name": row.get::<_, Option<String>>(22)?,
                 "purchase_status": "ACTIVE",
             }))
         })
@@ -6691,6 +6767,7 @@ fn initialize_at(path: &Path) -> Result<(), String> {
     apply_migration(&mut conn, "031_local_bill_no", MIGRATION_031)?;
     apply_migration(&mut conn, "032_deliveries", MIGRATION_032)?;
     apply_migration(&mut conn, "033_inventory_lot_unit", MIGRATION_033)?;
+    apply_migration(&mut conn, "034_offline_purchase_supplier_name", MIGRATION_034)?;
     if first_open_in_this_process(path) {
         release_interrupted_syncing_at(&conn)?;
     }
@@ -9942,6 +10019,49 @@ fn apply_purchase_ack_with_tx(
                 )
                 .map_err(to_error)?;
             }
+            // Migration 034. The replay of a purchase whose supplier this device had never seen
+            // sends a `supplier_name` and no id, and the cloud answers with the supplier it
+            // resolved or created. Carried back here, the device stops holding its own placeholder
+            // -- on the intent, and on the provisional lots that were written with the same
+            // placeholder, which are the rows the Inventory screen reads.
+            //
+            // Scoped to an intent that *is* still holding a placeholder, so a purchase made against
+            // a real supplier id is never rewritten by an acknowledgement, whatever the server
+            // reports. The lots are matched on the placeholder itself, which carries the
+            // operation_id, so no other purchase's lots can be caught by it. A resolved id in the
+            // placeholder shape is refused rather than written back: that would be the device's own
+            // id coming home as though it were the cloud's.
+            let resolved_supplier_id = payload
+                .get("supplier")
+                .and_then(|supplier| optional_text(supplier, "id"))
+                .or_else(|| optional_text(payload, "supplier_id"))
+                .or_else(|| payload.get("purchase").and_then(|purchase| optional_text(purchase, "supplier_id")))
+                .filter(|resolved| !is_placeholder_supplier_id(resolved));
+            let placeholder_in_use = tx
+                .query_row(
+                    "SELECT supplier_id FROM local_purchase_intents WHERE operation_id = ?1",
+                    [&ack.operation_id],
+                    |row| row.get::<_, String>(0),
+                )
+                .optional()
+                .map_err(to_error)?
+                .filter(|current| is_placeholder_supplier_id(current));
+            if let (Some(placeholder), Some(resolved)) = (placeholder_in_use, resolved_supplier_id) {
+                tx.execute(
+                    "UPDATE local_inventory_lots
+                     SET supplier_id = ?2, updated_at = ?3
+                     WHERE supplier_id = ?1",
+                    params![placeholder, resolved, confirmed_at],
+                )
+                .map_err(to_error)?;
+                tx.execute(
+                    "UPDATE local_purchase_intents
+                     SET supplier_id = ?2, updated_at = ?3
+                     WHERE operation_id = ?1",
+                    params![ack.operation_id, resolved, confirmed_at],
+                )
+                .map_err(to_error)?;
+            }
             for item in payload.get("items").and_then(|value| value.as_array()).into_iter().flatten() {
                 if let (Some(line_global_id), Some(server_item_id)) = (
                     optional_text(item, "line_global_id"),
@@ -11451,7 +11571,7 @@ mod tests {
     /// three at once with nothing but `left: 18, right: 17` to explain why, and the failures were
     /// mistaken for the environment for long enough to reach a merge check. One named constant is
     /// the whole fix: **bump this when you add a migration**, and the number says what it counts.
-    const EXPECTED_APPLIED_MIGRATIONS: i64 = 32;
+    const EXPECTED_APPLIED_MIGRATIONS: i64 = 33;
 
     #[test]
     fn snapshot_preflight_rejects_malformed_database_without_replacing_it() {
@@ -11814,6 +11934,335 @@ mod tests {
             .expect("read reconciled aggregate state");
         assert_eq!(result, ("completed".to_string(), 1, 2, 2, 2));
         drop(conn);
+        let _ = fs::remove_file(&path);
+    }
+
+    /// The same offline purchase, from a supplier this device has never been told about: the
+    /// supplier screen is cloud-only, so there is no `supplier_id` to give -- only the name.
+    fn test_offline_purchase_payload_naming_its_supplier(
+        operation_id: &str,
+        supplier_name: &str,
+    ) -> serde_json::Value {
+        let mut payload = test_offline_purchase_payload(operation_id);
+        let object = payload.as_object_mut().expect("offline purchase payload object");
+        object.remove("supplier_id");
+        object.insert("supplier_name".to_string(), serde_json::json!(supplier_name));
+        payload
+    }
+
+    /// The payload the replay will actually send: read back out of the push queue, not rebuilt.
+    fn queued_replay_payload(path: &Path, operation_id: &str) -> serde_json::Value {
+        let conn = Connection::open(path).expect("open the replay queue");
+        pending_outbox_at(&conn, 100)
+            .expect("pending outbox")
+            .into_iter()
+            .find(|operation| operation.operation_id == operation_id)
+            .unwrap_or_else(|| panic!("no queued replay for {operation_id}"))
+            .payload
+    }
+
+    fn intent_supplier(path: &Path, operation_id: &str) -> (String, Option<String>) {
+        Connection::open(path)
+            .expect("open")
+            .query_row(
+                "SELECT supplier_id, supplier_name FROM local_purchase_intents WHERE operation_id = ?1",
+                [operation_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .expect("read the intent's supplier")
+    }
+
+    fn offline_lot_suppliers(path: &Path, operation_id: &str) -> Vec<(String, Option<String>)> {
+        let conn = Connection::open(path).expect("open");
+        let mut statement = conn
+            .prepare(
+                "SELECT supplier_id, supplier_name FROM local_inventory_lots
+                 WHERE id LIKE ?1 ORDER BY id",
+            )
+            .expect("prepare");
+        let rows: Vec<(String, Option<String>)> = statement
+            .query_map([format!("offline-lot-{operation_id}-%")], |row| Ok((row.get(0)?, row.get(1)?)))
+            .expect("query")
+            .map(|row| row.expect("row"))
+            .collect();
+        rows
+    }
+
+    /// A purchase from a supplier this device has never seen: the owner can only name it, and until
+    /// migration 034 that purchase could not be entered at all -- `supplier_id` is NOT NULL and the
+    /// device holds only the ids the cloud sent it. The name is stored, `supplier_id` takes this
+    /// operation's recognisable placeholder, and the replay sends the name instead of the
+    /// placeholder, which the cloud would refuse or, worse, match against something.
+    #[test]
+    fn an_offline_purchase_for_an_unknown_supplier_queues_the_name_and_replays_it() {
+        let path = activation_temp_path("offline-purchase-unknown-supplier");
+        let _ = fs::remove_file(&path);
+        initialize_at(&path).expect("initialize");
+        apply_reference_bootstrap_at(
+            &path,
+            &test_reference_bootstrap("device-bootstrap", 1001),
+            "device-bootstrap",
+            Some("2026-07-28T08:00:00.000Z".to_string()),
+        )
+        .expect("bootstrap local references");
+
+        let operation_id = "offline-purchase-no-supplier-id";
+        let queued = queue_local_purchase_at(
+            &path,
+            test_offline_purchase_payload_naming_its_supplier(operation_id, "Nashik Grapes Trading"),
+        )
+        .expect("a purchase naming its supplier queues");
+        assert_eq!(queued.intent["sync_status"], "pending");
+        assert_eq!(queued.intent["supplier_name"], serde_json::json!("Nashik Grapes Trading"));
+
+        let (supplier_id, supplier_name) = intent_supplier(&path, operation_id);
+        assert_eq!(
+            (supplier_id.as_str(), supplier_name.as_deref()),
+            (
+                format!("offline-supplier-{operation_id}").as_str(),
+                Some("Nashik Grapes Trading")
+            ),
+            "the name is stored and `supplier_id` holds this operation's placeholder"
+        );
+        assert!(
+            is_placeholder_supplier_id(&supplier_id),
+            "the placeholder must be recognisable as one, not merely unfamiliar"
+        );
+        assert_eq!(
+            offline_lot_suppliers(&path, operation_id),
+            vec![
+                (format!("offline-supplier-{operation_id}"), Some("Nashik Grapes Trading".to_string())),
+                (format!("offline-supplier-{operation_id}"), Some("Nashik Grapes Trading".to_string())),
+            ],
+            "each provisional lot carries the same placeholder and the name to show for it"
+        );
+
+        let payload = queued_replay_payload(&path, operation_id);
+        assert_eq!(
+            payload["supplier_name"],
+            serde_json::json!("Nashik Grapes Trading"),
+            "the replay sends the name, which is the only identity there is"
+        );
+        assert!(
+            payload.get("supplier_id").is_none(),
+            "no `supplier_id` goes out: the cloud resolves or creates the supplier from the name"
+        );
+        assert!(
+            !serde_json::to_string(&payload).expect("serialize").contains("offline-supplier-"),
+            "the placeholder stays on the device, nowhere in the payload"
+        );
+
+        // Still idempotent: the same submitted payload queues once.
+        queue_local_purchase_at(
+            &path,
+            test_offline_purchase_payload_naming_its_supplier(operation_id, "Nashik Grapes Trading"),
+        )
+        .expect("repeated queue is idempotent");
+        let intents: i64 = Connection::open(&path)
+            .expect("open")
+            .query_row("SELECT COUNT(*) FROM local_purchase_intents", [], |row| row.get(0))
+            .expect("count intents");
+        assert_eq!(intents, 1);
+        let _ = fs::remove_file(&path);
+    }
+
+    /// The common path, unchanged. A purchase against a supplier this device knows sends its id
+    /// exactly as before and no name at all -- even when the entry screen sends one along for
+    /// display, because two answers to "who was this bought from" is one too many.
+    #[test]
+    fn an_offline_purchase_with_a_known_supplier_sends_the_id_and_no_name() {
+        let path = activation_temp_path("offline-purchase-known-supplier");
+        let _ = fs::remove_file(&path);
+        initialize_at(&path).expect("initialize");
+        apply_reference_bootstrap_at(
+            &path,
+            &test_reference_bootstrap("device-bootstrap", 1001),
+            "device-bootstrap",
+            Some("2026-07-28T08:00:00.000Z".to_string()),
+        )
+        .expect("bootstrap local references");
+
+        let operation_id = "offline-purchase-real-supplier";
+        let mut payload = test_offline_purchase_payload(operation_id);
+        payload
+            .as_object_mut()
+            .expect("payload object")
+            .insert("supplier_name".to_string(), serde_json::json!("Known Traders"));
+        queue_local_purchase_at(&path, payload).expect("queue against a known supplier");
+
+        assert_eq!(
+            intent_supplier(&path, operation_id),
+            ("1".to_string(), None),
+            "a real id is stored on its own: no name beside it to disagree with it"
+        );
+        assert_eq!(
+            offline_lot_suppliers(&path, operation_id),
+            vec![("1".to_string(), None), ("1".to_string(), None)],
+            "the provisional lots name the supplier by id, as they always did"
+        );
+
+        let replayed = queued_replay_payload(&path, operation_id);
+        assert_eq!(replayed["supplier_id"], serde_json::json!("1"), "the id is sent as before");
+        assert!(
+            replayed.get("supplier_name").is_none(),
+            "no name on the wire: this path must look identical to the cloud"
+        );
+        let _ = fs::remove_file(&path);
+    }
+
+    /// Migration 034 is version-gated, so a restart leaves one `supplier_name` column and loses no
+    /// queued purchase. SQLite has no ADD COLUMN IF NOT EXISTS: a second application of the file
+    /// itself would fail, which is exactly what `apply_migration`'s gate prevents -- and the table
+    /// it alters holds unsent purchases, the device's only copy of money already spent.
+    #[test]
+    fn migration_034_adds_the_intent_supplier_name_column_once() {
+        let path = activation_temp_path("migration-034");
+        let _ = fs::remove_file(&path);
+        initialize_at(&path).expect("init");
+        apply_reference_bootstrap_at(
+            &path,
+            &test_reference_bootstrap("device-bootstrap", 1001),
+            "device-bootstrap",
+            Some("2026-07-28T08:00:00.000Z".to_string()),
+        )
+        .expect("bootstrap local references");
+        let operation_id = "offline-purchase-across-restarts";
+        queue_local_purchase_at(
+            &path,
+            test_offline_purchase_payload_naming_its_supplier(operation_id, "Kolar Mango Mandi"),
+        )
+        .expect("queue a purchase that only names its supplier");
+
+        initialize_at(&path).expect("restart");
+        initialize_at(&path).expect("restart again");
+
+        let conn = Connection::open(&path).expect("inspect");
+        let applications: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM local_schema_migrations
+                 WHERE version = '034_offline_purchase_supplier_name' AND status = 'APPLIED'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("034 application count");
+        assert_eq!(applications, 1);
+        let columns: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM pragma_table_info('local_purchase_intents') WHERE name = 'supplier_name'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("column check");
+        assert_eq!(columns, 1, "one supplier_name column, however many restarts");
+        let kept: (i64, i64) = conn
+            .query_row(
+                "SELECT (SELECT COUNT(*) FROM local_purchase_intents),
+                        (SELECT COUNT(*) FROM local_purchase_intent_lines)",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .expect("count what survived");
+        assert_eq!(kept, (1, 2), "a restart loses no queued purchase and none of its lines");
+        drop(conn);
+        assert_eq!(
+            intent_supplier(&path, operation_id),
+            (
+                format!("offline-supplier-{operation_id}"),
+                Some("Kolar Mango Mandi".to_string())
+            ),
+            "the queued purchase still names its supplier after two restarts"
+        );
+        assert_eq!(
+            status_at(&path).expect("status").schema_version,
+            CURRENT_SCHEMA_VERSION
+        );
+        let _ = fs::remove_file(&path);
+    }
+
+    /// The cloud answers a replay with the supplier it resolved or created from the name, and the
+    /// device stops holding its own placeholder -- on the intent and on the provisional lots the
+    /// Inventory screen reads. A purchase made against a real supplier id is never rewritten by an
+    /// acknowledgement, whatever the server reports.
+    #[test]
+    fn a_replay_acknowledgement_replaces_the_placeholder_supplier() {
+        let path = activation_temp_path("offline-purchase-supplier-ack");
+        let _ = fs::remove_file(&path);
+        initialize_at(&path).expect("initialize");
+        apply_reference_bootstrap_at(
+            &path,
+            &test_reference_bootstrap("device-bootstrap", 1001),
+            "device-bootstrap",
+            Some("2026-07-28T08:00:00.000Z".to_string()),
+        )
+        .expect("bootstrap local references");
+
+        let named = "offline-purchase-ack-by-name";
+        let known = "offline-purchase-ack-by-id";
+        queue_local_purchase_at(
+            &path,
+            test_offline_purchase_payload_naming_its_supplier(named, "Theni Banana Growers"),
+        )
+        .expect("queue the purchase that only names its supplier");
+        queue_local_purchase_at(&path, test_offline_purchase_payload(known))
+            .expect("queue the purchase against a known supplier");
+
+        let acknowledge = |operation_id: &str, supplier_id: i64| {
+            let ack = SyncAck {
+                operation_id: operation_id.to_string(),
+                status: "accepted".to_string(),
+                server_entity_version: Some(1),
+                server_updated_at: Some("2026-07-28T08:05:00.000Z".to_string()),
+                error_code: None,
+                message: Some("Purchase Saved".to_string()),
+                result_payload: Some(serde_json::json!({
+                    "purchase_ids": [901],
+                    "purchase": { "id": 901, "global_id": format!("offline-purchase-{operation_id}") },
+                    "supplier": { "id": supplier_id, "supplier_name": "Theni Banana Growers", "created": true },
+                    "items": [],
+                    "lots": []
+                })),
+            };
+            let mut conn = Connection::open(&path).expect("open for acknowledgement");
+            let tx = conn.transaction().expect("begin acknowledgement");
+            apply_purchase_ack_with_tx(
+                &tx,
+                &ack,
+                "completed",
+                &serde_json::to_string(&ack).expect("serialize acknowledgement"),
+                "2026-07-28T08:05:00.000Z",
+            )
+            .expect("apply the acknowledgement");
+            tx.commit().expect("commit acknowledgement");
+        };
+
+        acknowledge(named, 412);
+        assert_eq!(
+            intent_supplier(&path, named),
+            ("412".to_string(), Some("Theni Banana Growers".to_string())),
+            "the resolved supplier replaces the placeholder; the name stays as the record of what was entered"
+        );
+        assert_eq!(
+            offline_lot_suppliers(&path, named),
+            vec![
+                ("412".to_string(), Some("Theni Banana Growers".to_string())),
+                ("412".to_string(), Some("Theni Banana Growers".to_string())),
+            ],
+            "the provisional lots stop holding the placeholder too"
+        );
+
+        // A server that reports a supplier for a purchase that never asked it to resolve one must
+        // not move that purchase to another supplier.
+        acknowledge(known, 999);
+        assert_eq!(
+            intent_supplier(&path, known),
+            ("1".to_string(), None),
+            "a real supplier id is not rewritten by an acknowledgement"
+        );
+        assert_eq!(
+            offline_lot_suppliers(&path, known),
+            vec![("1".to_string(), None), ("1".to_string(), None)],
+            "nor are the lots of a purchase that named a real supplier"
+        );
         let _ = fs::remove_file(&path);
     }
 

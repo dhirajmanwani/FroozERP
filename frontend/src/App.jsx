@@ -133,6 +133,7 @@ import { billDateHint, counterQuantityWithUnit, invoiceCloseLabel, lotShortMessa
 import { billStockDateFloorMessage, resolveBillStockDateFloor } from "./local/billStockDateFloor";
 import { AUTO_PRINT_CLOSE_DELAY_MS, PDF_VIEWER_PRINT_NOTE, goesThroughPdfViewer } from "./local/silentPrinting";
 import { offlineWorkMessage, summariseOfflineWork } from "./local/offlineBillLedger";
+import { NEW_SUPPLIER_CHOICE, NEW_SUPPLIER_HINT, canNameNewSupplier, resolvePurchaseSupplier } from "./local/offlineSupplier";
 import { withProductUnits } from "./local/stockInventory";
 import { POS_LEAVE_PROMPT, shouldConfirmLeavingPos } from "./local/posLeaveGuard";
 import { POS_TAB_LIMIT, canOpenPosTab, closePosTab, emptyPosBillDraft, finishPosTab, openPosTab, parkPosTabs, parkedPosLineCount, posTabCloseQuestion, posTabLabel, posTabsLineCount, resumePosTabs, switchPosTab } from "./local/posTabs";
@@ -3014,7 +3015,25 @@ function App() {
   // swap between the cloud form and the device form between Edit and Save.
   const [editingProductKeys, setEditingProductKeys] = useState([]);
   const [unit, setUnit] = useState("");
+  /**
+   * Is the cloud out of reach right now?
+   *
+   * The same four facts the purchase save already weighs before deciding to queue a bill offline,
+   * read once here so the screen and the save cannot disagree: a form that offers to name a new
+   * supplier and a save that then refuses the name would be worse than not offering it.
+   */
+  const cloudOutOfReach = Boolean(
+    offlineMode
+    || internetAvailable === false
+    || cloudHealth?.online === false
+    || connectivityMode === CONNECTIVITY_MODES.LOCAL_ONLY
+    || readConnectivityMode() === CONNECTIVITY_MODES.LOCAL_ONLY,
+  );
   const [purchaseSupplierId, setPurchaseSupplierId] = useState("");
+  // A supplier this device has never seen, named on the purchase itself. Only while the cloud is
+  // out of reach -- local/offlineSupplier.js says why it is a way past a closed door, not a second
+  // door into the supplier list.
+  const [purchaseNewSupplierName, setPurchaseNewSupplierName] = useState("");
   const [purchaseProductId, setPurchaseProductId] = useState("");
   const [purchaseQuantity, setPurchaseQuantity] = useState("");
   const [purchaseRateInput, setPurchaseRateInput] = useState("");
@@ -9583,7 +9602,13 @@ function App() {
       }
       return null;
     };
-    if (!purchaseSupplierId) return problem("Choose the supplier.", "purchase-supplier");
+    const purchaseSupplier = resolvePurchaseSupplier({
+      choice: purchaseSupplierId,
+      typedName: purchaseNewSupplierName,
+      suppliers: activeSuppliers,
+      offline: cloudOutOfReach,
+    });
+    if (purchaseSupplier.error) return problem(purchaseSupplier.error, "purchase-supplier");
     if (editingPurchaseId && completionLines) {
       const linesProblem = completionLinesProblem(completionLines);
       if (linesProblem) return problem(linesProblem);
@@ -9665,8 +9690,19 @@ function App() {
       const purchaseDestination = distributionState.destinations.find(
         (row) => String(row.operational_location_id) === String(purchaseDestinationId),
       ) || null;
+      // Resolved from the same inputs the validator used, by the same function, so the bill that
+      // is saved names the supplier the person was shown. local/offlineSupplier.js holds the rule.
+      const purchaseSupplier = resolvePurchaseSupplier({
+        choice: purchaseSupplierId,
+        typedName: purchaseNewSupplierName,
+        suppliers: activeSuppliers,
+        offline: cloudOutOfReach,
+      });
       const payload = {
-        supplier_id: purchaseSupplierId,
+        supplier_id: purchaseSupplier.supplierId,
+        // Carried only when the supplier has no id yet; the cloud finds this name among the
+        // company's suppliers or creates it when the purchase lands.
+        ...(purchaseSupplier.supplierId ? {} : { supplier_name: purchaseSupplier.supplierName }),
         product_id: purchaseProductId,
         quantity: purchaseQuantity,
         purchase_rate: purchaseRateInput,
@@ -12336,8 +12372,25 @@ function App() {
                           {supplier.supplier_name}{supplier.firm_name ? ` — ${supplier.firm_name}` : ""}
                         </option>
                       ))}
+                      {/* Offered only when Accounts cannot be reached. With the cloud up the right
+                          place to add a supplier is Accounts, which asks for the mobile number and
+                          the rest instead of taking a bare name. */}
+                      {canNameNewSupplier({ offline: cloudOutOfReach }) && <option value={NEW_SUPPLIER_CHOICE}>+ New supplier (type the name)</option>}
                     </select>
                   </Field>
+                  {purchaseSupplierId === NEW_SUPPLIER_CHOICE && (
+                    <Field hint={NEW_SUPPLIER_HINT} label={<RequiredLabel>New supplier name</RequiredLabel>}>
+                      <input
+                        autoFocus
+                        id="purchase-new-supplier-name"
+                        maxLength={160}
+                        onChange={(event) => setPurchaseNewSupplierName(event.target.value)}
+                        placeholder="Supplier name as you say it"
+                        type="text"
+                        value={purchaseNewSupplierName}
+                      />
+                    </Field>
+                  )}
                   <Field label={purchaseBillStatus === "BILL_PENDING" ? "Arrival date" : "Purchase date"}>
                     <input type="date" value={purchaseDate} onChange={(event) => setPurchaseDate(event.target.value)} />
                   </Field>

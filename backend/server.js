@@ -4780,6 +4780,22 @@ const buildSupplierSummaryPayload = (rows) => {
   };
 };
 
+/**
+ * What a supplier may be called, in one place.
+ *
+ * `suppliers.supplier_name` is VARCHAR(160), so a longer name is not a name this database can
+ * hold: it is refused with the rest of the bad input rather than left to fail as a 500 on the
+ * insert. Shared by `POST /suppliers` and by a purchase that brings its supplier with it
+ * (`createPurchaseBillHandler`, 9 Dec 2026), so the two cannot disagree about what a supplier may
+ * be called -- a name one path accepts and the other refuses would be a supplier the shop can
+ * create offline and never create again.
+ */
+const SUPPLIER_NAME_MAX_LENGTH = 160;
+const isUsableSupplierName = (value) => {
+  const name = cleanText(value);
+  return name.length > 0 && name.length <= SUPPLIER_NAME_MAX_LENGTH;
+};
+
 const readSupplierPayload = (body) => {
   const supplierType = normalizeSupplierType(body.supplier_type);
   return {
@@ -21883,7 +21899,7 @@ app.get("/suppliers", async (req, res) => {
 app.post("/suppliers", async (req, res) => {
   try {
     const supplier = readSupplierPayload(req.body);
-    if (!supplier.supplier_name || supplier.opening_balance === null || !SUPPLIER_TYPES.has(supplier.supplier_type)) {
+    if (!isUsableSupplierName(supplier.supplier_name) || supplier.opening_balance === null || !SUPPLIER_TYPES.has(supplier.supplier_type)) {
       return res.status(400).json({ message: "Enter valid supplier account details" });
     }
     // `opening_balance` is the supplier's payable balance as the ledger reports it, so writing this
@@ -25275,6 +25291,10 @@ const readPurchaseEntryPayload = (body, actorUserId) => {
   const paymentDateText = body.payment_date === null || body.payment_date === undefined ? "" : String(body.payment_date).trim();
   return {
     supplierId: parsePositiveInteger(body.supplier_id),
+    // The supplier a purchase brings with it when no id exists to send (9 Dec 2026). A device that
+    // was offline when the supplier first arrived has no id, because the supplier does not exist
+    // anywhere yet. Read beside the id and never instead of it: an id, when sent, always wins.
+    supplierName: nullableText(body.supplier_name),
     productId: parsePositiveInteger(body.product_id),
     productGlobalId: nullableText(body.product_global_id),
     purchaseGlobalId: nullableText(body.purchase_global_id),
@@ -25379,6 +25399,82 @@ const resolveGoodsReceivedAt = async (client, context, entry) => {
     return { error: "That location is not an active part of this business, so goods cannot be received there." };
   }
   return { branchId: found.rows[0].branch_id, locationId: found.rows[0].id };
+};
+
+/**
+ * The supplier a purchase brought with it, resolved by name inside the session's company.
+ *
+ * ## Why a purchase may name its supplier at all
+ *
+ * The shop's cloud was down for a day and a half (Dec 2026). Billing and purchase entry both keep
+ * working offline, but the Add Supplier screen is cloud-only, so a purchase from a supplier the
+ * device had never seen could not be entered at all -- the owner: "new supplier account b nhi bana
+ * paa rha tha ... jisme mera kaam b naa atke aur chori b naa ho". The queued purchase therefore
+ * carries the name that was typed, and the replay resolves it here.
+ *
+ * ## The rules
+ *
+ * Scoped to one company, with `company_id = $2` exactly as the handler's own supplier scope check
+ * is: a strict equality, so a row belonging to another shop -- or to no shop at all -- is neither
+ * matched nor reused. One match is used; none creates the supplier, a *name* and nothing else, with
+ * every other column left at its default (no invented mobile number, firm name or opening balance).
+ * Two rows of the same name in one company is refused rather than guessed at, because picking one
+ * would file this bill's money against an account the owner did not choose.
+ *
+ * Runs on the caller's transaction, so a purchase refused further down leaves no supplier behind,
+ * and takes the company-and-name lock first, so two devices replaying the same new supplier at once
+ * make one row rather than two (the same lock `lockSupplierDayBills` takes on the supplier day).
+ *
+ * @returns {{id: number, supplier_name: string, created: boolean}|{error: {status: number, body: object}}}
+ */
+const resolveSupplierForPurchase = async (client, { companyId, name }) => {
+  if (!companyId) {
+    // A supplier with no company is invisible to every company-scoped reader, the reference
+    // bootstrap included, so a name cannot be resolved into one. Said out loud, not written.
+    return {
+      error: {
+        status: 422,
+        body: {
+          code: "SUPPLIER_NAME_NEEDS_COMPANY",
+          message: "This device has no company scope, so the purchase's supplier cannot be looked up by name.",
+        },
+      },
+    };
+  }
+  const supplierName = cleanText(name);
+  await client.query(
+    "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))",
+    [`supplier-name:${companyId}:${supplierName.toLowerCase()}`]
+  );
+  const existing = await client.query(
+    `SELECT id, supplier_name
+     FROM suppliers
+     WHERE LOWER(supplier_name) = LOWER($1)
+       AND company_id = $2
+       AND active IS DISTINCT FROM FALSE
+     ORDER BY id
+     FOR SHARE`,
+    [supplierName, companyId]
+  );
+  if (existing.rows.length > 1) {
+    return {
+      error: {
+        status: 409,
+        body: {
+          code: "SUPPLIER_NAME_AMBIGUOUS",
+          message: `This shop has ${existing.rows.length} supplier accounts called "${supplierName}", so this purchase cannot choose one. Merge them in Accounts, then save the purchase again.`,
+        },
+      },
+    };
+  }
+  if (existing.rows.length === 1) {
+    return { id: existing.rows[0].id, supplier_name: existing.rows[0].supplier_name, created: false };
+  }
+  const created = await client.query(
+    "INSERT INTO suppliers (supplier_name, company_id) VALUES ($1, $2) RETURNING id, supplier_name",
+    [supplierName, companyId]
+  );
+  return { id: created.rows[0].id, supplier_name: created.rows[0].supplier_name, created: true };
 };
 
 const validatePurchaseEntry = (entry) => {
@@ -26388,7 +26484,18 @@ const createPurchaseBillHandler = async (req, res) => {
     }
     const baseEntry = readPurchaseEntryPayload(req.body, req.auth.userId);
     const rawItems = Array.isArray(req.body.items) ? req.body.items : [];
-    if (!baseEntry.supplierId) return res.status(400).json({ message: "Add New Supplier" });
+    // A purchase may bring its supplier with it (9 Dec 2026): with no usable id but a name, the
+    // supplier is matched -- or created -- below, once this request's transaction is open. Neither
+    // an id nor a name, and a name that is only spaces, is the refusal it has always been.
+    if (!baseEntry.supplierId && !baseEntry.supplierName) {
+      return res.status(400).json({ message: "Add New Supplier" });
+    }
+    if (!baseEntry.supplierId && !isUsableSupplierName(baseEntry.supplierName)) {
+      return res.status(400).json({
+        code: "SUPPLIER_NAME_INVALID",
+        message: `A supplier name is 1 to ${SUPPLIER_NAME_MAX_LENGTH} characters, so this purchase's supplier cannot be created.`,
+      });
+    }
     if (!baseEntry.branchId) return res.status(400).json({ message: "Select branch before saving purchase" });
     if (!PURCHASE_BILL_STATUSES.has(baseEntry.purchaseBillStatus)) {
       return res.status(400).json({ message: "Select a valid purchase bill status" });
@@ -26445,6 +26552,23 @@ const createPurchaseBillHandler = async (req, res) => {
       return res.status(400).json({ message: receivedAt.error });
     }
 
+    // The supplier, when the purchase named one instead of sending an id. Inside the transaction
+    // and before anything else is written, so the id below is this company's supplier and a
+    // purchase refused further down takes the new supplier back out with it.
+    let resolvedSupplier = null;
+    if (!baseEntry.supplierId) {
+      const resolution = await resolveSupplierForPurchase(client, {
+        companyId: parsePositiveInteger(context?.company_id) || parsePositiveInteger(req.auth?.companyId),
+        name: baseEntry.supplierName,
+      });
+      if (resolution.error) {
+        await client.query("ROLLBACK");
+        return res.status(resolution.error.status).json(resolution.error.body);
+      }
+      resolvedSupplier = resolution;
+      baseEntry.supplierId = resolution.id;
+    }
+
     const operationId = v3OperationKey(req);
     const hasLegacyOfflineIdentity = rawItems.some((item, index) =>
       cleanText(item.purchase_global_id) === `offline-purchase-${operationId}-${index + 1}`
@@ -26492,6 +26616,9 @@ const createPurchaseBillHandler = async (req, res) => {
       return {
         ...readPurchaseEntryPayload({
           ...req.body,
+          // The resolved supplier, not the body's: a purchase that named its supplier has no
+          // `supplier_id` to spread, and every line of a bill is that one supplier's.
+          supplier_id: baseEntry.supplierId,
           product_id: item.product_id,
           product_global_id: item.product_global_id,
           purchase_global_id: purchaseGlobalId,
@@ -27070,6 +27197,14 @@ const createPurchaseBillHandler = async (req, res) => {
       // a new bill was made although the supplier had one that day, why, in the owner's words.
       joined_existing_bill: Boolean(joinBill),
       separate_bill_reason: joinBill ? null : separateBillReason,
+      // The supplier this bill is filed under, and whether this request created them. The owner is
+      // told, because a name typed slightly differently on two offline devices makes two supplier
+      // accounts, and he should see that early -- while merging them is still a minute's work.
+      supplier: {
+        id: purchase.supplier_id,
+        name: purchase.supplier_name,
+        created: Boolean(resolvedSupplier?.created),
+      },
       ...serverTimePayload(),
     };
     await completeV3BusinessOperation(client, req, "purchase", purchase.id, responsePayload, 201);
@@ -31616,6 +31751,10 @@ module.exports = {
   // Exported so `purchaseBillRebate.test.js` can run the purchase writes and the bill payments
   // against PGlite: the day-based rebate, and crate charges folded into the bill's other charges.
   createPurchaseBillHandler,
+  // Exported so `offlinePurchaseSupplier.test.js` can run the one rule that decides what a supplier
+  // may be called -- the rule `POST /suppliers` and a purchase that brings its supplier with it
+  // share -- rather than asserting it twice.
+  isUsableSupplierName,
   updatePurchaseHandler,
   completePurchaseBillHandler,
   cancelPurchaseHandler,

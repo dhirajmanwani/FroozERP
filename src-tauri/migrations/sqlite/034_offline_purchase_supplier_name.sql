@@ -1,0 +1,39 @@
+-- The supplier's name on a queued offline purchase, for a supplier this device has never seen.
+--
+-- WHY THIS EXISTS. Creating a supplier is a cloud-only screen. When the cloud is down the owner can
+-- still enter a purchase, so a load arriving from a farmer or a mandi trader this device has never
+-- been told about could not be entered at all: `local_purchase_intents.supplier_id` is NOT NULL and
+-- the only ids the device holds are the ones the cloud sent it. The purchase -- real fruit, real
+-- money, already in the shop -- had to wait for the network, or be entered against the wrong
+-- supplier. The name is the one thing the owner can give offline, so the intent now carries it and
+-- the replay sends it; the cloud resolves that name within the company or creates the supplier.
+--
+-- WHY NULLABLE, AND WITH NO BACKFILL. Almost every purchase is made against a supplier this device
+-- already knows, and those intents have a real `supplier_id` and want no name at all -- a name
+-- stored beside a real id would be a second, divergent answer to "who was this bought from", and
+-- the replay would have to decide which one it meant. NULL is therefore the normal value and says
+-- "this purchase named its supplier by id"; a value says "the supplier did not exist here, resolve
+-- it by this name". Nothing is backfilled for the same reason migrations 019 and 033 backfill
+-- nothing: every row written before this migration named its supplier by id, so there is no name to
+-- recover and any name written here would be a guess indistinguishable from a fact afterwards.
+--
+-- WHY `supplier_id` KEEPS ITS NOT NULL, AND WHAT GOES IN IT. SQLite cannot drop a NOT NULL without
+-- rebuilding the table, and rebuilding a table that holds unsent purchases -- the device's only
+-- copy of money already spent -- is not worth it for a column that is about to be filled anyway.
+-- So a purchase with no known supplier stores a placeholder id in the shape this file already uses
+-- for a locally-made identity the cloud has not seen: `offline-purchase-{operation_id}`,
+-- `offline-purchase-line-{operation_id}-{line_index}`, `offline-lot-{operation_id}-{line_index}`,
+-- and now `offline-supplier-{operation_id}` -- one per purchase, because a purchase has one
+-- supplier. The prefix is what makes it recognisable rather than ambiguous: the replay tests it to
+-- tell "this id is mine, send the name instead" from "this is a real supplier id, send it as
+-- before", and an id in this shape is never accepted from a payload as a real supplier id. The
+-- placeholder stays on the device: sending it as a `supplier_id` would be refused by the cloud or,
+-- worse, matched against something. The same placeholder is written to the provisional lots'
+-- `supplier_id`, and `apply_purchase_ack_with_tx` replaces it on both the intent and those lots
+-- once the acknowledgement names the supplier the cloud resolved or created.
+--
+-- Idempotent across restarts by version-gating in apply_migration(), which skips a version already
+-- recorded APPLIED in local_schema_migrations. SQLite has no ADD COLUMN IF NOT EXISTS, so this file
+-- is not safe to run twice on its own -- the gate is what makes it idempotent, as for every other
+-- ALTER-bearing migration here (013, 019, 033 and the rest).
+ALTER TABLE local_purchase_intents ADD COLUMN supplier_name TEXT;
