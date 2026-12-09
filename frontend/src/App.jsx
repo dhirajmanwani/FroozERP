@@ -132,6 +132,7 @@ import { CHECKOUT_GATE, cartEntryFits, cartLineProblem, chargeRefusalProblem, ch
 import { billDateHint, counterQuantityWithUnit, invoiceCloseLabel, lotShortMessage, orderSavedText, ordersNeedCheckingText, posRateLabel, posTileStockLine, returnInvoiceOptionLabel, returnItemsText, shouldShowLotFilters } from "./local/counterScreens";
 import { billStockDateFloorMessage, resolveBillStockDateFloor } from "./local/billStockDateFloor";
 import { AUTO_PRINT_CLOSE_DELAY_MS, PDF_VIEWER_PRINT_NOTE, goesThroughPdfViewer } from "./local/silentPrinting";
+import { offlineWorkMessage, summariseOfflineWork } from "./local/offlineBillLedger";
 import { withProductUnits } from "./local/stockInventory";
 import { POS_LEAVE_PROMPT, shouldConfirmLeavingPos } from "./local/posLeaveGuard";
 import { POS_TAB_LIMIT, canOpenPosTab, closePosTab, emptyPosBillDraft, finishPosTab, openPosTab, parkPosTabs, parkedPosLineCount, posTabCloseQuestion, posTabLabel, posTabsLineCount, resumePosTabs, switchPosTab } from "./local/posTabs";
@@ -29935,6 +29936,26 @@ function SyncSettingsSection({
   const { draft, updateDraft, resetDraft } = useSettingsDraft(syncSettings);
   const [statusMessage, setStatusMessage] = useState("");
   const [showDiagnostics, setShowDiagnostics] = useState(false);
+  // The bills this computer holds, judged for holes in their numbering. Loaded here rather than
+  // taken from `salesHistory`, which is replaced by the server's rows whenever the cloud answers --
+  // and the server's rows carry no local bill number, so a gap check against them would quietly
+  // report "nothing missing" on the one machine that is offline.
+  const [offlineWork, setOfflineWork] = useState(null);
+  useEffect(() => {
+    let active = true;
+    listLocalPosSales()
+      .then((rows) => {
+        if (!active) return;
+        const list = Array.isArray(rows) ? rows : [];
+        setOfflineWork({ ...summariseOfflineWork(list), truncated: list.length >= 200 });
+      })
+      .catch(() => {
+        // A list that could not be read proves nothing, and saying "nothing is missing" here would
+        // be a lie told by silence. The block stays away instead.
+        if (active) setOfflineWork(null);
+      });
+    return () => { active = false; };
+  }, [syncStatus?.lastPushAt, syncStatus?.pendingOperations, syncStatus?.failedOperations]);
   const [cloudReadiness, setCloudReadiness] = useState(null);
   const [cloudReadinessBusy, setCloudReadinessBusy] = useState(false);
   const [cloudActionBusy, setCloudActionBusy] = useState("");
@@ -30141,6 +30162,19 @@ function SyncSettingsSection({
     : "Run Sync Now to verify the approved cloud device.";
   return (
     <ModuleCard eyebrow="Sync & Connection" title="Connection Status" subtitle="What this computer is doing about the internet right now.">
+      {/* What this computer did while the cloud was not looking. Read from the device's own bills,
+          never from the server's: a server list carries no local `bill_no`, so judging gaps from it
+          would answer "nothing missing" for the very machine that is offline. local/offlineBillLedger.js
+          says why a gap in the numbering is the evidence, and why a cancelled bill is not one. */}
+      {offlineWork && (
+        <div
+          className={offlineWork.missingCount > 0 ? "error-banner" : "form-note"}
+          role={offlineWork.missingCount > 0 ? "alert" : "status"}
+        >
+          {offlineWorkMessage(offlineWork)}
+          {offlineWork.truncated && " Checked against the most recent bills on this computer."}
+        </div>
+      )}
       {/* The answer first, in a sentence, before any of the rows below. Somebody opening this
           screen has a question -- are today's bills safe -- and the rows answer a different one:
           they describe the machine. Both belong here, in that order. */}
