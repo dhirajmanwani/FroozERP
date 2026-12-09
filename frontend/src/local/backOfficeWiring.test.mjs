@@ -33,7 +33,14 @@ test("the stock corrections tile (was \"Inventory Adjustments\") is not 0 when t
 
 test("Product Master hands Add, Deactivate, categories and sale price only to the Owner and Admins (BO-4)", () => {
   const products = between('{activeView === "products" && (', '{lotPanelProduct && (');
-  assert.match(products, /actions=\{canManageRates \? <button className="primary-button" onClick=\{startNewProduct\}/);
+  // Add product is still Owner/Admin only; it is now one of two buttons in the card's actions
+  // rather than the only one, so the gate reads `canManageRates &&` instead of a ternary. The
+  // guarantee this line exists for is unchanged: nothing hands `startNewProduct` to anyone else.
+  assert.match(products, /\{canManageRates && <button className="primary-button" onClick=\{startNewProduct\}/);
+  // The button that joined it copies the code list and is open to everyone, because reading a code
+  // out of the screen changes nothing. It must not be inside the rate-manager gate.
+  assert.match(products, /<button className="secondary-button" disabled=\{filteredProducts\.length === 0\} onClick=\{copyProductCodes\}/);
+  assert.doesNotMatch(products, /canManageRates && <button className="secondary-button" disabled=\{filteredProducts\.length === 0\}/);
   assert.match(products, /productActiveNow && canManageRates && <button className="danger-text-button" onClick=\{\(\) => deactivateProduct\(product\)\}/);
   assert.match(products, /\{canManageRates \? \(\s*<div className="pm-row-actions">\s*<button className="table-action" onClick=\{\(\) => editProductCategory\(category\)\}/);
   assert.match(products, /\{canManageRates && \(\s*<div className="pm-inline-form">/);
