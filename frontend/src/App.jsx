@@ -22874,23 +22874,21 @@ export function StockInventoryReport({ auditEndpoint, auditUnavailableMessage = 
           )}
         </div>
       )}
-      <div className="stock-inventory-toolbar sticky-report-filters no-print">
-        <div className="stock-filter-row stock-filter-row-primary">
-          <Field label="Product">
-            <div className="stacked-control">
-              <input placeholder="Search products…" value={filters.productSearch} onChange={(event) => setFilters({ ...filters, productSearch: event.target.value })} />
-              <select value={filters.product} onChange={(event) => updateProductFilter(event.target.value)}>
-                <option value="">All products</option>
-                {productOptions.map(([id, name]) => <option key={id} value={id}>{name}</option>)}
-              </select>
-            </div>
-          </Field>
-          <Field label="Show">
-            <select value={viewMode} onChange={(event) => setViewMode(event.target.value)}>
-              <option value="PRODUCT">By product</option>
-              <option value="LOT">By lot</option>
-            </select>
-          </Field>
+      {/* Only this one slim row stays pinned while the list scrolls (search, product, view, filter
+          buttons, and every filter in effect). The quick chips and the open filter panels scroll away
+          with the page: a pinned box of all of them, plus the pinned table heading under it, covered
+          half the screen at Large text (owner, 5 Dec 2026). */}
+      <div className="stock-search-bar sticky-report-filters no-print">
+        <div className="stock-search-row">
+          <input aria-label="Search products" className="stock-search-input" placeholder="Search products…" type="search" value={filters.productSearch} onChange={(event) => setFilters({ ...filters, productSearch: event.target.value })} />
+          <select aria-label="Product" className="stock-product-select" value={filters.product} onChange={(event) => updateProductFilter(event.target.value)}>
+            <option value="">All products</option>
+            {productOptions.map(([id, name]) => <option key={id} value={id}>{name}</option>)}
+          </select>
+          <select aria-label="Show" className="stock-view-select" value={viewMode} onChange={(event) => setViewMode(event.target.value)}>
+            <option value="PRODUCT">By product</option>
+            <option value="LOT">By lot</option>
+          </select>
           <div className="stock-filter-actions">
             <button
               aria-expanded={filtersOpen}
@@ -22909,6 +22907,14 @@ export function StockInventoryReport({ auditEndpoint, auditUnavailableMessage = 
             {activeFilterChips.length > 0 && <button className="secondary-button stock-clear-button" onClick={clearFilters}>Clear filters</button>}
           </div>
         </div>
+        {/* Every effective filter stays named here, pinned with the search, even while the panel below is collapsed. */}
+        {activeFilterChips.length > 0 && (
+          <div className="active-filter-chip-row no-print">
+            {activeFilterChips.map(([key, label]) => <button className="filter-chip" key={key} onClick={() => clearActiveFilter(key)}>{label} x</button>)}
+          </div>
+        )}
+      </div>
+      <div className="stock-inventory-toolbar no-print">
         <div className="quick-filter-row no-print">
           <button className="filter-chip" onClick={() => setFilters({ ...filters, dateType: "ARRIVAL", date_from: toDateKey(new Date()), date_to: toDateKey(new Date()) })}>Arrived today</button>
           <button className="filter-chip" onClick={() => {
@@ -22926,10 +22932,6 @@ export function StockInventoryReport({ auditEndpoint, auditUnavailableMessage = 
           <button className="filter-chip" onClick={() => setFilters({ ...filters, origin: "IMPORTED" })}>Imported</button>
           <button className="filter-chip" onClick={() => setFilters({ ...filters, origin: "LOCAL" })}>Local</button>
           <button className="filter-chip" onClick={() => { setSortBy("UPDATED_NEW"); setFilters({ ...filters, dateType: "MOVEMENT" }); }}>Recently updated</button>
-        </div>
-        {/* Every effective filter stays named here even while the panel below is collapsed. */}
-        <div className="active-filter-chip-row no-print">
-          {activeFilterChips.map(([key, label]) => <button className="filter-chip" key={key} onClick={() => clearActiveFilter(key)}>{label} x</button>)}
         </div>
         {filtersOpen && (
           <div className="stock-filter-row stock-filter-row-secondary">
@@ -22971,24 +22973,26 @@ export function StockInventoryReport({ auditEndpoint, auditUnavailableMessage = 
             </Field>
             <Field label="Date From"><input type="date" value={filters.date_from} onChange={(event) => setFilters({ ...filters, date_from: event.target.value })} /></Field>
             <Field label="Date To"><input type="date" value={filters.date_to} onChange={(event) => setFilters({ ...filters, date_to: event.target.value })} /></Field>
-            <Field label="Lot Filter">
-              <div className="stacked-control">
-                <input
-                  disabled={!filters.product}
-                  placeholder={filters.product ? "Search lot number, supplier lot, date, stock or rate..." : "Select product first"}
-                  value={filters.lotSearch}
-                  onChange={(event) => setFilters({ ...filters, lotSearch: event.target.value })}
-                />
-                <select
-                  disabled={!filters.product}
-                  value={filters.lot}
-                  onChange={(event) => setFilters({ ...filters, lot: event.target.value })}
-                >
-                  <option value="">{filters.product ? "All lots for selected product" : "Select product first"}</option>
-                  {filters.product && lotOptions.length === 0 && <option value="" disabled>No lots found for this product</option>}
-                  {lotOptions.map(([id, name]) => <option key={id} value={id}>{name}</option>)}
-                </select>
-              </div>
+            {/* Two fields of their own, so they line up with the rest of the row instead of one
+                double-height box that pushed its label above the others. */}
+            <Field label="Search lots">
+              <input
+                disabled={!filters.product}
+                placeholder={filters.product ? "Lot no., date, stock or rate" : "Pick product first"}
+                value={filters.lotSearch}
+                onChange={(event) => setFilters({ ...filters, lotSearch: event.target.value })}
+              />
+            </Field>
+            <Field label="Lot">
+              <select
+                disabled={!filters.product}
+                value={filters.lot}
+                onChange={(event) => setFilters({ ...filters, lot: event.target.value })}
+              >
+                <option value="">All lots</option>
+                {filters.product && lotOptions.length === 0 && <option value="" disabled>No lots found for this product</option>}
+                {lotOptions.map(([id, name]) => <option key={id} value={id}>{name}</option>)}
+              </select>
             </Field>
             <Field label="Sort By">
               <select value={sortBy} onChange={(event) => setSortBy(event.target.value)}>
