@@ -2462,6 +2462,31 @@ fn save_pdf_with_dialog(file_name: String, bytes: Vec<u8>) -> Result<Option<Stri
     Ok(Some(path.to_string_lossy().to_string()))
 }
 
+/// An exported PDF written where it can be handed straight to the system's PDF viewer.
+///
+/// `save_pdf_with_dialog` above asks the person where to put the file, which is right when they
+/// are keeping it. This is for printing: the only dialog wanted is the viewer's own print dialog,
+/// where the printer is chosen. Asking "where shall I save this?" first would be a second question
+/// nobody asked, for a file that exists for about as long as it takes to press Print.
+///
+/// One file per bill name, overwritten: a counter that prints the same invoice twice should not
+/// leave two copies behind, and the folder is inside the app's own data directory rather than the
+/// user's Documents.
+#[tauri::command]
+fn stage_pdf_for_printing(file_name: String, bytes: Vec<u8>) -> Result<String, String> {
+    if bytes.is_empty() {
+        return Err("PDF file is empty".to_string());
+    }
+    let directory = app_data_dir().join("pdf-print");
+    fs::create_dir_all(&directory).map_err(|error| error.to_string())?;
+    let mut path = directory.join(sanitize_file_name(&file_name));
+    if path.extension().is_none() {
+        path.set_extension("pdf");
+    }
+    fs::write(&path, bytes).map_err(|error| error.to_string())?;
+    Ok(path.to_string_lossy().to_string())
+}
+
 /// Kiosk lock. On a phone this returns Ok and does nothing: there is no window chrome to remove
 /// (`set_fullscreen`/`set_decorations` do not exist there) and no way to close the app from it.
 #[tauri::command]
@@ -3323,6 +3348,11 @@ pub fn run() {
     #[cfg(desktop)]
     let builder = builder
         .plugin(tauri_plugin_process::init())
+        // Opens an exported A4 bill in whatever Windows uses for PDFs, so the person can pick a
+        // printer there. The app's own window prints with no dialog at all (`--kiosk-printing`,
+        // see frontend/src/local/silentPrinting.js), which is right for a receipt and wrong for an
+        // A4 invoice that would otherwise land silently on the thermal roll.
+        .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_updater::Builder::new().build());
     // The scale reader writes what happened to it into the same app log as everything else.
     #[cfg(desktop)]
@@ -3430,6 +3460,7 @@ pub fn run() {
             open_whatsapp_chat,
             copy_file_to_clipboard,
             save_pdf_with_dialog,
+            stage_pdf_for_printing,
             set_kiosk_mode,
             close_froozerp_window,
             ensure_local_backend_service,

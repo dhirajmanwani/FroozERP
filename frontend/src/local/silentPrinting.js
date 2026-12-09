@@ -64,3 +64,24 @@ export const printsWithoutDialog = (args) => argList(args).includes(KIOSK_PRINTI
  * hand stays open, because there the window is what the person came for.
  */
 export const AUTO_PRINT_CLOSE_DELAY_MS = 1500;
+
+/**
+ * Which prints go straight out, and which go through the system's PDF viewer.
+ *
+ * `--kiosk-printing` is a switch on the whole webview, not a choice per print: once it is on,
+ * every `window.print()` in the app goes to the Windows default printer with no dialog. For a
+ * receipt that is the whole point. For an A4 invoice it is a trap -- on a counter whose default
+ * printer is the thermal one, an A4 bill comes out on the receipt roll and nothing stops it.
+ *
+ * The owner's answer when asked was "A-4 wala chunne k liye puche". So A4 leaves the app instead:
+ * it is written as a PDF and handed to whatever Windows opens PDFs with, and the printer is chosen
+ * in that program's own print dialog. The app keeps no printer list of its own -- a second list of
+ * printers to pick from, maintained here, would drift from the one Windows already has.
+ *
+ * Thermal stays inside the app, printing the same HTML it always did.
+ */
+export const goesThroughPdfViewer = (mode) => String(mode ?? "").trim().toUpperCase() === "A4";
+
+/** What the person is told while the PDF is being made and handed over. */
+export const PDF_VIEWER_PRINT_NOTE =
+  "The A4 bill is opening in your PDF reader. Choose the printer there and press Print.";
