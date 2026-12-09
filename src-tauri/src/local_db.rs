@@ -9,7 +9,7 @@ use tauri::{AppHandle, Manager};
 use crate::entitlement::{self, EntitlementState};
 use crate::machine_identity::{self, AnchorOutcome, AnchorWritePolicy, MachineContext};
 
-const CURRENT_SCHEMA_VERSION: &str = "032_deliveries";
+const CURRENT_SCHEMA_VERSION: &str = "033_inventory_lot_unit";
 const LOCAL_DB_FILE: &str = "froozerp-local.sqlite3";
 const MIGRATION_001: &str = include_str!("../migrations/sqlite/001_local_foundation.sql");
 const MIGRATION_002: &str = include_str!("../migrations/sqlite/002_sync_engine_foundation.sql");
@@ -42,6 +42,7 @@ const MIGRATION_029: &str = include_str!("../migrations/sqlite/029_frooz_pack.sq
 const MIGRATION_030: &str = include_str!("../migrations/sqlite/030_dedupe_cached_sale_copies.sql");
 const MIGRATION_031: &str = include_str!("../migrations/sqlite/031_local_bill_no.sql");
 const MIGRATION_032: &str = include_str!("../migrations/sqlite/032_deliveries.sql");
+const MIGRATION_033: &str = include_str!("../migrations/sqlite/033_inventory_lot_unit.sql");
 
 #[derive(Debug, Serialize)]
 pub struct LocalDbStatus {
@@ -1905,8 +1906,8 @@ fn queue_local_purchase_at(path: &Path, mut purchase: serde_json::Value) -> Resu
                 id, cloud_id, branch_id, device_id, product_id, product_name, supplier_id,
                 lot_no, size_grade, opening_date, opening_qty, purchased_qty, balance_qty,
                 cost_rate, sale_rate, status, purchase_bill_status, remarks, created_by, version,
-                sync_status, company_id, operational_location_id
-             ) VALUES (?1,?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?10,?10,?11,?12,'ACTIVE',?17,?13,?14,1,'pending',?15,?16)
+                sync_status, company_id, operational_location_id, unit
+             ) VALUES (?1,?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?10,?10,?11,?12,'ACTIVE',?17,?13,?14,1,'pending',?15,?16,?18)
              ON CONFLICT(id) DO NOTHING",
             params![
                 provisional_lot_id,
@@ -1926,6 +1927,15 @@ fn queue_local_purchase_at(path: &Path, mut purchase: serde_json::Value) -> Resu
                 company_id,
                 operational_location_id,
                 purchase_bill_status.clone(),
+                // Migration 033. The unit this GRN recorded, frozen onto the lot the moment the lot
+                // exists. `normalized` already carries the line's own unit, or the product's unit
+                // when the line left it blank (just above), and at the moment of purchase the
+                // product's unit *is* the unit the fruit is being bought in -- that is what the
+                // entry screen offered. Recording it here is therefore a fact about this day, not a
+                // guess, and it is exactly what stops a later change to the product's unit from
+                // rewriting this lot's history. NULL when neither the line nor the product names
+                // one: "not known" stays its own case rather than defaulting to a unit.
+                optional_text(&normalized, "unit"),
             ],
         )
         .map_err(to_error)?;
@@ -6680,6 +6690,7 @@ fn initialize_at(path: &Path) -> Result<(), String> {
     apply_migration(&mut conn, "030_dedupe_cached_sale_copies", MIGRATION_030)?;
     apply_migration(&mut conn, "031_local_bill_no", MIGRATION_031)?;
     apply_migration(&mut conn, "032_deliveries", MIGRATION_032)?;
+    apply_migration(&mut conn, "033_inventory_lot_unit", MIGRATION_033)?;
     if first_open_in_this_process(path) {
         release_interrupted_syncing_at(&conn)?;
     }
@@ -7559,6 +7570,21 @@ fn cache_reference_snapshot_at(path: &Path, snapshot: &serde_json::Value) -> Res
                 "balance_qty": balance_qty,
             });
             let quantity = |column: &str| cloud_quantities.get(column).and_then(json_number).unwrap_or(0.0);
+            // Migration 033's `unit` is deliberately NOT written from here, and deliberately not
+            // cleared either: this insert never names the column, so a unit an earlier pull or an
+            // offline GRN recorded survives a sign-in cache.
+            //
+            // This snapshot is not the cloud's lot row. It is assembled in the frontend from
+            // `GET /inventory`, whose SELECT (`stockInventorySelectSql` in backend/server.js) emits
+            // `p.unit` -- the PRODUCT's current unit -- under the name `unit`, and never
+            // `ib.unit`. Reading that key here would write today's product unit onto every lot as
+            // though the lot had stated it, which is the precise failure the column exists to end:
+            // grapes bought loose by the kilo would read BOX for ever after the product was
+            // switched to 500g boxes, and worse than before, because the snapshot query below
+            // prefers the lot's own unit over the product's. The lot's real unit reaches this
+            // device through the two paths that publish the lot row whole -- the incremental feed
+            // and the reference bootstrap, both handled in `apply_change_with_tx` -- so nothing is
+            // lost by this path staying quiet about it.
             tx.execute(
                 "INSERT INTO local_inventory_lots (
                     id, cloud_id, branch_id, product_id, product_name, supplier_id, supplier_name,
@@ -8317,7 +8343,7 @@ fn load_reference_snapshot_at(
                         l.opening_date, l.opening_qty, l.sold_qty, l.adjusted_qty, l.balance_qty, l.cost_rate, l.sale_rate,
                         l.status, l.remarks, l.created_at, l.updated_at, l.purchase_bill_status,
                         l.branch_id, l.company_id, l.operational_location_id,
-                        p.minimum_stock, p.unit
+                        p.minimum_stock, COALESCE(NULLIF(TRIM(l.unit), ''), p.unit) AS unit
                  FROM local_inventory_lots l
                  LEFT JOIN local_products p ON p.id = l.product_id
                  WHERE l.deleted_at IS NULL
@@ -8372,12 +8398,26 @@ fn load_reference_snapshot_at(
                     // dashboard stops applying a flat 5 to every product. Option on purpose: a
                     // product with no minimum set is `null`, not 0 and not 5.
                     "minimum_stock": row.get::<_, Option<f64>>(22)?,
-                    // The product's unit, carried on each of its lots. Without it every lot fell
-                    // into the frontend's `|| "UNIT"` fallback bucket, so the Stock tile added
-                    // boxes to kilos to pieces and showed one number -- "916.023 UNIT" -- that was
-                    // not a quantity of anything. Option on purpose: a lot whose product this
-                    // device has not pulled yet genuinely has no unit, and "not known" must stay
-                    // distinguishable from a real unit rather than defaulting to one.
+                    // The unit this lot is counted in. Without it every lot fell into the
+                    // frontend's `|| "UNIT"` fallback bucket, so the Stock tile added boxes to kilos
+                    // to pieces and showed one number -- "916.023 UNIT" -- that was not a quantity
+                    // of anything.
+                    //
+                    // The LOT's own unit wins, and the product's is only the fallback (migration
+                    // 033). A unit is a fact about the day the fruit was bought, and the product's
+                    // unit is a fact about what the shop sells today; the two part company the
+                    // moment a product is repacked. Grapes sold loose by the kilo for weeks and
+                    // then packed into 500g boxes are the case the owner found: with the product's
+                    // unit alone, every old lot -- genuinely bought in kilos -- would be counted
+                    // and displayed as boxes from the instant the product was switched, silently
+                    // rewriting history that the kilos were weighed into. Preferring `l.unit` keeps
+                    // each lot reading in the unit it was actually bought in.
+                    //
+                    // Blank is treated as absent (NULLIF/TRIM) so a lot carrying an empty unit
+                    // falls back rather than presenting "" as a unit. Still Option on purpose: a
+                    // lot with no unit of its own whose product this device has not pulled either
+                    // genuinely has no unit, and "not known" must stay distinguishable from a real
+                    // unit rather than defaulting to one.
                     "unit": row.get::<_, Option<String>>(23)?,
                 }))
             })
@@ -10985,11 +11025,11 @@ fn apply_change_with_tx(tx: &rusqlite::Transaction, change: &PulledChange) -> Re
                         lot_no, size_grade, opening_date, opening_qty, purchased_qty, sold_qty, returned_qty,
                         waste_qty, adjusted_qty, transfer_in_qty, transfer_out_qty, balance_qty, cost_rate,
                         sale_rate, status, purchase_bill_status, remarks, created_at, updated_at, version,
-                        sync_status, deleted_at
+                        sync_status, deleted_at, unit
                      ) VALUES (
                         ?1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?10, ?11, ?12, ?13, ?14, ?15,
                         ?16, ?17, ?18, ?19, ?20, ?21, ?22, COALESCE(?23, strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
-                        COALESCE(?24, strftime('%Y-%m-%dT%H:%M:%fZ', 'now')), ?25, 'synced', NULL
+                        COALESCE(?24, strftime('%Y-%m-%dT%H:%M:%fZ', 'now')), ?25, 'synced', NULL, ?27
                      ) ON CONFLICT(id) DO UPDATE SET
                         branch_id = excluded.branch_id,
                         product_id = excluded.product_id,
@@ -11012,6 +11052,15 @@ fn apply_change_with_tx(tx: &rusqlite::Transaction, change: &PulledChange) -> Re
                         sale_rate = excluded.sale_rate,
                         status = excluded.status,
                         purchase_bill_status = excluded.purchase_bill_status,
+                        -- Migration 033. COALESCE, not a plain overwrite: `inventory_batches.unit`
+                        -- is NULL on every lot the cloud created before that column existed and on
+                        -- opening-stock lots, whose INSERT still does not set it. NULL from the
+                        -- cloud means the cloud was never told, which is a different fact from this
+                        -- lot having no unit, so it must not erase a unit this device already
+                        -- recorded -- an offline GRN's, or an earlier pull's. A real unit on the
+                        -- wire still wins, so a correction made in the cloud lands here; the cloud
+                        -- only ever fills this column in, never clears it.
+                        unit = COALESCE(excluded.unit, local_inventory_lots.unit),
                         remarks = excluded.remarks,
                         updated_at = excluded.updated_at,
                         version = excluded.version,
@@ -11050,6 +11099,18 @@ fn apply_change_with_tx(tx: &rusqlite::Transaction, change: &PulledChange) -> Re
                         change.updated_at.clone(),
                         change.version.unwrap_or(1),
                         keep_local_quantities,
+                        // The unit this lot was bought in, as the cloud recorded it on the lot
+                        // itself -- `inventory_batches.unit`, which both device-facing paths
+                        // publish whole (`TO_JSONB(lot)` in cloud migration 011's
+                        // `froozerp_publish_inventory_lot_sync`, `TO_JSONB(ib)` in
+                        // syncReferenceBootstrap.js, which also reaches this arm). The device used
+                        // to drop it, so every lot fell into the frontend's `|| "UNIT"` bucket and
+                        // the Stock tile added boxes to kilos. Left NULL when the payload does not
+                        // say: the product's unit is a fallback the snapshot applies visibly at
+                        // read time, not a value to write down here as though the lot had stated
+                        // it. Writing it down is what would make a later unit change rewrite
+                        // history -- grapes bought by the kilo reading as boxes.
+                        optional_text(&change.payload, "unit"),
                     ],
                 )
                 .map_err(to_error)?;
@@ -11390,7 +11451,7 @@ mod tests {
     /// three at once with nothing but `left: 18, right: 17` to explain why, and the failures were
     /// mistaken for the environment for long enough to reach a merge check. One named constant is
     /// the whole fix: **bump this when you add a migration**, and the number says what it counts.
-    const EXPECTED_APPLIED_MIGRATIONS: i64 = 31;
+    const EXPECTED_APPLIED_MIGRATIONS: i64 = 32;
 
     #[test]
     fn snapshot_preflight_rejects_malformed_database_without_replacing_it() {
@@ -17938,6 +17999,265 @@ mod tests {
         let _ = fs::remove_file(&path);
     }
 
+    // ---- Migration 033: a lot carries the unit it was actually bought in -------------------
+    //
+    // The owner's own screen read "Stock 916.023 UNIT": boxes, kilos and pieces added together,
+    // because the device stored no unit on a lot at all and every reader fell into the frontend's
+    // `|| "UNIT"` bucket. Carrying `products.unit` onto each lot fixed the tile and broke history
+    // the first time a product was repacked -- grapes sold loose by the kilo for weeks and then
+    // packed into 500g boxes, after which every old kilo lot would have been counted and displayed
+    // as boxes. These four tests cover the device's two responsibilities: recording the unit the
+    // cloud states on the lot row, and preferring it to the product's when the two differ.
+
+    /// A lot pulled from a cloud payload that names a unit stores that unit, and the snapshot emits
+    /// it. The payload's unit deliberately differs from the product's, so the product's unit cannot
+    /// stand in for a stored one and make this pass by accident.
+    #[test]
+    fn cloud_pull_stores_the_unit_the_lot_was_bought_in() {
+        let path = activation_temp_path("lot-unit-pull");
+        let _ = fs::remove_file(&path);
+        let device = "FZDEV-LOT-UNIT-PULL";
+        seed_device_assignment(&path, device, "1", "3", "loc-a");
+        {
+            let conn = Connection::open(&path).expect("open");
+            seed_scoped_product(&conn, "product-unit", "Grapes");
+        }
+        let mut change = pulled_lot("inventory-lot-70", Some(70), "product-unit", 10.0, 10.0);
+        change.payload["unit"] = serde_json::json!("BOX");
+        pull(&path, &change);
+
+        let stored: Option<String> = Connection::open(&path)
+            .unwrap()
+            .query_row("SELECT unit FROM local_inventory_lots WHERE id = 'inventory-lot-70'", [], |row| row.get(0))
+            .expect("read the stored unit");
+        assert_eq!(stored.as_deref(), Some("BOX"), "the unit on the cloud's lot row is kept, not discarded");
+
+        let snapshot = load_reference_snapshot_at(&path, None, Some(device)).expect("snapshot");
+        let lots = snapshot["inventory_lots"].as_array().expect("lots");
+        let lot = lots.iter().find(|lot| lot["id"] == "inventory-lot-70").expect("the pulled lot");
+        assert_eq!(lot["unit"], serde_json::json!("BOX"));
+        let _ = fs::remove_file(&path);
+    }
+
+    /// The grapes case the owner found. Loose by the kilo for weeks, then packed into 500g boxes:
+    /// the product's unit changes, the kilos already weighed out do not. A lot bought in KG whose
+    /// product has since been switched to BOX must still read KG.
+    #[test]
+    fn snapshot_prefers_the_lots_own_unit_to_its_products() {
+        let path = activation_temp_path("lot-unit-repacked");
+        let _ = fs::remove_file(&path);
+        let device = "FZDEV-LOT-UNIT-REPACK";
+        seed_device_assignment(&path, device, "1", "3", "loc-a");
+        {
+            let conn = Connection::open(&path).expect("open");
+            seed_scoped_product(&conn, "product-grapes", "Grapes");
+        }
+        let mut bought_loose = pulled_lot("inventory-lot-71", Some(71), "product-grapes", 12.0, 12.0);
+        bought_loose.payload["unit"] = serde_json::json!("KG");
+        pull(&path, &bought_loose);
+        let mut bought_packed = pulled_lot("inventory-lot-72", Some(72), "product-grapes", 20.0, 20.0);
+        bought_packed.payload["unit"] = serde_json::json!("BOX");
+        pull(&path, &bought_packed);
+
+        // The shop repacks: from today the product is sold in boxes.
+        Connection::open(&path)
+            .unwrap()
+            .execute("UPDATE local_products SET unit = 'BOX' WHERE id = 'product-grapes'", [])
+            .expect("repack the product");
+
+        let snapshot = load_reference_snapshot_at(&path, None, Some(device)).expect("snapshot");
+        let lots = snapshot["inventory_lots"].as_array().expect("lots");
+        let unit_of = |id: &str| {
+            lots.iter()
+                .find(|lot| lot["id"] == id)
+                .unwrap_or_else(|| panic!("lot {id}"))["unit"]
+                .clone()
+        };
+        assert_eq!(
+            unit_of("inventory-lot-71"),
+            serde_json::json!("KG"),
+            "a lot bought in kilos stays in kilos after the product is repacked"
+        );
+        assert_eq!(unit_of("inventory-lot-72"), serde_json::json!("BOX"));
+        let _ = fs::remove_file(&path);
+    }
+
+    /// A lot with no unit of its own falls back to the product's, so today's screens do not
+    /// regress: every lot cached before migration 033 genuinely has no recorded unit. A blank unit
+    /// counts as none rather than presenting an empty string as a unit.
+    #[test]
+    fn snapshot_falls_back_to_the_products_unit_when_the_lot_has_none() {
+        let path = activation_temp_path("lot-unit-fallback");
+        let _ = fs::remove_file(&path);
+        let device = "FZDEV-LOT-UNIT-FALLBACK";
+        seed_device_assignment(&path, device, "1", "3", "loc-a");
+        {
+            let conn = Connection::open(&path).expect("open");
+            seed_scoped_product(&conn, "product-apple", "Apples");
+            // Written straight to SQL: this is the shape of every row the device cached before
+            // migration 033, and of a lot the cloud has never been told a unit for.
+            seed_scoped_lot(&conn, "lot-no-unit", "product-apple", "3", "1", "loc-a", 4.0, "ACTIVE", false);
+            seed_scoped_lot(&conn, "lot-blank-unit", "product-apple", "3", "1", "loc-a", 6.0, "ACTIVE", false);
+            conn.execute("UPDATE local_inventory_lots SET unit = '  ' WHERE id = 'lot-blank-unit'", [])
+                .expect("blank the unit");
+        }
+        let snapshot = load_reference_snapshot_at(&path, None, Some(device)).expect("snapshot");
+        let lots = snapshot["inventory_lots"].as_array().expect("lots");
+        let unit_of = |id: &str| {
+            lots.iter()
+                .find(|lot| lot["id"] == id)
+                .unwrap_or_else(|| panic!("lot {id}"))["unit"]
+                .clone()
+        };
+        assert_eq!(unit_of("lot-no-unit"), serde_json::json!("KG"), "the product's unit is the fallback");
+        assert_eq!(unit_of("lot-blank-unit"), serde_json::json!("KG"), "a blank unit is no unit, not an empty one");
+        let _ = fs::remove_file(&path);
+    }
+
+    /// Neither the lot nor a product states a unit: the snapshot emits none. "Not known" has to
+    /// stay its own case all the way to the screen -- a default here would put back the bucket that
+    /// added boxes to kilos, and this time with nothing to show it had happened.
+    ///
+    /// Two shapes, because the fallback has two ways of coming up empty: a product this device
+    /// holds but was never told the unit of, and a product it does not hold at all.
+    #[test]
+    fn snapshot_emits_no_unit_when_neither_the_lot_nor_a_product_states_one() {
+        let path = activation_temp_path("lot-unit-unknown");
+        let _ = fs::remove_file(&path);
+        let device = "FZDEV-LOT-UNIT-UNKNOWN";
+        seed_device_assignment(&path, device, "1", "3", "loc-a");
+        {
+            let conn = Connection::open(&path).expect("open");
+            seed_scoped_product(&conn, "product-unitless", "Loose Mix");
+            conn.execute("UPDATE local_products SET unit = NULL WHERE id = 'product-unitless'", [])
+                .expect("a product the cloud never gave a unit");
+        }
+        // A lot with no unit of its own, under a product with none either.
+        pull(&path, &pulled_lot("inventory-lot-73", Some(73), "product-unitless", 5.0, 5.0));
+        {
+            // And a lot whose product this device does not hold at all, which is what the
+            // snapshot's LEFT JOIN is there for. Written with foreign keys off because the pull
+            // path refuses to create it -- `apply_pulled_change_or_record` keeps such a lot in
+            // `local_unapplied_changes` instead -- so this is the defensive case, not a reachable
+            // one, and the query must still answer it with nothing rather than a default.
+            let conn = Connection::open(&path).expect("open");
+            conn.pragma_update(None, "foreign_keys", "OFF").expect("fk off");
+            conn.execute(
+                "INSERT INTO local_inventory_lots (id, cloud_id, branch_id, product_id, opening_qty, balance_qty)
+                 VALUES ('lot-no-product', 'lot-no-product', '3', 'product-not-pulled', 5, 5)",
+                [],
+            )
+            .expect("seed a lot whose product is absent");
+        }
+
+        let snapshot = load_reference_snapshot_at(&path, None, Some(device)).expect("snapshot");
+        let lots = snapshot["inventory_lots"].as_array().expect("lots");
+        for id in ["inventory-lot-73", "lot-no-product"] {
+            let lot = lots.iter().find(|lot| lot["id"] == id).unwrap_or_else(|| panic!("lot {id}"));
+            assert!(lot["unit"].is_null(), "no unit anywhere is null, never a default bucket: {id}");
+        }
+        let _ = fs::remove_file(&path);
+    }
+
+    /// An offline GRN freezes the unit it captured onto the lot it creates, so a purchase made with
+    /// no connection is not left waiting on the cloud to learn what it bought -- and is not left to
+    /// the product's unit, which may have moved on by the time anyone looks.
+    #[test]
+    fn an_offline_purchase_records_the_unit_it_was_bought_in() {
+        let path = activation_temp_path("lot-unit-offline-grn");
+        let _ = fs::remove_file(&path);
+        initialize_at(&path).expect("initialize");
+        apply_reference_bootstrap_at(
+            &path,
+            &test_reference_bootstrap("device-bootstrap", 1001),
+            "device-bootstrap",
+            Some("2026-07-28T08:00:00.000Z".to_string()),
+        )
+        .expect("bootstrap local references");
+        queue_local_purchase_at(&path, test_offline_purchase_payload("grn-unit")).expect("queue the GRN");
+
+        let stored: Vec<(String, Option<String>)> = {
+            let conn = Connection::open(&path).expect("open");
+            let mut stmt = conn
+                .prepare("SELECT id, unit FROM local_inventory_lots WHERE id LIKE 'offline-lot-grn-unit-%' ORDER BY id")
+                .expect("prepare");
+            let rows: Vec<(String, Option<String>)> = stmt
+                .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+                .expect("query")
+                .map(|row| row.expect("row"))
+                .collect();
+            rows
+        };
+        assert_eq!(
+            stored,
+            vec![
+                ("offline-lot-grn-unit-1".to_string(), Some("KG".to_string())),
+                ("offline-lot-grn-unit-2".to_string(), Some("KG".to_string())),
+            ],
+            "each offline lot carries the unit its GRN line stated"
+        );
+
+        // The product is repacked afterwards. The kilos already received stay kilos.
+        Connection::open(&path)
+            .unwrap()
+            .execute("UPDATE local_products SET unit = 'BOX' WHERE id = 'product-276'", [])
+            .expect("repack the product");
+        let snapshot = load_reference_snapshot_at(&path, None, Some("device-bootstrap")).expect("snapshot");
+        let lots = snapshot["inventory_lots"].as_array().expect("lots");
+        for id in ["offline-lot-grn-unit-1", "offline-lot-grn-unit-2"] {
+            let lot = lots.iter().find(|lot| lot["id"] == id).unwrap_or_else(|| panic!("lot {id}"));
+            assert_eq!(lot["unit"], serde_json::json!("KG"), "{id} was bought in kilos");
+        }
+        let _ = fs::remove_file(&path);
+    }
+
+    /// Migration 033 is version-gated, so a restart leaves one `unit` column and loses no data.
+    /// SQLite has no ADD COLUMN IF NOT EXISTS: a second application of the file itself would fail,
+    /// which is exactly what `apply_migration`'s gate prevents.
+    #[test]
+    fn migration_033_adds_the_lot_unit_column_once() {
+        let path = activation_temp_path("migration-033");
+        let _ = fs::remove_file(&path);
+        initialize_at(&path).expect("init");
+        {
+            let conn = Connection::open(&path).expect("open");
+            seed_scoped_product(&conn, "product-keep", "Apples");
+            seed_scoped_lot(&conn, "lot-keep", "product-keep", "3", "1", "loc-a", 9.5, "ACTIVE", false);
+            conn.execute("UPDATE local_inventory_lots SET unit = 'KG' WHERE id = 'lot-keep'", [])
+                .expect("record the unit");
+        }
+        initialize_at(&path).expect("restart");
+        initialize_at(&path).expect("restart again");
+
+        let conn = Connection::open(&path).expect("inspect");
+        let applications: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM local_schema_migrations WHERE version = '033_inventory_lot_unit' AND status = 'APPLIED'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("033 application count");
+        assert_eq!(applications, 1);
+        let columns: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM pragma_table_info('local_inventory_lots') WHERE name = 'unit'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("column check");
+        assert_eq!(columns, 1, "one unit column, however many restarts");
+        let kept: (Option<String>, f64) = conn
+            .query_row(
+                "SELECT unit, balance_qty FROM local_inventory_lots WHERE id = 'lot-keep'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .expect("read the preserved lot");
+        assert_eq!(kept, (Some("KG".to_string()), 9.5), "a restart loses neither the unit nor the stock");
+        drop(conn);
+        let _ = fs::remove_file(&path);
+    }
+
     #[test]
     fn sign_in_cache_keeps_a_pending_offline_grn_and_its_product() {
         let path = sync_fix_path("cache-keeps-grn");
@@ -21304,7 +21624,7 @@ mod tests {
             )
             .unwrap();
         assert_eq!(tables, 3);
-        assert_eq!(status_at(&path).unwrap().schema_version, "032_deliveries");
+        assert_eq!(status_at(&path).unwrap().schema_version, CURRENT_SCHEMA_VERSION);
         drop(conn);
         let _ = fs::remove_file(&path);
     }
