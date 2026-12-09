@@ -2219,3 +2219,63 @@ device session token for the same user id. Rules in `frontend/src/local/offlineS
 - Local Only makes no call: the decision refuses first and `guardCloudCall("canonical-cloud-login")`
   refuses again.
 - It waits while a POS bill is open or being saved.
+
+
+## Desktop relay routes dropped the caller's session (2026-12-09)
+
+**Symptom (owner, 9 Dec 2026).** The same log line as 8 November, from a laptop whose session was
+not offline at all. Seconds apart, in the cloud's own log:
+
+```
+login success { username: 'dhirajmanwani', user_id: 1, device_id: 'FZDEV-...', role: 'Owner', ... }
+[auth-refused] 401 AUTH_SESSION_REQUIRED POST /api/sync/register-device
+```
+
+The cloud authenticated the sign-in and issued a token. The very next call was refused for having
+none.
+
+**Cause.** On a desktop install the app calls its own local backend, and several local routes are
+pure relays to the cloud. `cloudFetchJson` sends only `Content-Type` and `Cache-Control` unless the
+caller supplies headers, so a relay that supplies none reaches the cloud *anonymously* — and A-4's
+default-deny answers it 401 every time. Three relays were in that state:
+
+| local route | cloud route it relays to |
+| --- | --- |
+| `POST /api/cloud/device/register` | `POST /api/sync/register-device` |
+| `GET /api/cloud/device/status` | `GET /api/device/identity` |
+| `POST /api/cloud/device/approve` | `PUT /settings/devices/:deviceId` |
+
+None of the three cloud routes is on `PUBLIC_ROUTES`, and `register-device` is behind `requireAuth`
+deliberately — the list records the reason as "looks like bootstrap and is called only after login",
+i.e. the caller provably holds a token. It just was not being sent.
+
+This is the A-4 omission class, not a new one: the `/api/auth/me` relay in `getCanonicalIdentity`
+had already been fixed exactly this way, and its comment says what the failure looks like ("a
+failed identity lookup renders as 'not signed in' instead of as an error"). It was fixed one call
+site at a time, which is how the other three were left behind.
+
+**What changed.** `backend/cloudRelayAuth.js` (new) builds the forwarded headers once —
+`authorization: Bearer <token>` from `extractSessionToken(req)`, plus `x-user-id` and `x-device-id`
+for the cloud to cross-check — and all three relays use it.
+
+**Security decisions.**
+- The forwarded token comes from the request's verified session (`extractSessionToken`), never from
+  a body or query field. `req.auth` remains the only identity, as `CLAUDE.md` requires.
+- `x-user-id` is sent to be *checked* against the token by the cloud, which rejects a mismatch. It
+  is not a source of identity on either side.
+- An absent token is omitted rather than sent empty. `authorization: "Bearer "` is a malformed
+  credential, and an unauthenticated relay call must look unauthenticated, not malformed.
+- No new route became public, and no local route's own auth changed. This only stops a local relay
+  from discarding a credential it was already holding.
+
+**Tests.** `cloudRelayAuth.test.js` (new, registered in `backend/package.json`): the header shape,
+omission of absent fields, no-input safety, and — the regression that matters — each of the three
+relay handlers read out of `server.js` source and asserted to call `forwardedCloudAuthHeaders` with
+`extractSessionToken(req)`. Asserted against source text because the defect is an omission: a relay
+that forgets the headers still answers locally, turning the cloud's 401 into its own error body, so
+only reading the call itself catches it.
+
+**Not fixed here.** Whether this 401 is what held the shop's 13 queued changes is not established.
+Device registration failing does not by itself refuse a sync push, and bills were reaching the
+cloud throughout (`sales` 209 → 233 across two restarts on 9 Dec). The queued operations are a
+separate open item.

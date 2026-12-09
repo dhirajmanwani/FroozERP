@@ -52,6 +52,9 @@ const {
 // long-standing `x-froozerp-device-session` header, so a client that sends only the standard header
 // authenticates on the routes that already verify sessions. Same token, same verification.
 const { createRequireAuth, createAttachOptionalAuth, extractSessionToken } = require("./authMiddleware");
+// A relay that calls the cloud on the caller's behalf must carry the caller's session; see
+// backend/cloudRelayAuth.js for the 401 that taught us to build those headers in one place.
+const { forwardedCloudAuthHeaders } = require("./cloudRelayAuth");
 const { resolveOwnerBootstrapTransport } = require("./ownerBootstrapPolicy");
 const { resolveSessionSecret } = require("./sessionSecret");
 const { lockMessage, registerFailedAttempt, resolveLockState } = require("./loginLockout");
@@ -8024,10 +8027,18 @@ app.post("/api/cloud/device/register", async (req, res) => {
       company_id: req.body.company_id || configuredCompanyId || "",
       cloud_api_url: resolveCanonicalCloudConfig().cloudApiUrl,
     };
+    // The cloud keeps this route behind `requireAuth` on purpose (PUBLIC_ROUTES records why), and
+    // it is called straight after sign-in, so the caller's token is in hand. Sending the request
+    // without it made the cloud answer 401 AUTH_SESSION_REQUIRED on every sign-in.
     const result = await cloudFetchJson("/api/sync/register-device", {
       method: "POST",
       body: payload,
       timeoutMs: 12000,
+      headers: forwardedCloudAuthHeaders({
+        sessionToken: extractSessionToken(req),
+        userId: req.auth?.userId || req.body.user_id,
+        deviceId: device.device_id,
+      }),
     });
     return res.json({
       ...(result.data || {}),
@@ -8056,7 +8067,17 @@ app.get("/api/cloud/device/status", async (req, res) => {
   const branchId = req.query.branch_id || configuredBranchId;
   if (!deviceId || !userId || !branchId) return res.status(400).json({ code: "DEVICE_CONTEXT_REQUIRED", message: "user_id, device_id and branch_id are required." });
   try {
-    const result = await cloudFetchJson(`/api/device/identity?user_id=${encodeURIComponent(userId)}&device_id=${encodeURIComponent(deviceId)}&branch_id=${encodeURIComponent(branchId)}`, { timeoutMs: 10000 });
+    const result = await cloudFetchJson(
+      `/api/device/identity?user_id=${encodeURIComponent(userId)}&device_id=${encodeURIComponent(deviceId)}&branch_id=${encodeURIComponent(branchId)}`,
+      {
+        timeoutMs: 10000,
+        headers: forwardedCloudAuthHeaders({
+          sessionToken: extractSessionToken(req),
+          userId,
+          deviceId,
+        }),
+      },
+    );
     return res.json({
       ...(result.data || {}),
       httpStatus: result.status,
@@ -8105,6 +8126,11 @@ app.post("/api/cloud/device/approve", async (req, res) => {
         reason: "Owner approved this device from local FroozERP Settings.",
       },
       timeoutMs: 12000,
+      headers: forwardedCloudAuthHeaders({
+        sessionToken: extractSessionToken(req),
+        userId: req.auth?.userId || identity.user_id,
+        deviceId,
+      }),
     });
     return res.json({
       ...(result.data || {}),
