@@ -130,6 +130,9 @@ import { SALE_EDIT_CATALOG_SOURCE, buildSaleEditCatalog, failedSaleEditCatalog, 
 import { RETURN_INVOICE_DEFAULT_DAYS, buildSaleReturnDraft, filterReturnInvoices, refundPerUnit, returnInvoiceListParams, saleReturnFingerprint, saleReturnPayload } from "./local/saleReturnDraft";
 import { CHECKOUT_GATE, cartEntryFits, cartLineProblem, chargeRefusalProblem, checkoutDateReasonDialog, checkoutGateDialog, checkoutGateRefusal, describeMandiTaxPanel, describeSavedBillRefreshFailure, editLineAmount, editedBillDateTime, lotLeftAfterCart, lotTapQuantity, resolveDateOverrideReason, resolvePosBillDateTime, saleEditTotals } from "./local/posCheckout";
 import { billDateHint, counterQuantityWithUnit, invoiceCloseLabel, lotShortMessage, orderSavedText, ordersNeedCheckingText, posRateLabel, posTileStockLine, returnInvoiceOptionLabel, returnItemsText, shouldShowLotFilters } from "./local/counterScreens";
+import { billStockDateFloorMessage, resolveBillStockDateFloor } from "./local/billStockDateFloor";
+import { AUTO_PRINT_CLOSE_DELAY_MS } from "./local/silentPrinting";
+import { withProductUnits } from "./local/stockInventory";
 import { POS_LEAVE_PROMPT, shouldConfirmLeavingPos } from "./local/posLeaveGuard";
 import { POS_TAB_LIMIT, canOpenPosTab, closePosTab, emptyPosBillDraft, finishPosTab, openPosTab, parkPosTabs, parkedPosLineCount, posTabCloseQuestion, posTabLabel, posTabsLineCount, resumePosTabs, switchPosTab } from "./local/posTabs";
 import { canRetireDeviceId, normalizeMachineFingerprint, previousIdsNote, retireDeviceConfirmText, waitingIdsNote } from "./local/deviceBoxes";
@@ -260,7 +263,7 @@ import { adminWritePayload } from "./local/adminWritePayload";
 import { checkProductPhoto, imageFromTransfer, indexProductPhotos, photoForProduct, readCachedProductPhotos, shrinkProductPhoto, withProductPhoto, writeCachedProductPhotos } from "./local/productPhotos";
 import { findDuplicateProductName, isSameProduct, isServerProductId, productGlobalIdFrom, productIdentityKeys, resolveServerProductId } from "./local/productIdentity";
 import { expenseRecordStatus, expenseTotalExcludingCancelled } from "./local/expenses";
-import { MISSING_VALUE, PRODUCT_STATUS_FILTERS, PRODUCT_UNITS, filterProductMasterList, formatOptionalCount, formatOptionalMoney, formatOptionalQuantity, isActiveRecord, isLowStock, lotListEmptyMessage, lotPanelMatchesEdit, pickQuantity, pickRate, productCategoryLabel, productCountSummary, productListEmptyMessage, unitDisplayName } from "./local/productMaster";
+import { MISSING_VALUE, PRODUCT_STATUS_FILTERS, PRODUCT_UNITS, filterProductMasterList, formatOptionalCount, formatOptionalMoney, formatOptionalQuantity, isActiveRecord, isLowStock, lotListEmptyMessage, lotPanelMatchesEdit, pickQuantity, pickRate, productCategoryLabel, productCode, productCountSummary, productListEmptyMessage, unitDisplayName } from "./local/productMaster";
 import { DEFAULT_BRAND_IDENTITY, checkBrandLogo, createBrandIdentityStore, hasUnusableLogo, resolveBrandIdentity, shrinkBrandLogo } from "./local/brandIdentity";
 import { posTabFor, posTabsFor, posTileBadge, readPosTab, writePosTab } from "./local/posSections";
 import { COMBO_EDIT_REFUSAL, COMBO_IN_USE_NOTE, COMBO_KINDS, COMBO_KIND_LABELS, COMBO_RETURN_REFUSAL, COMBO_TAB_FOR_KIND, COMBO_TYPES, COMBO_TYPE_LABELS, buildComboPayload, cartItemCount, comboAvailability, comboDeletable, comboGroupTitle, comboItemProductNote, comboPickableProducts, comboStockNotifications, comboStockProblems, describeComboStockProblem, emptyComboTabMessage, comboGroupTotal, comboItemsValue, comboLineFields, comboProductsNotOnSale, comboDraftFrom, customComboPrice, customComboTag, describeCustomPricing, expandFixedCombo, findComboProduct, newComboDraft, productListRate, resolveComboAvailability, groupComboLines, isComboLine, isFixedComboLine, readCombos, repriceCustomCombo, saleHasCombos, sortCombos, suggestComboPrice, validateComboCart, validateComboDraft, COMBO_TYPE_FORM_LABELS, applyComboDraftChange, comboActiveTogglePayload, comboFieldId, comboInvalidFields, comboKindMenuLabel, comboMarginNote, comboPriceComparison, comboSectionHeading, orderComboErrors, posTabCountText } from "./local/combos";
@@ -11769,6 +11772,7 @@ function App() {
                     <DataTable
                       className="pm-table product-entry-item-table"
                       headers={[
+                        <span className="pm-num-head" key="code">Code</span>,
                         "Product",
                         "Unit",
                         <span className="pm-num-head" key="sale">Sale price</span>,
@@ -11787,6 +11791,9 @@ function App() {
                         const productNote = [productCategoryLabel(product), String(product.remarks || "").trim()].filter(Boolean).join(" · ");
                         return (
                           <tr key={product.id}>
+                            {/* The product's own number, shown at last. local/productMaster.js says
+                                why nothing had to be generated to have one. */}
+                            <td className="pm-num-cell pm-cell-strong">{productCode(product) || MISSING_VALUE}</td>
                             <td>
                               <div className="pm-product-cell">
                                 {thumbnail
@@ -11825,7 +11832,7 @@ function App() {
                       })}
                       {filteredProducts.length === 0 && (
                         <tr>
-                          <td colSpan={6 + productMoreColumnHeaders.length} className="empty-cell">
+                          <td colSpan={7 + productMoreColumnHeaders.length} className="empty-cell">
                             {productListEmptyMessage({ totalCount: products.length, search: productListSearch, filtered: productListFiltered })}
                           </td>
                         </tr>
@@ -22480,7 +22487,12 @@ function ReportsModule({ accounts = [], loadPackingStock = null, canCancelSales,
   );
 }
 
-export function StockInventoryReport({ auditEndpoint, auditUnavailableMessage = "", canManageStock, flow = null, flowDates = "", loadError = "", loadState = "idle", lots = [], onLotAction, products = [] }) {
+export function StockInventoryReport({ auditEndpoint, auditUnavailableMessage = "", canManageStock, flow = null, flowDates = "", loadError = "", loadState = "idle", lots: rawLots = [], onLotAction, products = [] }) {
+  // Every reader below says `lot.unit`, and a lot never carried one, so all of them fell into the
+  // `|| "UNIT"` bucket and the Stock tile added boxes to kilos to pieces. Resolved once here rather
+  // than at each of the eight places that ask: a tile and the table under it reading units from
+  // different sources is the summary-vs-detail split CLAUDE.md warns about.
+  const lots = useMemo(() => withProductUnits(rawLots, products), [rawLots, products]);
   const [viewMode, setViewMode] = useState(() => normalizeStockViewMode(localStorage.getItem("froozerp-stock-view-mode")));
   const [filters, setFilters] = useState(createStockFilters);
   const [sortBy, setSortBy] = useState("PRODUCT_ASC");
@@ -32830,6 +32842,18 @@ function PosBilling({ onOpenOrders = null, productPhotoIndex = null, canManualRa
       showCheckoutNotice(errorNotice("You do not have permission to change the bill date."));
       return;
     }
+    // Gate 0: a bill may not be dated before the stock it sells arrived in the shop.
+    //
+    // Asked before the back-dating prompt on purpose. The Owner should not be made to type a
+    // reason for a date the bill cannot carry, and the refusal below is more useful than the
+    // confirmation would have been: it names the fruit, the day it came in, and the one thing
+    // that fixes it. The rule, and the two silences it deliberately does not refuse on, are in
+    // local/billStockDateFloor.js.
+    const stockDateFloor = resolveBillStockDateFloor({ lines: cart, lots: inventory, billDate: selectedBillDate });
+    if (!stockDateFloor.allowed) {
+      showCheckoutNotice(errorNotice(billStockDateFloorMessage(stockDateFloor)));
+      return;
+    }
     const dateConfirmations = {};
     let dateOverrideReason = confirmations.date_override_reason || "";
     // Gate 1: a back-dated bill. "Go back" stops checkout, as Cancel did; the reason after it is
@@ -35627,6 +35651,13 @@ function InvoiceModal({ autoPrintMode = null, canCancel = false, canEdit = false
     autoPrintedRef.current = true;
     // "DEFAULT" (Checkout & Print in POS): the mode this invoice opened in, the counter's own choice.
     printWithMode(autoPrintMode === "A4" ? "A4" : autoPrintMode === "THERMAL" ? "THERMAL" : activePrintMode);
+    // ... and then this window closes itself, so the counter is back on POS for the next customer.
+    // Only ever after an *automatic* print: a bill opened from Customer Bills and printed by hand
+    // stays open, because there the window is what the person came for. The wait is explained on
+    // AUTO_PRINT_CLOSE_DELAY_MS -- `window.print()` renders from the live DOM, so the DOM does not
+    // go away in the same tick.
+    const closeTimer = window.setTimeout(() => onClose?.(), AUTO_PRINT_CLOSE_DELAY_MS);
+    return () => window.clearTimeout(closeTimer);
   }, [autoPrintMode, upiPayload, upiQrSettledFor]);
   const exportInvoicePdf = async (mode = activePrintMode, save = true) => {
     setPrintMode(mode);

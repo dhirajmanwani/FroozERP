@@ -1,0 +1,35 @@
+-- The unit a lot was actually bought in, recorded on the lot.
+--
+-- WHY THIS EXISTS. A lot's unit -- kilos, boxes, pieces -- is a fact about the day it was bought.
+-- The device did not store it at all: `local_inventory_lots` had no `unit` column, so every reader
+-- of `lot.unit` got nothing and fell into the frontend's `|| "UNIT"` fallback bucket. The owner's
+-- own screen read "Stock 916.023 UNIT" -- boxes, kilos and pieces added together into a number that
+-- was not a quantity of anything.
+--
+-- WHY THE PRODUCT'S UNIT IS NOT ENOUGH. The stopgap carried `products.unit` onto each lot in the
+-- snapshot query. That is right until a product's unit changes, and then it is wrong about history:
+-- grapes sold loose by the kilo for weeks, then packed into 500g boxes, and the moment the product
+-- was switched to BOX every old lot -- genuinely bought in kilos -- would be counted and displayed
+-- as boxes. The product's unit says what the shop sells today; only the lot can say what it bought.
+--
+-- WHY NULLABLE, AND WITH NO BACKFILL. A lot written before this migration genuinely has no recorded
+-- unit, and "not known" must stay distinguishable from a real unit rather than defaulting to one --
+-- the same rule `branch_id`, `purchase_bill_status` (migration 019) and the scope columns
+-- (migration 013) already state on this table. Backfilling `products.unit` into these rows was
+-- rejected for the reason 019 gives: there is no evidence on the device to guess from, a written
+-- guess is indistinguishable from a fact afterwards, and the guess would be exactly the stale
+-- product unit this column exists to stop. A lot with no unit of its own still falls back to its
+-- product's unit in the snapshot, where the fallback is visible as a fallback and reversible.
+--
+-- WHERE THE VALUE COMES FROM. `inventory_batches.unit` is a real cloud column and both device-facing
+-- paths publish the whole lot row -- the incremental feed
+-- (`froozerp_publish_inventory_lot_sync`, cloud migration 011) as `TO_JSONB(lot) || ...` and the
+-- reference bootstrap (`backend/syncReferenceBootstrap.js`) as `TO_JSONB(ib) || ...` -- so `unit` is
+-- already in the payloads arriving here. No backend change is needed; the device was discarding the
+-- field. An offline purchase records the unit its own GRN captured.
+--
+-- Idempotent across restarts by version-gating in apply_migration(), which skips a version already
+-- recorded APPLIED in local_schema_migrations. SQLite has no ADD COLUMN IF NOT EXISTS, so this file
+-- is not safe to run twice on its own -- the gate is what makes it idempotent, as for every other
+-- ALTER-bearing migration here (013, 019 and the rest).
+ALTER TABLE local_inventory_lots ADD COLUMN unit TEXT;

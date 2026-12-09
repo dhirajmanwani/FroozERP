@@ -13,6 +13,7 @@ import {
   lotPanelMatchesEdit,
   pickQuantity,
   pickRate,
+  productCode,
   productCountSummary,
   productInCategory,
   productListEmptyMessage,
@@ -193,4 +194,40 @@ test("the new danger text button and the item table have styles; .remove-button 
   assert.match(css, /\n\.danger-text-button \{/);
   assert.match(css, /\n\.product-entry-item-table table \{/);
   assert.match(css, /\n\.remove-button \{\n  display: grid;\n  place-items: center;\n  width: 34px;\n  height: 34px;/);
+});
+
+test("every product already carries its own number, and the list shows it", () => {
+  // The owner asked for a code to be generated for new products and for the ones he already has.
+  // Nothing is generated: a product can only be created while the cloud is reachable, the cloud
+  // stamps it with a number that never changes, and the device keeps that number as the id. The
+  // whole job was showing it.
+  assert.equal(productCode({ id: "7", product_name: "Imported apple" }), "7");
+  assert.equal(productCode({ id: 23 }), "23");
+  assert.equal(productCode({ id: "  41  " }), "41", "trimmed, and nothing more");
+  assert.equal(productCode({}), "", "a product with no id has no code to show");
+  assert.equal(productCode(null), "");
+  // CLAUDE.md: `"004"` and `4` are different entities. A code must never tidy one into the other.
+  assert.equal(productCode({ id: "004" }), "004");
+});
+
+test("searching a code finds that product and not its neighbours", () => {
+  const products = [
+    { id: "7", product_name: "Imported apple", active: true },
+    { id: "17", product_name: "Shine Muscat Grapes", active: true },
+    { id: "70", product_name: "MATIRA", active: true },
+  ];
+  const found = filterProductMasterList(products, { search: "7", status: "all" });
+  assert.deepEqual(found.map((product) => product.id), ["7"], "7 means product 7, not 17 and 70");
+
+  const stillByName = filterProductMasterList(products, { search: "matira", status: "all" });
+  assert.deepEqual(stillByName.map((product) => product.id), ["70"], "searching by name still works");
+
+  const byPartOfName = filterProductMasterList(products, { search: "grapes", status: "all" });
+  assert.deepEqual(byPartOfName.map((product) => product.id), ["17"]);
+});
+
+test("the Products table shows the code column", () => {
+  const app = readFileSync(new URL("../App.jsx", import.meta.url), "utf8");
+  assert.match(app, /key="code">Code<\/span>/, "the column header");
+  assert.match(app, /productCode\(product\) \|\| MISSING_VALUE/, "and the cell, which says — rather than blank, when there is none");
 });

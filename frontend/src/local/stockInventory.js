@@ -354,3 +354,40 @@ export const paginateLots = (rows, pageSize) => {
   const shown = Number.isInteger(size) && size > 0 ? all.slice(0, size) : all;
   return { shown, total: all.length, truncated: shown.length < all.length };
 };
+
+/**
+ * Lots with their product's unit filled in.
+ *
+ * A lot never carried one. The device's snapshot emitted the product's name, its minimum stock and
+ * its rate, but not the unit it is counted in, so every reader of `lot.unit` on the Stock
+ * Inventory screen got nothing and fell through to the `|| "UNIT"` bucket. The Stock tile then
+ * added boxes to kilos to pieces and reported one number -- "916.023 UNIT" -- that was not a
+ * quantity of anything, while the Sold tile beside it, fed from somewhere that does carry units,
+ * correctly read "58 Box - 61.615 Kg - 7 Piece".
+ *
+ * `local_db.rs` now emits `unit` on each lot, which is the real fix. This resolves it a second
+ * way, from the product list the screen already holds, so a lot that arrived before that change --
+ * or from a cloud that sends no unit -- is still counted in the right pile instead of poisoning
+ * the total. A lot that names a unit keeps its own; nothing here overrides what a lot states.
+ *
+ * Resolved once, for the whole screen, rather than at each of the eight places that read
+ * `lot.unit`: a tile and the table under it reading units from different sources is exactly the
+ * summary-vs-detail split CLAUDE.md warns about.
+ */
+export const withProductUnits = (lots = [], products = []) => {
+  const list = Array.isArray(lots) ? lots : [];
+  const productList = Array.isArray(products) ? products : [];
+  if (list.length === 0 || productList.length === 0) return list;
+  const unitById = new Map();
+  for (const product of productList) {
+    const key = canonicalInventoryId(product?.id);
+    const unit = String(product?.unit ?? "").trim();
+    if (key && unit) unitById.set(key, unit);
+  }
+  if (unitById.size === 0) return list;
+  return list.map((lot) => {
+    if (String(lot?.unit ?? "").trim()) return lot;
+    const unit = unitById.get(canonicalInventoryId(lot?.product_id));
+    return unit ? { ...lot, unit } : lot;
+  });
+};
