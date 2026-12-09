@@ -126,9 +126,29 @@ const matchesStatus = (product, status) => {
   return true;
 };
 
+/**
+ * The number this product is known by.
+ *
+ * The owner asked for "har product ka code system apne aap generate kare ... abhi jo existing he
+ * uske b". Every product already has one and always did: a product can only be created while the
+ * cloud is reachable (there is no offline create path -- `SYNC_ENTITY_TYPES` carries no product),
+ * so the cloud stamps each one with a number of its own that never changes and is never reused,
+ * and the device stores that same number as the product's id. Nothing had to be generated. It was
+ * simply never shown.
+ *
+ * Returned as the opaque string it is, trimmed and nothing more. `Number()` on an id is what
+ * `CLAUDE.md` forbids -- `"004"` and `4` are different entities -- and a code is the one place a
+ * person would be most tempted to tidy one into the other.
+ */
+export const productCode = (product) => String(product?.id ?? "").trim();
+
 // Same fields the list searched before, so a search that found a product still finds it.
+//
+// The code is matched whole, not as a substring: typing "7" means product 7, and a list that also
+// offered 7, 17, 27 and 70 would be worse than no code search at all.
 const matchesSearch = (product, searchText) => {
   if (!searchText) return true;
+  if (productCode(product).toLowerCase() === searchText) return true;
   return [
     product.product_name,
     product.category_name,
