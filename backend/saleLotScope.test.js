@@ -157,7 +157,11 @@ test("a stored conflict on a new bill is judged again, and the new outcome repla
   const store = client.statements.find(({ sql }) => /INSERT INTO sync_processed_operations/i.test(sql));
   assert.ok(store, "the new outcome is stored");
   assert.match(store.sql, /DO UPDATE SET/i);
-  assert.match(store.sql, /WHERE sync_processed_operations\.result_status = 'conflict'/i, "only a stored conflict can be replaced");
+  assert.match(
+    store.sql,
+    /WHERE sync_processed_operations\.result_status IN \('conflict', 'rejected'\)/i,
+    "only a stored refusal can be replaced; an accepted row never is"
+  );
 });
 
 test("a stored conflict on an edit or a cancel keeps its stored answer", async () => {
