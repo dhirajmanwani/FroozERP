@@ -268,7 +268,7 @@ import { expenseRecordStatus, expenseTotalExcludingCancelled } from "./local/exp
 import { MISSING_VALUE, PRODUCT_STATUS_FILTERS, PRODUCT_UNITS, filterProductMasterList, formatOptionalCount, formatOptionalMoney, formatOptionalQuantity, isActiveRecord, isLowStock, lotListEmptyMessage, lotPanelMatchesEdit, pickQuantity, pickRate, codeListPages, productCategoryLabel, productCode, productCodeListText, productCountSummary, productListEmptyMessage, unitDisplayName } from "./local/productMaster";
 import { DEFAULT_BRAND_IDENTITY, checkBrandLogo, createBrandIdentityStore, hasUnusableLogo, resolveBrandIdentity, shrinkBrandLogo } from "./local/brandIdentity";
 import { posTabFor, posTabsFor, posTileBadge, readPosTab, writePosTab } from "./local/posSections";
-import { COMBO_EDIT_REFUSAL, COMBO_IN_USE_NOTE, COMBO_KINDS, COMBO_KIND_LABELS, COMBO_RETURN_REFUSAL, COMBO_TAB_FOR_KIND, COMBO_TYPES, COMBO_TYPE_LABELS, buildComboPayload, cartItemCount, comboAvailability, comboDeletable, comboGroupTitle, comboItemProductNote, comboPickableProducts, comboStockNotifications, comboStockProblems, describeComboStockProblem, emptyComboTabMessage, comboGroupTotal, comboItemsValue, comboLineFields, comboProductsNotOnSale, comboDraftFrom, customComboPrice, customComboTag, describeCustomPricing, expandFixedCombo, findComboProduct, newComboDraft, productListRate, resolveComboAvailability, groupComboLines, isComboLine, isFixedComboLine, readCombos, repriceCustomCombo, saleHasCombos, sortCombos, suggestComboPrice, validateComboCart, validateComboDraft, COMBO_TYPE_FORM_LABELS, applyComboDraftChange, comboActiveTogglePayload, comboFieldId, comboInvalidFields, comboKindMenuLabel, comboMarginNote, comboPriceComparison, comboSectionHeading, orderComboErrors, posTabCountText } from "./local/combos";
+import { COMBO_EDIT_REFUSAL, COMBO_IN_USE_NOTE, COMBO_KINDS, COMBO_KIND_LABELS, COMBO_RETURN_REFUSAL, COMBO_TAB_FOR_KIND, COMBO_TYPES, COMBO_TYPE_LABELS, buildComboPayload, cartItemCount, comboAvailability, comboDeletable, comboGroupTitle, comboItemProductNote, comboPickableProducts, comboStockNotifications, comboStockProblems, describeComboStockProblem, emptyComboTabMessage, comboGroupTotal, comboItemsValue, comboLineFields, comboProductsNotOnSale, comboDraftFrom, customComboPrice, customComboTag, describeCustomPricing, expandFixedCombo, findComboProduct, newComboDraft, productListRate, resolveComboAvailability, groupComboLines, isComboLine, isFixedComboLine, readCombos, repriceCustomCombo, saleHasCombos, sortCombos, suggestComboPrice, validateComboCart, validateComboDraft, COMBO_TYPE_FORM_LABELS, applyComboDraftChange, comboActiveTogglePayload, comboFieldId, comboInvalidFields, comboKindMenuLabel, comboMarginNote, comboPriceComparison, comboSectionHeading, NEW_COMBO_ACTIONS, newComboActionHint, orderComboErrors, posTabCountText } from "./local/combos";
 import { PACKING_PAYMENT_MODES, PACKING_QUICK_START_TYPES, PACKING_SIZE_LABELS, PACKING_SIZE_NAMES, advancePackingPurchaseLine, applyPackingToPurchaseLine, backPackingDrill, buildPackingAdjustmentPayload, checkPackingNodeForm, newPackingPurchaseClientRef, packingSetupStart, startPackingNodeForm, buildPackingPurchasePayload, buildPackingSetupPayload, buildSalePackingUsage, createPackingDrill, createPackingPurchaseLine, createPackingSetupDraft, enterPackingDrill, packingCostOf, packingDrillView, packingEmptyPickerMessage, packingManageView, packingPurchaseDraftTotal, packingPurchaseLineAmount, packingQuickStartOffered, packingSetupChoices, packingSetupPickRow, packingDeletable, PACKING_IN_USE_NOTE, packingPathLabel, packingShortageNotifications, packingShortages, packingSizeLabel, readPackingCatalogue, resolvePackAvailability, PACKING_STATE_WORDS, packingAddHereLabel, packingCountAfter, packingHasPickableSize, applyPackingToTransferLine, buildPackingTransferPayload, changePackingTransferFrom, createPackingTransferDraft, createPackingTransferLine, packingCatalogueAtShop, packingMovementText, packingShopName, packingShopPlace, packingTransferDestinations, packingTransferDoneText, packingTransferLineView, packingTransferOffered, packingTransferSummary, PACKING_TRANSFER_NOTE_MAX, readPackingShops } from "./local/froozPack";
 import { XLSX_MIME, buildReportWorkbook, renderXlsx, reportWorkbookHasContent, reportXlsxFileName } from "./local/reportXlsx";
 import { createPurchaseSubmissionTracker } from "./local/purchaseSubmission";
@@ -18773,8 +18773,10 @@ function CombosModule({ canManage = false, desiredMargin = "", onSaved, saleRate
     });
   };
 
-  const startNew = () => {
-    setDraft(newComboDraft({ kind: "COMBO_OFFER", desiredMargin: targetMargin }));
+  // The kind is chosen before the form opens, so it comes up already being the thing that was
+  // asked for. It used to always start as an Offer whatever the owner meant to make.
+  const startNew = (kind) => {
+    setDraft(newComboDraft({ kind, desiredMargin: targetMargin }));
     setPackPicking(false);
     setMarginTouched(false);
     setAttempted(false);
@@ -18971,7 +18973,25 @@ function CombosModule({ canManage = false, desiredMargin = "", onSaved, saleRate
         title="PEP Menu"
         subtitle="Juices, The Cutting, gift hampers and combo offers, made from your fruits and sold at one price. Each shows on its own POS tab: Bar by PEP, PEP Presents or PEP Drops."
         actions={canManage && !unavailableReason && !failed && !draft && !removal
-          ? <button className="primary-button" disabled={firstLoad} type="button" onClick={startNew}><Icon name="add" size={16} />Add combo</button>
+          ? (
+            <>
+              {/* Four buttons, not one that says "Add combo": a juice, a cutting bowl, a hamper and
+                  an offer are the things a shop makes, and "combo" is this code's word for all
+                  four. local/combos.js says why the kind is chosen before the form opens. */}
+              {NEW_COMBO_ACTIONS.map((action, index) => (
+                <button
+                  className={index === 0 ? "primary-button" : "secondary-button"}
+                  disabled={firstLoad}
+                  key={action.kind}
+                  onClick={() => startNew(action.kind)}
+                  title={newComboActionHint(action.kind)}
+                  type="button"
+                >
+                  <Icon name="add" size={16} />{action.label}
+                </button>
+              ))}
+            </>
+          )
           : null}
       >
         {unavailableReason ? (
@@ -19047,11 +19067,15 @@ function CombosModule({ canManage = false, desiredMargin = "", onSaved, saleRate
                         <p className="form-note">Only fruits with stock are listed. A fruit with no stock appears here again once it arrives.</p>
                       </fieldset>
                       <fieldset className="combo-items combo-packing" disabled={disabled}>
-                        <legend>Packing it goes out in</legend>
+                        {/* "Optional" on the legend, not only in the note below it: the owner named
+                            this box as the part of the form he could not follow, and a fieldset that
+                            does not say it can be left alone reads as one more thing that must be
+                            filled before the juice can exist. */}
+                        <legend>Packing it goes out in — optional</legend>
                         {!Array.isArray(draft.packing) && (
                           <p className="form-note">This combo's packing was not sent with it, so saving leaves its packing as it is. Adding packing here replaces it.</p>
                         )}
-                        {packing.status !== "failed" && draftPacking.length === 0 && Array.isArray(draft.packing) && <p className="form-note">No packing. Add the box, basket or bottle one combo goes out in, so POS counts it off when it sells.</p>}
+                        {packing.status !== "failed" && draftPacking.length === 0 && Array.isArray(draft.packing) && <p className="form-note">No packing chosen, and none is needed — this saves and sells either way. Add the box, basket or bottle only if you want PEP Pack to count one off each time this sells.</p>}
                         {draftPacking.length > 0 && (
                           <div aria-hidden="true" className="combo-item-row combo-row-head">
                             <span>Packing (PEP Pack)</span>
@@ -19167,7 +19191,7 @@ function CombosModule({ canManage = false, desiredMargin = "", onSaved, saleRate
               <div className="discount-block combo-empty">
                 <p className="cart-empty">
                   {canManage
-                    ? "No combos yet. Press Add combo to make a juice, a cutting bowl, a gift hamper or an offer. Each shows on its own POS tab."
+                    ? "Nothing on the menu yet. Press New juice, New cutting bowl, New gift hamper or New offer above. Each one shows on its own POS tab."
                     : "No combos yet."}
                 </p>
               </div>
@@ -19182,7 +19206,7 @@ function CombosModule({ canManage = false, desiredMargin = "", onSaved, saleRate
                   <DataTable className="pm-table combo-table" headers={["Combo", "Price", "Items", "Status", ""]}>
                     {firstLoad && <tr><td className="empty-cell" colSpan={5}>Loading combos…</td></tr>}
                     {!firstLoad && rows.length === 0 && (
-                      <tr><td className="empty-cell" colSpan={5}>{canManage ? "Nothing here yet. Press Add combo to make one." : "Nothing here yet."}</td></tr>
+                      <tr><td className="empty-cell" colSpan={5}>{canManage ? "Nothing here yet. Use the buttons above to make one." : "Nothing here yet."}</td></tr>
                     )}
                     {rows.map((combo) => {
                       const offSale = comboProductsNotOnSale(combo, products);

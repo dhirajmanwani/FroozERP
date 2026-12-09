@@ -1240,3 +1240,32 @@ export const emptyComboTabMessage = ({ nothingHere = "", elsewhere = [] } = {}) 
   }
   return `${nothingHere} The Owner or an Admin adds them in PEP Menu. One just saved reaches this computer with the next sync: press Sync now, then open POS again.`;
 };
+
+/**
+ * The buttons that start a new menu item, in the shop's own words.
+ *
+ * There used to be one button, "Add combo", and it always started an *Offer* — so the owner
+ * pressed it meaning to make a juice, got a form set to something else, and had to find the kind
+ * box and change it before anything else made sense. His words: "upr add combo krk aa rha toh
+ * smjh nhi aa rha tha."
+ *
+ * "Combo" is this file's word, not the shop's. Nobody walks to the counter to make a combo; they
+ * make a juice, a cutting bowl, a hamper, an offer. So the choice is made before the form opens,
+ * in those words, and the form comes up already being the thing that was asked for.
+ *
+ * Ordered by how often a fruit shop makes them, not by the order of the enum.
+ */
+export const NEW_COMBO_ACTIONS = Object.freeze([
+  Object.freeze({ kind: "JUICE", label: "New juice" }),
+  Object.freeze({ kind: "THE_CUTTING", label: "New cutting bowl" }),
+  Object.freeze({ kind: "GIFTING", label: "New gift hamper" }),
+  Object.freeze({ kind: "COMBO_OFFER", label: "New offer" }),
+]);
+
+/** "New juice — sells on Bar by PEP", for the button's title: where it will appear, before it exists. */
+export const newComboActionHint = (kind) => {
+  const action = NEW_COMBO_ACTIONS.find((entry) => entry.kind === upper(kind));
+  if (!action) return "";
+  const tab = comboKindTabLabel(kind);
+  return tab ? `${action.label} — sells on ${tab}` : action.label;
+};

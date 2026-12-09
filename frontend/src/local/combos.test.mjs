@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { readFileSync } from "node:fs";
+import { COMBO_KINDS, NEW_COMBO_ACTIONS, newComboActionHint } from "./combos.js";
 import {
   COMBO_IN_USE_NOTE,
   comboDeletable,
@@ -775,4 +777,39 @@ test("a POS combo tab shows a count only once combos loaded; PEP Market counts i
   assert.equal(posTabCountText({ productsTab: false, comboCount: 3, combosReady: true }), "3");
   assert.equal(posTabCountText({ productsTab: true, productCount: 12, combosReady: false }), "12");
   assert.equal(posTabCountText({ productsTab: true, productCount: 12, comboCount: 1, combosReady: true }), "13");
+});
+
+test("the menu is started in the shop's words, not in this file's", () => {
+  // "Add combo" opened a form already set to COMBO_OFFER, so an owner who meant to make a juice
+  // had to find the kind box and change it before anything else made sense.
+  assert.deepEqual(
+    NEW_COMBO_ACTIONS.map((action) => action.kind),
+    ["JUICE", "THE_CUTTING", "GIFTING", "COMBO_OFFER"],
+    "ordered by how often a fruit shop makes them",
+  );
+  assert.deepEqual(
+    NEW_COMBO_ACTIONS.map((action) => action.label),
+    ["New juice", "New cutting bowl", "New gift hamper", "New offer"],
+  );
+  for (const action of NEW_COMBO_ACTIONS) {
+    assert.ok(COMBO_KINDS.includes(action.kind), `${action.kind} must be a real kind`);
+    assert.doesNotMatch(action.label.toLowerCase(), /combo/, "nobody walks to the counter to make a combo");
+  }
+});
+
+test("each button says where the thing it makes will appear", () => {
+  assert.equal(newComboActionHint("JUICE"), "New juice — sells on Bar by PEP");
+  assert.equal(newComboActionHint("GIFTING"), "New gift hamper — sells on PEP Presents");
+  assert.match(newComboActionHint("THE_CUTTING"), /^New cutting bowl — sells on /);
+  assert.equal(newComboActionHint("NOT_A_KIND"), "");
+  assert.equal(newComboActionHint(""), "");
+});
+
+test("the PEP Menu screen uses them, and the kind is chosen before the form opens", () => {
+  const app = readFileSync(new URL("../App.jsx", import.meta.url), "utf8");
+  assert.match(app, /NEW_COMBO_ACTIONS\.map\(/, "four buttons, not one");
+  assert.match(app, /const startNew = \(kind\) => \{/, "the form opens as the thing that was asked for");
+  assert.doesNotMatch(app, /newComboDraft\(\{ kind: "COMBO_OFFER"/, "it must not default to an offer any more");
+  assert.doesNotMatch(app, />Add combo</, "the word the owner could not follow is gone from the button");
+  assert.match(app, /Packing it goes out in — optional/, "the box he could not follow says it can be left alone");
 });
