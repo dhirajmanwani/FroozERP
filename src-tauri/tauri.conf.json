@@ -19,7 +19,8 @@
         "minHeight": 520,
         "visible": false,
         "center": true,
-        "maximized": true
+        "maximized": true,
+        "additionalBrowserArgs": "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection --kiosk-printing"
       }
     ],
     "security": {

@@ -131,6 +131,7 @@ import { RETURN_INVOICE_DEFAULT_DAYS, buildSaleReturnDraft, filterReturnInvoices
 import { CHECKOUT_GATE, cartEntryFits, cartLineProblem, chargeRefusalProblem, checkoutDateReasonDialog, checkoutGateDialog, checkoutGateRefusal, describeMandiTaxPanel, describeSavedBillRefreshFailure, editLineAmount, editedBillDateTime, lotLeftAfterCart, lotTapQuantity, resolveDateOverrideReason, resolvePosBillDateTime, saleEditTotals } from "./local/posCheckout";
 import { billDateHint, counterQuantityWithUnit, invoiceCloseLabel, lotShortMessage, orderSavedText, ordersNeedCheckingText, posRateLabel, posTileStockLine, returnInvoiceOptionLabel, returnItemsText, shouldShowLotFilters } from "./local/counterScreens";
 import { billStockDateFloorMessage, resolveBillStockDateFloor } from "./local/billStockDateFloor";
+import { AUTO_PRINT_CLOSE_DELAY_MS } from "./local/silentPrinting";
 import { POS_LEAVE_PROMPT, shouldConfirmLeavingPos } from "./local/posLeaveGuard";
 import { POS_TAB_LIMIT, canOpenPosTab, closePosTab, emptyPosBillDraft, finishPosTab, openPosTab, parkPosTabs, parkedPosLineCount, posTabCloseQuestion, posTabLabel, posTabsLineCount, resumePosTabs, switchPosTab } from "./local/posTabs";
 import { canRetireDeviceId, normalizeMachineFingerprint, previousIdsNote, retireDeviceConfirmText, waitingIdsNote } from "./local/deviceBoxes";
@@ -35640,6 +35641,13 @@ function InvoiceModal({ autoPrintMode = null, canCancel = false, canEdit = false
     autoPrintedRef.current = true;
     // "DEFAULT" (Checkout & Print in POS): the mode this invoice opened in, the counter's own choice.
     printWithMode(autoPrintMode === "A4" ? "A4" : autoPrintMode === "THERMAL" ? "THERMAL" : activePrintMode);
+    // ... and then this window closes itself, so the counter is back on POS for the next customer.
+    // Only ever after an *automatic* print: a bill opened from Customer Bills and printed by hand
+    // stays open, because there the window is what the person came for. The wait is explained on
+    // AUTO_PRINT_CLOSE_DELAY_MS -- `window.print()` renders from the live DOM, so the DOM does not
+    // go away in the same tick.
+    const closeTimer = window.setTimeout(() => onClose?.(), AUTO_PRINT_CLOSE_DELAY_MS);
+    return () => window.clearTimeout(closeTimer);
   }, [autoPrintMode, upiPayload, upiQrSettledFor]);
   const exportInvoicePdf = async (mode = activePrintMode, save = true) => {
     setPrintMode(mode);
