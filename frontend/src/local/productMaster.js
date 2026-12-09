@@ -217,3 +217,46 @@ export const lotPanelMatchesEdit = ({ editingProductId = null, editingProductKey
     : productIdentityKeys({ id: editingProductId });
   return isSameProduct(lotPanelProduct, keys);
 };
+
+/**
+ * The product list as plain text, for pasting into WhatsApp or a notepad.
+ *
+ * Asked for right after the Code column landed: "product k code ki list chahiye ho toh? vo b hona
+ * chahiye." A code nobody can carry out of the screen is a code nobody uses.
+ *
+ * Text rather than a file on purpose. It is the one format that reaches every place a shopkeeper
+ * actually wants it -- the shop's WhatsApp group, a note on the phone, a printout from Notepad --
+ * with nothing to install and nothing to open. The price list on the dashboard already works this
+ * way, and this follows it so the two read alike.
+ *
+ * Takes the products it is given, which is the filtered list the person is looking at: a search for
+ * "juice" copies the juices, not all fifty-four. What you see is what you get is the whole point.
+ *
+ * Codes are padded to a common width so the names line up in a monospaced paste, and the list is
+ * ordered by code, because a list you read to look something up is ordered by the thing you look
+ * it up by. A product with no code (which should not happen, but silence is not a crash) is listed
+ * last under a dash rather than dropped -- a missing product is harder to notice than an odd one.
+ */
+export const productCodeListText = (products = [], { title = "Product codes" } = {}) => {
+  const rows = (Array.isArray(products) ? products : []).map((product) => ({
+    code: productCode(product),
+    name: String(product?.product_name ?? "").trim() || "Unnamed product",
+    unit: unitDisplayName(product?.unit),
+  }));
+  if (rows.length === 0) return "";
+  rows.sort((left, right) => {
+    if (!left.code) return 1;
+    if (!right.code) return -1;
+    const byNumber = Number(left.code) - Number(right.code);
+    // Numeric where both are numbers, and by text otherwise: an id is an opaque string and a shop
+    // that ever carries a non-numeric one must still get a stable, readable order.
+    if (Number.isFinite(byNumber) && byNumber !== 0) return byNumber;
+    return left.code.localeCompare(right.code, undefined, { numeric: true });
+  });
+  const width = rows.reduce((longest, row) => Math.max(longest, row.code.length), 1);
+  const lines = rows.map((row) => {
+    const code = (row.code || "-").padStart(width, " ");
+    return `${code}  ${row.name}${row.unit ? ` (${row.unit})` : ""}`;
+  });
+  return [`${title} (${rows.length})`, "", ...lines].join("\n");
+};
