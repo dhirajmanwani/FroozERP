@@ -8317,7 +8317,7 @@ fn load_reference_snapshot_at(
                         l.opening_date, l.opening_qty, l.sold_qty, l.adjusted_qty, l.balance_qty, l.cost_rate, l.sale_rate,
                         l.status, l.remarks, l.created_at, l.updated_at, l.purchase_bill_status,
                         l.branch_id, l.company_id, l.operational_location_id,
-                        p.minimum_stock
+                        p.minimum_stock, p.unit
                  FROM local_inventory_lots l
                  LEFT JOIN local_products p ON p.id = l.product_id
                  WHERE l.deleted_at IS NULL
@@ -8372,6 +8372,13 @@ fn load_reference_snapshot_at(
                     // dashboard stops applying a flat 5 to every product. Option on purpose: a
                     // product with no minimum set is `null`, not 0 and not 5.
                     "minimum_stock": row.get::<_, Option<f64>>(22)?,
+                    // The product's unit, carried on each of its lots. Without it every lot fell
+                    // into the frontend's `|| "UNIT"` fallback bucket, so the Stock tile added
+                    // boxes to kilos to pieces and showed one number -- "916.023 UNIT" -- that was
+                    // not a quantity of anything. Option on purpose: a lot whose product this
+                    // device has not pulled yet genuinely has no unit, and "not known" must stay
+                    // distinguishable from a real unit rather than defaulting to one.
+                    "unit": row.get::<_, Option<String>>(23)?,
                 }))
             })
             .map_err(to_error)?;

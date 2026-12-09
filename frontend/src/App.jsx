@@ -132,6 +132,7 @@ import { CHECKOUT_GATE, cartEntryFits, cartLineProblem, chargeRefusalProblem, ch
 import { billDateHint, counterQuantityWithUnit, invoiceCloseLabel, lotShortMessage, orderSavedText, ordersNeedCheckingText, posRateLabel, posTileStockLine, returnInvoiceOptionLabel, returnItemsText, shouldShowLotFilters } from "./local/counterScreens";
 import { billStockDateFloorMessage, resolveBillStockDateFloor } from "./local/billStockDateFloor";
 import { AUTO_PRINT_CLOSE_DELAY_MS } from "./local/silentPrinting";
+import { withProductUnits } from "./local/stockInventory";
 import { POS_LEAVE_PROMPT, shouldConfirmLeavingPos } from "./local/posLeaveGuard";
 import { POS_TAB_LIMIT, canOpenPosTab, closePosTab, emptyPosBillDraft, finishPosTab, openPosTab, parkPosTabs, parkedPosLineCount, posTabCloseQuestion, posTabLabel, posTabsLineCount, resumePosTabs, switchPosTab } from "./local/posTabs";
 import { canRetireDeviceId, normalizeMachineFingerprint, previousIdsNote, retireDeviceConfirmText, waitingIdsNote } from "./local/deviceBoxes";
@@ -22486,7 +22487,12 @@ function ReportsModule({ accounts = [], loadPackingStock = null, canCancelSales,
   );
 }
 
-export function StockInventoryReport({ auditEndpoint, auditUnavailableMessage = "", canManageStock, flow = null, flowDates = "", loadError = "", loadState = "idle", lots = [], onLotAction, products = [] }) {
+export function StockInventoryReport({ auditEndpoint, auditUnavailableMessage = "", canManageStock, flow = null, flowDates = "", loadError = "", loadState = "idle", lots: rawLots = [], onLotAction, products = [] }) {
+  // Every reader below says `lot.unit`, and a lot never carried one, so all of them fell into the
+  // `|| "UNIT"` bucket and the Stock tile added boxes to kilos to pieces. Resolved once here rather
+  // than at each of the eight places that ask: a tile and the table under it reading units from
+  // different sources is the summary-vs-detail split CLAUDE.md warns about.
+  const lots = useMemo(() => withProductUnits(rawLots, products), [rawLots, products]);
   const [viewMode, setViewMode] = useState(() => normalizeStockViewMode(localStorage.getItem("froozerp-stock-view-mode")));
   const [filters, setFilters] = useState(createStockFilters);
   const [sortBy, setSortBy] = useState("PRODUCT_ASC");

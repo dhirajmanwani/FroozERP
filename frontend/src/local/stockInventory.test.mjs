@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import test from "node:test";
+import { withProductUnits } from "./stockInventory.js";
 import {
   InventoryResponseContractError,
   STOCK_FILTER_DEFAULTS,
@@ -230,4 +231,50 @@ test("default filters never empty a populated in-stock fixture", () => {
   const survivors = lots.filter((lot) => Number(lot.balance_qty) > 0);
   assert.equal(survivors.length, lots.length, "default filters must not hide in-stock lots");
   assert.equal(groupInventoryLotsByProduct(survivors).size, 17);
+});
+
+test("a lot is counted in its product's unit, not in a nameless bucket", () => {
+  const lots = [
+    { id: "L-1", product_id: "7", balance_qty: 12.5 },
+    { id: "L-2", product_id: "9", balance_qty: 40 },
+  ];
+  const products = [{ id: "7", unit: "KG" }, { id: "9", unit: "BOX" }];
+  const resolved = withProductUnits(lots, products);
+  assert.deepEqual(resolved.map((lot) => lot.unit), ["KG", "BOX"]);
+  // The Stock tile added these two together and reported "52.5 UNIT", which is not a quantity of
+  // anything -- 12.5 kilos and 40 boxes have no sum.
+});
+
+test("a lot that states its own unit keeps it", () => {
+  // The device will carry each lot's own purchased unit in time; until then this fills the gap.
+  // When it does arrive, this must not overwrite it -- a lot bought in kilos stays in kilos even
+  // after its product is switched to boxes, which is the whole reason the lot's own unit matters.
+  const resolved = withProductUnits(
+    [{ id: "L-1", product_id: "7", unit: "KG" }],
+    [{ id: "7", unit: "BOX" }],
+  );
+  assert.equal(resolved[0].unit, "KG");
+});
+
+test("nothing is invented when there is nothing to resolve from", () => {
+  assert.deepEqual(withProductUnits([], [{ id: "7", unit: "KG" }]), []);
+  const unknownProduct = withProductUnits([{ id: "L-1", product_id: "99" }], [{ id: "7", unit: "KG" }]);
+  assert.equal(unknownProduct[0].unit, undefined, "a product this device has not pulled gives no unit");
+  const blankUnit = withProductUnits([{ id: "L-1", product_id: "7" }], [{ id: "7", unit: "   " }]);
+  assert.equal(blankUnit[0].unit, undefined, "a blank unit is not a unit");
+  assert.deepEqual(withProductUnits(null, null), []);
+});
+
+test("product ids are matched canonically", () => {
+  // CLAUDE.md: `"004"` and `4` are different entities, and this is a join.
+  const padded = withProductUnits([{ id: "L-1", product_id: "004" }], [{ id: "4", unit: "KG" }]);
+  assert.equal(padded[0].unit, undefined, "a different entity supplies no unit");
+  const spaced = withProductUnits([{ id: "L-1", product_id: " 7 " }], [{ id: "7", unit: "KG" }]);
+  assert.equal(spaced[0].unit, "KG");
+});
+
+test("the Stock Inventory screen resolves units once, for every reader", () => {
+  const app = fs.readFileSync(new URL("../App.jsx", import.meta.url), "utf8");
+  assert.match(app, /lots: rawLots = \[\]/, "the raw prop is renamed so nothing reads it by accident");
+  assert.match(app, /withProductUnits\(rawLots, products\)/);
 });
