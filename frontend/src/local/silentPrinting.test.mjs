@@ -6,6 +6,7 @@ import {
   DESKTOP_BROWSER_ARGS,
   KIOSK_PRINTING_ARG,
   WRY_DEFAULT_BROWSER_ARGS,
+  goesThroughPdfViewer,
   keepsWryDefaults,
   printsWithoutDialog,
 } from "./silentPrinting.js";
@@ -70,4 +71,27 @@ test("an automatic print closes the bill window; a hand print does not", () => {
     /onClose/,
     "printWithMode must not close anything; only the automatic print does",
   );
+});
+
+test("A4 leaves the app; everything else prints from this window", () => {
+  assert.equal(goesThroughPdfViewer("A4"), true);
+  assert.equal(goesThroughPdfViewer("a4"), true);
+  assert.equal(goesThroughPdfViewer("  A4 "), true);
+  assert.equal(goesThroughPdfViewer("THERMAL"), false);
+  assert.equal(goesThroughPdfViewer("DEFAULT"), false);
+  assert.equal(goesThroughPdfViewer(""), false);
+  assert.equal(goesThroughPdfViewer(null), false);
+});
+
+test("the A4 button is routed through the PDF reader, and only on the desktop", () => {
+  const app = fs.readFileSync(new URL("../App.jsx", import.meta.url), "utf8");
+  assert.match(
+    app,
+    /if \(goesThroughPdfViewer\(mode\) && isDesktopShell\(\)\) \{\s*printA4ViaPdfViewer\(\);/,
+    "kiosk printing is a desktop switch; a browser build still gets its own dialog and must keep it",
+  );
+  assert.match(app, /stage_pdf_for_printing/, "the bill is written out before it is opened");
+  assert.match(app, /openPath\(path\)/, "and handed to whatever Windows opens PDFs with");
+  // The thermal path must stay exactly as it was: that is the one press this all exists to protect.
+  assert.match(app, /withDocumentTitle\(invoiceFileName\(\), \(\) => setTimeout\(\(\) => window\.print\(\), 100\)\)/);
 });

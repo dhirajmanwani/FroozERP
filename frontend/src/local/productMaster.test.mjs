@@ -14,6 +14,7 @@ import {
   pickQuantity,
   pickRate,
   productCode,
+  codeListPages,
   productCodeListText,
   productCountSummary,
   productInCategory,
@@ -277,4 +278,33 @@ test("the Products screen offers the list and copies only what is filtered", () 
   assert.match(app, /Copy code list/, "the button");
   assert.match(app, /productCodeListText\(filteredProducts/, "it copies the filtered list, not every product");
   assert.match(app, /clipboard refused the text/, "a copy that did nothing must say so");
+});
+
+test("the code list is split into pages without losing a line", () => {
+  const text = ["Product codes (5)", "", "1  A", "2  B", "3  C", "4  D", "5  E"].join("\n");
+  const pages = codeListPages(text, 3);
+  assert.equal(pages.length, 3);
+  assert.deepEqual(pages[0], ["Product codes (5)", "", "1  A"]);
+  assert.deepEqual(pages[2], ["5  E"]);
+  // Every line that went in comes out, in order: a list that quietly drops its last four products
+  // is worse than one that needs a second sheet.
+  assert.deepEqual(pages.flat(), text.split("\n"));
+});
+
+test("page splitting survives silly inputs rather than looping or crashing", () => {
+  assert.deepEqual(codeListPages(""), []);
+  assert.deepEqual(codeListPages(), []);
+  assert.deepEqual(codeListPages(null), []);
+  assert.equal(codeListPages("a\nb\nc", 0).length, 3, "a page of no lines is treated as one line");
+  assert.equal(codeListPages("a\nb\nc", -5).length, 3);
+  assert.equal(codeListPages("a\nb\nc", 99).length, 1);
+});
+
+test("the Products screen can print the list as well as copy it", () => {
+  const app = readFileSync(new URL("../App.jsx", import.meta.url), "utf8");
+  assert.match(app, /Print codes/, "the button");
+  assert.match(app, /codeListPages\(text,/, "it paginates rather than writing off the page");
+  assert.match(app, /stage_pdf_for_printing/, "it goes out through the PDF reader, not this window");
+  assert.match(app, /doc\.setFont\("courier"/, "monospaced, because the codes are padded to line up");
+  assert.match(app, /Copy code list still works/, "a failure names the other way out");
 });

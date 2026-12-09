@@ -131,7 +131,7 @@ import { RETURN_INVOICE_DEFAULT_DAYS, buildSaleReturnDraft, filterReturnInvoices
 import { CHECKOUT_GATE, cartEntryFits, cartLineProblem, chargeRefusalProblem, checkoutDateReasonDialog, checkoutGateDialog, checkoutGateRefusal, describeMandiTaxPanel, describeSavedBillRefreshFailure, editLineAmount, editedBillDateTime, lotLeftAfterCart, lotTapQuantity, resolveDateOverrideReason, resolvePosBillDateTime, saleEditTotals } from "./local/posCheckout";
 import { billDateHint, counterQuantityWithUnit, invoiceCloseLabel, lotShortMessage, orderSavedText, ordersNeedCheckingText, posRateLabel, posTileStockLine, returnInvoiceOptionLabel, returnItemsText, shouldShowLotFilters } from "./local/counterScreens";
 import { billStockDateFloorMessage, resolveBillStockDateFloor } from "./local/billStockDateFloor";
-import { AUTO_PRINT_CLOSE_DELAY_MS } from "./local/silentPrinting";
+import { AUTO_PRINT_CLOSE_DELAY_MS, PDF_VIEWER_PRINT_NOTE, goesThroughPdfViewer } from "./local/silentPrinting";
 import { withProductUnits } from "./local/stockInventory";
 import { POS_LEAVE_PROMPT, shouldConfirmLeavingPos } from "./local/posLeaveGuard";
 import { POS_TAB_LIMIT, canOpenPosTab, closePosTab, emptyPosBillDraft, finishPosTab, openPosTab, parkPosTabs, parkedPosLineCount, posTabCloseQuestion, posTabLabel, posTabsLineCount, resumePosTabs, switchPosTab } from "./local/posTabs";
@@ -263,7 +263,7 @@ import { adminWritePayload } from "./local/adminWritePayload";
 import { checkProductPhoto, imageFromTransfer, indexProductPhotos, photoForProduct, readCachedProductPhotos, shrinkProductPhoto, withProductPhoto, writeCachedProductPhotos } from "./local/productPhotos";
 import { findDuplicateProductName, isSameProduct, isServerProductId, productGlobalIdFrom, productIdentityKeys, resolveServerProductId } from "./local/productIdentity";
 import { expenseRecordStatus, expenseTotalExcludingCancelled } from "./local/expenses";
-import { MISSING_VALUE, PRODUCT_STATUS_FILTERS, PRODUCT_UNITS, filterProductMasterList, formatOptionalCount, formatOptionalMoney, formatOptionalQuantity, isActiveRecord, isLowStock, lotListEmptyMessage, lotPanelMatchesEdit, pickQuantity, pickRate, productCategoryLabel, productCode, productCodeListText, productCountSummary, productListEmptyMessage, unitDisplayName } from "./local/productMaster";
+import { MISSING_VALUE, PRODUCT_STATUS_FILTERS, PRODUCT_UNITS, filterProductMasterList, formatOptionalCount, formatOptionalMoney, formatOptionalQuantity, isActiveRecord, isLowStock, lotListEmptyMessage, lotPanelMatchesEdit, pickQuantity, pickRate, codeListPages, productCategoryLabel, productCode, productCodeListText, productCountSummary, productListEmptyMessage, unitDisplayName } from "./local/productMaster";
 import { DEFAULT_BRAND_IDENTITY, checkBrandLogo, createBrandIdentityStore, hasUnusableLogo, resolveBrandIdentity, shrinkBrandLogo } from "./local/brandIdentity";
 import { posTabFor, posTabsFor, posTileBadge, readPosTab, writePosTab } from "./local/posSections";
 import { COMBO_EDIT_REFUSAL, COMBO_IN_USE_NOTE, COMBO_KINDS, COMBO_KIND_LABELS, COMBO_RETURN_REFUSAL, COMBO_TAB_FOR_KIND, COMBO_TYPES, COMBO_TYPE_LABELS, buildComboPayload, cartItemCount, comboAvailability, comboDeletable, comboGroupTitle, comboItemProductNote, comboPickableProducts, comboStockNotifications, comboStockProblems, describeComboStockProblem, emptyComboTabMessage, comboGroupTotal, comboItemsValue, comboLineFields, comboProductsNotOnSale, comboDraftFrom, customComboPrice, customComboTag, describeCustomPricing, expandFixedCombo, findComboProduct, newComboDraft, productListRate, resolveComboAvailability, groupComboLines, isComboLine, isFixedComboLine, readCombos, repriceCustomCombo, saleHasCombos, sortCombos, suggestComboPrice, validateComboCart, validateComboDraft, COMBO_TYPE_FORM_LABELS, applyComboDraftChange, comboActiveTogglePayload, comboFieldId, comboInvalidFields, comboKindMenuLabel, comboMarginNote, comboPriceComparison, comboSectionHeading, orderComboErrors, posTabCountText } from "./local/combos";
@@ -11018,6 +11018,50 @@ function App() {
       showProductListNotice(errorNotice("The clipboard refused the text, so nothing was copied."));
     }
   };
+  /**
+   * The same list, on paper.
+   *
+   * Goes out through the PDF reader rather than this window, for the reason A4 invoices do: the
+   * app prints with no dialog at all, so a Print here would push a product list onto the thermal
+   * receipt roll with nothing to stop it. In the reader the printer is chosen, and A4 is the
+   * obvious paper for a list.
+   *
+   * Monospaced on purpose -- `productCodeListText` pads the codes so the names line up, and a
+   * proportional face would undo that in the one place the alignment is the point.
+   */
+  const printProductCodes = async () => {
+    const text = productCodeListText(filteredProducts, { title: "Product codes" });
+    if (!text) {
+      showProductListNotice(errorNotice("There are no products in this list to print."));
+      return;
+    }
+    try {
+      const doc = new jsPDF({ unit: "pt", format: "a4" });
+      doc.setFont("courier", "normal");
+      doc.setFontSize(11);
+      const top = 48;
+      const lineHeight = 15;
+      const pages = codeListPages(text, Math.floor((doc.internal.pageSize.getHeight() - top * 2) / lineHeight));
+      pages.forEach((page, index) => {
+        if (index > 0) doc.addPage();
+        page.forEach((line, row) => doc.text(line, 48, top + row * lineHeight));
+      });
+      const fileName = "FroozERP-Product-Codes.pdf";
+      if (!isDesktopShell()) {
+        doc.save(fileName);
+        showProductListNotice(successNotice("The code list was downloaded as a PDF."));
+        return;
+      }
+      const bytes = Array.from(new Uint8Array(doc.output("arraybuffer")));
+      const path = await invokeTauriCommand("stage_pdf_for_printing", { fileName, bytes });
+      if (!path) throw new Error("the file could not be written");
+      const { openPath } = await import("@tauri-apps/plugin-opener");
+      await openPath(path);
+      showProductListNotice(successNotice(PDF_VIEWER_PRINT_NOTE.replace("A4 bill", "code list")));
+    } catch (error) {
+      showProductListNotice(errorNotice(`The code list could not be prepared for printing: ${getErrorMessage(error, "try again")}. Copy code list still works.`));
+    }
+  };
   const productListFiltered = Boolean(productCategoryFilterRecord) || productStatusFilter !== "all";
   const productCounts = productCountSummary(products);
   const activeProductCategories = productCategories.filter(isActiveRecord);
@@ -11699,6 +11743,7 @@ function App() {
                   <>
                     {/* Open to anyone who can see the list: reading a code out of it changes nothing. */}
                     <button className="secondary-button" disabled={filteredProducts.length === 0} onClick={copyProductCodes} type="button">Copy code list</button>
+                    <button className="secondary-button" disabled={filteredProducts.length === 0} onClick={printProductCodes} type="button"><Icon name="print" size={16} />Print codes</button>
                     {canManageRates && <button className="primary-button" onClick={startNewProduct} type="button"><Icon name="add" size={16} />Add product</button>}
                   </>
                 )}
@@ -35611,6 +35656,9 @@ function InvoiceModal({ autoPrintMode = null, canCancel = false, canEdit = false
   const [pdfPreview, setPdfPreview] = useState(null);
   // A PDF that could not be made is said inside the bill window, not in a browser alert.
   const [pdfError, setPdfError] = useState("");
+  // Said after an A4 bill has been handed to the PDF reader: the next press is in that program,
+  // not in this one, and nobody should have to guess that.
+  const [pdfViewerNote, setPdfViewerNote] = useState("");
   const invoiceRef = useRef(null);
   const invoiceSectionRef = useRef(null);
   const autoPrintedRef = useRef(false);
@@ -35663,29 +35711,9 @@ function InvoiceModal({ autoPrintMode = null, canCancel = false, canEdit = false
   const billVariant = activePrintMode === "A4" ? "a4" : printSettings.receipt_width === "58MM" ? "thermal-58" : "thermal-80";
   // The shop's own default print, from Settings: that button is the primary one.
   const defaultPrintMode = printSettings.default_invoice_print === "A4_INVOICE" || printSettings.default_printer_type === "A4" ? "A4" : "THERMAL";
-  const printWithMode = (mode) => {
-    setPrintMode(mode);
-    const nextProfile = mode === "A4" ? "A4_PORTRAIT" : printSettings.receipt_width === "58MM" ? "THERMAL_58" : "THERMAL_80";
-    rememberPrintProfile("invoice", mode === "A4" ? "A4_INVOICE" : "THERMAL_RECEIPT");
-    applyPrintPageProfile(nextProfile);
-    withDocumentTitle(invoiceFileName(), () => setTimeout(() => window.print(), 100));
-    schedulePrintPageProfileCleanup();
-  };
-  useEffect(() => {
-    if (!autoPrintMode || autoPrintedRef.current) return;
-    // A bill with a UPI QR is printed once the QR is drawn (or has failed to draw), not before.
-    if (upiPayload && upiQrSettledFor !== upiPayload) return;
-    autoPrintedRef.current = true;
-    // "DEFAULT" (Checkout & Print in POS): the mode this invoice opened in, the counter's own choice.
-    printWithMode(autoPrintMode === "A4" ? "A4" : autoPrintMode === "THERMAL" ? "THERMAL" : activePrintMode);
-    // ... and then this window closes itself, so the counter is back on POS for the next customer.
-    // Only ever after an *automatic* print: a bill opened from Customer Bills and printed by hand
-    // stays open, because there the window is what the person came for. The wait is explained on
-    // AUTO_PRINT_CLOSE_DELAY_MS -- `window.print()` renders from the live DOM, so the DOM does not
-    // go away in the same tick.
-    const closeTimer = window.setTimeout(() => onClose?.(), AUTO_PRINT_CLOSE_DELAY_MS);
-    return () => window.clearTimeout(closeTimer);
-  }, [autoPrintMode, upiPayload, upiQrSettledFor]);
+  // Declared above the two printers that use it: `printA4ViaPdfViewer` calls it, and a
+  // `const` read before its declaration is a lint error even where the call could only
+  // happen later.
   const exportInvoicePdf = async (mode = activePrintMode, save = true) => {
     setPrintMode(mode);
     setPdfError("");
@@ -35705,6 +35733,66 @@ function InvoiceModal({ autoPrintMode = null, canCancel = false, canEdit = false
       setExporting(false);
     }
   };
+  /**
+   * An A4 bill, printed where a printer can be chosen.
+   *
+   * The app's own window prints with no dialog at all, which is what a receipt wants and what an
+   * A4 invoice must not have: on a counter whose Windows default is the thermal printer, an A4
+   * bill would come out on the receipt roll with nothing to stop it. So A4 leaves the app as a PDF
+   * and opens in whatever Windows uses for PDFs, where that program's own print dialog offers
+   * every printer. See local/silentPrinting.js.
+   */
+  const printA4ViaPdfViewer = async () => {
+    setPdfError("");
+    setPdfViewerNote("");
+    setExporting(true);
+    try {
+      const made = await exportInvoicePdf("A4", false);
+      const bytes = Array.from(new Uint8Array(await made.blob.arrayBuffer()));
+      const path = await invokeTauriCommand("stage_pdf_for_printing", { fileName: made.fileName, bytes });
+      if (!path) throw new Error("the file could not be written");
+      const { openPath } = await import("@tauri-apps/plugin-opener");
+      await openPath(path);
+      setPdfViewerNote(PDF_VIEWER_PRINT_NOTE);
+    } catch (error) {
+      // The bill is saved either way; only this one way of getting it onto paper failed, and the
+      // message says which other way still works rather than leaving a dead end.
+      setPdfError(`The A4 bill could not be opened for printing: ${getErrorMessage(error, "try again")}. The bill is saved — use Save PDF, or print the thermal receipt.`);
+    } finally {
+      setExporting(false);
+    }
+  };
+  const printWithMode = (mode) => {
+    setPrintMode(mode);
+    setPdfViewerNote("");
+    rememberPrintProfile("invoice", mode === "A4" ? "A4_INVOICE" : "THERMAL_RECEIPT");
+    // A4 on the desktop goes out through the PDF reader so a printer can be chosen; everything
+    // else, and every browser build (which has no kiosk printing and so still gets a dialog),
+    // prints the same HTML from this window as before.
+    if (goesThroughPdfViewer(mode) && isDesktopShell()) {
+      printA4ViaPdfViewer();
+      return;
+    }
+    const nextProfile = mode === "A4" ? "A4_PORTRAIT" : printSettings.receipt_width === "58MM" ? "THERMAL_58" : "THERMAL_80";
+    applyPrintPageProfile(nextProfile);
+    withDocumentTitle(invoiceFileName(), () => setTimeout(() => window.print(), 100));
+    schedulePrintPageProfileCleanup();
+  };
+  useEffect(() => {
+    if (!autoPrintMode || autoPrintedRef.current) return;
+    // A bill with a UPI QR is printed once the QR is drawn (or has failed to draw), not before.
+    if (upiPayload && upiQrSettledFor !== upiPayload) return;
+    autoPrintedRef.current = true;
+    // "DEFAULT" (Checkout & Print in POS): the mode this invoice opened in, the counter's own choice.
+    printWithMode(autoPrintMode === "A4" ? "A4" : autoPrintMode === "THERMAL" ? "THERMAL" : activePrintMode);
+    // ... and then this window closes itself, so the counter is back on POS for the next customer.
+    // Only ever after an *automatic* print: a bill opened from Customer Bills and printed by hand
+    // stays open, because there the window is what the person came for. The wait is explained on
+    // AUTO_PRINT_CLOSE_DELAY_MS -- `window.print()` renders from the live DOM, so the DOM does not
+    // go away in the same tick.
+    const closeTimer = window.setTimeout(() => onClose?.(), AUTO_PRINT_CLOSE_DELAY_MS);
+    return () => window.clearTimeout(closeTimer);
+  }, [autoPrintMode, upiPayload, upiQrSettledFor]);
   const viewInvoicePdf = async (mode = activePrintMode) => {
     setExporting(true);
     try {
@@ -35769,6 +35857,7 @@ function InvoiceModal({ autoPrintMode = null, canCancel = false, canEdit = false
             <button className="secondary-button invoice-done-button" type="button" onClick={onClose}>{closeLabel}</button>
           </div>
           {pdfError && <div className="error-banner invoice-pdf-error" role="alert">{pdfError}</div>}
+          {pdfViewerNote && <div className="form-note invoice-pdf-note" role="status">{pdfViewerNote}</div>}
         </div>
         {layout.issues.length > 0 && (
           <p className="bill-issue no-print" role="status">{layout.issues.join(" ")}</p>

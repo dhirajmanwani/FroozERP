@@ -260,3 +260,21 @@ export const productCodeListText = (products = [], { title = "Product codes" } =
   });
   return [`${title} (${rows.length})`, "", ...lines].join("\n");
 };
+
+/**
+ * The code list split into printable pages.
+ *
+ * Kept here, away from the PDF library, because the only part worth pinning is the arithmetic: a
+ * list of fifty-four products must not lose its last four to a page break nobody counted, and a
+ * heading must not be orphaned on a page of its own. Everything else is jsPDF's business.
+ */
+export const codeListPages = (text = "", linesPerPage = 46) => {
+  const lines = String(text ?? "").split("\n");
+  const perPage = Math.max(1, Math.floor(Number(linesPerPage) || 0) || 1);
+  if (lines.length === 1 && lines[0] === "") return [];
+  const pages = [];
+  for (let index = 0; index < lines.length; index += perPage) {
+    pages.push(lines.slice(index, index + perPage));
+  }
+  return pages;
+};
