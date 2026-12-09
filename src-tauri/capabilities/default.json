@@ -13,7 +13,6 @@
   "permissions": [
     "core:default",
     "updater:default",
-    "process:default",
-    "opener:allow-open-path"
+    "process:default"
   ]
 }

@@ -11190,8 +11190,6 @@ function App() {
       const bytes = Array.from(new Uint8Array(doc.output("arraybuffer")));
       const path = await invokeTauriCommand("stage_pdf_for_printing", { fileName, bytes });
       if (!path) throw new Error("the file could not be written");
-      const { openPath } = await import("@tauri-apps/plugin-opener");
-      await openPath(path);
       showProductListNotice(successNotice(PDF_VIEWER_PRINT_NOTE.replace("A4 bill", "code list")));
     } catch (error) {
       showProductListNotice(errorNotice(`The code list could not be prepared for printing: ${getErrorMessage(error, "try again")}. Copy code list still works.`));
@@ -35958,10 +35956,12 @@ function InvoiceModal({ autoPrintMode = null, canCancel = false, canEdit = false
     try {
       const made = await exportInvoicePdf("A4", false);
       const bytes = Array.from(new Uint8Array(await made.blob.arrayBuffer()));
+      // One call: the shell writes the file and hands it to the PDF reader itself. It used to
+      // write here and open from the frontend through the opener plugin's own command, which
+      // checks the path against a capability scope -- and a permission granted with no scope
+      // allows nothing, so every print failed with "try again" (owner, 9 Dec 2026).
       const path = await invokeTauriCommand("stage_pdf_for_printing", { fileName: made.fileName, bytes });
       if (!path) throw new Error("the file could not be written");
-      const { openPath } = await import("@tauri-apps/plugin-opener");
-      await openPath(path);
       setPdfViewerNote(PDF_VIEWER_PRINT_NOTE);
     } catch (error) {
       // The bill is saved either way; only this one way of getting it onto paper failed, and the
