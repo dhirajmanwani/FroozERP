@@ -278,3 +278,25 @@ test("the Stock Inventory screen resolves units once, for every reader", () => {
   assert.match(app, /lots: rawLots = \[\]/, "the raw prop is renamed so nothing reads it by accident");
   assert.match(app, /withProductUnits\(rawLots, products\)/);
 });
+
+test("the Stock Inventory screen reads in the order the owner asked for", () => {
+  // Search and filters first, the stock list before the date-range table. Done with CSS `order`
+  // because these blocks are not the flat siblings they look like: reordering the JSX by hand
+  // turned part of the lot table into plain text while the build still passed. The CSS can only
+  // work while the class names it names are still on those three blocks, so both sides are pinned.
+  const app = fs.readFileSync(new URL("../App.jsx", import.meta.url), "utf8");
+  const css = fs.readFileSync(new URL("../App.css", import.meta.url), "utf8");
+  for (const className of ["stock-search-bar", "stock-inventory-toolbar", "stock-flow-block"]) {
+    assert.match(app, new RegExp(`className="${className}`), `${className} is no longer in the markup`);
+    assert.match(
+      css,
+      new RegExp(`\\.stock-inventory-report > \\.${className}\\s*\\{[^}]*order:`),
+      `${className} has no order rule, so it falls back to markup order`,
+    );
+  }
+  assert.match(
+    css,
+    /\.stock-inventory-report\s*\{[^}]*flex-direction:\s*column/,
+    "order only applies inside a flex container",
+  );
+});

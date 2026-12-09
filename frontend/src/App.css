@@ -4033,6 +4033,33 @@ tbody tr:has(> .empty-cell):hover {
 
 .stock-inventory-report {
   min-width: 0;
+  /* Reading order, after the owner read this screen aloud (9 Dec 2026): "search beech me hai" and
+     "ek screen par bahut bheed". Search and the filters first -- a filter you cannot see is a
+     filter you forget is on, the trap CLAUDE.md already records for Report Center's date range --
+     then the figures, then the stock list this screen exists for, and the sold/returned/wasted
+     table for the chosen dates last, because it is a second subject and used to stand between a
+     person and the list they came for.
+
+     Done with `order` rather than by moving the JSX: these blocks are not the flat siblings they
+     look like, and reordering the markup by hand silently turned part of the lot table into text
+     (nine render helpers went unused while the build still passed). A column flex container keeps
+     every child full width, so the layout is the one that was already there, in a different
+     sequence. */
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+}
+
+.stock-inventory-report > .stock-search-bar {
+  order: -2;
+}
+
+.stock-inventory-report > .stock-inventory-toolbar {
+  order: -1;
+}
+
+.stock-inventory-report > .stock-flow-block {
+  order: 10;
 }
 
 .quick-filter-row,
