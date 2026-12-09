@@ -56,7 +56,15 @@ export const isPurchaseReplay = (operation) => operation?.entity_type === "purch
  * @returns {Promise<{status: object|null, serverTime: string, acknowledgementCount: number,
  *   unacknowledged: Array<string>}>}
  */
-export async function runPushCycle({ operations = [], pushRegular, replayPurchase, applyAcks, release, now }) {
+export async function runPushCycle({
+  operations = [],
+  pushRegular,
+  replayPurchase,
+  applyAcks,
+  release,
+  now,
+  continueAfterReplayFailure = () => false,
+}) {
   const unsettled = new Set(operations.map((operation) => operationKey(operation.operation_id)));
   let status = null;
   let serverTime = "";
@@ -76,7 +84,37 @@ export async function runPushCycle({ operations = [], pushRegular, replayPurchas
     for (const id of ids) unsettled.delete(operationKey(id));
   };
 
+  let replayError = null;
+
   try {
+    // Purchases are replayed *before* the regular push, because the dependency runs one way only:
+    // a bill can sell from a lot an offline purchase created, and the cloud cannot resolve that
+    // lot until the purchase has landed. A purchase never needs a bill.
+    //
+    // It used to be the other way round, and on 2026-12-08 that cost the shop thirteen bills. The
+    // owner, offline, made a purchase and billed from the lots it created. The bills went up first,
+    // the cloud could not find their lots, and it answered VALIDATION_ERROR -- which it *stores*.
+    // The purchase landed minutes later and the lots appeared, but every retry re-sent the same
+    // operation id and got the stored refusal back without being judged again. Thirteen real sales
+    // sat outside the cloud's books until the stored answers were deleted by hand.
+    //
+    // A replay that fails no longer stops the cycle either: one purchase the cloud will not take
+    // must not keep every bill behind it on this device for ever, which is the same reasoning that
+    // put the pull after a failed push (`runPushThenPull`). `continueAfterReplayFailure` is how the
+    // caller says the cloud is still answering -- while it is unreachable there is nothing to gain
+    // from sending the rest of the batch into the same wall, so the default is to stop.
+    for (const operation of operations.filter(isPurchaseReplay)) {
+      // Settled one at a time, so a later replay that throws cannot undo an accepted earlier one.
+      try {
+        const result = await replayPurchase(operation);
+        serverTime = result.serverTime || serverTime;
+        await settle([result.acknowledgement]);
+      } catch (error) {
+        if (!continueAfterReplayFailure(error)) throw error;
+        replayError = replayError || error;
+      }
+    }
+
     const regular = operations.filter((operation) => !isPurchaseReplay(operation));
     if (regular.length > 0) {
       const response = (await pushRegular(regular)) || {};
@@ -96,16 +134,16 @@ export async function runPushCycle({ operations = [], pushRegular, replayPurchas
         for (const id of ids) unsettled.delete(operationKey(id));
       }
     }
-
-    for (const operation of operations.filter(isPurchaseReplay)) {
-      // Settled one at a time, so a later replay that throws cannot undo an accepted earlier one.
-      const result = await replayPurchase(operation);
-      serverTime = result.serverTime || serverTime;
-      await settle([result.acknowledgement]);
-    }
   } catch (error) {
     await releaseUnsettled(error?.message || "Network interruption; purchase remains queued");
     throw error;
+  }
+  // A replay the caller let the cycle carry on past. Its own operation is the only thing still
+  // unsettled by now, so it goes back to pending -- and the error is still reported, because the
+  // owner has to be told that a purchase has not gone up.
+  if (replayError) {
+    await releaseUnsettled(replayError.message || "Network interruption; purchase remains queued");
+    throw replayError;
   }
   return { status, serverTime, acknowledgementCount, unacknowledged };
 }

@@ -436,11 +436,24 @@ pub fn apply_push_acks_at(
     status_at(path)
 }
 
-/// Mirror of the server's `isRetryableSyncRejection` (backend/server.js): a `rejected` answer to a
-/// `pos_sale` SALE_EDIT or SALE_CANCEL with error code DEPENDENCY_MISSING (the edit arrived before
-/// its bill) or AUTHORIZATION_ERROR (this session may not, another may). The server answers those
-/// without storing them, so the same operation is judged afresh on the next push. Keyed on exactly
-/// the same four facts; anything else stays a final verdict.
+/// Mirror of the server's `isRetryableSyncRejection` (backend/server.js): a `rejected` answer the
+/// server gave *without* storing a verdict, so the same operation is judged afresh on the next push.
+/// Two shapes qualify, both of them on `pos_sale`:
+///
+/// - DEPENDENCY_MISSING, for **any** `operation_type`, a new bill included. A push batch is sorted
+///   by operation id, not by causality, so a change can reach the cloud ahead of the thing it
+///   depends on. This used to cover only SALE_EDIT and SALE_CANCEL (an edit arriving before its own
+///   bill), and on 2026-12-08 that cost the shop thirteen real bills: offline, the owner made a
+///   purchase that created new lots and billed from those lots the same day; the bills were pushed
+///   ahead of the purchase, the cloud could not resolve their lots and refused them, and because a
+///   plain new bill was not retryable here every one of them was marked `failed` and left the
+///   automatic queue for good. A new bill refused for a dependency that the next push will carry is
+///   the same waiting-for-its-cause case as an early edit, so it goes back to `pending` too.
+/// - AUTHORIZATION_ERROR, only for SALE_EDIT or SALE_CANCEL: this session may not perform it and
+///   another that may will push it later. A new bill is not in that case, so this one is unchanged.
+///
+/// Anything else - another entity type, another error code - stays a final verdict, and so does an
+/// `operation_id` this outbox does not know.
 fn is_retryable_sync_rejection(tx: &rusqlite::Transaction, ack: &SyncAck) -> Result<bool, String> {
     if !ack.status.eq_ignore_ascii_case("rejected") {
         return Ok(false);
@@ -456,11 +469,17 @@ fn is_retryable_sync_rejection(tx: &rusqlite::Transaction, ack: &SyncAck) -> Res
         )
         .optional()
         .map_err(to_error)?;
-    Ok(matches!(
-        operation,
-        Some((entity_type, operation_type))
-            if entity_type == "pos_sale" && (operation_type == "SALE_EDIT" || operation_type == "SALE_CANCEL")
-    ))
+    let Some((entity_type, operation_type)) = operation else {
+        return Ok(false);
+    };
+    if entity_type != "pos_sale" {
+        return Ok(false);
+    }
+    Ok(match ack.error_code.as_deref() {
+        Some("DEPENDENCY_MISSING") => true,
+        Some("AUTHORIZATION_ERROR") => operation_type == "SALE_EDIT" || operation_type == "SALE_CANCEL",
+        _ => false,
+    })
 }
 
 pub fn database_audit(app: &AppHandle) -> Result<serde_json::Value, String> {
@@ -17524,6 +17543,13 @@ mod tests {
             .expect("outbox status")
     }
 
+    fn outbox_retry_count(path: &Path, operation_id: &str) -> i64 {
+        Connection::open(path)
+            .expect("open outbox")
+            .query_row("SELECT retry_count FROM sync_outbox WHERE operation_id = ?1", [operation_id], |row| row.get(0))
+            .expect("outbox retry count")
+    }
+
     fn queue_test_operation(path: &Path, operation_id: &str) {
         let conn = Connection::open(path).expect("open outbox");
         enqueue_sync_operation_with_conn(
@@ -18001,7 +18027,7 @@ mod tests {
     }
 
     #[test]
-    fn a_retryable_refusal_of_an_offline_edit_goes_back_to_pending_and_nothing_else_does() {
+    fn a_retryable_refusal_goes_back_to_pending_and_a_final_one_does_not() {
         let path = sync_fix_path("retryable-rejection");
         initialize_at(&path).expect("initialize");
         let conn = Connection::open(&path).unwrap();
@@ -18037,9 +18063,136 @@ mod tests {
         assert_eq!(outbox_status(&path, "op-edit-early"), "pending");
         assert_eq!(outbox_status(&path, "op-cancel-unauthorised"), "pending");
         assert_eq!(outbox_status(&path, "op-edit-invalid"), "failed");
-        assert_eq!(outbox_status(&path, "op-create-missing"), "failed", "only edits and cancels are retryable");
+        // Was asserted `failed` here on the rule that only edits and cancels are retryable. That
+        // rule stranded thirteen real bills on 2026-12-08; see `is_retryable_sync_rejection` and
+        // `a_new_bill_refused_for_a_missing_dependency_is_retried_not_stranded` below.
+        assert_eq!(
+            outbox_status(&path, "op-create-missing"),
+            "pending",
+            "DEPENDENCY_MISSING is retryable for any operation on a bill, a new bill included"
+        );
         let resent = pending_outbox_at(&Connection::open(&path).unwrap(), 50).unwrap();
-        assert_eq!(resent.len(), 2);
+        assert_eq!(resent.len(), 3);
+        let _ = fs::remove_file(&path);
+    }
+
+    /// The 2026-12-08 stranding, pinned.
+    ///
+    /// The shop was offline. The owner made a purchase that created new inventory lots and billed
+    /// from those lots the same day. A push batch is sorted by operation id, not by causality, so
+    /// the bills reached the cloud ahead of the purchase, the cloud could not resolve their lots
+    /// and refused them DEPENDENCY_MISSING without storing the refusal - it expected the same
+    /// operations again on a later push. Because only SALE_EDIT and SALE_CANCEL were retryable
+    /// here, all thirteen real bills were marked `failed` instead, which takes a row out of the
+    /// automatic queue until a person presses "Retry Failed". A new bill refused for a dependency
+    /// a later push will carry has to go back to `pending`, exactly like an early edit.
+    #[test]
+    fn a_new_bill_refused_for_a_missing_dependency_is_retried_not_stranded() {
+        let path = sync_fix_path("dependency-missing-new-bill");
+        initialize_at(&path).expect("initialize");
+        let conn = Connection::open(&path).unwrap();
+        for (operation_id, operation_type) in [
+            ("op-new-bill-early", "UPSERT"),
+            ("op-edit-early", "SALE_EDIT"),
+            ("op-new-bill-unauthorised", "UPSERT"),
+            ("op-new-bill-invalid", "UPSERT"),
+            ("op-edit-invalid", "SALE_EDIT"),
+        ] {
+            enqueue_sync_operation_with_conn(
+                &conn,
+                &SyncOperation {
+                    id: operation_id.to_string(),
+                    operation_id: Some(operation_id.to_string()),
+                    entity_type: "pos_sale".to_string(),
+                    entity_id: format!("inv-{operation_id}"),
+                    operation_type: operation_type.to_string(),
+                    payload: serde_json::json!({}),
+                    branch_id: Some("1".to_string()),
+                    device_id: Some("device-test".to_string()),
+                    user_id: Some("1".to_string()),
+                    version: Some(1),
+                    created_at: None,
+                },
+            )
+            .unwrap();
+        }
+        drop(conn);
+
+        // The bill that outran its purchase: sent again, and counted as an attempt.
+        ack(&path, "op-new-bill-early", "rejected", Some("DEPENDENCY_MISSING"), serde_json::json!({}));
+        assert_eq!(
+            outbox_status(&path, "op-new-bill-early"),
+            "pending",
+            "a new bill pushed ahead of the purchase that created its lots must be sent again"
+        );
+        assert_eq!(outbox_retry_count(&path, "op-new-bill-early"), 1, "the refusal counts as an attempt");
+
+        // The case that was already retryable is unchanged.
+        ack(&path, "op-edit-early", "rejected", Some("DEPENDENCY_MISSING"), serde_json::json!({}));
+        assert_eq!(outbox_status(&path, "op-edit-early"), "pending");
+        assert_eq!(outbox_retry_count(&path, "op-edit-early"), 1);
+
+        // AUTHORIZATION_ERROR is *not* widened. It means another session will push this one, which
+        // cannot be true of a bill this device has just rung up itself.
+        ack(&path, "op-new-bill-unauthorised", "rejected", Some("AUTHORIZATION_ERROR"), serde_json::json!({}));
+        assert_eq!(
+            outbox_status(&path, "op-new-bill-unauthorised"),
+            "failed",
+            "AUTHORIZATION_ERROR stays an edit-and-cancel rule"
+        );
+
+        // Every other code stays a final verdict, on a new bill and on an edit alike.
+        ack(&path, "op-new-bill-invalid", "rejected", Some("VALIDATION_ERROR"), serde_json::json!({}));
+        ack(&path, "op-edit-invalid", "rejected", Some("VALIDATION_ERROR"), serde_json::json!({}));
+        assert_eq!(outbox_status(&path, "op-new-bill-invalid"), "failed");
+        assert_eq!(outbox_status(&path, "op-edit-invalid"), "failed");
+
+        let pending = pending_outbox_at(&Connection::open(&path).unwrap(), 50).unwrap();
+        let mut resent = pending.iter().map(|op| op.operation_id.clone()).collect::<Vec<String>>();
+        resent.sort();
+        assert_eq!(
+            resent,
+            vec!["op-edit-early".to_string(), "op-new-bill-early".to_string()],
+            "only the two dependency refusals rejoin the automatic queue"
+        );
+        let _ = fs::remove_file(&path);
+    }
+
+    /// An acknowledgement naming an operation this outbox has never heard of stays a final verdict.
+    /// There is no row to read an entity or operation type from, so there is nothing to judge
+    /// retryable and nothing to put back to `pending` - and applying it must not invent a row.
+    #[test]
+    fn a_retryable_code_for_an_unknown_operation_is_not_retryable() {
+        let path = sync_fix_path("dependency-missing-unknown-op");
+        initialize_at(&path).expect("initialize");
+        let unknown = SyncAck {
+            operation_id: "op-never-queued".to_string(),
+            status: "rejected".to_string(),
+            server_entity_version: None,
+            server_updated_at: None,
+            error_code: Some("DEPENDENCY_MISSING".to_string()),
+            message: None,
+            result_payload: None,
+        };
+        {
+            let mut conn = Connection::open(&path).unwrap();
+            let tx = conn.transaction().unwrap();
+            assert!(
+                !is_retryable_sync_rejection(&tx, &unknown).expect("judge an unknown operation"),
+                "an operation id the outbox does not know is not retryable"
+            );
+            tx.commit().unwrap();
+        }
+        ack(&path, "op-never-queued", "rejected", Some("DEPENDENCY_MISSING"), serde_json::json!({}));
+        let rows: i64 = Connection::open(&path)
+            .unwrap()
+            .query_row(
+                "SELECT COUNT(*) FROM sync_outbox WHERE operation_id = ?1",
+                ["op-never-queued"],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(rows, 0, "an unknown acknowledgement invents no outbox row");
         let _ = fs::remove_file(&path);
     }
 

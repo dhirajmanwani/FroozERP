@@ -52,6 +52,9 @@ const {
 // long-standing `x-froozerp-device-session` header, so a client that sends only the standard header
 // authenticates on the routes that already verify sessions. Same token, same verification.
 const { createRequireAuth, createAttachOptionalAuth, extractSessionToken } = require("./authMiddleware");
+// A relay that calls the cloud on the caller's behalf must carry the caller's session; see
+// backend/cloudRelayAuth.js for the 401 that taught us to build those headers in one place.
+const { forwardedCloudAuthHeaders } = require("./cloudRelayAuth");
 const { resolveOwnerBootstrapTransport } = require("./ownerBootstrapPolicy");
 const { resolveSessionSecret } = require("./sessionSecret");
 const { lockMessage, registerFailedAttempt, resolveLockState } = require("./loginLockout");
@@ -8024,10 +8027,18 @@ app.post("/api/cloud/device/register", async (req, res) => {
       company_id: req.body.company_id || configuredCompanyId || "",
       cloud_api_url: resolveCanonicalCloudConfig().cloudApiUrl,
     };
+    // The cloud keeps this route behind `requireAuth` on purpose (PUBLIC_ROUTES records why), and
+    // it is called straight after sign-in, so the caller's token is in hand. Sending the request
+    // without it made the cloud answer 401 AUTH_SESSION_REQUIRED on every sign-in.
     const result = await cloudFetchJson("/api/sync/register-device", {
       method: "POST",
       body: payload,
       timeoutMs: 12000,
+      headers: forwardedCloudAuthHeaders({
+        sessionToken: extractSessionToken(req),
+        userId: req.auth?.userId || req.body.user_id,
+        deviceId: device.device_id,
+      }),
     });
     return res.json({
       ...(result.data || {}),
@@ -8056,7 +8067,17 @@ app.get("/api/cloud/device/status", async (req, res) => {
   const branchId = req.query.branch_id || configuredBranchId;
   if (!deviceId || !userId || !branchId) return res.status(400).json({ code: "DEVICE_CONTEXT_REQUIRED", message: "user_id, device_id and branch_id are required." });
   try {
-    const result = await cloudFetchJson(`/api/device/identity?user_id=${encodeURIComponent(userId)}&device_id=${encodeURIComponent(deviceId)}&branch_id=${encodeURIComponent(branchId)}`, { timeoutMs: 10000 });
+    const result = await cloudFetchJson(
+      `/api/device/identity?user_id=${encodeURIComponent(userId)}&device_id=${encodeURIComponent(deviceId)}&branch_id=${encodeURIComponent(branchId)}`,
+      {
+        timeoutMs: 10000,
+        headers: forwardedCloudAuthHeaders({
+          sessionToken: extractSessionToken(req),
+          userId,
+          deviceId,
+        }),
+      },
+    );
     return res.json({
       ...(result.data || {}),
       httpStatus: result.status,
@@ -8105,6 +8126,11 @@ app.post("/api/cloud/device/approve", async (req, res) => {
         reason: "Owner approved this device from local FroozERP Settings.",
       },
       timeoutMs: 12000,
+      headers: forwardedCloudAuthHeaders({
+        sessionToken: extractSessionToken(req),
+        userId: req.auth?.userId || identity.user_id,
+        deviceId,
+      }),
     });
     return res.json({
       ...(result.data || {}),
@@ -12478,14 +12504,15 @@ const processedAckFromRow = (row) => ({
   ...(row.result_payload?.result_payload ? { result_payload: row.result_payload.result_payload } : {}),
 });
 
-/** A new desktop bill (not an edit or a cancel): the only stored conflict that is judged again. */
+/** A new desktop bill (not an edit or a cancel): the only stored refusal that is judged again. */
 const isRetryableSaleConflict = (operation) =>
   operation.entity_type === "pos_sale"
   && !["SALE_EDIT", "SALE_CANCEL"].includes(operation.operation_type);
 
-const storeProcessedOperation = async (client, operation, context, ack, { replacingConflict = false } = {}) => {
-  // `replacingConflict`: the row holds a stored conflict that was just judged again, so the new
-  // outcome replaces it. Otherwise the first stored outcome stands.
+const storeProcessedOperation = async (client, operation, context, ack, { replacingHeldRefusal = false } = {}) => {
+  // `replacingHeldRefusal`: the row holds a refusal (a conflict, or a rejection stored before
+  // DEPENDENCY_MISSING was answered without storing) that was just judged again, so the new outcome
+  // replaces it. Otherwise the first stored outcome stands. An accepted row is never replaced.
   await client.query(
     `
     INSERT INTO sync_processed_operations (
@@ -12494,12 +12521,12 @@ const storeProcessedOperation = async (client, operation, context, ack, { replac
       entity_type, entity_id, result_status, result_payload, processed_at
     )
     VALUES ($1, $2, $3, $4, $5, $6, $7, $2, $8, $9, $10, $11::jsonb, CURRENT_TIMESTAMP)
-    ${replacingConflict
+    ${replacingHeldRefusal
       ? `ON CONFLICT (operation_id) DO UPDATE SET
            result_status = EXCLUDED.result_status,
            result_payload = EXCLUDED.result_payload,
            processed_at = EXCLUDED.processed_at
-         WHERE sync_processed_operations.result_status = 'conflict'`
+         WHERE sync_processed_operations.result_status IN ('conflict', 'rejected')`
       : "ON CONFLICT (operation_id) DO NOTHING"}
     `,
     [
@@ -12530,19 +12557,35 @@ const storeProcessedOperation = async (client, operation, context, ack, { replac
 const SYNC_DEFERRED_WRITE = Symbol("syncDeferredWrite");
 
 /*
- * Refusals that are not final: they are answered but not stored, so the same operation is judged
- * again on the next push. An offline edit or cancel arriving before its bill (DEPENDENCY_MISSING:
- * a push batch is sorted by operation id, not by causality), or pushed by a session that lacks the
- * permission when another session that has it will push it later (AUTHORIZATION_ERROR), used to be
- * stored as refused and replayed verbatim forever. Nothing of a refused operation is written (it
- * is rolled back to its savepoint), and the edit path's own version check keeps a stale replay
- * from overwriting a newer edit, so judging it again is safe.
+ * What a shopkeeper is shown for a bill that sells stock the cloud has not been told about yet. It
+ * is a wait, not a fault, and nothing is asked of the person -- so it says so in those words, and
+ * carries no id they could not act on anyway.
  */
-const isRetryableSyncRejection = (operation, ack) =>
-  operation.entity_type === "pos_sale"
-  && ["SALE_EDIT", "SALE_CANCEL"].includes(operation.operation_type)
-  && ack.status === "rejected"
-  && ["AUTHORIZATION_ERROR", "DEPENDENCY_MISSING"].includes(ack.error_code);
+const SYNC_SALE_AWAITING_STOCK = "This bill sells stock that has not reached the cloud yet. The purchase that created that stock is still waiting in the sync queue, and this bill will be sent again by itself once the purchase has gone through.";
+
+/*
+ * Refusals that are not final: they are answered but not stored, so the same operation is judged
+ * again on the next push.
+ *
+ * DEPENDENCY_MISSING is one for any pos_sale operation: an offline edit or cancel arriving before
+ * its bill (a push batch is sorted by operation id, not by causality), and a new bill whose lots
+ * were created by a purchase still queued behind it (8 Dec 2026 -- 13 bills were refused as
+ * malformed, the refusal was stored, and every retry was answered from the stored row until the
+ * rows had to be deleted by hand in the cloud).
+ *
+ * AUTHORIZATION_ERROR is one only for an edit or a cancel: pushed by a session that lacks the
+ * permission when another session that has it will push it later.
+ *
+ * Nothing of a refused operation is written (it is rolled back to its savepoint), and the edit
+ * path's own version check keeps a stale replay from overwriting a newer edit, so judging it again
+ * is safe.
+ */
+const isRetryableSyncRejection = (operation, ack) => {
+  if (operation.entity_type !== "pos_sale" || ack.status !== "rejected") return false;
+  if (ack.error_code === "DEPENDENCY_MISSING") return true;
+  return ack.error_code === "AUTHORIZATION_ERROR"
+    && ["SALE_EDIT", "SALE_CANCEL"].includes(operation.operation_type);
+};
 
 const rejectOperation = (operation, errorCode, message) => ({
   operation_id: operation.operation_id,
@@ -12664,6 +12707,16 @@ const resolveServerEntityId = async (client, table, rawId) => {
 const resolveInventoryLotId = (client, rawId) => resolveServerEntityId(client, "inventory_batches", rawId);
 const resolveProductId = (client, rawId) => resolveServerEntityId(client, "products", rawId);
 
+/*
+ * The reference the device actually sent for a lot or a product, trimmed, "" when it sent none.
+ * The same key `resolveServerEntityId` looks the row up by, kept because resolution overwrites the
+ * field with the server's integer id or null: without it the caller cannot tell "the device named a
+ * lot the cloud has not got yet" (wait, it is coming) from "the device named no lot at all"
+ * (malformed, refuse for good) -- and on 8 Dec 2026 it told 13 real bills apart from neither.
+ */
+const syncItemReference = (rawId) =>
+  (typeof rawId === "number" || typeof rawId === "string" ? String(rawId).trim() : "");
+
 const normalizeSyncSaleItems = async (client, items = []) => {
   const normalized = [];
   for (const item of Array.isArray(items) ? items : []) {
@@ -12681,6 +12734,8 @@ const normalizeSyncSaleItems = async (client, items = []) => {
       product_id: productId,
       inventory_batch_id: lotId,
       lot_id: lotId,
+      requested_lot_ref: syncItemReference(item.inventory_batch_id || item.lot_id),
+      requested_product_ref: syncItemReference(item.product_id),
       selling_rate: item.selling_rate ?? item.rate,
       discount_amount: item.discount_amount ?? item.discount ?? 0,
     });
@@ -12856,9 +12911,23 @@ const processPosSaleFoundationOperation = async (client, operation, context) => 
     const lotId = parsePositiveInteger(item.inventory_batch_id || item.lot_id);
     const productId = parsePositiveInteger(item.product_id);
     const quantity = parsePositiveNumber(item.quantity);
-    if (!lotId || !productId || !quantity) {
-      return rejectOperation(operation, "VALIDATION_ERROR", "POS sale items require product, lot and quantity");
-    }
+    const malformed = () =>
+      rejectOperation(operation, "VALIDATION_ERROR", "POS sale items require product, lot and quantity");
+    // Nothing the device can fix by waiting: a stored verdict is the right answer.
+    if (!quantity) return malformed();
+    /*
+     * The device named a lot (or a product) the cloud cannot resolve yet. That is a push-order
+     * problem, not a bad bill: on 8 Dec 2026 a shop billed from lots a purchase made in the same
+     * offline stretch had created, the sale operations were pushed before the purchase replay, and
+     * `offline-lot-...` resolved to nothing. Refused as VALIDATION_ERROR, the refusal was stored
+     * (`isRetryableSyncRejection` did not cover it) and every retry was answered from the stored
+     * row without being judged again -- so 13 real bills stayed out of the books after the lots
+     * had arrived, and had to be put back by hand. DEPENDENCY_MISSING is answered but not stored.
+     */
+    if (!lotId && item.requested_lot_ref) return rejectOperation(operation, "DEPENDENCY_MISSING", SYNC_SALE_AWAITING_STOCK);
+    if (!productId && item.requested_product_ref) return rejectOperation(operation, "DEPENDENCY_MISSING", SYNC_SALE_AWAITING_STOCK);
+    // The device named no lot or no product at all: malformed, and waiting cannot mend it.
+    if (!lotId || !productId) return malformed();
     const key = String(lotId);
     const existing = stockRequests.get(key) || { lotId, productId, quantity: 0 };
     existing.quantity += quantity;
@@ -14406,16 +14475,17 @@ const processSyncOperation = async (client, operation, context) => {
     "SELECT * FROM sync_processed_operations WHERE operation_id = $1 AND company_id = $2 AND branch_id = $3 FOR UPDATE",
     [operation.operation_id, context.companyId, context.branchId]
   );
-  // A stored acknowledgement is final, with one exception: a new desktop bill that was held back as
-  // a conflict. Nothing of it was written (every refusal is rolled back to the operation's
-  // savepoint below), so judging it again cannot apply it twice, and returning the
+  // A stored acknowledgement is final, with one exception: a new desktop bill that was held back,
+  // as a conflict or as a rejection. Nothing of it was written (every refusal is rolled back to the
+  // operation's savepoint below), so judging it again cannot apply it twice, and returning the
   // stored refusal kept a bill out of the books forever even after its cause was fixed -- which is
-  // what the lot-scope bug of 27 Sep 2026 did. Edits and cancels keep the stored answer: replaying
-  // a stale edit later could overwrite a newer one.
-  const storedConflictedSale = processed.rows[0]
-    && processed.rows[0].result_status === "conflict"
+  // what the lot-scope bug of 27 Sep 2026 did, and what the push-order bug of 8 Dec 2026 did again
+  // through a stored VALIDATION_ERROR. Edits and cancels keep the stored answer: replaying a stale
+  // edit later could overwrite a newer one. An accepted bill is never judged again.
+  const storedRefusedSale = processed.rows[0]
+    && ["conflict", "rejected"].includes(processed.rows[0].result_status)
     && isRetryableSaleConflict(operation);
-  if (processed.rows[0] && !storedConflictedSale) return processedAckFromRow(processed.rows[0]);
+  if (processed.rows[0] && !storedRefusedSale) return processedAckFromRow(processed.rows[0]);
   // Keyed on entity_type first, with a default that refuses by name.
   //
   // This used to test `entity_type === "sync_test"` and then fall through to the POS sale handlers
@@ -14468,8 +14538,8 @@ const processSyncOperation = async (client, operation, context) => {
   }
   await client.query("RELEASE SAVEPOINT sync_operation");
   if (isRetryableSyncRejection(operation, ack)) return ack;
-  await storeProcessedOperation(client, operation, context, ack, { replacingConflict: storedConflictedSale });
-  if (storedConflictedSale && ack.status === "accepted") {
+  await storeProcessedOperation(client, operation, context, ack, { replacingHeldRefusal: storedRefusedSale });
+  if (storedRefusedSale && ack.status === "accepted") {
     await client.query(
       `UPDATE sync_conflict_log
        SET status = 'resolved', resolved_at = CURRENT_TIMESTAMP
