@@ -142,13 +142,28 @@ const matchesStatus = (product, status) => {
  */
 export const productCode = (product) => String(product?.id ?? "").trim();
 
+/**
+ * Does this product's code answer to what was typed?
+ *
+ * Whole, never a substring: typing "7" means product 7, and a list that also offered 7, 17, 27 and
+ * 70 would be worse than no code search at all.
+ *
+ * Exported because the counter needs the same rule. The code was built into the Products list and
+ * the printable list and left out of POS, which is where it is actually used -- the owner, 10 Dec
+ * 2026: "product code pos se sync nhi kr rhe, vha daal rha hu number toh nhi aa rha". Nothing was
+ * out of sync; POS had never been taught to look at the code. One definition now, so the two
+ * screens cannot disagree about what a code matches.
+ */
+export const matchesProductCode = (product, searchText) => {
+  const wanted = String(searchText ?? "").trim().toLowerCase();
+  if (!wanted) return false;
+  return productCode(product).toLowerCase() === wanted;
+};
+
 // Same fields the list searched before, so a search that found a product still finds it.
-//
-// The code is matched whole, not as a substring: typing "7" means product 7, and a list that also
-// offered 7, 17, 27 and 70 would be worse than no code search at all.
 const matchesSearch = (product, searchText) => {
   if (!searchText) return true;
-  if (productCode(product).toLowerCase() === searchText) return true;
+  if (matchesProductCode(product, searchText)) return true;
   return [
     product.product_name,
     product.category_name,

@@ -270,7 +270,7 @@ import { adminWritePayload } from "./local/adminWritePayload";
 import { checkProductPhoto, imageFromTransfer, indexProductPhotos, photoForProduct, readCachedProductPhotos, shrinkProductPhoto, withProductPhoto, writeCachedProductPhotos } from "./local/productPhotos";
 import { findDuplicateProductName, isSameProduct, isServerProductId, productGlobalIdFrom, productIdentityKeys, resolveServerProductId } from "./local/productIdentity";
 import { expenseRecordStatus, expenseTotalExcludingCancelled } from "./local/expenses";
-import { MISSING_VALUE, PRODUCT_STATUS_FILTERS, PRODUCT_UNITS, filterProductMasterList, formatOptionalCount, formatOptionalMoney, formatOptionalQuantity, isActiveRecord, isLowStock, lotListEmptyMessage, lotPanelMatchesEdit, pickQuantity, pickRate, codeListPages, productCategoryLabel, productCode, productCodeListText, productCountSummary, productListEmptyMessage, unitDisplayName } from "./local/productMaster";
+import { MISSING_VALUE, PRODUCT_STATUS_FILTERS, PRODUCT_UNITS, filterProductMasterList, formatOptionalCount, formatOptionalMoney, formatOptionalQuantity, isActiveRecord, isLowStock, lotListEmptyMessage, lotPanelMatchesEdit, matchesProductCode, pickQuantity, pickRate, codeListPages, productCategoryLabel, productCode, productCodeListText, productCountSummary, productListEmptyMessage, unitDisplayName } from "./local/productMaster";
 import { DEFAULT_BRAND_IDENTITY, checkBrandLogo, createBrandIdentityStore, hasUnusableLogo, resolveBrandIdentity, shrinkBrandLogo } from "./local/brandIdentity";
 import { posTabFor, posTabsFor, posTileBadge, readPosTab, writePosTab } from "./local/posSections";
 import { COMBO_EDIT_REFUSAL, COMBO_IN_USE_NOTE, COMBO_KINDS, COMBO_KIND_LABELS, COMBO_RETURN_REFUSAL, COMBO_TAB_FOR_KIND, COMBO_TYPES, COMBO_TYPE_LABELS, buildComboPayload, cartItemCount, comboAvailability, comboDeletable, comboGroupTitle, comboItemProductNote, comboPickableProducts, comboStockNotifications, comboStockProblems, describeComboStockProblem, emptyComboTabMessage, comboGroupTotal, comboItemsValue, comboLineFields, comboProductsNotOnSale, comboDraftFrom, customComboPrice, customComboTag, describeCustomPricing, expandFixedCombo, findComboProduct, newComboDraft, productListRate, resolveComboAvailability, groupComboLines, isComboLine, isFixedComboLine, readCombos, repriceCustomCombo, saleHasCombos, sortCombos, suggestComboPrice, validateComboCart, validateComboDraft, COMBO_TYPE_FORM_LABELS, applyComboDraftChange, comboActiveTogglePayload, comboFieldId, comboInvalidFields, comboKindMenuLabel, comboMarginNote, comboPriceComparison, comboSectionHeading, NEW_COMBO_ACTIONS, newComboActionHint, orderComboErrors, posTabCountText } from "./local/combos";
@@ -32178,6 +32178,10 @@ function PosBilling({ onOpenOrders = null, productPhotoIndex = null, canManualRa
     const query = search.trim().toLowerCase();
     const matchesProduct = (product) => {
       if (!query) return true;
+      // The product's own code, matched whole (local/productMaster.js). It was built into the
+      // Products list and left out of here, which is the one screen it is for: the owner typed a
+      // code at the counter and nothing came up.
+      if (matchesProductCode(product, query)) return true;
       const lots = lotsByProduct.get(product.id) || [];
       return [
         product.product_name,
@@ -32204,6 +32208,10 @@ function PosBilling({ onOpenOrders = null, productPhotoIndex = null, canManualRa
     // list changes nothing; failing to filter an unfiltered one sells another shop's fruit.
     return filterSellableProducts(products, inventory, new Date(), counterScope)
       .filter((product) => matchesProduct(product))
+      // A typed code is an exact answer, so it leads. Without this it sat wherever the shelf order
+      // put it, among everything whose name or rate merely contains those digits -- typing 7 offers
+      // the ones priced 170 too, and the product actually asked for could be anywhere in the list.
+      .sort((left, right) => Number(matchesProductCode(right, query)) - Number(matchesProductCode(left, query)))
       .map((product) => ({
         key: `product-${product.id}`,
         product,

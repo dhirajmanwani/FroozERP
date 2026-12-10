@@ -13,6 +13,7 @@ import {
   lotPanelMatchesEdit,
   pickQuantity,
   pickRate,
+  matchesProductCode,
   productCode,
   codeListPages,
   productCodeListText,
@@ -307,4 +308,40 @@ test("the Products screen can print the list as well as copy it", () => {
   assert.match(app, /stage_pdf_for_printing/, "one call writes the file and opens it; see silentPrinting.test.mjs");
   assert.match(app, /doc\.setFont\("courier"/, "monospaced, because the codes are padded to line up");
   assert.match(app, /Copy code list still works/, "a failure names the other way out");
+});
+
+test("a code answers whole, never as a substring", () => {
+  assert.equal(matchesProductCode({ id: 7 }, "7"), true);
+  assert.equal(matchesProductCode({ id: 17 }, "7"), false, "17 is not product 7");
+  assert.equal(matchesProductCode({ id: 70 }, "7"), false);
+  assert.equal(matchesProductCode({ id: 7 }, "  7  "), true, "what a person types is trimmed");
+  // CLAUDE.md: ids are opaque strings. "004" and 4 are different products, so a code must not be
+  // tidied into a number on its way to being compared.
+  assert.equal(matchesProductCode({ id: "004" }, "004"), true);
+  assert.equal(matchesProductCode({ id: "004" }, "4"), false);
+  assert.equal(matchesProductCode({ id: 4 }, "004"), false);
+  // Nothing typed is not a match for everything: this one is an extra arm on a search, and a blank
+  // query that said "yes" would put every product at the top of the list.
+  assert.equal(matchesProductCode({ id: 7 }, ""), false);
+  assert.equal(matchesProductCode({ id: 7 }, "   "), false);
+  assert.equal(matchesProductCode({ id: 7 }, null), false);
+  assert.equal(matchesProductCode({}, "7"), false);
+  assert.equal(matchesProductCode(null, "7"), false);
+});
+
+test("App.jsx: POS searches the code too, and an exact code leads the list", () => {
+  const app = readFileSync(new URL("../App.jsx", import.meta.url), "utf8");
+  const pos = app.slice(app.indexOf("const posMatches = useMemo("), app.indexOf("const posSearching ="));
+  // The whole point of the fix: the owner typed a code at the counter and nothing came up, because
+  // POS looked at the name, category, barcode, unit, rate and lots -- and never at the code.
+  assert.match(pos, /if \(matchesProductCode\(product, query\)\) return true;/, "POS must look at the code");
+  assert.match(
+    pos,
+    /Number\(matchesProductCode\(right, query\)\) - Number\(matchesProductCode\(left, query\)\)/,
+    "an exact code is an exact answer and must not sit below rate substring matches",
+  );
+  // One definition, shared with the Products list, so the two screens cannot disagree about what a
+  // code matches.
+  assert.match(app, /matchesProductCode[^\n]*from "\.\/local\/productMaster"/);
+  assert.doesNotMatch(pos, /productCode\(product\)[^\n]*===/, "the rule lives in the module, not inlined here");
 });
