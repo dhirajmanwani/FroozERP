@@ -131,7 +131,7 @@ import { RETURN_INVOICE_DEFAULT_DAYS, buildSaleReturnDraft, filterReturnInvoices
 import { CHECKOUT_GATE, cartEntryFits, cartLineProblem, chargeRefusalProblem, checkoutDateReasonDialog, checkoutGateDialog, checkoutGateRefusal, describeMandiTaxPanel, describeSavedBillRefreshFailure, editLineAmount, editedBillDateTime, lotLeftAfterCart, lotTapQuantity, resolveDateOverrideReason, resolvePosBillDateTime, saleEditTotals } from "./local/posCheckout";
 import { billDateHint, counterQuantityWithUnit, invoiceCloseLabel, lotShortMessage, orderSavedText, ordersNeedCheckingText, posRateLabel, posTileStockLine, returnInvoiceOptionLabel, returnItemsText, shouldShowLotFilters } from "./local/counterScreens";
 import { billStockDateFloorMessage, resolveBillStockDateFloor } from "./local/billStockDateFloor";
-import { AUTO_PRINT_CLOSE_DELAY_MS, PDF_VIEWER_PRINT_NOTE, goesThroughPdfViewer } from "./local/silentPrinting";
+import { ASK_FOR_PRINTER_HINT, ASK_FOR_PRINTER_LABEL, ASK_FOR_PRINTER_STORAGE_KEY, AUTO_PRINT_CLOSE_DELAY_MS, PDF_VIEWER_PRINT_NOTE, pdfViewerPrintNote, printRoute } from "./local/silentPrinting";
 import { offlineWorkMessage, summariseOfflineWork } from "./local/offlineBillLedger";
 import { REMINDER_LAST_SHOWN_KEY, REMINDER_TIME_STORAGE_KEY, normalizeReminderTime, pendingRateMessage, shouldRemindNow, summarisePendingRateEntries } from "./local/pendingRateReminder";
 
@@ -270,7 +270,7 @@ import { adminWritePayload } from "./local/adminWritePayload";
 import { checkProductPhoto, imageFromTransfer, indexProductPhotos, photoForProduct, readCachedProductPhotos, shrinkProductPhoto, withProductPhoto, writeCachedProductPhotos } from "./local/productPhotos";
 import { findDuplicateProductName, isSameProduct, isServerProductId, productGlobalIdFrom, productIdentityKeys, resolveServerProductId } from "./local/productIdentity";
 import { expenseRecordStatus, expenseTotalExcludingCancelled } from "./local/expenses";
-import { MISSING_VALUE, PRODUCT_STATUS_FILTERS, PRODUCT_UNITS, filterProductMasterList, formatOptionalCount, formatOptionalMoney, formatOptionalQuantity, isActiveRecord, isLowStock, lotListEmptyMessage, lotPanelMatchesEdit, pickQuantity, pickRate, codeListPages, productCategoryLabel, productCode, productCodeListText, productCountSummary, productListEmptyMessage, unitDisplayName } from "./local/productMaster";
+import { MISSING_VALUE, PRODUCT_STATUS_FILTERS, PRODUCT_UNITS, filterProductMasterList, formatOptionalCount, formatOptionalMoney, formatOptionalQuantity, isActiveRecord, isLowStock, lotListEmptyMessage, lotPanelMatchesEdit, matchesProductCode, pickQuantity, pickRate, codeListPages, productCategoryLabel, productCode, productCodeListText, productCountSummary, productListEmptyMessage, unitDisplayName } from "./local/productMaster";
 import { DEFAULT_BRAND_IDENTITY, checkBrandLogo, createBrandIdentityStore, hasUnusableLogo, resolveBrandIdentity, shrinkBrandLogo } from "./local/brandIdentity";
 import { posTabFor, posTabsFor, posTileBadge, readPosTab, writePosTab } from "./local/posSections";
 import { COMBO_EDIT_REFUSAL, COMBO_IN_USE_NOTE, COMBO_KINDS, COMBO_KIND_LABELS, COMBO_RETURN_REFUSAL, COMBO_TAB_FOR_KIND, COMBO_TYPES, COMBO_TYPE_LABELS, buildComboPayload, cartItemCount, comboAvailability, comboDeletable, comboGroupTitle, comboItemProductNote, comboPickableProducts, comboStockNotifications, comboStockProblems, describeComboStockProblem, emptyComboTabMessage, comboGroupTotal, comboItemsValue, comboLineFields, comboProductsNotOnSale, comboDraftFrom, customComboPrice, customComboTag, describeCustomPricing, expandFixedCombo, findComboProduct, newComboDraft, productListRate, resolveComboAvailability, groupComboLines, isComboLine, isFixedComboLine, readCombos, repriceCustomCombo, saleHasCombos, sortCombos, suggestComboPrice, validateComboCart, validateComboDraft, COMBO_TYPE_FORM_LABELS, applyComboDraftChange, comboActiveTogglePayload, comboFieldId, comboInvalidFields, comboKindMenuLabel, comboMarginNote, comboPriceComparison, comboSectionHeading, NEW_COMBO_ACTIONS, newComboActionHint, orderComboErrors, posTabCountText } from "./local/combos";
@@ -1205,6 +1205,28 @@ const readStoredPrintProfile = (documentType) => {
     return localStorage.getItem(`${PRINT_PROFILE_STORAGE_PREFIX}_${documentType}`) || "";
   } catch {
     return "";
+  }
+};
+/**
+ * Whether this counter wants to be asked which printer, rather than printing on one press.
+ *
+ * Per device and not per company: it is about the printer sitting on one counter. Off by default,
+ * because one press is what the owner asked for -- but with kiosk printing on there is no dialog
+ * anywhere, so a device whose Windows default is the wrong printer needs this to get a choice back.
+ * See local/silentPrinting.js.
+ */
+const readAskForPrinter = () => {
+  try {
+    return localStorage.getItem(ASK_FOR_PRINTER_STORAGE_KEY) === "1";
+  } catch {
+    return false;
+  }
+};
+const rememberAskForPrinter = (enabled) => {
+  try {
+    localStorage.setItem(ASK_FOR_PRINTER_STORAGE_KEY, enabled ? "1" : "0");
+  } catch {
+    // A counter with storage switched off still prints; it just does not remember the choice.
   }
 };
 const rememberPrintProfile = (documentType, profile) => {
@@ -32156,6 +32178,10 @@ function PosBilling({ onOpenOrders = null, productPhotoIndex = null, canManualRa
     const query = search.trim().toLowerCase();
     const matchesProduct = (product) => {
       if (!query) return true;
+      // The product's own code, matched whole (local/productMaster.js). It was built into the
+      // Products list and left out of here, which is the one screen it is for: the owner typed a
+      // code at the counter and nothing came up.
+      if (matchesProductCode(product, query)) return true;
       const lots = lotsByProduct.get(product.id) || [];
       return [
         product.product_name,
@@ -32182,6 +32208,10 @@ function PosBilling({ onOpenOrders = null, productPhotoIndex = null, canManualRa
     // list changes nothing; failing to filter an unfiltered one sells another shop's fruit.
     return filterSellableProducts(products, inventory, new Date(), counterScope)
       .filter((product) => matchesProduct(product))
+      // A typed code is an exact answer, so it leads. Without this it sat wherever the shelf order
+      // put it, among everything whose name or rate merely contains those digits -- typing 7 offers
+      // the ones priced 170 too, and the product actually asked for could be anywhere in the list.
+      .sort((left, right) => Number(matchesProductCode(right, query)) - Number(matchesProductCode(left, query)))
       .map((product) => ({
         key: `product-${product.id}`,
         product,
@@ -33982,7 +34012,7 @@ function PosBilling({ onOpenOrders = null, productPhotoIndex = null, canManualRa
             <label className="icon-input">
               <Icon name="search" />
               <input
-                placeholder="Search product name  ( ` or F2 )"
+                placeholder="Search product name or code  ( ` or F2 )"
                 ref={searchRef}
                 value={search}
                 onChange={(event) => { setSearch(event.target.value); setHighlightedIndex(0); }}
@@ -35915,6 +35945,7 @@ function InvoiceModal({ autoPrintMode = null, canCancel = false, canEdit = false
   // Said after an A4 bill has been handed to the PDF reader: the next press is in that program,
   // not in this one, and nobody should have to guess that.
   const [pdfViewerNote, setPdfViewerNote] = useState("");
+  const [askForPrinter, setAskForPrinter] = useState(readAskForPrinter);
   const invoiceRef = useRef(null);
   const invoiceSectionRef = useRef(null);
   const autoPrintedRef = useRef(false);
@@ -35967,7 +35998,7 @@ function InvoiceModal({ autoPrintMode = null, canCancel = false, canEdit = false
   const billVariant = activePrintMode === "A4" ? "a4" : printSettings.receipt_width === "58MM" ? "thermal-58" : "thermal-80";
   // The shop's own default print, from Settings: that button is the primary one.
   const defaultPrintMode = printSettings.default_invoice_print === "A4_INVOICE" || printSettings.default_printer_type === "A4" ? "A4" : "THERMAL";
-  // Declared above the two printers that use it: `printA4ViaPdfViewer` calls it, and a
+  // Declared above the two printers that use it: `printViaPdfViewer` calls it, and a
   // `const` read before its declaration is a lint error even where the call could only
   // happen later.
   const exportInvoicePdf = async (mode = activePrintMode, save = true) => {
@@ -35990,20 +36021,24 @@ function InvoiceModal({ autoPrintMode = null, canCancel = false, canEdit = false
     }
   };
   /**
-   * An A4 bill, printed where a printer can be chosen.
+   * A bill printed where a printer can be chosen.
    *
    * The app's own window prints with no dialog at all, which is what a receipt wants and what an
    * A4 invoice must not have: on a counter whose Windows default is the thermal printer, an A4
    * bill would come out on the receipt roll with nothing to stop it. So A4 leaves the app as a PDF
    * and opens in whatever Windows uses for PDFs, where that program's own print dialog offers
-   * every printer. See local/silentPrinting.js.
+   * every printer.
+   *
+   * A *receipt* comes through here too when this device is set to ask which printer. That is the
+   * only way back to a choice, because kiosk printing is a flag on the whole webview and cannot be
+   * turned off for one print. See local/silentPrinting.js.
    */
-  const printA4ViaPdfViewer = async () => {
+  const printViaPdfViewer = async (mode) => {
     setPdfError("");
     setPdfViewerNote("");
     setExporting(true);
     try {
-      const made = await exportInvoicePdf("A4", false);
+      const made = await exportInvoicePdf(mode, false);
       const bytes = Array.from(new Uint8Array(await made.blob.arrayBuffer()));
       // One call: the shell writes the file and hands it to the PDF reader itself. It used to
       // write here and open from the frontend through the opener plugin's own command, which
@@ -36011,11 +36046,11 @@ function InvoiceModal({ autoPrintMode = null, canCancel = false, canEdit = false
       // allows nothing, so every print failed with "try again" (owner, 9 Dec 2026).
       const path = await invokeTauriCommand("stage_pdf_for_printing", { fileName: made.fileName, bytes });
       if (!path) throw new Error("the file could not be written");
-      setPdfViewerNote(PDF_VIEWER_PRINT_NOTE);
+      setPdfViewerNote(pdfViewerPrintNote(mode));
     } catch (error) {
       // The bill is saved either way; only this one way of getting it onto paper failed, and the
       // message says which other way still works rather than leaving a dead end.
-      setPdfError(`The A4 bill could not be opened for printing: ${getErrorMessage(error, "try again")}. The bill is saved — use Save PDF, or print the thermal receipt.`);
+      setPdfError(`The bill could not be opened for printing: ${getErrorMessage(error, "try again")}. The bill is saved — use Save PDF, or turn off "${ASK_FOR_PRINTER_LABEL}" to print on one press.`);
     } finally {
       setExporting(false);
     }
@@ -36024,11 +36059,12 @@ function InvoiceModal({ autoPrintMode = null, canCancel = false, canEdit = false
     setPrintMode(mode);
     setPdfViewerNote("");
     rememberPrintProfile("invoice", mode === "A4" ? "A4_INVOICE" : "THERMAL_RECEIPT");
-    // A4 on the desktop goes out through the PDF reader so a printer can be chosen; everything
+    // Where this print goes, decided in one place (local/silentPrinting.js): an A4 bill and a
+    // receipt on a counter that asks for a printer both leave through the PDF reader; everything
     // else, and every browser build (which has no kiosk printing and so still gets a dialog),
     // prints the same HTML from this window as before.
-    if (goesThroughPdfViewer(mode) && isDesktopShell()) {
-      printA4ViaPdfViewer();
+    if (printRoute({ mode, askForPrinter, desktop: isDesktopShell() }) === "PDF_VIEWER") {
+      printViaPdfViewer(mode);
       return;
     }
     const nextProfile = mode === "A4" ? "A4_PORTRAIT" : printSettings.receipt_width === "58MM" ? "THERMAL_58" : "THERMAL_80";
@@ -36042,12 +36078,19 @@ function InvoiceModal({ autoPrintMode = null, canCancel = false, canEdit = false
     if (upiPayload && upiQrSettledFor !== upiPayload) return;
     autoPrintedRef.current = true;
     // "DEFAULT" (Checkout & Print in POS): the mode this invoice opened in, the counter's own choice.
-    printWithMode(autoPrintMode === "A4" ? "A4" : autoPrintMode === "THERMAL" ? "THERMAL" : activePrintMode);
+    const mode = autoPrintMode === "A4" ? "A4" : autoPrintMode === "THERMAL" ? "THERMAL" : activePrintMode;
+    printWithMode(mode);
     // ... and then this window closes itself, so the counter is back on POS for the next customer.
     // Only ever after an *automatic* print: a bill opened from Customer Bills and printed by hand
     // stays open, because there the window is what the person came for. The wait is explained on
     // AUTO_PRINT_CLOSE_DELAY_MS -- `window.print()` renders from the live DOM, so the DOM does not
     // go away in the same tick.
+    //
+    // A print that leaves through the PDF reader does not get the timer at all. That path reads
+    // this bill's DOM to build the PDF, so a window closing under it would take the page away
+    // mid-export and the print would fail instead of asking for a printer -- and a counter that
+    // chose to pick a printer every time is not being handed a bill back in one press anyway.
+    if (printRoute({ mode, askForPrinter, desktop: isDesktopShell() }) === "PDF_VIEWER") return undefined;
     const closeTimer = window.setTimeout(() => onClose?.(), AUTO_PRINT_CLOSE_DELAY_MS);
     return () => window.clearTimeout(closeTimer);
   }, [autoPrintMode, upiPayload, upiQrSettledFor]);
@@ -36114,6 +36157,19 @@ function InvoiceModal({ autoPrintMode = null, canCancel = false, canEdit = false
             {canCancel && <button className="remove-button invoice-cancel-bill" type="button" onClick={onCancel}>Cancel Bill</button>}
             <button className="secondary-button invoice-done-button" type="button" onClick={onClose}>{closeLabel}</button>
           </div>
+          {/* The way back to choosing a printer. Kiosk printing leaves no dialog anywhere, so on a
+              counter whose Windows default is the wrong printer every receipt went out silently to
+              it -- nothing failed, nothing printed. This sits here, beside the print buttons,
+              because that is where somebody notices the receipt is not coming out. */}
+          <label className="check-field invoice-ask-printer" title={ASK_FOR_PRINTER_HINT}>
+            <input
+              checked={askForPrinter}
+              onChange={(event) => { setAskForPrinter(event.target.checked); rememberAskForPrinter(event.target.checked); }}
+              type="checkbox"
+            />
+            <span>{ASK_FOR_PRINTER_LABEL}</span>
+          </label>
+          <p className="form-note invoice-ask-printer-hint">{ASK_FOR_PRINTER_HINT}</p>
           {pdfError && <div className="error-banner invoice-pdf-error" role="alert">{pdfError}</div>}
           {pdfViewerNote && <div className="form-note invoice-pdf-note" role="status">{pdfViewerNote}</div>}
         </div>

@@ -2202,6 +2202,13 @@ const initializeDatabase = async () => {
     ALTER TABLE products ADD COLUMN IF NOT EXISTS remarks TEXT;
     ALTER TABLE products ADD COLUMN IF NOT EXISTS minimum_stock NUMERIC(14, 3) DEFAULT 0;
     ALTER TABLE products ADD COLUMN IF NOT EXISTS pos_section VARCHAR(20);
+    -- The number the owner types at the counter. Its own field, not the product's id: a device reads
+    -- its products out of the SQLite snapshot, where id is the opaque global_id, so an id shown
+    -- as a code is not a number at all. Assigned by the cloud, unique per company, never reused.
+    -- Migration 035 owns the UNIQUE (company_id, product_code) index and the backfill -- neither
+    -- startup path declares products.company_id (migration 009 does), so an index on it here would
+    -- abort the bootstrap on the fresh database this block exists to repair.
+    ALTER TABLE products ADD COLUMN IF NOT EXISTS product_code INTEGER;
     ALTER TABLE products ADD COLUMN IF NOT EXISTS archived_duplicate_of INTEGER;
     ALTER TABLE products ADD COLUMN IF NOT EXISTS archived_at TIMESTAMP;
     ALTER TABLE products ADD COLUMN IF NOT EXISTS archive_reason TEXT;
@@ -17750,6 +17757,10 @@ const ensureProductEntrySchema = async (client = pool) => {
     ALTER TABLE products ADD COLUMN IF NOT EXISTS category VARCHAR(80) DEFAULT 'Fruit';
     ALTER TABLE products ADD COLUMN IF NOT EXISTS minimum_stock NUMERIC(14, 3) DEFAULT 0;
     ALTER TABLE products ADD COLUMN IF NOT EXISTS pos_section VARCHAR(20);
+    -- The counter code. The second of the two startup paths that define products: see the matching
+    -- line in initializeDatabase for what it is and why its unique index lives in migration 035
+    -- alone. Adding it to only one path leaves the outcome depending on call order.
+    ALTER TABLE products ADD COLUMN IF NOT EXISTS product_code INTEGER;
     ALTER TABLE products ADD COLUMN IF NOT EXISTS active BOOLEAN DEFAULT TRUE;
     ALTER TABLE products ADD COLUMN IF NOT EXISTS remarks TEXT;
     ALTER TABLE products ADD COLUMN IF NOT EXISTS selling_rate_updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP;
@@ -17900,6 +17911,56 @@ app.get("/products", async (req, res) => {
   }
 });
 
+/**
+ * The next counter code for this company's products, or null when the device has no company scope.
+ *
+ * ## What the code is
+ *
+ * `products.product_code`: the number the owner types at the counter. It is not the product's
+ * identity -- `id` and `global_id` stay that -- and nothing joins, groups or looks a product up by
+ * it. It exists because the first attempt showed `String(product.id)` as the code, and a desktop
+ * reads its products out of the SQLite snapshot where `id` is the opaque `global_id`, so the "code"
+ * was a long string and nothing the owner typed into POS all morning ever matched.
+ *
+ * ## The rules
+ *
+ * Per company and starting at 1, so two shops may each have a product 7. Never reused: the maximum
+ * is taken over every row of the company with no filter on `active` or `deleted_at`, so a
+ * deactivated or deleted product keeps its code for ever and the next one is always above it (a
+ * product is only ever soft-deleted, and `products` is KEEP in the go-live reset, so the pool never
+ * shrinks). Assigned here and only here -- never by a device, and never from a request body.
+ *
+ * The company-and-code advisory lock is what makes `MAX + 1` safe: two devices creating a product at
+ * the same moment would otherwise read the same maximum and both write the same code, and only one
+ * of them would survive `products_company_product_code_unique_idx`. The same lock
+ * `resolveSupplierForPurchase` takes on a company and a supplier name, for the same reason, and it
+ * is released with the caller's transaction.
+ *
+ * A device with no company scope gets null, not a number. A product with no company is invisible to
+ * every company-scoped reader (`NULL = 1` is NULL, not false), its code could not be unique against
+ * anything, and numbering it in a pool of its own would hand it a number that
+ * `scripts/cloud/backfill-company-scope.mjs` could collide with when it adopts the row into its real
+ * company. The product is still created; it waits for its code exactly as it waits for its company.
+ *
+ * Null is also what an aggregate that answered no rows at all produces -- only a scripted test
+ * client can do that -- because a missing code must read as missing. Never 0, and never the id.
+ */
+const nextProductCodeForCompany = async (client, companyId) => {
+  if (!companyId) return null;
+  await client.query(
+    "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))",
+    [`product-code:${companyId}`]
+  );
+  const result = await client.query(
+    `SELECT COALESCE(MAX(product_code), 0) + 1 AS next_code
+     FROM products
+     WHERE company_id = $1`,
+    [companyId]
+  );
+  const nextCode = Number(result.rows[0]?.next_code);
+  return Number.isFinite(nextCode) && nextCode > 0 ? nextCode : null;
+};
+
 const createProductHandler = async (req, res) => {
   const client = await pool.connect();
   try {
@@ -17967,13 +18028,17 @@ const createProductHandler = async (req, res) => {
       return res.status(409).json({ success: false, message: "This product already exists." });
     }
 
+    // The counter code is decided here, after the duplicate check so a refused create never takes
+    // the company's code lock. Whatever `product_code` a request body carries is ignored: it is not
+    // destructured, not read, and a device has no business naming one.
+    const productCode = await nextProductCodeForCompany(client, req.v3OperationalContext?.company_id || null);
     const result = await client.query(
       `
       INSERT INTO products (
         global_id, product_name, selling_rate, unit, barcode, origin_type, category, category_id,
-        minimum_stock, active, remarks, selling_rate_updated_by, company_id, pos_section
+        minimum_stock, active, remarks, selling_rate_updated_by, company_id, pos_section, product_code
       )
-      VALUES ($12,$1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$13,$14)
+      VALUES ($12,$1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$13,$14,$15)
       RETURNING *
       `,
       [
@@ -17984,6 +18049,7 @@ const createProductHandler = async (req, res) => {
         `product-${crypto.randomUUID()}`,
         req.v3OperationalContext?.company_id || null,
         parsedPosSection.value,
+        productCode,
       ]
     );
     const product = result.rows[0];
@@ -18537,6 +18603,10 @@ const stockInventorySelectSql = `
     ib.global_id,
     ib.product_id,
     p.product_name,
+    -- The counter code, as a number or null. Named explicitly because this select list is explicit:
+    -- a lot row the Inventory table shows must carry the same code the Products list shows, or the
+    -- owner reads two different answers to "which product is this".
+    p.product_code,
     p.category,
     p.category_id,
     p.unit,
@@ -19450,6 +19520,9 @@ app.get("/stock", async (req, res) => {
       SELECT
         p.id,
         p.product_name,
+        -- The counter code. Grouped by p.id below, which is the primary key, so this column is
+        -- functionally dependent on the grouping and needs no entry of its own in the GROUP BY.
+        p.product_code,
         p.category,
         p.category_id,
         p.barcode,
@@ -31862,5 +31935,13 @@ module.exports = {
   recordSupplierPayment,
   // Exported so `supplierDayBills.test.js` can join a day's split bills against PGlite.
   joinDayBillsHandler,
+  // Exported so `productCode.test.js` can run the counter code against PGlite: that the cloud
+  // assigns it, that it starts at 1 per company, that two companies number independently, and that
+  // a deactivated product's number is never handed to the next one. The create and the deactivate
+  // are both needed, because the rule under test is what the pool contains after a row leaves the
+  // catalogue -- a soft delete done by hand in the test would be asserting the test's own SQL.
+  createProductHandler,
+  cancelProductHandler,
+  nextProductCodeForCompany,
   recordSupplierDayPayment,
 };

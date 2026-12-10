@@ -127,28 +127,63 @@ const matchesStatus = (product, status) => {
 };
 
 /**
- * The number this product is known by.
+ * The number this product is known by: its own `product_code`, and nothing else.
+ *
+ * ## The mistake this replaces, because it is worth not repeating
  *
  * The owner asked for "har product ka code system apne aap generate kare ... abhi jo existing he
- * uske b". Every product already has one and always did: a product can only be created while the
- * cloud is reachable (there is no offline create path -- `SYNC_ENTITY_TYPES` carries no product),
- * so the cloud stamps each one with a number of its own that never changes and is never reused,
- * and the device stores that same number as the product's id. Nothing had to be generated. It was
- * simply never shown.
+ * uske b". The first attempt answered that there was nothing to generate -- the cloud already
+ * stamps every product with a number, so the code was `String(product.id)`, "simply never shown".
  *
- * Returned as the opaque string it is, trimmed and nothing more. `Number()` on an id is what
- * `CLAUDE.md` forbids -- `"004"` and `4` are different entities -- and a code is the one place a
- * person would be most tempted to tidy one into the other.
+ * That reasoning was wrong, and it was wrong in the one way `CLAUDE.md` warns about twice. A
+ * product's `id` is opaque, and the app's product list is filled from **two** places: the cloud
+ * over HTTP, where `id` is a number like 7, and the device's own SQLite snapshot, where a product's
+ * `id` is its `global_id` -- a long opaque string (`local_db.rs`, the reference-bootstrap upsert:
+ * `global_id` first, `id` only as a fallback). The desktop app is local-first, so the snapshot
+ * usually wins, and the "code" on the owner's counter was never a number at all. He typed numbers
+ * into POS all morning and nothing matched, and the search change that was supposed to fix it could
+ * not: it was comparing against the wrong thing.
+ *
+ * So the code is now a real field, assigned by the cloud, unique per company, stable, never reused,
+ * and backfilled for every product that already existed. One number, the same online and offline.
+ *
+ * Returned as text, because that is what a person types and what a cell renders. The value itself
+ * is never run through `Number()` on the way to being compared -- `CLAUDE.md` forbids that on ids
+ * and the habit is what produced the bug above.
+ *
+ * A product with no code yet -- a device that has not synced since this field arrived -- returns
+ * "", which every caller shows as a missing-value marker. Never the `id`, and never 0: a wrong
+ * code is far worse than a visibly absent one, and `CLAUDE.md` is explicit that an error must not
+ * render as zero.
  */
-export const productCode = (product) => String(product?.id ?? "").trim();
+export const productCode = (product) => {
+  const code = product?.product_code;
+  if (code === null || code === undefined) return "";
+  return String(code).trim();
+};
+
+/**
+ * Does this product's code answer to what was typed?
+ *
+ * Whole, never a substring: typing "7" means product 7, and a list that also offered 7, 17, 27 and
+ * 70 would be worse than no code search at all.
+ *
+ * Exported because the counter needs the same rule. The code was built into the Products list and
+ * the printable list and left out of POS, which is where it is actually used -- the owner, 10 Dec
+ * 2026: "product code pos se sync nhi kr rhe, vha daal rha hu number toh nhi aa rha". Nothing was
+ * out of sync; POS had never been taught to look at the code. One definition now, so the two
+ * screens cannot disagree about what a code matches.
+ */
+export const matchesProductCode = (product, searchText) => {
+  const wanted = String(searchText ?? "").trim().toLowerCase();
+  if (!wanted) return false;
+  return productCode(product).toLowerCase() === wanted;
+};
 
 // Same fields the list searched before, so a search that found a product still finds it.
-//
-// The code is matched whole, not as a substring: typing "7" means product 7, and a list that also
-// offered 7, 17, 27 and 70 would be worse than no code search at all.
 const matchesSearch = (product, searchText) => {
   if (!searchText) return true;
-  if (productCode(product).toLowerCase() === searchText) return true;
+  if (matchesProductCode(product, searchText)) return true;
   return [
     product.product_name,
     product.category_name,

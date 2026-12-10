@@ -8,6 +8,9 @@ import {
   WRY_DEFAULT_BROWSER_ARGS,
   goesThroughPdfViewer,
   keepsWryDefaults,
+  pdfViewerPrintNote,
+  printAsksForPrinter,
+  printRoute,
   printsWithoutDialog,
 } from "./silentPrinting.js";
 
@@ -83,11 +86,11 @@ test("A4 leaves the app; everything else prints from this window", () => {
   assert.equal(goesThroughPdfViewer(null), false);
 });
 
-test("the A4 button is routed through the PDF reader, and only on the desktop", () => {
+test("every print is routed in one place, and only the desktop can print silently", () => {
   const app = fs.readFileSync(new URL("../App.jsx", import.meta.url), "utf8");
   assert.match(
     app,
-    /if \(goesThroughPdfViewer\(mode\) && isDesktopShell\(\)\) \{\s*printA4ViaPdfViewer\(\);/,
+    /if \(printRoute\(\{ mode, askForPrinter, desktop: isDesktopShell\(\) \}\) === "PDF_VIEWER"\) \{\s*printViaPdfViewer\(mode\);/,
     "kiosk printing is a desktop switch; a browser build still gets its own dialog and must keep it",
   );
   assert.match(app, /stage_pdf_for_printing/, "the bill is written out before it is opened");
@@ -97,4 +100,66 @@ test("the A4 button is routed through the PDF reader, and only on the desktop", 
   assert.doesNotMatch(app, /@tauri-apps\/plugin-opener/, "the frontend must not call the scoped command");
   // The thermal path must stay exactly as it was: that is the one press this all exists to protect.
   assert.match(app, /withDocumentTitle\(invoiceFileName\(\), \(\) => setTimeout\(\(\) => window\.print\(\), 100\)\)/);
+});
+
+test("where a print goes: silent, through the PDF reader, or the webview's own dialog", () => {
+  // The counter as the owner asked for it: one press, straight out.
+  assert.equal(printRoute({ mode: "THERMAL", desktop: true }), "WINDOW_SILENT");
+  assert.equal(printRoute({ mode: "DEFAULT", desktop: true }), "WINDOW_SILENT");
+
+  // An A4 bill always asks, switch or no switch: a counter whose Windows default is the thermal
+  // printer would otherwise push an A4 invoice onto the receipt roll with nothing to stop it.
+  assert.equal(printRoute({ mode: "A4", desktop: true }), "PDF_VIEWER");
+  assert.equal(printRoute({ mode: "A4", askForPrinter: true, desktop: true }), "PDF_VIEWER");
+
+  // The switch. This is the whole reason it exists: with kiosk printing on there is no dialog
+  // anywhere, so a device whose Windows default is the wrong printer printed every receipt into
+  // nothing. The PDF reader is the way back to a choice.
+  assert.equal(printRoute({ mode: "THERMAL", askForPrinter: true, desktop: true }), "PDF_VIEWER");
+
+  // A browser build never had the kiosk switch, so it keeps the dialog it already has -- taking it
+  // away there would remove the one place it can choose a printer, for nothing.
+  assert.equal(printRoute({ mode: "THERMAL", desktop: false }), "WINDOW_DIALOG");
+  assert.equal(printRoute({ mode: "A4", desktop: false }), "WINDOW_DIALOG");
+  assert.equal(printRoute({ mode: "THERMAL", askForPrinter: true }), "WINDOW_DIALOG");
+
+  // Only a literal `true` is the desktop or the switch: a missing flag must never be read as one.
+  assert.equal(printRoute({ mode: "THERMAL", desktop: "yes" }), "WINDOW_DIALOG");
+  assert.equal(printRoute({ mode: "THERMAL", askForPrinter: "yes", desktop: true }), "WINDOW_SILENT");
+  assert.equal(printRoute(), "WINDOW_DIALOG");
+});
+
+test("printAsksForPrinter is the one question the UI needs to ask", () => {
+  assert.equal(printAsksForPrinter({ mode: "THERMAL", desktop: true }), false);
+  assert.equal(printAsksForPrinter({ mode: "THERMAL", askForPrinter: true, desktop: true }), true);
+  assert.equal(printAsksForPrinter({ mode: "A4", desktop: true }), true);
+  assert.equal(printAsksForPrinter({ mode: "THERMAL", desktop: false }), true);
+});
+
+test("the note names what is opening, so a receipt is not announced as an A4 bill", () => {
+  assert.match(pdfViewerPrintNote("A4"), /A4 bill/);
+  assert.match(pdfViewerPrintNote("THERMAL"), /receipt/);
+  assert.match(pdfViewerPrintNote(""), /receipt/);
+  for (const mode of ["A4", "THERMAL"]) {
+    assert.match(pdfViewerPrintNote(mode), /Choose the printer there and press Print\./);
+  }
+});
+
+test("App.jsx: the switch is remembered per device, and a PDF-reader print is not closed under", () => {
+  const app = fs.readFileSync(new URL("../App.jsx", import.meta.url), "utf8");
+  assert.match(app, /localStorage\.getItem\(ASK_FOR_PRINTER_STORAGE_KEY\) === "1"/, "read per device");
+  assert.match(app, /rememberAskForPrinter\(event\.target\.checked\)/, "and written when it is changed");
+  // Both accessors are wrapped: a counter with storage switched off must still print.
+  for (const fn of ["readAskForPrinter", "rememberAskForPrinter"]) {
+    const body = app.slice(app.indexOf(`const ${fn} =`), app.indexOf("};", app.indexOf(`const ${fn} =`)));
+    assert.match(body, /try \{/, `${fn} must not throw where localStorage is blocked`);
+    assert.match(body, /catch/, `${fn} must not throw where localStorage is blocked`);
+  }
+  // The auto-close timer builds the PDF from this bill's own DOM, so it must not run on that path:
+  // the window would take the page away mid-export and the print would fail instead of asking.
+  assert.match(
+    app,
+    /=== "PDF_VIEWER"\) return undefined;\s*const closeTimer = window\.setTimeout\(\(\) => onClose\?\.\(\), AUTO_PRINT_CLOSE_DELAY_MS\)/,
+    "an automatic print through the PDF reader keeps its window",
+  );
 });

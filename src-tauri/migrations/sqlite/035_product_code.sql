@@ -1,0 +1,45 @@
+-- The short number the owner types at the counter to reach a product.
+--
+-- `products.product_code` in the cloud: a whole number, unique within the company and starting at
+-- 1, assigned by the cloud and never reused. NULL until a product has been given one.
+--
+-- WHY THIS EXISTS. The owner asked for a code he can type at the till. The first attempt showed
+-- `String(product.id)` as the code, and this file is where that went wrong: the frontend's product
+-- list is filled either from the cloud over HTTP, where a product's `id` is a small integer, or
+-- from the device snapshot built in `local_db.rs`, where a product's `id` is its `global_id` -- a
+-- long opaque string (see the reference-bootstrap upsert, which resolves the row id as
+-- `global_id` and only then falls back to `id`). On the desktop app the snapshot wins, so the
+-- "code" on screen was not a number at all; the owner typed numbers into POS all morning and
+-- nothing matched. CLAUDE.md already says entity ids are opaque strings and must never be treated
+-- as numbers, so the code cannot be derived from one. It has to be its own field, and the device
+-- has to carry it.
+--
+-- WHAT IT IS NOT. Not identity. `id` / `global_id` / `cloud_id` remain the only identity, and
+-- nothing joins, groups, looks up or matches by `product_code`. It is not derived from `id`, from
+-- `global_id` or from a checksum of either. It is unique per COMPANY, not globally -- two shops may
+-- both have a product 7 -- so it is not a key here and gets no UNIQUE index: this table caches rows
+-- for whichever company the device is assigned to, and a cross-company uniqueness claim made
+-- locally would be a claim the device cannot support.
+--
+-- WHY INTEGER, AND WHY THE CLOUD ASSIGNS IT. A counter keypad types digits, and the cloud is the
+-- only place that can hand out the next number for a company without two devices colliding. A
+-- device creating a product offline therefore has no code until the cloud answers -- exactly as it
+-- has no `id` -- and nothing on the device may invent, derive or guess one.
+--
+-- WHY NULLABLE, AND WITH NO BACKFILL. The cloud backfills existing products; the device must not.
+-- A device that synced before this change genuinely has no code stored for its products, and
+-- "no code yet" has to stay distinguishable from a real code rather than defaulting to one, for the
+-- reason migrations 019, 027, 033 and 034 give on their own columns: there is no evidence here to
+-- guess from, and a written guess is indistinguishable from a fact afterwards. Backfilling anything
+-- derived from `id` would put back exactly the bug this column exists to end. NULL stays NULL all
+-- the way to the frontend -- never 0, never a fallback to `id` -- so it renders as "no code yet"
+-- and not as a wrong code. CLAUDE.md: errors must never render as zero.
+--
+-- Idempotent across restarts by version-gating in apply_migration(), which skips a version already
+-- recorded APPLIED in local_schema_migrations. SQLite has no ADD COLUMN IF NOT EXISTS, so this file
+-- is not safe to run twice on its own -- the gate is what makes it idempotent, as for every other
+-- ALTER-bearing migration here (013, 019, 027, 033, 034 and the rest). Forward-only: never edit
+-- this file once it has been applied anywhere. In SQLite an ADD COLUMN with no default is an O(1)
+-- catalogue change, not a table rebuild.
+
+ALTER TABLE local_products ADD COLUMN product_code INTEGER;
