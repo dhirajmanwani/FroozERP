@@ -15212,6 +15212,19 @@ td.wrap-cell {
   color: var(--ink-muted);
 }
 
+/* The weighing scale beside the waste quantity (11 Dec 2026). The button and the scale's own words
+   sit on one line, and wrap together on a narrow counter screen. */
+.waste-scale-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-1);
+  align-items: center;
+  margin-top: 4px;
+}
+.waste-scale-row .scale-note {
+  margin: 0;
+}
+
 /* A cancelled waste entry (11 Dec 2026). It stays on the register, struck through: every total
    excludes it, but a correction nobody can see is a correction nobody trusts. The strike is on the
    figures, not on the reason -- the reason is the part somebody has come to read. */

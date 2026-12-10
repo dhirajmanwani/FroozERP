@@ -72,3 +72,51 @@ test("App and server: waste takes the chosen lot and records which lots it came 
   assert.match(server, /lot_allocations/);
   assert.match(server, /ALTER TABLE waste_entries ADD COLUMN IF NOT EXISTS lot_allocations JSONB;/);
 });
+
+test("the waste screen weighs on the scale, and only when a weight can mean something", async () => {
+  const { readFileSync } = await import("node:fs");
+  const app = readFileSync(new URL("../App.jsx", import.meta.url), "utf8");
+
+  // The owner: "uspr weight machine b integrated nahi he". The machinery was all there and wired to
+  // POS only, so damaged fruit was weighed on the counter and then typed in here by hand.
+  assert.match(app, /const weighable = scaleEnabled && isWeighedUnit\(draftProduct\?\.unit\);/);
+  assert.match(app, /const scale = useWeighingScale\(weighable\);/, "polled only while it can help");
+  // One switch, not two: the same `enable_weighing_scale` POS reads.
+  assert.match(app, /scaleEnabled=\{settingsData\.posSettings\?\.enable_weighing_scale === true\}/);
+  assert.match(app, /Use the weighing scale in POS and on the waste screen/, "and the switch says so");
+
+  // The figure comes through `scaleQuantityFor`, which refuses a unit that is not weighed, a scale
+  // that is not live, and a pan still settling. Reading `scale.kg` here instead would take a weight
+  // mid-swing and record the wrong loss.
+  assert.match(app, /const scaleQuantity = scaleQuantityFor\(draftProduct\?\.unit, scale, takenReading\);/);
+  const takeWeight = app.slice(app.indexOf("const takeWeight = () => {"), app.indexOf("};", app.indexOf("const takeWeight = () => {")));
+  assert.match(takeWeight, /if \(scaleQuantity === null\) return;/, "nothing is taken when there is nothing steady to take");
+  assert.doesNotMatch(takeWeight, /scale\.kg/, "the raw reading is never used directly");
+
+  // One weighing is not read twice, and a weight belongs to the fruit it was taken for.
+  assert.match(takeWeight, /setTakenReading\(scale\.readingId\);/);
+  assert.match(app, /onChange=\{\(event\) => \{ setTakenReading\(null\); setDraft\(\{ \.\.\.draft, product_id: event\.target\.value/);
+
+  // Held rather than dead: the button says why it cannot be pressed, in the scale's own words.
+  assert.match(app, /disabled=\{scaleQuantity === null\}/);
+  assert.match(app, /title=\{scaleQuantity === null \? scale\.message : /);
+});
+
+test("a weight is only offered for fruit sold by weight, and only when the pan is steady", async () => {
+  const { scaleQuantityFor, SCALE_STATES } = await import("./weighingScale.js");
+  const live = { state: SCALE_STATES.LIVE, kg: 2.5, steady: true, readingId: 9 };
+
+  assert.equal(scaleQuantityFor("KG", live), 2.5);
+  // A box or a piece is counted, not weighed: a scale figure there would be a wrong quantity.
+  assert.equal(scaleQuantityFor("BOX", live), null);
+  assert.equal(scaleQuantityFor("PIECE", live), null);
+  assert.equal(scaleQuantityFor("", live), null);
+  // Still swinging, not connected, or below zero: nothing is offered.
+  assert.equal(scaleQuantityFor("KG", { ...live, steady: false }), null);
+  assert.equal(scaleQuantityFor("KG", { ...live, state: SCALE_STATES.OFF }), null);
+  assert.equal(scaleQuantityFor("KG", { ...live, kg: 0 }), null, "an empty pan is not a quantity");
+  assert.equal(scaleQuantityFor("KG", null), null);
+  // The same steady weighing is not handed over twice.
+  assert.equal(scaleQuantityFor("KG", live, 9), null);
+  assert.equal(scaleQuantityFor("KG", live, 8), 2.5);
+});

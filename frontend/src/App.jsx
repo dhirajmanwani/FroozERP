@@ -12833,6 +12833,8 @@ function App() {
               entries={wasteEntries}
               inventory={inventory}
               loadState={wasteLoad}
+              // The shop's own weighing-scale switch, the same one POS reads: one switch, not two.
+              scaleEnabled={settingsData.posSettings?.enable_weighing_scale === true}
               onReload={async () => {
                 await Promise.all([loadWasteEntries(), loadDashboardData()]);
               }}
@@ -23757,7 +23759,7 @@ const returnInvoiceLabel = (sale) => returnInvoiceOptionLabel(sale, {
   formatMoney: (amount) => currency.format(amount),
 });
 
-function WasteManagementModule({ entries, inventory, loadState = { status: "idle", message: "" }, onReload, products, user }) {
+function WasteManagementModule({ entries, inventory, loadState = { status: "idle", message: "" }, onReload, products, scaleEnabled = false, user }) {
   const loadFailed = loadState.status === "failed";
   const [draft, setDraft] = useState({
     product_id: "",
@@ -23831,6 +23833,25 @@ function WasteManagementModule({ entries, inventory, loadState = { status: "idle
   const [wasteNotice, showWasteNotice, clearWasteNotice] = useSaveNotice();
   const wasteProducts = products.filter((product) => product.active !== false);
   const draftProduct = wasteProducts.find((product) => String(product.id) === String(draft.product_id)) || null;
+  // The weighing scale on the waste screen (11 Dec 2026). The owner: "uspr weight machine b
+  // integrated nahi he" -- the machinery was all there (local/weighingScale.js,
+  // src-tauri/src/weighing_scale.rs) and wired to POS only, so damaged fruit was weighed on the
+  // counter and then typed in here by hand.
+  //
+  // Polled only while it can be of use: the shop's switch on, and a product sold by weight chosen.
+  // Anything else and the 250ms loop would run for nothing.
+  const weighable = scaleEnabled && isWeighedUnit(draftProduct?.unit);
+  const scale = useWeighingScale(weighable);
+  // The steady weight already taken, so one weighing is not read twice. Cleared when the product
+  // changes, because a weight belongs to the fruit it was taken for.
+  const [takenReading, setTakenReading] = useState(null);
+  const scaleQuantity = scaleQuantityFor(draftProduct?.unit, scale, takenReading);
+  const takeWeight = () => {
+    if (scaleQuantity === null) return;
+    setTakenReading(scale.readingId);
+    setDraft((current) => ({ ...current, quantity: String(scaleQuantity) }));
+    showWasteNotice(successNotice(`${formatKg(scaleQuantity)} taken from the scale.`));
+  };
   // The chosen product's lots with stock, oldest first (local/wasteStock.js).
   const draftLots = wasteLotChoices({ inventory, products, productId: draft.product_id, unit: draftProduct?.unit });
   // One save at a time: a double click used to record the same waste twice and take the stock twice.
@@ -23877,7 +23898,7 @@ function WasteManagementModule({ entries, inventory, loadState = { status: "idle
       <ModuleCard eyebrow="Record waste" title="Fruit taken off the shelf" onChange={clearWasteNotice} subtitle="Daagi, sampling, personal use or anything else. Stock goes down straight away, from the lot you choose (oldest lot first when none is chosen).">
         <div className="form-grid supplier-form-grid">
           <Field label={<RequiredLabel>Product</RequiredLabel>}>
-            <select autoFocus id="waste-product" value={draft.product_id} onChange={(event) => setDraft({ ...draft, product_id: event.target.value, inventory_batch_id: "" })}>
+            <select autoFocus id="waste-product" value={draft.product_id} onChange={(event) => { setTakenReading(null); setDraft({ ...draft, product_id: event.target.value, inventory_batch_id: "" }); }}>
               <option value="">Choose a product</option>
               {/* "—" when this product's stock is not known here, never "Stock 0" (logic E). */}
               {wasteProducts.map((product) => <option key={product.id} value={product.id}>{wasteProductOptionLabel(product, stockByProduct.get(canonicalInventoryId(product.id)))}</option>)}
@@ -23889,7 +23910,26 @@ function WasteManagementModule({ entries, inventory, loadState = { status: "idle
               {draftLots.map((lot) => <option key={lot.id} value={lot.id}>{lot.label}</option>)}
             </select>
           </Field>
-          <Field label={<RequiredLabel>{draftProduct ? `Quantity (${unitDisplayName(draftProduct.unit)})` : "Quantity"}</RequiredLabel>}><input id="waste-quantity" min="0" step="0.001" type="number" value={draft.quantity} onChange={(event) => setDraft({ ...draft, quantity: event.target.value })} /></Field>
+          <Field label={<RequiredLabel>{draftProduct ? `Quantity (${unitDisplayName(draftProduct.unit)})` : "Quantity"}</RequiredLabel>}>
+            <input id="waste-quantity" min="0" step="0.001" type="number" value={draft.quantity} onChange={(event) => setDraft({ ...draft, quantity: event.target.value })} />
+            {/* Only for fruit sold by weight, and only once the shop has the scale switched on.
+                The button is held until the pan settles, so a figure is never taken mid-swing --
+                and it says why it is held rather than just being dead. */}
+            {weighable && (
+              <div className="waste-scale-row">
+                <button
+                  className="secondary-button"
+                  disabled={scaleQuantity === null}
+                  onClick={takeWeight}
+                  title={scaleQuantity === null ? scale.message : `Put ${formatKg(scaleQuantity)} in the quantity box`}
+                  type="button"
+                >
+                  Take weight
+                </button>
+                <small className={`form-note scale-note ${SCALE_VIEW_TONE[scale.state] || ""}`}>{scale.message}</small>
+              </div>
+            )}
+          </Field>
           <Field label="Type of waste">
             <select value={draft.waste_type} onChange={(event) => setDraft({ ...draft, waste_type: event.target.value })}>
               {["DAAGI", "SAMPLING", "PERSONAL_USE", "OTHER"].map((type) => <option key={type} value={type}>{labelFor("wasteType", type)}</option>)}
@@ -27907,7 +27947,7 @@ function PosSettingsSection({ canManage, onReload, posSettings, user }) {
   return (
     <ModuleCard eyebrow="POS Settings" title="Weighing Scale Integration" onChange={posSave.clearNotice} subtitle="A scale on the counter puts the weight straight into the bill. Weights can always be typed in by hand.">
       <div className="form-grid supplier-form-grid">
-        <label className="check-field"><input checked={draft.enable_weighing_scale === true} disabled={!canManage} type="checkbox" onChange={(event) => updateDraft("enable_weighing_scale", event.target.checked)} /><span>Use the weighing scale in POS (all counters)</span></label>
+        <label className="check-field"><input checked={draft.enable_weighing_scale === true} disabled={!canManage} type="checkbox" onChange={(event) => updateDraft("enable_weighing_scale", event.target.checked)} /><span>Use the weighing scale in POS and on the waste screen (all counters)</span></label>
       </div>
       <p className="form-note">In POS, put the fruit on the scale and add the item: its steady weight becomes the quantity (kg items only). F6 reads the weight again into the item being edited. Weighing the same fruit again after lifting the last crate off adds to its line by itself (7 + 8 = 15 kg); F8 (or the + key on the number pad) adds the weight on the scale to the item at any time.</p>
       <div className="button-row">
