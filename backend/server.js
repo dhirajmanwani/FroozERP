@@ -3181,6 +3181,17 @@ const initializeDatabase = async () => {
     ALTER TABLE waste_entries ADD COLUMN IF NOT EXISTS counter_id INTEGER REFERENCES counters(id);
     -- The lots a waste entry took its stock from (5 Dec 2026); NULL on entries saved before.
     ALTER TABLE waste_entries ADD COLUMN IF NOT EXISTS lot_allocations JSONB;
+    -- Cancelling a waste entry (11 Dec 2026). A waste entry takes stock out of a lot the moment
+    -- it is saved, and there was no edit, no cancel and no delete -- so a mistyped quantity made
+    -- the shop's stock permanently wrong with no way back. The owner: "waste entry ko edit nhi kr
+    -- paa rha". The row is never deleted: it is marked CANCELLED, with who and why, and the stock
+    -- it took is put back from lot_allocations, which records exactly which lot gave how much.
+    -- Follows the purchases table's own cancel columns rather than inventing a second spelling.
+    ALTER TABLE waste_entries ADD COLUMN IF NOT EXISTS waste_status VARCHAR(20) DEFAULT 'ACTIVE';
+    ALTER TABLE waste_entries ADD COLUMN IF NOT EXISTS cancelled_by INTEGER REFERENCES users(id);
+    ALTER TABLE waste_entries ADD COLUMN IF NOT EXISTS cancelled_at TIMESTAMP;
+    ALTER TABLE waste_entries ADD COLUMN IF NOT EXISTS cancellation_reason TEXT;
+    UPDATE waste_entries SET waste_status = 'ACTIVE' WHERE waste_status IS NULL;
 
     CREATE TABLE IF NOT EXISTS role_permission_settings (
       role_name VARCHAR(80) PRIMARY KEY,
@@ -5213,7 +5224,7 @@ const getBalanceSheetSnapshot = async ({ dateTo = toDateKey(new Date()), branchI
         COALESCE((SELECT SUM(amount) FROM expenses WHERE branch_id = $2 AND active IS DISTINCT FROM FALSE AND COALESCE(status, 'ACTIVE') <> 'CANCELLED' AND expense_date <= $1), 0) AS expenses,
         COALESCE((SELECT SUM(rebate_amount) FROM purchases WHERE branch_id = $2 AND COALESCE(purchase_status, 'ACTIVE') <> 'CANCELLED' AND purchase_date <= $1), 0) AS purchase_bill_rebate,
         COALESCE((SELECT SUM(rebate_amount) FROM supplier_payments WHERE branch_id = $2 AND cancelled = FALSE AND payment_date <= $1), 0) AS supplier_rebate_received,
-        COALESCE((SELECT SUM(cost_amount) FROM waste_entries WHERE branch_id = $2 AND waste_date <= $1), 0) AS waste_cost
+        COALESCE((SELECT SUM(cost_amount) FROM waste_entries WHERE branch_id = $2 AND waste_date <= $1 AND COALESCE(waste_status, 'ACTIVE') <> 'CANCELLED'), 0) AS waste_cost
       `,
       [asAtDate, branchId]
     ),
@@ -5801,9 +5812,9 @@ const getDashboardSummary = async (branchId) => {
     readDashboardMetric("todayExpenses", "SELECT COALESCE(SUM(amount), 0) AS value FROM expenses WHERE branch_id = $1 AND expense_date = CURRENT_DATE AND active IS DISTINCT FROM FALSE AND COALESCE(status, 'ACTIVE') <> 'CANCELLED'", [branchId]),
     readDashboardMetric("todayReturns", "SELECT COALESCE(SUM(total_return_amount), 0) AS value FROM sale_returns WHERE branch_id = $1 AND return_date = CURRENT_DATE", [branchId]),
     readDashboardMetric("monthlyReturns", "SELECT COALESCE(SUM(total_return_amount), 0) AS value FROM sale_returns WHERE branch_id = $1 AND return_date >= DATE_TRUNC('month', CURRENT_DATE)::date", [branchId]),
-    readDashboardMetric("todayWaste", "SELECT COALESCE(SUM(cost_amount), 0) AS value FROM waste_entries WHERE branch_id = $1 AND waste_date = CURRENT_DATE", [branchId]),
-    readDashboardMetric("monthlyWaste", "SELECT COALESCE(SUM(cost_amount), 0) AS value FROM waste_entries WHERE branch_id = $1 AND waste_date >= DATE_TRUNC('month', CURRENT_DATE)::date", [branchId]),
-    readDashboardMetric("monthlyWasteQuantity", "SELECT COALESCE(SUM(quantity), 0) AS value FROM waste_entries WHERE branch_id = $1 AND waste_date >= DATE_TRUNC('month', CURRENT_DATE)::date", [branchId]),
+    readDashboardMetric("todayWaste", "SELECT COALESCE(SUM(cost_amount), 0) AS value FROM waste_entries WHERE branch_id = $1 AND waste_date = CURRENT_DATE AND COALESCE(waste_status, 'ACTIVE') <> 'CANCELLED'", [branchId]),
+    readDashboardMetric("monthlyWaste", "SELECT COALESCE(SUM(cost_amount), 0) AS value FROM waste_entries WHERE branch_id = $1 AND waste_date >= DATE_TRUNC('month', CURRENT_DATE)::date AND COALESCE(waste_status, 'ACTIVE') <> 'CANCELLED'", [branchId]),
+    readDashboardMetric("monthlyWasteQuantity", "SELECT COALESCE(SUM(quantity), 0) AS value FROM waste_entries WHERE branch_id = $1 AND waste_date >= DATE_TRUNC('month', CURRENT_DATE)::date AND COALESCE(waste_status, 'ACTIVE') <> 'CANCELLED'", [branchId]),
     readDashboardMetric("totalRebateReceived", `
       SELECT
         COALESCE((SELECT SUM(rebate_amount) FROM purchases WHERE branch_id = $1 AND COALESCE(purchase_status, 'ACTIVE') <> 'CANCELLED' AND COALESCE(purchase_bill_status, 'BILL_COMPLETED') = 'BILL_COMPLETED'), 0)
@@ -5930,7 +5941,7 @@ const getDashboardWasteTrend = async (dateFrom, dateTo, branchId) => {
     `
     SELECT TO_CHAR(waste_date::date, 'YYYY-MM-DD') AS date, SUM(cost_amount) AS waste
     FROM waste_entries
-    WHERE branch_id = $3 AND waste_date BETWEEN $1 AND $2
+    WHERE branch_id = $3 AND waste_date BETWEEN $1 AND $2 AND COALESCE(waste_status, 'ACTIVE') <> 'CANCELLED'
     GROUP BY waste_date::date
     ORDER BY waste_date::date
     `,
@@ -23302,7 +23313,7 @@ app.get("/reports/day-book", async (req, res) => {
           COALESCE(we.remarks, we.waste_type) AS narration
         FROM waste_entries we
         JOIN products p ON p.id = we.product_id
-        WHERE we.branch_id = $3 AND we.waste_date BETWEEN $1 AND $2
+        WHERE we.branch_id = $3 AND we.waste_date BETWEEN $1 AND $2 AND COALESCE(we.waste_status, 'ACTIVE') <> 'CANCELLED'
         UNION ALL
         SELECT ib.created_at::date AS date, 'Opening Stock' AS transaction_type,
           p.product_name AS party_name,
@@ -23949,7 +23960,7 @@ app.get("/reports/summary", async (req, res) => {
           SUM(quantity) AS waste_quantity,
           SUM(cost_amount) AS waste_cost
         FROM waste_entries
-        WHERE waste_date BETWEEN $1 AND $2 AND branch_id = $3
+        WHERE waste_date BETWEEN $1 AND $2 AND branch_id = $3 AND COALESCE(waste_status, 'ACTIVE') <> 'CANCELLED'
         GROUP BY waste_date, waste_type
         ORDER BY waste_date DESC, waste_type
         `,
@@ -23964,7 +23975,7 @@ app.get("/reports/summary", async (req, res) => {
           SUM(we.cost_amount) AS waste_cost
         FROM waste_entries we
         JOIN products p ON p.id = we.product_id
-        WHERE we.waste_date BETWEEN $1 AND $2 AND we.branch_id = $3
+        WHERE we.waste_date BETWEEN $1 AND $2 AND we.branch_id = $3 AND COALESCE(we.waste_status, 'ACTIVE') <> 'CANCELLED'
         GROUP BY p.product_name, p.unit
         ORDER BY waste_quantity DESC, waste_cost DESC
         LIMIT 20
@@ -24095,7 +24106,7 @@ app.get("/reports/summary", async (req, res) => {
             p.product_name || ' ' || TRIM(TRAILING '.' FROM TRIM(TRAILING '0' FROM we.quantity::TEXT)) || COALESCE(p.unit, '') || ' wasted: ' || we.waste_type AS narration
           FROM waste_entries we
           JOIN products p ON p.id = we.product_id
-          WHERE we.waste_date BETWEEN $1 AND $2 AND we.branch_id = $3
+          WHERE we.waste_date BETWEEN $1 AND $2 AND we.branch_id = $3 AND COALESCE(we.waste_status, 'ACTIVE') <> 'CANCELLED'
         ) ledger
         ORDER BY date DESC, transaction_type, party_name
         `,
@@ -24165,7 +24176,7 @@ app.get("/reports/summary", async (req, res) => {
         waste_by_day AS (
           SELECT waste_date::date AS day, SUM(cost_amount) AS waste
           FROM waste_entries
-          WHERE waste_date BETWEEN $1 AND $2 AND branch_id = $3
+          WHERE waste_date BETWEEN $1 AND $2 AND branch_id = $3 AND COALESCE(waste_status, 'ACTIVE') <> 'CANCELLED'
           GROUP BY waste_date
         )
         SELECT
@@ -24495,7 +24506,7 @@ app.get("/reports/summary", async (req, res) => {
           COALESCE((SELECT SUM(rebate_amount) FROM purchases WHERE purchase_date BETWEEN $1 AND $2 AND COALESCE(purchase_status, 'ACTIVE') <> 'CANCELLED' AND branch_id = $3), 0) AS purchase_bill_rebate,
           COALESCE((SELECT SUM(rebate_amount) FROM supplier_payments WHERE cancelled = FALSE AND payment_date BETWEEN $1 AND $2 AND branch_id = $3), 0) AS supplier_rebate_received,
           -- What the fruit thrown away cost to buy: a loss, taken off net profit (profitAndLossFromTotals).
-          COALESCE((SELECT SUM(cost_amount) FROM waste_entries WHERE waste_date BETWEEN $1 AND $2 AND branch_id = $3), 0) AS waste_cost,
+          COALESCE((SELECT SUM(cost_amount) FROM waste_entries WHERE waste_date BETWEEN $1 AND $2 AND branch_id = $3 AND COALESCE(waste_status, 'ACTIVE') <> 'CANCELLED'), 0) AS waste_cost,
           COALESCE((
             SELECT JSON_AGG(JSON_BUILD_OBJECT('category', category, 'amount', total_amount) ORDER BY category)
             FROM (
@@ -24567,7 +24578,7 @@ app.get("/reports/summary", async (req, res) => {
         wasted AS (
           SELECT we.product_id, SUM(we.quantity) AS qty
           FROM waste_entries we
-          WHERE we.branch_id = $3 AND we.waste_date BETWEEN $1 AND $2
+          WHERE we.branch_id = $3 AND we.waste_date BETWEEN $1 AND $2 AND COALESCE(we.waste_status, 'ACTIVE') <> 'CANCELLED'
           GROUP BY we.product_id
         ),
         came_in AS (
@@ -30604,10 +30615,16 @@ app.get("/waste-entries", async (req, res) => {
   try {
     const result = await pool.query(
       `
-      SELECT we.*, p.product_name, p.unit, u.full_name AS created_by_name
+      -- Cancelled entries are listed, not hidden: the register is where somebody checks what was
+      -- thrown away and what was taken back, and a correction nobody can see is a correction
+      -- nobody trusts. Every total elsewhere excludes them; the row carries its status so the
+      -- screen can show which is which.
+      SELECT we.*, p.product_name, p.unit, u.full_name AS created_by_name,
+             c.full_name AS cancelled_by_name
       FROM waste_entries we
       JOIN products p ON p.id = we.product_id
       LEFT JOIN users u ON u.id = we.created_by
+      LEFT JOIN users c ON c.id = we.cancelled_by
       WHERE we.branch_id = $1
       ORDER BY we.waste_date DESC, we.created_at DESC, we.id DESC
       `,
@@ -30782,6 +30799,184 @@ const createWasteEntryHandler = async (req, res) => {
   }
 };
 app.post("/waste-entries", createWasteEntryHandler);
+
+/**
+ * Cancelling a waste entry, and putting its stock back.
+ *
+ * The owner: "waste entry ko edit nhi kr paa rha". A waste entry took stock out of a lot the moment
+ * it was saved and had no edit, no cancel and no delete, so one mistyped quantity made the shop's
+ * stock permanently wrong -- and left the loss standing in the balance sheet, the P&L and the
+ * dashboard for ever.
+ *
+ * Cancel rather than edit, on purpose, and the same shape the purchases and bills already use: the
+ * row is never deleted and never rewritten, it is marked CANCELLED with who and why, and the person
+ * enters the right figure afresh. What went wrong stays legible, which an in-place edit would erase.
+ *
+ * The stock goes back to the exact lots it came from. `lot_allocations` (migration 033) records
+ * which lot gave how much, so the reversal is **read, not guessed**. Three things are refused
+ * rather than approximated, because a wrong restoration is worse than a refusal that says why:
+ *
+ *   - an entry saved before migration 033, which carries no allocations at all;
+ *   - allocations that do not add up to the entry's own quantity, which means the trail is already
+ *     inconsistent and nobody should be guessing from it;
+ *   - a lot that has since been cancelled or has gone, which would mean returning stock to a lot
+ *     that is no longer allowed to hold any.
+ *
+ * CLAUDE.md: never fabricate, delete or reassign business data.
+ */
+const cancelWasteEntryHandler = async (req, res) => {
+  const client = await pool.connect();
+  try {
+    const wasteId = parsePositiveInteger(req.params.id);
+    const reason = nullableText(req.body.reason);
+    if (!wasteId) {
+      return res.status(400).json({ code: "WASTE_ENTRY_NOT_NAMED", message: "Which waste entry should be cancelled?" });
+    }
+    if (!reason) {
+      return res.status(400).json({ code: "WASTE_CANCEL_REASON_REQUIRED", message: "Say why this waste entry is being cancelled." });
+    }
+    const manager = await getPermissionUser(req.auth.userId, "waste_management", ["Owner", "Admin"], client);
+    if (!manager) {
+      return res.status(403).json({
+        code: "WASTE_ENTRY_PERMISSION_REQUIRED",
+        message: "You do not have permission to cancel waste entries.",
+      });
+    }
+    await client.query("BEGIN");
+    const replay = await beginV3BusinessOperation(client, req, "waste_entry_cancel");
+    if (replay) return sendV3Replay(client, res, replay);
+    const context = req.v3OperationalContext;
+
+    const entryResult = await client.query("SELECT * FROM waste_entries WHERE id = $1 FOR UPDATE", [wasteId]);
+    const entry = entryResult.rows[0];
+    if (!entry) {
+      await client.query("ROLLBACK");
+      return res.status(404).json({ code: "WASTE_ENTRY_NOT_FOUND", message: "That waste entry was not found." });
+    }
+    // The signed-in shop's own entry, never another one's: a waste entry is a loss in that shop's
+    // books, and `req.auth` is the only identity.
+    const branchId = parsePositiveInteger(req.auth.branchId);
+    if (branchId && parsePositiveInteger(entry.branch_id) !== branchId) {
+      await client.query("ROLLBACK");
+      return res.status(403).json({ code: "WASTE_OTHER_SHOP", message: "That waste entry belongs to another shop." });
+    }
+    if (String(entry.waste_status || "ACTIVE").toUpperCase() === "CANCELLED") {
+      await client.query("ROLLBACK");
+      return res.status(409).json({ code: "WASTE_ALREADY_CANCELLED", message: "That waste entry is already cancelled. Its stock has been put back once." });
+    }
+
+    const allocations = Array.isArray(entry.lot_allocations) ? entry.lot_allocations : [];
+    if (allocations.length === 0) {
+      await client.query("ROLLBACK");
+      return res.status(409).json({
+        code: "WASTE_NO_LOT_TRAIL",
+        message: "This waste entry does not record which lots it took stock from, so the stock cannot be put back exactly. Correct the lot by hand in Inventory instead.",
+      });
+    }
+    const allocatedTotal = allocations.reduce((sum, allocation) => sum + Number(allocation?.quantity || 0), 0);
+    // Quantities carry 3 decimals in this app, so half of the last place is the whole tolerance.
+    if (Math.abs(allocatedTotal - Number(entry.quantity || 0)) > 0.0005) {
+      await client.query("ROLLBACK");
+      return res.status(409).json({
+        code: "WASTE_LOT_TRAIL_MISMATCH",
+        message: "What this waste entry says it took from each lot does not add up to its own quantity, so it cannot be reversed safely. Nothing has been changed.",
+      });
+    }
+
+    // Every lot is checked and locked before anything is written, so a refusal leaves no half-done
+    // restoration behind.
+    const restorable = [];
+    for (const allocation of allocations) {
+      const lotId = parsePositiveInteger(allocation?.inventory_batch_id);
+      const quantity = Number(allocation?.quantity || 0);
+      if (!lotId || !(quantity > 0)) {
+        await client.query("ROLLBACK");
+        return res.status(409).json({ code: "WASTE_LOT_TRAIL_MISMATCH", message: "This waste entry's record of which lots it used is incomplete, so it cannot be reversed safely. Nothing has been changed." });
+      }
+      const lotResult = await client.query(
+        "SELECT id, batch_status, COALESCE(NULLIF(TRIM(lot_name), ''), batch_no) AS lot_name FROM inventory_batches WHERE id = $1 FOR UPDATE",
+        [lotId]
+      );
+      const lot = lotResult.rows[0];
+      if (!lot) {
+        await client.query("ROLLBACK");
+        return res.status(409).json({ code: "WASTE_LOT_GONE", message: "A lot this waste entry took stock from no longer exists, so the stock cannot be put back. Nothing has been changed." });
+      }
+      if (String(lot.batch_status || "ACTIVE").toUpperCase() === "CANCELLED") {
+        await client.query("ROLLBACK");
+        return res.status(409).json({
+          code: "WASTE_LOT_CANCELLED",
+          message: `The lot ${lot.lot_name || lotId} was cancelled after this waste was entered, so its stock cannot be put back. Nothing has been changed.`,
+        });
+      }
+      restorable.push({ lotId, quantity });
+    }
+
+    for (const { lotId, quantity } of restorable) {
+      await client.query(
+        // GREATEST keeps `waste_qty` from going below zero if it was ever adjusted by hand; the
+        // stock itself is restored exactly, because that is the number the shop counts.
+        "UPDATE inventory_batches SET remaining_qty = remaining_qty + $1, waste_qty = GREATEST(COALESCE(waste_qty, 0) - $1, 0) WHERE id = $2",
+        [quantity, lotId]
+      );
+    }
+
+    // The ledger gets the opposite of what the entry wrote, rather than losing its OUT row.
+    await client.query(
+      `
+      INSERT INTO stock_transactions (
+        product_id, quantity, transaction_type, remarks, user_id, branch_id,
+        company_id, operational_location_id
+      )
+      VALUES ($1,$2,'IN',$3,$4,$5,$6,$7)
+      `,
+      [
+        entry.product_id,
+        entry.quantity,
+        `Waste entry ${entry.waste_type} cancelled`,
+        req.auth.userId,
+        entry.branch_id,
+        entry.company_id || null,
+        entry.operational_location_id || null,
+      ]
+    );
+
+    const updated = await client.query(
+      `
+      UPDATE waste_entries
+      SET waste_status = 'CANCELLED', cancelled_by = $2, cancelled_at = CURRENT_TIMESTAMP,
+          cancellation_reason = $3
+      WHERE id = $1
+      RETURNING *
+      `,
+      [wasteId, req.auth.userId, reason]
+    );
+
+    if (context) {
+      await logSyncChange(client, {
+        branchId: context.branch_id,
+        operationalLocationId: context.operational_location_id,
+        assignmentGeneration: context.assignment_generation,
+        entityType: "waste_entry",
+        entityId: String(wasteId),
+        operationType: "UPSERT",
+        version: 2,
+        payload: updated.rows[0],
+      });
+    }
+    await completeV3BusinessOperation(client, req, "waste_entry_cancel", wasteId, updated.rows[0], 200);
+    await client.query("COMMIT");
+    return res.json(updated.rows[0]);
+  } catch (error) {
+    await client.query("ROLLBACK");
+    console.error(error);
+    return res.status(500).json({ message: "Error Cancelling Waste Entry" });
+  } finally {
+    client.release();
+  }
+};
+app.post("/waste-entries/:id/cancel", cancelWasteEntryHandler);
+app.post("/api/v3/waste-entries/:id/cancel", rateLimitSyncRequest, v3WriteAdapter(cancelWasteEntryHandler));
 app.post("/api/v3/waste-entries", rateLimitSyncRequest, v3WriteAdapter(createWasteEntryHandler));
 
 /*
@@ -31919,6 +32114,11 @@ module.exports = {
   // may be called -- the rule `POST /suppliers` and a purchase that brings its supplier with it
   // share -- rather than asserting it twice.
   isUsableSupplierName,
+  // Exported so `wasteEntryCancel.test.js` can record waste and then cancel it against PGlite:
+  // the stock going back to the exact lot it came from is the whole claim, and it is not one to
+  // take on trust.
+  createWasteEntryHandler,
+  cancelWasteEntryHandler,
   // Exported so `mandiTaxExempt.test.js` can pin the "no mandi tax on this one" tick without a
   // route: which tick a repricing works with, how a sale request's tick is read, and that the tick
   // only ever takes tax off a bill.

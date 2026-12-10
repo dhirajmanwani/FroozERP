@@ -23768,6 +23768,45 @@ function WasteManagementModule({ entries, inventory, loadState = { status: "idle
     waste_date: toDateKey(new Date()),
     remarks: "",
   });
+  // Cancelling an entry (11 Dec 2026). A waste entry takes stock out the moment it is saved and
+  // there was no way back, so a mistyped quantity made the shop's stock wrong for ever. The reason
+  // is asked for in the row itself rather than through a browser prompt, which the desktop shell
+  // can refuse to show. Nothing is cancelled until Confirm.
+  const [cancelId, setCancelId] = useState(null);
+  const [cancelReason, setCancelReason] = useState("");
+  const [cancelBusy, setCancelBusy] = useState(false);
+  const askToCancel = (entry) => {
+    setCancelId(entry.id);
+    setCancelReason("");
+    clearWasteNotice();
+  };
+  const keepEntry = () => {
+    setCancelId(null);
+    setCancelReason("");
+  };
+  const confirmCancel = async (entry) => {
+    const reason = String(cancelReason || "").trim();
+    if (!reason) {
+      showWasteNotice(errorNotice("Say why this entry is being cancelled."));
+      return;
+    }
+    setCancelBusy(true);
+    try {
+      const write = createOperationalWrite(user, { reason });
+      await axios.post(`${API_URL}/api/v3/waste-entries/${entry.id}/cancel`, write.body, write.config);
+      keepEntry();
+      const words = `${formatQuantityWithUnit(entry.quantity, entry.unit)} of ${entry.product_name || "the product"}`;
+      const refresh = await onReload().then(() => "", (error) => getErrorMessage(error, "the list did not refresh"));
+      const done = `${words} is no longer counted as waste. The stock is back on its lot.`;
+      showWasteNotice(refresh ? warningNotice(`${done} But ${refresh}; press Try again on the register.`) : successNotice(done));
+    } catch (error) {
+      // The server refuses rather than restoring a guess when the lot trail is missing, does not add
+      // up, or the lot was cancelled since -- so its message is the useful one.
+      showWasteNotice(errorNotice(getErrorMessage(error, "The waste entry could not be cancelled. Nothing was changed.")));
+    } finally {
+      setCancelBusy(false);
+    }
+  };
   // Keyed and read with the canonical id on both sides. It used to be `Number()` on both, which
   // folds "004" into 4 and turns a non-numeric id into NaN, so a product could show another's stock
   // or none at all. A lot may name its product by the other form of id ("12" against the snapshot's
@@ -23881,12 +23920,16 @@ function WasteManagementModule({ entries, inventory, loadState = { status: "idle
             <button className="secondary-button" onClick={() => onReload().catch(() => null)}>Try again</button>
           </div>
         )}
-        <DataTable headers={markNumericColumns(["Date", "Product", "Lot", "Type", "Quantity", "Cost", "Notes"])}>
+        <DataTable headers={markNumericColumns(["Date", "Product", "Lot", "Type", "Quantity", "Cost", "Notes", "Status", ""])}>
           {entries.map((entry) => {
             // Entries saved before 5 Dec 2026 never recorded their lot: "Not recorded", never a guess.
             const lots = describeWasteLots(entry, entry.unit);
+            // A cancelled entry stays on the register, struck through. Every total excludes it, but
+            // a correction nobody can see is a correction nobody trusts.
+            const cancelled = String(entry.waste_status || "ACTIVE").toUpperCase() === "CANCELLED";
+            const asking = cancelId === entry.id;
             return (
-            <tr key={entry.id}>
+            <tr key={entry.id} className={cancelled ? "waste-entry-cancelled" : undefined}>
               <td>{formatDisplayDate(entry.waste_date)}</td>
               <td className="primary-cell">{entry.product_name}</td>
               <td className={lots.recorded ? undefined : "waste-lot-unrecorded"}>{lots.text}</td>
@@ -23894,10 +23937,34 @@ function WasteManagementModule({ entries, inventory, loadState = { status: "idle
               <td>{formatQuantityWithUnit(entry.quantity, entry.unit)}</td>
               <td>{currency.format(Number(entry.cost_amount || 0))}</td>
               <td>{entry.remarks || MISSING_VALUE}</td>
+              <td>
+                {cancelled
+                  ? <span className="tag tag-muted" title={entry.cancellation_reason || ""}>Cancelled{entry.cancelled_by_name ? ` by ${entry.cancelled_by_name}` : ""}</span>
+                  : <span className="tag">Counted</span>}
+              </td>
+              <td>
+                {cancelled
+                  ? <span className="form-note">{entry.cancellation_reason || MISSING_VALUE}</span>
+                  : asking
+                    ? (
+                      <span className="waste-cancel-ask">
+                        <input
+                          aria-label="Why is this entry being cancelled?"
+                          disabled={cancelBusy}
+                          onChange={(event) => setCancelReason(event.target.value)}
+                          placeholder="Why?"
+                          value={cancelReason}
+                        />
+                        <button className="remove-button" disabled={cancelBusy} onClick={() => confirmCancel(entry)} type="button">{cancelBusy ? "Cancelling…" : "Confirm"}</button>
+                        <button className="secondary-button" disabled={cancelBusy} onClick={keepEntry} type="button">Keep</button>
+                      </span>
+                    )
+                    : <button className="secondary-button" onClick={() => askToCancel(entry)} type="button">Cancel entry</button>}
+              </td>
             </tr>
             );
           })}
-          {entries.length === 0 && !loadFailed && <tr><td className="empty-cell" colSpan={7}>No waste entries yet. Record one above.</td></tr>}
+          {entries.length === 0 && !loadFailed && <tr><td className="empty-cell" colSpan={9}>No waste entries yet. Record one above.</td></tr>}
         </DataTable>
       </ModuleCard>
     </section>

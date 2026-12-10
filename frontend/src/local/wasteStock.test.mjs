@@ -60,7 +60,14 @@ test("App and server: waste takes the chosen lot and records which lots it came 
   const server = readFileSync(new URL("../../../backend/server.js", import.meta.url), "utf8");
   assert.match(app, /inventory_batch_id: draft\.inventory_batch_id \|\| undefined,/);
   assert.match(app, /wasteLotChoices\(\{ inventory, products, productId: draft\.product_id, unit: draftProduct\?\.unit \}\)/);
-  assert.match(app, /\["Date", "Product", "Lot", "Type", "Quantity", "Cost", "Notes"\]/);
+  assert.match(app, /\["Date", "Product", "Lot", "Type", "Quantity", "Cost", "Notes", "Status", ""\]/);
+  // The register shows what was cancelled rather than hiding it (migration 036): every total
+  // excludes a cancelled entry, but a correction nobody can see is a correction nobody trusts.
+  assert.match(app, /const cancelled = String\(entry\.waste_status \|\| "ACTIVE"\)\.toUpperCase\(\) === "CANCELLED";/);
+  assert.match(app, /waste-entry-cancelled/);
+  // The reason is asked for in the row, not through a browser prompt the desktop shell can refuse.
+  assert.match(app, /aria-label="Why is this entry being cancelled\?"/);
+  assert.doesNotMatch(app, /window\.prompt/);
   assert.match(server, /code: "WASTE_LOT_SHORT"/);
   assert.match(server, /lot_allocations/);
   assert.match(server, /ALTER TABLE waste_entries ADD COLUMN IF NOT EXISTS lot_allocations JSONB;/);

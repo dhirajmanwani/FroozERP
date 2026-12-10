@@ -180,6 +180,11 @@ const migrationFiles = [
   // backend and every product create would 500 on the missing column. Must run after 009
   // (products.company_id), which the index is built on.
   "backend/migrations/cloud/035_product_code.sql",
+  // 036 (11 Dec 2026) adds `waste_entries.waste_status` and its cancel columns. A waste entry took
+  // stock out of a lot the moment it was saved and could never be corrected, so one mistyped
+  // quantity made the shop's stock permanently wrong. Declared in `initializeDatabase()`, which
+  // never runs on a hosted deployment. Additive, ACTIVE for every existing row.
+  "backend/migrations/cloud/036_waste_entry_cancel.sql",
 ];
 
 module.exports = { migrationFiles, deliberatelyNotRun };
