@@ -200,33 +200,45 @@ test("the new danger text button and the item table have styles; .remove-button 
 });
 
 test("every product already carries its own number, and the list shows it", () => {
-  // The owner asked for a code to be generated for new products and for the ones he already has.
-  // Nothing is generated: a product can only be created while the cloud is reachable, the cloud
-  // stamps it with a number that never changes, and the device keeps that number as the id. The
-  // whole job was showing it.
-  assert.equal(productCode({ id: "7", product_name: "Imported apple" }), "7");
-  assert.equal(productCode({ id: 23 }), "23");
-  assert.equal(productCode({ id: "  41  " }), "41", "trimmed, and nothing more");
-  assert.equal(productCode({}), "", "a product with no id has no code to show");
+  // The owner asked for a code for new products and for the ones he already has. It is a real
+  // field now, assigned by the cloud, unique per company, stable and backfilled -- not the
+  // product's id, which is what the first attempt showed and is the reason this test was rewritten.
+  assert.equal(productCode({ product_code: 7, product_name: "Imported apple" }), "7");
+  assert.equal(productCode({ product_code: 23 }), "23");
+  assert.equal(productCode({ product_code: "  41  " }), "41", "trimmed, and nothing more");
+  // The bug this field exists for. A product's `id` is opaque, and on a device the snapshot's `id`
+  // is the product's `global_id` -- a long string, not a number. The code must never fall back to
+  // it: the owner typed numbers at the counter all morning against exactly such a value.
+  assert.equal(productCode({ id: 7 }), "", "an id is not a code");
+  assert.equal(productCode({ id: "a1b2c3-long-global-id" }), "");
+  assert.equal(productCode({ product_code: null, id: 7 }), "", "and not even as a fallback");
+  assert.equal(productCode({}), "", "a product with no code has none to show");
   assert.equal(productCode(null), "");
-  // CLAUDE.md: `"004"` and `4` are different entities. A code must never tidy one into the other.
-  assert.equal(productCode({ id: "004" }), "004");
+  // Codes start at 1, so 0 never occurs. If one ever did, it is shown rather than hidden: a
+  // visible oddity gets reported, a silently swallowed one does not.
+  assert.equal(productCode({ product_code: 0 }), "0");
+  // CLAUDE.md: `"004"` and `4` are different entities. A code is never tidied from one into the
+  // other on its way to being shown or compared.
+  assert.equal(productCode({ product_code: "004" }), "004");
 });
 
 test("searching a code finds that product and not its neighbours", () => {
+  // Ids deliberately unlike the codes: on a device the snapshot's id is the product's global_id,
+  // so a search that quietly fell back to the id would pass with matching ones and still be broken
+  // on the owner's counter.
   const products = [
-    { id: "7", product_name: "Imported apple", active: true },
-    { id: "17", product_name: "Shine Muscat Grapes", active: true },
-    { id: "70", product_name: "MATIRA", active: true },
+    { id: "p-aaa", product_code: 7, product_name: "Imported apple", active: true },
+    { id: "p-bbb", product_code: 17, product_name: "Shine Muscat Grapes", active: true },
+    { id: "p-ccc", product_code: 70, product_name: "MATIRA", active: true },
   ];
   const found = filterProductMasterList(products, { search: "7", status: "all" });
-  assert.deepEqual(found.map((product) => product.id), ["7"], "7 means product 7, not 17 and 70");
+  assert.deepEqual(found.map((product) => product.id), ["p-aaa"], "7 means product 7, not 17 and 70");
 
   const stillByName = filterProductMasterList(products, { search: "matira", status: "all" });
-  assert.deepEqual(stillByName.map((product) => product.id), ["70"], "searching by name still works");
+  assert.deepEqual(stillByName.map((product) => product.id), ["p-ccc"], "searching by name still works");
 
   const byPartOfName = filterProductMasterList(products, { search: "grapes", status: "all" });
-  assert.deepEqual(byPartOfName.map((product) => product.id), ["17"]);
+  assert.deepEqual(byPartOfName.map((product) => product.id), ["p-bbb"]);
 });
 
 test("the Products table shows the code column", () => {
@@ -237,9 +249,9 @@ test("the Products table shows the code column", () => {
 
 test("the code list copies as text a shopkeeper can read and paste", () => {
   const text = productCodeListText([
-    { id: "23", product_name: "MATIRA", unit: "KG" },
-    { id: "7", product_name: "Imported apple", unit: "KG" },
-    { id: "4", product_name: "Mix Fruit Juice Can", unit: "PIECE" },
+    { id: "p-ccc", product_code: 23, product_name: "MATIRA", unit: "KG" },
+    { id: "p-aaa", product_code: 7, product_name: "Imported apple", unit: "KG" },
+    { id: "p-bbb", product_code: 4, product_name: "Mix Fruit Juice Can", unit: "PIECE" },
   ]);
   const lines = text.split("\n");
   assert.equal(lines[0], "Product codes (3)");
@@ -311,21 +323,24 @@ test("the Products screen can print the list as well as copy it", () => {
 });
 
 test("a code answers whole, never as a substring", () => {
-  assert.equal(matchesProductCode({ id: 7 }, "7"), true);
-  assert.equal(matchesProductCode({ id: 17 }, "7"), false, "17 is not product 7");
-  assert.equal(matchesProductCode({ id: 70 }, "7"), false);
-  assert.equal(matchesProductCode({ id: 7 }, "  7  "), true, "what a person types is trimmed");
+  assert.equal(matchesProductCode({ product_code: 7 }, "7"), true);
+  assert.equal(matchesProductCode({ product_code: 17 }, "7"), false, "17 is not product 7");
+  assert.equal(matchesProductCode({ product_code: 70 }, "7"), false);
+  assert.equal(matchesProductCode({ product_code: 7 }, "  7  "), true, "what a person types is trimmed");
   // CLAUDE.md: ids are opaque strings. "004" and 4 are different products, so a code must not be
   // tidied into a number on its way to being compared.
-  assert.equal(matchesProductCode({ id: "004" }, "004"), true);
-  assert.equal(matchesProductCode({ id: "004" }, "4"), false);
-  assert.equal(matchesProductCode({ id: 4 }, "004"), false);
+  assert.equal(matchesProductCode({ product_code: "004" }, "004"), true);
+  assert.equal(matchesProductCode({ product_code: "004" }, "4"), false);
+  assert.equal(matchesProductCode({ product_code: 4 }, "004"), false);
   // Nothing typed is not a match for everything: this one is an extra arm on a search, and a blank
   // query that said "yes" would put every product at the top of the list.
-  assert.equal(matchesProductCode({ id: 7 }, ""), false);
-  assert.equal(matchesProductCode({ id: 7 }, "   "), false);
-  assert.equal(matchesProductCode({ id: 7 }, null), false);
+  assert.equal(matchesProductCode({ product_code: 7 }, ""), false);
+  assert.equal(matchesProductCode({ product_code: 7 }, "   "), false);
+  assert.equal(matchesProductCode({ product_code: 7 }, null), false);
   assert.equal(matchesProductCode({}, "7"), false);
+  // A product whose code has not reached this device yet matches nothing, rather than matching by
+  // its id and selling the wrong fruit.
+  assert.equal(matchesProductCode({ id: 7 }, "7"), false);
   assert.equal(matchesProductCode(null, "7"), false);
 });
 
@@ -344,4 +359,22 @@ test("App.jsx: POS searches the code too, and an exact code leads the list", () 
   // code matches.
   assert.match(app, /matchesProductCode[^\n]*from "\.\/local\/productMaster"/);
   assert.doesNotMatch(pos, /productCode\(product\)[^\n]*===/, "the rule lives in the module, not inlined here");
+});
+
+test("a product whose code has not reached this device yet is listed, under a dash, last", () => {
+  // Not a hypothetical any more: `product_code` is a new field, so every device carries nulls
+  // until it syncs again. A missing product is harder to notice than an odd-looking one, and a
+  // code that silently fell back to the id is what broke the counter in the first place.
+  const text = productCodeListText([
+    { id: "p-aaa", product_code: 2, product_name: "Imported apple", unit: "KG" },
+    { id: "p-bbb", product_name: "Not synced yet", unit: "KG" },
+    { id: "p-ccc", product_code: 11, product_name: "MATIRA", unit: "KG" },
+  ]);
+  const lines = text.split("\n").slice(2);
+  assert.deepEqual(lines, [
+    " 2  Imported apple (Kg)",
+    "11  MATIRA (Kg)",
+    " -  Not synced yet (Kg)",
+  ]);
+  assert.ok(!text.includes("p-bbb"), "and never its id in place of a code");
 });

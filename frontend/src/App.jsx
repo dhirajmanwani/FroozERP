@@ -34012,7 +34012,7 @@ function PosBilling({ onOpenOrders = null, productPhotoIndex = null, canManualRa
             <label className="icon-input">
               <Icon name="search" />
               <input
-                placeholder="Search product name  ( ` or F2 )"
+                placeholder="Search product name or code  ( ` or F2 )"
                 ref={searchRef}
                 value={search}
                 onChange={(event) => { setSearch(event.target.value); setHighlightedIndex(0); }}
