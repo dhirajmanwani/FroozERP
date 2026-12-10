@@ -299,7 +299,7 @@ import {
 } from "./local/cloudAvailability";
 import { PURCHASE_FINDER_STATUSES, findPurchaseBills, mergePurchaseRows, purchaseFinderNote, purchaseFinderStatus, wantsPurchaseSearch } from "./local/purchaseFinder";
 import { PURCHASE_ENTRY_KINDS, PURCHASE_PAYMENT_CHOICES, purchaseEntryDestination, unsentLocalPurchases, unsentPurchaseKind } from "./local/purchaseEntryChoices";
-import { PURCHASE_FORM_AFTER_SAVE, completionLinesPayload, completionLinesProblem, groupPurchaseBills, keptLines, lineRemoved, pendingCompletionLines, pendingItemRate, purchaseHistoryAmounts, purchaseFormAfterSave, purchaseItemCounts, purchaseRowNet, supplierDayBillToJoin, toggleLineRemoved } from "./local/purchaseRows";
+import { PURCHASE_FORM_AFTER_SAVE, completionLinesPayload, completionLinesProblem, groupPurchaseBills, keptLines, lineRemoved, pendingCompletionLines, pendingItemRate, purchaseHistoryAmounts, purchaseFormAfterSave, purchaseEditRefusal, purchaseItemCounts, purchaseRowNet, supplierDayBillToJoin, toggleLineRemoved } from "./local/purchaseRows";
 import {
   describeFrostTransportFailure,
   hasCloudSession,
@@ -12460,8 +12460,11 @@ function App() {
                       // per fruit, and one fruit can be taken off it (local/purchaseRows.js). A
                       // pending arrival with several fruits is corrected through Complete bill.
                       const itemCount = amendmentItemCounts.get(canonicalInventoryId(purchase.id)) || 1;
-                      const pendingSeveral = itemCount > 1 && purchase.purchase_bill_status === "BILL_PENDING";
-                      const changeBlock = pendingSeveral ? PENDING_SEVERAL_FRUITS_NOTE : "";
+                      // Every reason a bill cannot be corrected, in one place
+                      // (local/purchaseRows.js): cancelled, a pending arrival carrying several
+                      // fruits, and a payment in Accounts against it. A cancelled bill used to go
+                      // grey here with no note and no tooltip at all.
+                      const changeBlock = purchaseEditRefusal(purchase, { itemCount });
                       const rowNet = purchaseRowNet(purchase, itemCount);
                       // The lot as staff named it; the internal batch code is not shown.
                       const lotWords = [purchase.lot_name || purchase.item_lot_name, purchase.lot_size || purchase.item_lot_size].filter(Boolean).join(" / ");
@@ -12477,13 +12480,13 @@ function App() {
                           {/* Edit, complete and cancel are Owner/Admin on the server (requireRateManager). */}
                           {canManagePendingPurchaseBills(user.role) ? (
                             <div className="button-row table-actions-row">
-                              <button className="table-action" disabled={purchase.purchase_status === "CANCELLED" || Boolean(changeBlock)} onClick={() => editPurchase(purchase)} title={changeBlock || undefined}>{itemCount > 1 ? "Edit bill" : "Edit"}</button>
+                              <button className="table-action" disabled={Boolean(changeBlock)} onClick={() => editPurchase(purchase)} title={changeBlock || undefined}>{itemCount > 1 ? "Edit bill" : "Edit"}</button>
                               {purchase.purchase_bill_status === "BILL_PENDING" && <button className="primary-button compact-button" disabled={purchase.purchase_status === "CANCELLED"} onClick={() => completePendingPurchase(purchase)}>Bill received</button>}
                               {itemCount > 1 && <button aria-label={`Cancel only ${purchase.product_name || "this fruit"} on bill #${purchase.id}`} className="danger-text-button" disabled={purchase.purchase_status === "CANCELLED"} onClick={() => cancelPurchaseFruit(purchase)} title="The other fruits stay on the bill">Cancel this fruit</button>}
                               <button className="danger-text-button" disabled={purchase.purchase_status === "CANCELLED"} onClick={() => cancelPurchase(purchase)}>{itemCount > 1 ? "Cancel whole bill" : "Cancel"}</button>
                             </div>
                           ) : <small className="cell-note">Only the Owner or an Admin can edit, complete or cancel a purchase.</small>}
-                          {changeBlock && purchase.purchase_status !== "CANCELLED" && <small className="cell-note">{changeBlock}</small>}
+                          {changeBlock && <small className="cell-note">{changeBlock}</small>}
                         </td>
                       </tr>
                       );
@@ -17102,7 +17105,6 @@ const matchesPendingBillSearch = (values, search) => {
 
 // A pending arrival with several fruits is corrected through Complete bill (a rate, quantity or
 // Take off per fruit); Edit is for a bill that is complete.
-const PENDING_SEVERAL_FRUITS_NOTE = "Use Bill received to correct each fruit or take one off.";
 
 const CUSTOMER_PAYMENT_MODES = Object.freeze([["CASH", "Cash"], ["UPI", "UPI"], ["CARD", "Card"], ["BANK_TRANSFER", "Bank transfer"]]);
 
@@ -17253,7 +17255,7 @@ function PurchaseFinder({
         {bills.slice(0, shown).map((bill) => {
           const pending = bill.status === "PENDING";
           const cancelled = bill.status === "CANCELLED";
-          const changeBlock = bill.itemCount > 1 && pending ? PENDING_SEVERAL_FRUITS_NOTE : "";
+          const changeBlock = purchaseEditRefusal(bill, { itemCount: bill.itemCount });
           return (
             <tr className={cancelled ? "is-cancelled" : undefined} key={bill.key}>
               <td>

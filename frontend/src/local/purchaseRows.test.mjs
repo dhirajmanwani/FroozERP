@@ -88,8 +88,11 @@ test("All purchases and the amendment table use the grouping and the pending-onl
   const start = app.indexOf("function PurchaseFinder(");
   const pending = app.slice(start, app.indexOf("\nfunction ", start + 10));
   assert.match(pending, /findPurchaseBills\(/, "one row per bill, grouped in local/purchaseFinder.js");
-  assert.match(pending, /PENDING_SEVERAL_FRUITS_NOTE/);
-  assert.doesNotMatch(app, /purchaseChangeBlock/, "a completed bill with several fruits is no longer blocked from Edit");
+  assert.match(pending, /purchaseEditRefusal\(bill, \{ itemCount: bill\.itemCount \}\)/, "the one reason-giver, shared with the amendment table");
+  // `purchaseChangeBlock` was retired when a completed bill with several fruits stopped being
+  // blocked from Edit, and the name stays retired. What matters is the behaviour, so it is pinned
+  // on the function below rather than on a name being absent from the file.
+  assert.doesNotMatch(app, /purchaseChangeBlock/, "the retired name does not come back");
   assert.match(app, /cancelPurchaseFruit\(purchase\)/);
   assert.doesNotMatch(pending, /key=\{purchase\.id\}/, "one React key per bill, not per item row");
   assert.match(app, /amendmentItemCounts/);
@@ -243,4 +246,43 @@ test("All purchases offers every status, and only pending bills when the role ma
   assert.match(module, /act\(onEdit, bill\)/, "a completed bill can be edited");
   assert.match(app, /canSeeCompleted=\{canSeeCompletedBills\(/);
   assert.match(app, /\["completed_bills", "Completed Bills \(see in Purchases\)"\]/, "the tick is in Settings -> Role Permissions");
+});
+
+test("why a purchase bill cannot be corrected, and when it can", async () => {
+  const { purchaseEditRefusal } = await import("./purchaseRows.js");
+
+  // The owner: "purchase me edit bill ka option grey kiya hua he. esa kyu aur vo hona chahiye na."
+  // A cancelled bill went grey with no note and no tooltip -- a dead control with no explanation.
+  assert.match(purchaseEditRefusal({ purchase_status: "CANCELLED" }), /cancelled/i);
+  assert.match(purchaseEditRefusal({ purchase_status: "CANCELLED" }), /fresh purchase/i, "and it names the way out");
+
+  // A pending arrival carrying several fruits: Edit rewrites a bill as one line, so running it
+  // there would take the other fruits off the bill. A real constraint, not an oversight.
+  assert.match(
+    purchaseEditRefusal({ purchase_bill_status: "BILL_PENDING" }, { itemCount: 2 }),
+    /Bill received/,
+  );
+  // One fruit on a pending arrival is fine, and so is a COMPLETED bill with several -- that block
+  // was retired on purpose and must not creep back.
+  assert.equal(purchaseEditRefusal({ purchase_bill_status: "BILL_PENDING" }, { itemCount: 1 }), "");
+  assert.equal(purchaseEditRefusal({ purchase_bill_status: "BILL_COMPLETED" }, { itemCount: 3 }), "");
+  assert.equal(purchaseEditRefusal({}, { itemCount: 4 }), "", "a completed bill is the default shape");
+
+  // A payment in Accounts: the server refuses that save, so it is said before the press.
+  assert.match(purchaseEditRefusal({ active_bill_payments: 1 }), /payment in Accounts/);
+  assert.match(purchaseEditRefusal({ active_bill_payments: "2" }), /payment in Accounts/);
+  assert.equal(purchaseEditRefusal({ active_bill_payments: 0 }), "", "no payment is not a reason");
+
+  // Missing is unknown, not zero: the rows this computer lists while offline carry no count, and an
+  // unknown must never block. The server still refuses on save, which is where the authority is.
+  for (const unknown of [undefined, null, "", "many"]) {
+    assert.equal(purchaseEditRefusal({ active_bill_payments: unknown }), "", `"${unknown}" says nothing either way`);
+  }
+  assert.equal(purchaseEditRefusal(null), "", "no bill at all is not a refusal to show");
+
+  // Cancelled wins over the rest: it is the most final, and a correction would be a new entry.
+  assert.match(
+    purchaseEditRefusal({ purchase_status: "CANCELLED", active_bill_payments: 3, purchase_bill_status: "BILL_PENDING" }, { itemCount: 2 }),
+    /cancelled/i,
+  );
 });

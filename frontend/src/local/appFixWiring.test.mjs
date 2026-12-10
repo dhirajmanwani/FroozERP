@@ -24,7 +24,10 @@ test("pending purchase bill actions are drawn only for Owner and Admin", () => {
   assert.match(finder, /\{canManage && pending && <button[^>]*onClick=\{\(\) => act\(onComplete, bill\)\}/);
   assert.match(finder, /\{!canManage && !cancelled && <small className="cell-note">\{PENDING_BILL_MANAGER_NOTE\}/);
   assert.match(app, /canManage=\{canManagePendingPurchaseBills\(user\.role\)\}/);
-  assert.match(app, /\{canManagePendingPurchaseBills\(user\.role\) \? \(\s*\n\s*<div className="button-row table-actions-row">\s*\n\s*<button className="table-action" disabled=\{purchase\.purchase_status === "CANCELLED" \|\| Boolean\(changeBlock\)\} onClick=\{\(\) => editPurchase\(purchase\)\}/);
+  // The cancelled case moved into `purchaseEditRefusal` (local/purchaseRows.js) so that a greyed
+  // button always carries its reason -- it used to be greyed here with no note and no tooltip.
+  // The permission gate around the row, which is what this test is for, is unchanged.
+  assert.match(app, /\{canManagePendingPurchaseBills\(user\.role\) \? \(\s*\n\s*<div className="button-row table-actions-row">\s*\n\s*<button className="table-action" disabled=\{Boolean\(changeBlock\)\} onClick=\{\(\) => editPurchase\(purchase\)\}/);
 });
 
 test("customer payments follow the permission map, not role names", () => {

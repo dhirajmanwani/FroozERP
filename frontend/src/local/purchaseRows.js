@@ -315,3 +315,42 @@ export const billsBySupplier = (bills = [], { amountOf = () => 0, dateOf = (valu
     }))
     .sort((left, right) => left.supplier_name.localeCompare(right.supplier_name));
 };
+
+/**
+ * Why this purchase bill cannot be corrected, in the words the screen shows, or "" when it can.
+ *
+ * ## Why it exists
+ *
+ * The owner: "purchase me edit bill ka option grey kiya hua he. esa kyu aur vo hona chahiye na."
+ * The button was greyed in two cases and only one of them said why -- a cancelled bill went grey
+ * with no note and no tooltip, which is a dead control with no explanation. A rule nobody can read
+ * is indistinguishable from a bug, and he was right to ask.
+ *
+ * Three reasons, most final first:
+ *
+ * 1. **Cancelled.** Nothing on it can change; a correction would be a new entry.
+ * 2. **A pending arrival carrying several fruits.** `updatePurchaseHandler` rewrites a bill as one
+ *    line, so running it here would take the bill's other fruits off it. Complete bill handles
+ *    every line, which is why it is the way in -- a real constraint, not an oversight.
+ * 3. **A payment in Accounts against the bill.** The server refuses that save
+ *    (`PURCHASE_HAS_BILL_PAYMENTS`), so it is said before the press instead of after it.
+ *
+ * `active_bill_payments` is missing on the rows this computer lists while offline. Missing is
+ * unknown, not zero, and an unknown never blocks: this note says what is so, and nothing a bill
+ * cannot say. The server still refuses on save, which is where the authority belongs.
+ */
+export const purchaseEditRefusal = (bill, { itemCount = 1 } = {}) => {
+  if (upperText(bill?.purchase_status) === "CANCELLED") {
+    return "This bill is cancelled. Nothing on it can be changed — enter a fresh purchase instead.";
+  }
+  const billStatus = upperText(bill?.purchase_bill_status) || "BILL_COMPLETED";
+  if (Number(itemCount) > 1 && billStatus === "BILL_PENDING") {
+    return "Use Bill received to correct each fruit or take one off.";
+  }
+  const payments = bill?.active_bill_payments;
+  const known = payments !== null && payments !== undefined && payments !== "" && Number.isFinite(Number(payments));
+  if (known && Number(payments) > 0) {
+    return "A payment in Accounts is against this bill. Cancel that payment first, then correct the bill.";
+  }
+  return "";
+};
