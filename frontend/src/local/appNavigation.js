@@ -272,6 +272,7 @@ const modules = [
     // the drill-down and the page agree about what a group is called.
     sections: [
       { group: "counter", id: "settings/display-typography", label: "Display Typography", eyebrow: "Appearance / Accessibility", keywords: ["font size", "text size", "readability", "zoom"] },
+      { group: "counter", id: "settings/rate-reminder", label: "Evening rate-entry reminder", eyebrow: "Reminders", keywords: ["reminder", "evening", "rate entry", "pending rate", "time", "notification", "sham"] },
       { group: "business", id: "settings/business-identity", label: "Business Identity", eyebrow: "Business Settings", keywords: ["shop name", "address", "gst", "invoice header", "logo"] },
       { group: "counter", id: "settings/weighing-scale", label: "Weighing Scale Integration", eyebrow: "POS Settings", keywords: ["scale", "usb", "serial", "bluetooth", "weight"] },
       { group: "business", id: "settings/payment-tax", label: "UPI, Payment QR and Sales Mandi Tax", eyebrow: "Payment & Tax Settings", keywords: ["upi", "qr code", "payment", "sales tax", "gst", "tax", "mandi tax"] },

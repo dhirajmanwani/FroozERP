@@ -133,7 +133,7 @@ import { billDateHint, counterQuantityWithUnit, invoiceCloseLabel, lotShortMessa
 import { billStockDateFloorMessage, resolveBillStockDateFloor } from "./local/billStockDateFloor";
 import { ASK_FOR_PRINTER_HINT, ASK_FOR_PRINTER_LABEL, ASK_FOR_PRINTER_STORAGE_KEY, AUTO_PRINT_CLOSE_DELAY_MS, PDF_VIEWER_PRINT_NOTE, pdfViewerPrintNote, printRoute } from "./local/silentPrinting";
 import { offlineWorkMessage, summariseOfflineWork } from "./local/offlineBillLedger";
-import { REMINDER_LAST_SHOWN_KEY, REMINDER_TIME_STORAGE_KEY, normalizeReminderTime, pendingRateMessage, shouldRemindNow, summarisePendingRateEntries } from "./local/pendingRateReminder";
+import { DEFAULT_REMINDER_TIME, REMINDER_LAST_SHOWN_KEY, pendingRateMessage, readReminderTime, reminderTimeNote, saveReminderTime, shouldRemindNow, summarisePendingRateEntries } from "./local/pendingRateReminder";
 
 /** The one standing reminder about rates still to enter; retracted the moment none are. */
 const PENDING_RATE_NOTICE_KEY = "purchases-awaiting-rate";
@@ -5741,7 +5741,9 @@ function App() {
       const todayKey = toDateKey(now);
       if (!shouldRemindNow({
         now,
-        reminderTime: normalizeReminderTime(readStored(REMINDER_TIME_STORAGE_KEY)),
+        // Read on every check rather than once, so changing the time in Settings takes effect
+        // within the minute instead of at the next restart.
+        reminderTime: readReminderTime(reminderStorage()),
         lastShownOn: readStored(REMINDER_LAST_SHOWN_KEY),
         pendingCount: pendingRateSummary.count,
       })) return;
@@ -27388,6 +27390,7 @@ function SettingsModule({
    */
   const sectionContent = {
     "settings/display-typography": <AppearanceAccessibilitySettings applicationFontSize={applicationFontSize} setApplicationFontSize={setApplicationFontSize} setThemeMode={setThemeMode} systemPrefersDark={systemPrefersDark} themeMode={themeMode} />,
+    "settings/rate-reminder": <RateReminderSettings />,
     "settings/business-identity": <BusinessSettingsSection businessSettings={settingsData.businessSettings} canManage={canManage} onReload={onReload} user={user} />,
     "settings/weighing-scale": <PosSettingsSection canManage={canManage} onReload={onReload} posSettings={settingsData.posSettings} user={user} />,
     "settings/payment-tax": <PaymentSettingsSection canManage={canManage} onReload={onReload} paymentSettings={settingsData.paymentSettings} user={user} />,
@@ -27491,6 +27494,63 @@ function SettingsModule({
         })}
       </section>
     </section>
+  );
+}
+
+/** This device's own storage, or nothing when a private window blocks it. */
+const reminderStorage = () => {
+  try {
+    return window.localStorage;
+  } catch {
+    return null;
+  }
+};
+
+/**
+ * When the evening reminder about unentered rates speaks.
+ *
+ * The owner: "bas rate entry sham ko hoti he jo me bhul jata hu daalni". The reminder was built at
+ * a fixed 19:00, read from this device's storage with nothing anywhere to change it -- so when he
+ * asked "time kese badlu?" the honest answer was that he could not. This is that box.
+ *
+ * On this computer only, like the display settings: it is about when somebody is standing at this
+ * counter, and a shop whose counters close at different times wants different hours. So it is not
+ * company settings and does not go to the cloud.
+ */
+function RateReminderSettings() {
+  const [time, setTime] = useState(() => readReminderTime(reminderStorage()));
+  const [saved, setSaved] = useState("");
+  const apply = (value) => {
+    setTime(value);
+    // Stored only once it is a time the clock could show: a half-typed "1" must not become the
+    // reminder, and `saveReminderTime` returns what actually took effect rather than what was typed.
+    const stored = saveReminderTime(reminderStorage(), value);
+    if (stored === value) setSaved(`Saved. ${reminderTimeNote(stored)}`);
+    else setSaved("");
+  };
+  return (
+    <ModuleCard
+      eyebrow="Reminders"
+      title="Evening rate-entry reminder"
+      subtitle="When this computer reminds you about purchases that still have no rate. On this computer only."
+    >
+      <div className="form-grid supplier-form-grid">
+        <Field label="Remind me from">
+          <input onChange={(event) => apply(event.target.value)} type="time" value={time} />
+        </Field>
+        <div className="accessibility-preview-card">
+          <span>What happens</span>
+          <strong>{readReminderTime(time)}</strong>
+          <small>{reminderTimeNote(time)}</small>
+        </div>
+      </div>
+      {saved && <p className="form-note" role="status">{saved}</p>}
+      <p className="form-note">
+        The standing count beside Purchases does not wait for this hour -- it is there whenever
+        something is pending. This is the once-a-day nudge on top of it.
+        {" "}Leave it empty to go back to {DEFAULT_REMINDER_TIME}.
+      </p>
+    </ModuleCard>
   );
 }
 

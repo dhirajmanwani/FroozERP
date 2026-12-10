@@ -6,6 +6,9 @@ import {
   DEFAULT_REMINDER_TIME,
   normalizeReminderTime,
   pendingRateMessage,
+  readReminderTime,
+  reminderTimeNote,
+  saveReminderTime,
   shouldRemindNow,
   summarisePendingRateEntries,
 } from "./pendingRateReminder.js";
@@ -80,4 +83,70 @@ test("the app shows it while anything waits, and again in the evening", () => {
   assert.match(app, /summarisePendingRateEntries\(/, "the standing reminder");
   assert.match(app, /shouldRemindNow\(/, "and the evening one");
   assert.match(app, /pendingRateMessage\(/);
+});
+
+/** A localStorage stand-in, and one that refuses, as a private window does. */
+const fakeStorage = () => {
+  const values = new Map();
+  return {
+    getItem: (key) => (values.has(key) ? values.get(key) : null),
+    setItem: (key, value) => values.set(key, String(value)),
+    read: (key) => values.get(key),
+    size: () => values.size,
+  };
+};
+const blockedStorage = () => ({
+  getItem() { throw new Error("site data is blocked"); },
+  setItem() { throw new Error("site data is blocked"); },
+});
+
+test("the reminder time can be changed, and only a real time is kept", () => {
+  // The owner asked "time kese badlu?" and the answer was that he could not: the reminder was built
+  // at a fixed hour with nothing anywhere to change it. These are the two halves of that box.
+  const storage = fakeStorage();
+  assert.equal(readReminderTime(storage), DEFAULT_REMINDER_TIME, "a device with nothing stored still reminds");
+
+  assert.equal(saveReminderTime(storage, "20:30"), "20:30");
+  assert.equal(readReminderTime(storage), "20:30");
+  assert.equal(storage.read("froozerp_rate_reminder_time"), "20:30", "under the key the reminder reads");
+
+  // Half-typed and nonsense values fall back rather than silently switching the reminder off. The
+  // returned value is what took effect, so the screen can show that instead of what was typed.
+  for (const bad of ["", "1", "banana", "25:00", "19:75", null, undefined]) {
+    assert.equal(saveReminderTime(storage, bad), DEFAULT_REMINDER_TIME, `"${bad}" is not a time`);
+  }
+  assert.equal(readReminderTime(storage), DEFAULT_REMINDER_TIME);
+  // Midnight is a real time and must survive, which a truthiness check on the string would not do.
+  assert.equal(saveReminderTime(storage, "00:00"), "00:00");
+  assert.equal(readReminderTime(storage), "00:00");
+});
+
+test("a device whose storage is blocked still reminds, it just does not remember", () => {
+  const blocked = blockedStorage();
+  assert.equal(readReminderTime(blocked), DEFAULT_REMINDER_TIME);
+  assert.equal(saveReminderTime(blocked, "21:00"), "21:00", "the choice still takes effect for this run");
+  assert.equal(readReminderTime(null), DEFAULT_REMINDER_TIME);
+  assert.equal(readReminderTime(undefined), DEFAULT_REMINDER_TIME);
+});
+
+test("the note says the three things the time alone does not", () => {
+  const note = reminderTimeNote("20:30");
+  assert.match(note, /20:30/);
+  assert.match(note, /Once a day/i, "not every hour");
+  assert.match(note, /no rate entered/i, "and only when something is actually waiting");
+  assert.match(note, /later/i, "a late start still gets told -- a reminder, not an alarm nobody hears");
+  // A nonsense value is described as what will actually happen, not as itself.
+  assert.match(reminderTimeNote("banana"), new RegExp(DEFAULT_REMINDER_TIME));
+});
+
+test("App.jsx: the setting has a home in Settings, and the reminder re-reads it", () => {
+  const app = fs.readFileSync(new URL("../App.jsx", import.meta.url), "utf8");
+  assert.match(app, /"settings\/rate-reminder": <RateReminderSettings \/>/, "a section of its own");
+  assert.match(app, /eyebrow="Reminders"/);
+  assert.match(app, /type="time"/, "a clock box, not free text");
+  // Read on every check rather than once at startup, so a change takes effect within the minute
+  // instead of at the next restart.
+  assert.match(app, /reminderTime: readReminderTime\(reminderStorage\(\)\)/);
+  const nav = fs.readFileSync(new URL("./appNavigation.js", import.meta.url), "utf8");
+  assert.match(nav, /id: "settings\/rate-reminder"/, "and it can be found by searching Settings");
 });
