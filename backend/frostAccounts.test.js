@@ -26,6 +26,8 @@ const {
   buildCustomerLedger,
   buildDuesAnswer,
   buildPaymentsDue,
+  DEFAULT_OWED_AFTER_DAYS,
+  normalizeOwedAfterDays,
   buildSupplierLedger,
   dayKey,
   detectAskedName,
@@ -1294,4 +1296,81 @@ test("a pending purchase bill's alert resolves once the bill is completed", asyn
     await service.runAlertRules(pool, 1, ALERT_RULE_SETTINGS);
     assert.equal((await alertRow(db, "purchase-pending:1:9")).status, "RESOLVED");
   });
+});
+
+/**
+ * Money owed on a bill that was never given a due date (11 Dec 2026).
+ *
+ * The owner asked for customer bill reminders and said he had never once seen one. He had not: the
+ * collect list took only customers whose next unpaid bill had a due date on or before the day, and
+ * he does not type due dates -- so the list was empty for ever while he was owed money the whole
+ * time. The rule "a customer who was given no due date is not overdue" was true and quietly meant
+ * nobody was ever chased.
+ *
+ * Such a customer is now listed once the oldest unpaid bill is `owedAfterDays` days old. The row is
+ * deliberately NOT called overdue and carries no `due_date`: inventing one would be inventing a
+ * promise the customer never made.
+ */
+test("a customer who owes on an undated bill is chased after the chosen number of days", () => {
+  const bills = [{ id: 1, customer_id: 5, customer_name: "Ravi", sale_date: "2026-12-02", due_date: null, total_amount: 1200 }];
+  const customers = [{ customer_id: 5, paid_amount: 0 }];
+
+  // Nine days old, and seven is the default: listed, as owed rather than late.
+  const payload = buildPaymentsDue({ date: "2026-12-11", customers, customerBills: bills });
+  assert.deepEqual(payload.collect.map((row) => row.key), ["customer:5"]);
+  const [row] = payload.collect;
+  assert.equal(row.source, "OWED");
+  assert.equal(row.due_date, null, "no day was ever promised, so none is claimed");
+  assert.equal(row.overdue_days, null, "and it is not late");
+  assert.equal(row.owed_since, "2026-12-02");
+  assert.equal(row.owed_days, 9);
+  assert.equal(row.outstanding_amount, 1200);
+  assert.equal(row.settled, false);
+
+  // Six days old against a seven-day setting: not yet.
+  assert.deepEqual(buildPaymentsDue({ date: "2026-12-08", customers, customerBills: bills }).collect, []);
+  // The same day, with the counter asking for three: listed.
+  assert.deepEqual(
+    buildPaymentsDue({ date: "2026-12-08", customers, customerBills: bills, owedAfterDays: 3 }).collect.map((r) => r.owed_days),
+    [6],
+  );
+  // Zero means from the first day, and the day of the bill itself counts as nothing owed yet.
+  assert.deepEqual(
+    buildPaymentsDue({ date: "2026-12-02", customers, customerBills: bills, owedAfterDays: 0 }).collect.map((r) => r.owed_days),
+    [0],
+  );
+  // Paid off: never listed, whatever the setting.
+  assert.deepEqual(
+    buildPaymentsDue({ date: "2026-12-11", customers: [{ customer_id: 5, paid_amount: 1200 }], customerBills: bills, owedAfterDays: 0 }).collect,
+    [],
+  );
+});
+
+test("a real due date still decides, and a due date ahead is nobody's business yet", () => {
+  const dated = [{ id: 1, customer_id: 5, customer_name: "Ravi", sale_date: "2026-12-02", due_date: "2026-12-20", total_amount: 1200 }];
+  const customers = [{ customer_id: 5, paid_amount: 0 }];
+
+  // Nine days owed, but the customer was given until the 20th. The owed rule must not override a
+  // promise the shop actually made, however old the bill is.
+  assert.deepEqual(buildPaymentsDue({ date: "2026-12-11", customers, customerBills: dated, owedAfterDays: 0 }).collect, []);
+
+  // Once the 20th arrives it is late, in those words, and not as "owed".
+  const late = buildPaymentsDue({ date: "2026-12-22", customers, customerBills: dated }).collect;
+  assert.equal(late.length, 1);
+  assert.equal(late[0].source, "BILL");
+  assert.equal(late[0].due_date, "2026-12-20");
+  assert.equal(late[0].overdue_days, 2);
+  assert.equal(late[0].owed_days, undefined, "a dated bill is described by its date alone");
+});
+
+test("the days-owed threshold is a whole number of days, and never switches the list off", () => {
+  assert.equal(DEFAULT_OWED_AFTER_DAYS, 7, "the owner's own answer when asked");
+  assert.equal(normalizeOwedAfterDays(undefined), 7, "a request that sends nothing gets the default");
+  assert.equal(normalizeOwedAfterDays("banana"), 7, "and so does one that sends nonsense");
+  assert.equal(normalizeOwedAfterDays(""), 7);
+  assert.equal(normalizeOwedAfterDays("3"), 3, "a number as text, which is how a query arrives");
+  assert.equal(normalizeOwedAfterDays(0), 0, "zero is a real choice: chase from day one");
+  assert.equal(normalizeOwedAfterDays(-5), 0, "never negative, which would list bills not yet made");
+  assert.equal(normalizeOwedAfterDays(6.6), 7, "whole days only");
+  assert.equal(normalizeOwedAfterDays(99999), 365, "and a year is as far as it goes");
 });

@@ -327,6 +327,7 @@ import {
   normalizeWhatsappNumber,
 } from "./local/frostDuesOutreach";
 import {
+  OWED_AFTER_DAYS_MAX,
   PAYMENTS_DUE_MEMORY_STORAGE_KEY,
   PAYMENTS_DUE_STATUS,
   PAYMENT_KIND,
@@ -339,8 +340,12 @@ import {
   nextPaymentsDueMemory,
   paymentReminderRequest,
   paymentsDueBellItems,
+  normalizeOwedAfterDays,
+  owedAfterDaysNote,
+  readOwedAfterDays,
   readPaymentsDueMemory,
   reminderDraftLinkFields,
+  saveOwedAfterDays,
   resolvePaymentReminderRequest,
   shiftDateKey,
 } from "./local/paymentsDue";
@@ -6076,7 +6081,14 @@ function App() {
     const dateKey = localDateKey(new Date());
     try {
       const response = await axios.get(`${API_URL}/api/ai/payments-due`, {
-        params: { user_id: user?.id, device_id: deviceInfo?.device_id, date: dateKey },
+        params: {
+          user_id: user?.id,
+          device_id: deviceInfo?.device_id,
+          date: dateKey,
+          // How long money with no due date is owed before it is worth chasing. Read fresh on every
+          // load, so changing it in Settings takes effect on the next read rather than at restart.
+          owed_after_days: readOwedAfterDays(reminderStorage()),
+        },
         timeout: 15000,
       });
       setPaymentsDue({ payload: response.data || null, error: "", read: true, skipped: false, dateKey });
@@ -27521,7 +27533,15 @@ const reminderStorage = () => {
  */
 function RateReminderSettings() {
   const [time, setTime] = useState(() => readReminderTime(reminderStorage()));
+  const [owedDays, setOwedDays] = useState(() => String(readOwedAfterDays(reminderStorage())));
   const [saved, setSaved] = useState("");
+  const applyOwedDays = (value) => {
+    setOwedDays(value);
+    // Stored as a whole number of days; an empty or impossible box goes back to the default rather
+    // than putting every rupee owed on the list from the day it was billed.
+    const stored = saveOwedAfterDays(reminderStorage(), value);
+    setSaved(`Saved. ${owedAfterDaysNote(stored)}`);
+  };
   const apply = (value) => {
     setTime(value);
     // Stored only once it is a time the clock could show: a half-typed "1" must not become the
@@ -27540,10 +27560,28 @@ function RateReminderSettings() {
         <Field label="Remind me from">
           <input onChange={(event) => apply(event.target.value)} type="time" value={time} />
         </Field>
+        {/* The reminder about customers who owe money used to speak only about bills that were given
+            a due date. The owner gives none, so it never spoke while he was owed money the whole
+            time. This is the number that makes it speak. */}
+        <Field label="Chase a customer's unpaid bill after (days)">
+          <input
+            max={OWED_AFTER_DAYS_MAX}
+            min="0"
+            onChange={(event) => applyOwedDays(event.target.value)}
+            step="1"
+            type="number"
+            value={owedDays}
+          />
+        </Field>
         <div className="accessibility-preview-card">
           <span>What happens</span>
           <strong>{readReminderTime(time)}</strong>
           <small>{reminderTimeNote(time)}</small>
+        </div>
+        <div className="accessibility-preview-card">
+          <span>Customers who owe</span>
+          <strong>{normalizeOwedAfterDays(owedDays) === 0 ? "From day one" : `After ${normalizeOwedAfterDays(owedDays)} days`}</strong>
+          <small>{owedAfterDaysNote(owedDays)}</small>
         </div>
       </div>
       {saved && <p className="form-note" role="status">{saved}</p>}

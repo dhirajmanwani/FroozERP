@@ -53,6 +53,25 @@ const toPaise = (value) => {
 };
 const fromPaise = (paise) => round2(paise / 100);
 
+/**
+ * How long money with no due date is owed before it reaches the collect list.
+ *
+ * Seven days, the owner's own answer when asked. A week of credit is ordinary in this trade; past
+ * that he wants the name in front of him. The counter can change it, and a number that is not a
+ * number falls back here rather than switching the reminder off or flooding it from day one.
+ */
+const DEFAULT_OWED_AFTER_DAYS = 7;
+const OWED_AFTER_DAYS_MAX = 365;
+const normalizeOwedAfterDays = (value) => {
+  // Blank is nothing said, and nothing said is the default -- NOT zero. `Number("")` is 0, which is
+  // finite, so a request carrying `owed_after_days=` would otherwise mean "chase from day one" and
+  // fill the list with every rupee billed today. Zero typed on purpose still means exactly that.
+  if (value === null || value === undefined || String(value).trim() === "") return DEFAULT_OWED_AFTER_DAYS;
+  const days = Number(value);
+  if (!Number.isFinite(days)) return DEFAULT_OWED_AFTER_DAYS;
+  return Math.min(OWED_AFTER_DAYS_MAX, Math.max(0, Math.round(days)));
+};
+
 const isRealDay = (text) => {
   const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(text || ""));
   if (!match) return false;
@@ -383,8 +402,18 @@ const byAmount = (nameField) => (a, b) => (b.outstanding_amount - a.outstanding_
  * The `GET /api/ai/payments-due` payload.
  *
  * `collect`: every customer who owes money and whose next unpaid bill (FIFO) was due on or before
- * `date`, plus every customer with an open COLLECT_PAYMENT reminder due on or before `date` -- one
- * row per customer, and a reminder wins `source`, because it is the day the owner chose himself.
+ * `date`; every customer who owes money on bills that were never given a due date, once the oldest
+ * of them is `owedAfterDays` days old; and every customer with an open COLLECT_PAYMENT reminder due
+ * on or before `date` -- one row per customer, and a reminder wins `source`, because it is the day
+ * the owner chose himself.
+ *
+ * The middle one was added on 11 Dec 2026, because without it this list was empty for ever in a
+ * shop that does not type due dates. The owner, asked whether he ever saw the reminder: never. He
+ * was owed money the whole time; the rule that "a customer who was given no due date is not
+ * overdue" is true, and it quietly meant nobody was ever chased. Such a row is NOT called overdue
+ * and carries no `due_date` -- inventing one would be inventing a promise the customer never made.
+ * It carries `owed_since` (the oldest unpaid bill's own day, already worked out as `unpaid_since`)
+ * and `owed_days`, and says `source: "OWED"` so the screen can word it as owed rather than late.
  * `pay`: suppliers carry no due date in the books, so only his PAY_SUPPLIER reminders put one here.
  *
  * A reminder that is due for an account that now owes nothing is kept, as `settled: true`. Dropping
@@ -394,7 +423,7 @@ const byAmount = (nameField) => (a, b) => (b.outstanding_amount - a.outstanding_
  * A reminder that is snoozed right now (`currently_snoozed`, worked out by the query against the
  * database clock) is not due: the snooze is his instruction to stop showing it until later.
  */
-const buildPaymentsDue = ({ date, customers = [], customerBills = [], suppliers = [], reminders = [] } = {}) => {
+const buildPaymentsDue = ({ date, customers = [], customerBills = [], suppliers = [], reminders = [], owedAfterDays = DEFAULT_OWED_AFTER_DAYS } = {}) => {
   if (!isRealDay(date)) throw new Error("FROST_PAYMENTS_DATE_REQUIRED: buildPaymentsDue needs the day it answers for");
   const ledger = buildCustomerLedger({ customers, customerBills });
   const supplierLedger = buildSupplierLedger(suppliers);
@@ -406,17 +435,41 @@ const buildPaymentsDue = ({ date, customers = [], customerBills = [], suppliers 
   const firstReminder = (entries = []) => (entries[0] ? { id: entries[0].row.id ?? null, due_at: entries[0].day } : null);
   const reminderName = (row, fallback) => String(row.linked_entity_name || fallback);
 
+  const after = normalizeOwedAfterDays(owedAfterDays);
   const collect = new Map();
   for (const row of ledger) {
-    if (row.outstanding_amount <= 0 || !row.next_due_date || row.next_due_date > date) continue;
+    if (row.outstanding_amount <= 0) continue;
+    // A due date that has arrived: late, and said so.
+    if (row.next_due_date && row.next_due_date <= date) {
+      collect.set(idKey(row.customer_id), {
+        key: row.key,
+        customer_id: row.customer_id,
+        customer_name: row.customer_name,
+        outstanding_amount: row.outstanding_amount,
+        due_date: row.next_due_date,
+        overdue_days: Math.max(0, daysBetween(row.next_due_date, date)),
+        source: "BILL",
+        reminder_id: null,
+        settled: false,
+      });
+      continue;
+    }
+    // A due date still ahead is not yet anybody's business.
+    if (row.next_due_date) continue;
+    // No due date was ever given. Owed long enough is the only claim being made here, so the row
+    // carries no `due_date` and is never called late.
+    const owedDays = row.unpaid_since ? daysBetween(row.unpaid_since, date) : null;
+    if (owedDays === null || owedDays < after) continue;
     collect.set(idKey(row.customer_id), {
       key: row.key,
       customer_id: row.customer_id,
       customer_name: row.customer_name,
       outstanding_amount: row.outstanding_amount,
-      due_date: row.next_due_date,
-      overdue_days: Math.max(0, daysBetween(row.next_due_date, date)),
-      source: "BILL",
+      due_date: null,
+      overdue_days: null,
+      owed_since: row.unpaid_since,
+      owed_days: owedDays,
+      source: "OWED",
       reminder_id: null,
       settled: false,
     });
@@ -959,6 +1012,8 @@ module.exports = {
   buildCustomerLedger,
   buildDuesAnswer,
   buildPaymentsDue,
+  DEFAULT_OWED_AFTER_DAYS,
+  normalizeOwedAfterDays,
   buildSupplierLedger,
   dayKey,
   daysBetween,
