@@ -105,11 +105,25 @@ export const dayPaymentReceipt = (data) => {
  * All purchases → "Join same-day bills": a supplier's bills of one day that the server can make one,
  * two or more, keyed `supplierId|day|status`. The server's rule (`backend/purchaseBillJoin.js`): the
  * same kind (two arrivals waiting for their bill, or two completed bills), and open: a completed bill
- * on credit with nothing paid on it. A bill paid in Accounts against it is only known to the server,
- * which names it in `left_out`. `bills` are `findPurchaseBills` rows (each with `day`, `status`).
+ * on credit with nothing paid on it. `bills` are `findPurchaseBills` rows (each with `day`, `status`).
  *
  * 4 Dec 2026: the list used to offer a pending bill with a completed one, and bills already paid;
  * the server refused them, so Join seemed to do nothing.
+ *
+ * 11 Dec 2026: two more of the server's conditions were still missing here, and both had the same
+ * symptom -- the app offered a Join and the server answered 409, so the owner got an error for
+ * pressing a button the app had put in front of him:
+ *
+ *   * **a live payment in Accounts against the bill** (`active_bill_payments`). This file used to
+ *     say that was "only known to the server", but `GET /purchases` has carried the count for a
+ *     while (`backend/server.js`, the `bill_payments` LATERAL). A known count above zero now
+ *     excludes the bill. Missing stays unknown and excludes nothing -- the same rule as everywhere
+ *     else here, and the server still refuses what it should.
+ *   * **a differing supplier bill number.** Two bills each carrying a different number of the
+ *     supplier's own are two bills and stay two. The server joins into one target and names the
+ *     rest in `left_out`, so that is what this does: the first number seen in the group is the
+ *     target's, and a bill whose own non-empty number differs is dropped from the offer. A bill
+ *     with no number joins either way, exactly as on the server.
  */
 const joinKind = (bill) => {
   const type = text(bill?.purchase_type).toUpperCase();
@@ -118,8 +132,15 @@ const joinKind = (bill) => {
   // "COMPLETED" once fully paid (5 Dec 2026); a fully paid bill is never offered for joining.
   if (bill?.status !== "RECEIVED" || type !== "CREDIT") return "";
   const paid = Number(bill?.paid_amount);
-  return Number.isFinite(paid) && paid > 0.005 ? "" : "COMPLETED";
+  if (Number.isFinite(paid) && paid > 0.005) return "";
+  // A payment raised in Accounts against this bill locks it just as "Paid now" does.
+  const payments = Number(bill?.active_bill_payments);
+  if (Number.isFinite(payments) && payments > 0) return "";
+  return "COMPLETED";
 };
+
+/** The supplier's own bill number, as the server compares it: trimmed and upper-cased. */
+const supplierBillNumber = (bill) => text(bill?.bill_number).toUpperCase();
 
 export const joinableDayGroups = (bills) => {
   const groups = new Map();
@@ -130,8 +151,16 @@ export const joinableDayGroups = (bills) => {
     const day = dayKey(bill.day || bill.purchase_date);
     if (!supplierId || !/^\d{4}-\d{2}-\d{2}$/.test(day)) continue;
     const key = `${supplierId}|${day}|${kind}`;
-    if (!groups.has(key)) groups.set(key, { key, supplierId, day, kind, supplierName: text(bill.supplier_name), billIds: [] });
-    groups.get(key).billIds.push(bill.id);
+    if (!groups.has(key)) {
+      groups.set(key, { key, supplierId, day, kind, supplierName: text(bill.supplier_name), billIds: [], billNumber: "" });
+    }
+    const group = groups.get(key);
+    const number = supplierBillNumber(bill);
+    // The first number seen is the target's, as on the server; a bill carrying a different one of
+    // the supplier's own numbers is a different bill and is not offered.
+    if (number && !group.billNumber) group.billNumber = number;
+    if (number && group.billNumber && number !== group.billNumber) continue;
+    group.billIds.push(bill.id);
   }
   for (const [key, group] of groups) {
     if (group.billIds.length < 2) groups.delete(key);

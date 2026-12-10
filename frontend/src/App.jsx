@@ -5181,6 +5181,9 @@ function App() {
     billStatus: purchaseBillStatus,
     purchaseType,
     joinPreview: purchaseJoinPreview,
+    // While the cloud is out of reach the list on screen is this device's own queue, which cannot
+    // say what the day's bills are -- so the line says that rather than promising a new bill.
+    offline: cloudOutOfReach,
   });
   const unsentPurchases = useMemo(() => unsentLocalPurchases(localPurchaseQueue), [localPurchaseQueue]);
   // The finder's search over every purchase (backend/purchaseSearch.js). Offline, or in Local Only,
