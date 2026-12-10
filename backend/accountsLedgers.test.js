@@ -152,7 +152,11 @@ const SCHEMA = `
   );
   CREATE TABLE waste_entries (
     id SERIAL PRIMARY KEY, waste_date DATE, product_id INTEGER, quantity NUMERIC(14,3), cost_amount NUMERIC(14,2),
-    remarks TEXT, waste_type TEXT, branch_id INTEGER
+    remarks TEXT, waste_type TEXT, branch_id INTEGER,
+    -- Migration 036: a waste entry can be cancelled, which puts its stock back, so every total
+    -- excludes a cancelled one. Without the column here the balance sheet's query names a column
+    -- this fixture does not have, and the route hangs instead of answering.
+    waste_status TEXT DEFAULT 'ACTIVE'
   );
   CREATE TABLE roles (id INTEGER PRIMARY KEY, role_name TEXT);
   CREATE TABLE users (id INTEGER PRIMARY KEY, role_id INTEGER, active BOOLEAN DEFAULT TRUE);
