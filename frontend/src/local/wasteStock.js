@@ -87,3 +87,53 @@ export const describeWasteLots = (entry, unit = "") => {
   if (rows.length === 1) return { text: name(rows[0]), recorded: true };
   return { text: rows.map((row) => `${name(row)} ${qty(row?.quantity)}${unitWord ? ` ${unitWord}` : ""}`).join(", "), recorded: true };
 };
+
+/**
+ * How much of this product can still be thrown away here, or null when this device cannot say.
+ *
+ * The owner: "waste management me ye ho rha he ki manually kitna b waste daal paa rha he, jitna
+ * stock me he b nahi." The server has always refused it -- `createWasteEntryHandler` sums the lots
+ * and answers 409 -- so nothing wrong was ever saved. But the form took any number and only
+ * objected after the press, which on a counter is the same complaint: the screen let him do it.
+ *
+ * With a lot chosen it is that lot's own balance, because the server takes the waste from that lot
+ * alone. With none it is every lot's, because the server then takes from the oldest first.
+ *
+ * **Null when the lots are not known** -- no choices at all, which is also what an unloaded
+ * inventory looks like. A guess of 0 there would block every waste entry on a device that simply
+ * has not read its stock yet, and the server still refuses what it should. The same rule as
+ * `active_bill_payments` on a purchase row: missing is unknown, and an unknown never blocks.
+ */
+export const wasteStockAvailable = (choices = [], chosenLotId = "") => {
+  const list = Array.isArray(choices) ? choices : [];
+  if (list.length === 0) return null;
+  const wanted = canonicalInventoryId(chosenLotId);
+  if (wanted) {
+    const chosen = list.find((choice) => canonicalInventoryId(choice?.id) === wanted);
+    return chosen ? qty(chosen.left) : null;
+  }
+  return qty(list.reduce((total, choice) => total + qty(choice?.left), 0));
+};
+
+/**
+ * Why this waste quantity cannot be saved, in the words the screen shows, or "" when it can.
+ *
+ * Said before the press rather than after it. The wording carries the figure, because "too much" on
+ * its own leaves somebody guessing at what would be accepted.
+ */
+export const wasteQuantityRefusal = ({ quantity, available, unit = "", lotChosen = false } = {}) => {
+  const wanted = Number(quantity);
+  if (!Number.isFinite(wanted) || wanted <= 0) return "";
+  if (available === null || available === undefined) return "";
+  const left = qty(available);
+  if (wanted <= left) return "";
+  const unitWord = text(unit) ? ` ${text(unit).toLowerCase()}` : "";
+  if (left <= 0) {
+    return lotChosen
+      ? "That lot has nothing left of this product here. Choose another lot."
+      : "There is nothing left of this product here to write off.";
+  }
+  return lotChosen
+    ? `That lot has only ${left}${unitWord} left. Enter at most that, or choose another lot.`
+    : `Only ${left}${unitWord} of this product is left here. Enter at most that.`;
+};

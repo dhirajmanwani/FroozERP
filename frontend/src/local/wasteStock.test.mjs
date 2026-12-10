@@ -120,3 +120,55 @@ test("a weight is only offered for fruit sold by weight, and only when the pan i
   assert.equal(scaleQuantityFor("KG", live, 9), null);
   assert.equal(scaleQuantityFor("KG", live, 8), 2.5);
 });
+
+test("the form refuses more waste than there is, before the press, and says how much is left", async () => {
+  const { wasteStockAvailable, wasteQuantityRefusal } = await import("./wasteStock.js");
+  // The owner: "manually kitna b waste daal paa rha he, jitna stock me he b nahi." The server has
+  // always refused it, so nothing wrong was ever saved -- but the form took any number and only
+  // objected after the press.
+  const choices = [{ id: "lot-a", left: 10 }, { id: "lot-b", left: 5 }];
+
+  // No lot chosen: the server takes from the oldest first, so the whole shelf is the ceiling.
+  assert.equal(wasteStockAvailable(choices), 15);
+  // One lot chosen: the server takes from that lot alone, so that lot is the ceiling.
+  assert.equal(wasteStockAvailable(choices, "lot-b"), 5);
+
+  assert.equal(wasteQuantityRefusal({ quantity: 15, available: 15 }), "", "exactly what is left is allowed");
+  assert.match(wasteQuantityRefusal({ quantity: 16, available: 15, unit: "KG" }), /Only 15 kg/, "and the figure is in the words");
+  assert.match(
+    wasteQuantityRefusal({ quantity: 6, available: 5, unit: "KG", lotChosen: true }),
+    /That lot has only 5 kg left/,
+    "a chosen lot is named as the limit, with the way out",
+  );
+  assert.match(wasteQuantityRefusal({ quantity: 6, available: 5, lotChosen: true }), /choose another lot/);
+  assert.match(wasteQuantityRefusal({ quantity: 1, available: 0 }), /nothing left/);
+
+  // Nothing typed yet is not a refusal to show: the box is empty while somebody is still thinking.
+  for (const nothing of ["", null, undefined, 0, -1, "banana"]) {
+    assert.equal(wasteQuantityRefusal({ quantity: nothing, available: 5 }), "", `"${nothing}" is not a quantity yet`);
+  }
+});
+
+test("a device that cannot say what is in stock blocks nothing", async () => {
+  const { wasteStockAvailable, wasteQuantityRefusal } = await import("./wasteStock.js");
+  // No lots known is also what an inventory that has not loaded looks like. A guess of 0 there
+  // would block every waste entry on such a device; the server still refuses what it should. The
+  // same rule as `active_bill_payments` on a purchase row: missing is unknown, not zero.
+  assert.equal(wasteStockAvailable([]), null);
+  assert.equal(wasteStockAvailable(null), null);
+  assert.equal(wasteStockAvailable([{ id: "lot-a", left: 10 }], "a-lot-not-here"), null);
+  for (const unknown of [null, undefined]) {
+    assert.equal(wasteQuantityRefusal({ quantity: 9999, available: unknown }), "", "an unknown never refuses");
+  }
+});
+
+test("App.jsx: the waste box carries the ceiling, and the save is stopped before it is sent", async () => {
+  const { readFileSync } = await import("node:fs");
+  const app = readFileSync(new URL("../App.jsx", import.meta.url), "utf8");
+  assert.match(app, /const wasteAvailable = wasteStockAvailable\(draftLots, draft\.inventory_batch_id\);/);
+  assert.match(app, /const wasteRefusal = wasteQuantityRefusal\(\{/);
+  // Refused before the press, where the other quantity checks already are.
+  assert.match(app, /if \(wasteRefusal\) \{\s*\n\s*showWasteNotice\(errorNotice\(wasteRefusal, "waste-quantity"\)\);/);
+  // And the box itself carries the ceiling -- undefined, never 0, while the stock is unknown.
+  assert.match(app, /max=\{wasteAvailable === null \? undefined : wasteAvailable\}/);
+});

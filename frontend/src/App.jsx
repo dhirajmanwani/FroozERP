@@ -424,7 +424,7 @@ import { lotBillRows, lotBillSupplierDiffers, lotEditRequest, lotFromPurchaseBil
 import { canOfferPartyLink, combinePartyRows, defaultSetOffAmount, isSetOffPayment, partyBalanceLine, partyBalanceShort, partyBalanceWords, partyLinkCandidates, partyLinkRequest, partyPaymentShortcut, setOffRefusal } from "./local/partyLinks";
 import { PENDING_BILL_MANAGER_NOTE, accountMasterTypeOptions, accountPaymentShortcut, accountTabsFor, allowedPaymentAction, branchesScreenPlan, mayReadReports, canEditAccountRow, canManagePendingPurchaseBills, canSeeCompletedBills, permissionMatrixDraft, defaultAccountMasterType, isRateManagerRole, missingArrivalRateMessage, purchaseEntryPlan, resolveAccountPermissions, resolveModuleAccess } from "./local/rolePermissions";
 import { findPurchaseSupplier, findSaleCustomer, overpaymentWarning, paymentBalancePreview, resolveOutstandingPresentation, supplierLedgerKey } from "./local/accountsPresentation";
-import { describeWasteLots, productStockKeyResolver, wasteEntryProductId, wasteLotChoices } from "./local/wasteStock";
+import { describeWasteLots, productStockKeyResolver, wasteEntryProductId, wasteLotChoices, wasteQuantityRefusal, wasteStockAvailable } from "./local/wasteStock";
 import { UNDRAWN_TRANSFER_ACTION_NOTE, crateAllocationsForApproval, drawableTransferActions, transferActionId, transferItemsForSend } from "./local/distributionWrites";
 import { buildLocalOnlyReportsData, reportFlagsAfterServerLoad, resolveReportAvailability, shouldReloadReportsOnReconnect } from "./local/reportCenterOffline";
 import { UNKNOWN_FIGURE, briefingCardFigure, customerDueCard, formatKnownFigure, insightCardValue, formatChartRupees, pickDashboardMetric, presentSignedFigure, unavailableBriefingNote } from "./local/figurePresentation";
@@ -23870,6 +23870,17 @@ function WasteManagementModule({ entries, inventory, loadState = { status: "idle
   };
   // The chosen product's lots with stock, oldest first (local/wasteStock.js).
   const draftLots = wasteLotChoices({ inventory, products, productId: draft.product_id, unit: draftProduct?.unit });
+  // How much can still be written off, and why this figure cannot (local/wasteStock.js). The owner:
+  // "manually kitna b waste daal paa rha he, jitna stock me he b nahi." The server always refused
+  // it and nothing wrong was ever saved -- but the form took any number and only objected after the
+  // press, which at a counter is the same complaint.
+  const wasteAvailable = wasteStockAvailable(draftLots, draft.inventory_batch_id);
+  const wasteRefusal = wasteQuantityRefusal({
+    quantity: draft.quantity,
+    available: wasteAvailable,
+    unit: draftProduct?.unit,
+    lotChosen: Boolean(draft.inventory_batch_id),
+  });
   // One save at a time: a double click used to record the same waste twice and take the stock twice.
   const [wasteSaving, runWasteSave] = useSaveInFlight();
   const saveWaste = () => runWasteSave(async () => {
@@ -23882,6 +23893,14 @@ function WasteManagementModule({ entries, inventory, loadState = { status: "idle
     }
     if (!(Number(draft.quantity) > 0)) {
       showWasteNotice(errorNotice("Enter the quantity wasted.", "waste-quantity"));
+      focusField("waste-quantity", { scroll: false });
+      return;
+    }
+    // More than there is. The server refuses this too and always has; said here so it is said
+    // before the press. Nothing is refused on a figure this device does not know
+    // (local/wasteStock.js returns null, and the refusal is then "").
+    if (wasteRefusal) {
+      showWasteNotice(errorNotice(wasteRefusal, "waste-quantity"));
       focusField("waste-quantity", { scroll: false });
       return;
     }
@@ -23927,7 +23946,20 @@ function WasteManagementModule({ entries, inventory, loadState = { status: "idle
             </select>
           </Field>
           <Field label={<RequiredLabel>{draftProduct ? `Quantity (${unitDisplayName(draftProduct.unit)})` : "Quantity"}</RequiredLabel>}>
-            <input id="waste-quantity" min="0" step="0.001" type="number" value={draft.quantity} onChange={(event) => setDraft({ ...draft, quantity: event.target.value })} />
+            <input
+              id="waste-quantity"
+              max={wasteAvailable === null ? undefined : wasteAvailable}
+              min="0"
+              onChange={(event) => setDraft({ ...draft, quantity: event.target.value })}
+              step="0.001"
+              type="number"
+              value={draft.quantity}
+            />
+            {/* What is left, so the ceiling is not a surprise, and why a figure is refused. Neither
+                is shown while this device cannot say what is in stock. */}
+            {wasteRefusal
+              ? <small className="form-note stock-low">{wasteRefusal}</small>
+              : wasteAvailable !== null && <small className="form-note">{wasteAvailable}{draftProduct?.unit ? ` ${unitDisplayName(draftProduct.unit)}` : ""} left{draft.inventory_batch_id ? " in this lot" : ""}.</small>}
             {/* Only for fruit sold by weight, and only once the shop has the scale switched on.
                 The button is held until the pan settles, so a figure is never taken mid-swing --
                 and it says why it is held rather than just being dead. */}
