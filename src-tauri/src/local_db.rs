@@ -9,7 +9,7 @@ use tauri::{AppHandle, Manager};
 use crate::entitlement::{self, EntitlementState};
 use crate::machine_identity::{self, AnchorOutcome, AnchorWritePolicy, MachineContext};
 
-const CURRENT_SCHEMA_VERSION: &str = "034_offline_purchase_supplier_name";
+const CURRENT_SCHEMA_VERSION: &str = "035_product_code";
 const LOCAL_DB_FILE: &str = "froozerp-local.sqlite3";
 const MIGRATION_001: &str = include_str!("../migrations/sqlite/001_local_foundation.sql");
 const MIGRATION_002: &str = include_str!("../migrations/sqlite/002_sync_engine_foundation.sql");
@@ -44,6 +44,7 @@ const MIGRATION_031: &str = include_str!("../migrations/sqlite/031_local_bill_no
 const MIGRATION_032: &str = include_str!("../migrations/sqlite/032_deliveries.sql");
 const MIGRATION_033: &str = include_str!("../migrations/sqlite/033_inventory_lot_unit.sql");
 const MIGRATION_034: &str = include_str!("../migrations/sqlite/034_offline_purchase_supplier_name.sql");
+const MIGRATION_035: &str = include_str!("../migrations/sqlite/035_product_code.sql");
 
 #[derive(Debug, Serialize)]
 pub struct LocalDbStatus {
@@ -6768,6 +6769,7 @@ fn initialize_at(path: &Path) -> Result<(), String> {
     apply_migration(&mut conn, "032_deliveries", MIGRATION_032)?;
     apply_migration(&mut conn, "033_inventory_lot_unit", MIGRATION_033)?;
     apply_migration(&mut conn, "034_offline_purchase_supplier_name", MIGRATION_034)?;
+    apply_migration(&mut conn, "035_product_code", MIGRATION_035)?;
     if first_open_in_this_process(path) {
         release_interrupted_syncing_at(&conn)?;
     }
@@ -7467,6 +7469,21 @@ fn cache_reference_snapshot_at(path: &Path, snapshot: &serde_json::Value) -> Res
             .map_err(to_error)?;
         rows.collect::<Result<HashMap<_, _>, _>>().map_err(to_error)?
     };
+    // The counter code each product already has (migration 035), read before the delete below drops
+    // it, for the same reason as the shelf above: a product source that omits `product_code` -- an
+    // older server's `/products`, or a bootstrap built before the field existed -- must not take the
+    // owner's codes away, because a code is assigned once by the cloud and never reused, so an
+    // absent key is silence and not a withdrawal. An explicit null in the snapshot still clears it,
+    // which is the cloud saying this product has no code yet.
+    let stored_product_codes: HashMap<String, i64> = {
+        let mut statement = tx
+            .prepare("SELECT id, product_code FROM local_products WHERE product_code IS NOT NULL")
+            .map_err(to_error)?;
+        let rows = statement
+            .query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)))
+            .map_err(to_error)?;
+        rows.collect::<Result<HashMap<_, _>, _>>().map_err(to_error)?
+    };
     tx.execute(
         "DELETE FROM local_products
          WHERE COALESCE(branch_id, '1') = ?1
@@ -7567,8 +7584,8 @@ fn cache_reference_snapshot_at(path: &Path, snapshot: &serde_json::Value) -> Res
                 "INSERT INTO local_products (
                     id, cloud_id, branch_id, product_name, category_id, category_name, unit, barcode,
                     sale_rate, minimum_stock, active, remarks, created_at, updated_at, version, sync_status,
-                    deleted_at, company_id, pos_section
-                 ) VALUES (?1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, COALESCE(?12, strftime('%Y-%m-%dT%H:%M:%fZ', 'now')), COALESCE(?13, strftime('%Y-%m-%dT%H:%M:%fZ', 'now')), ?14, 'synced', ?15, ?16, ?17)
+                    deleted_at, company_id, pos_section, product_code
+                 ) VALUES (?1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, COALESCE(?12, strftime('%Y-%m-%dT%H:%M:%fZ', 'now')), COALESCE(?13, strftime('%Y-%m-%dT%H:%M:%fZ', 'now')), ?14, 'synced', ?15, ?16, ?17, ?18)
                  ON CONFLICT(id) DO UPDATE SET
                     branch_id = excluded.branch_id,
                     product_name = excluded.product_name,
@@ -7585,7 +7602,11 @@ fn cache_reference_snapshot_at(path: &Path, snapshot: &serde_json::Value) -> Res
                     sync_status = 'synced',
                     deleted_at = excluded.deleted_at,
                     company_id = excluded.company_id,
-                    pos_section = excluded.pos_section",
+                    pos_section = excluded.pos_section,
+                    -- Migration 035. A later cache fills in a code that was null before; the
+                    -- fallback is resolved in Rust (below), so an absent key arrives here as the
+                    -- code already stored rather than as a null that would wipe it.
+                    product_code = excluded.product_code",
                 params![
                     product_id,
                     branch_id,
@@ -7606,6 +7627,11 @@ fn cache_reference_snapshot_at(path: &Path, snapshot: &serde_json::Value) -> Res
                         .or_else(|| canonical_scope.as_ref().map(|scope| scope.0.clone())),
                     payload_pos_section(product)
                         .unwrap_or_else(|| stored_pos_sections.get(&product_id).cloned()),
+                    // Migration 035. Taken only from the payload: the device never invents, derives
+                    // or guesses a code, so a product the cloud has not numbered yet stores NULL.
+                    // A payload that does not mention codes keeps the code this device already had.
+                    payload_product_code(product)
+                        .unwrap_or_else(|| stored_product_codes.get(&product_id).copied()),
                 ],
             )
             .map_err(to_error)?;
@@ -8318,13 +8344,13 @@ fn load_reference_snapshot_at(
                     p.sale_rate, p.minimum_stock, p.active, p.remarks, p.updated_at, p.version,
                     COALESCE(SUM(CASE WHEN l.deleted_at IS NULL AND UPPER(COALESCE(l.status, 'ACTIVE')) <> 'CANCELLED' THEN l.balance_qty ELSE 0 END), 0) AS current_stock,
                     COUNT(CASE WHEN l.deleted_at IS NULL AND UPPER(COALESCE(l.status, 'ACTIVE')) <> 'CANCELLED' THEN 1 END) AS lot_count,
-                    p.pos_section
+                    p.pos_section, p.product_code
                  FROM local_products p
                  LEFT JOIN local_inventory_lots l ON l.product_id = p.id
                  WHERE p.deleted_at IS NULL
                  GROUP BY p.id, p.product_name, p.category_id, p.category_name, p.unit, p.barcode,
                           p.sale_rate, p.minimum_stock, p.active, p.remarks, p.updated_at, p.version,
-                          p.pos_section
+                          p.pos_section, p.product_code
                  ORDER BY p.product_name",
             )
             .map_err(to_error)?;
@@ -8353,6 +8379,19 @@ fn load_reference_snapshot_at(
                     "lot_count": row.get::<_, i64>(13)?,
                     // The owner's POS shelf: 'retail' | 'bar' | 'moments', or null for automatic.
                     "pos_section": row.get::<_, Option<String>>(14)?,
+                    // The code the owner types at the counter (migration 035). A JSON number the
+                    // cloud assigned, unique within the company, or null for a product it has not
+                    // numbered yet.
+                    //
+                    // This is the field the first attempt at the feature did not have: with no code
+                    // of its own, the frontend showed `String(product.id)`, which on the desktop app
+                    // is this row's `id` -- the product's `global_id`, a long opaque string -- so the
+                    // owner typed numbers into POS and nothing matched. Option on purpose and never
+                    // defaulted: a device that synced before migration 035 has null here until its
+                    // next sync, and that must reach the screen as "no code yet", not as product 0
+                    // and not as a fallback to `id`. Identity stays `id`; nothing joins, groups or
+                    // looks a product up by this.
+                    "product_code": row.get::<_, Option<i64>>(15)?,
                 }))
             })
             .map_err(to_error)?;
@@ -9849,6 +9888,36 @@ fn payload_pos_section(payload: &serde_json::Value) -> Option<Option<String>> {
     payload.get("pos_section").map(|_| optional_text(payload, "pos_section"))
 }
 
+/// The counter code a product payload states (migration 035), as three distinct answers:
+/// `Some(Some(7))` the cloud has assigned 7, `Some(None)` the cloud says this product has no code
+/// yet, and `None` the payload does not mention codes at all -- an older server, or a partial
+/// `sale_rate` row. The outer `Option` is what keeps "not mentioned" from being read as "cleared",
+/// exactly as `payload_pos_section` does for the shelf.
+///
+/// Never a 0 for an absent or unreadable value: a product with no code must stay NULL all the way
+/// to the screen so it reads as "no code yet" rather than as product 0.
+fn payload_product_code(payload: &serde_json::Value) -> Option<Option<i64>> {
+    payload.get("product_code").map(json_integer)
+}
+
+/// A whole number from a payload, in either shape a cloud row arrives in.
+///
+/// `as_i64` alone is not enough: node-postgres hands some numeric columns over as text ("7"), and
+/// JSON has no integer type, so a whole number can also arrive as `7.0`. A real fraction is not a
+/// code and is refused rather than truncated.
+fn json_integer(value: &serde_json::Value) -> Option<i64> {
+    match value {
+        serde_json::Value::Number(number) => number.as_i64().or_else(|| {
+            number
+                .as_f64()
+                .filter(|real| real.is_finite() && real.fract() == 0.0)
+                .map(|real| real as i64)
+        }),
+        serde_json::Value::String(text) => text.trim().parse::<i64>().ok(),
+        _ => None,
+    }
+}
+
 fn optional_text(value: &serde_json::Value, key: &str) -> Option<String> {
     match value.get(key) {
         Some(serde_json::Value::String(text)) => {
@@ -11041,6 +11110,18 @@ fn apply_change_with_tx(tx: &rusqlite::Transaction, change: &PulledChange) -> Re
                 )
                 .map_err(to_error)?;
             }
+            // Migration 035, and on the same terms as the shelf above: only when the payload names
+            // it. A `sale_rate` change and an older server's product row say nothing about codes, so
+            // neither may take one away, and an explicit null is the cloud saying this product has
+            // no code yet. The code is read, never computed -- the cloud assigns it, this device
+            // only stores what it is told.
+            if let Some(product_code) = payload_product_code(&change.payload) {
+                tx.execute(
+                    "UPDATE local_products SET product_code = ?2 WHERE id = ?1",
+                    params![change.entity_id, product_code],
+                )
+                .map_err(to_error)?;
+            }
         }
         "supplier" => {
             upsert_supplier_reference_with_tx(
@@ -11571,7 +11652,7 @@ mod tests {
     /// three at once with nothing but `left: 18, right: 17` to explain why, and the failures were
     /// mistaken for the environment for long enough to reach a merge check. One named constant is
     /// the whole fix: **bump this when you add a migration**, and the number says what it counts.
-    const EXPECTED_APPLIED_MIGRATIONS: i64 = 33;
+    const EXPECTED_APPLIED_MIGRATIONS: i64 = 34;
 
     #[test]
     fn snapshot_preflight_rejects_malformed_database_without_replacing_it() {
@@ -19451,6 +19532,245 @@ mod tests {
                 ("product-c".to_string(), serde_json::Value::Null),
             ]
         );
+        let _ = fs::remove_file(&path);
+    }
+
+    // ---------------------------------------------------------------------------------------------
+    // Product counter code (migration 035)
+    // ---------------------------------------------------------------------------------------------
+
+    fn stored_product_code(path: &Path, product: &str) -> Option<i64> {
+        Connection::open(path)
+            .unwrap()
+            .query_row("SELECT product_code FROM local_products WHERE id = ?1", [product], |row| row.get(0))
+            .expect("read product_code")
+    }
+
+    /// Migration 035 is version-gated, so a restart leaves one `product_code` column and loses no
+    /// code. SQLite has no ADD COLUMN IF NOT EXISTS: a second application of the file itself would
+    /// fail, which is exactly what `apply_migration`'s gate prevents.
+    #[test]
+    fn migration_035_adds_the_product_code_column_once() {
+        let path = activation_temp_path("migration-035");
+        let _ = fs::remove_file(&path);
+        initialize_at(&path).expect("init");
+        {
+            let conn = Connection::open(&path).expect("open");
+            seed_scoped_product(&conn, "product-coded", "Apples");
+            seed_scoped_product(&conn, "product-uncoded", "Bananas");
+            conn.execute("UPDATE local_products SET product_code = 7 WHERE id = 'product-coded'", [])
+                .expect("record the code");
+        }
+        initialize_at(&path).expect("restart");
+        initialize_at(&path).expect("restart again");
+
+        let conn = Connection::open(&path).expect("inspect");
+        let applications: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM local_schema_migrations WHERE version = '035_product_code' AND status = 'APPLIED'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("035 application count");
+        assert_eq!(applications, 1);
+        let columns: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM pragma_table_info('local_products') WHERE name = 'product_code'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("column check");
+        assert_eq!(columns, 1, "one product_code column, however many restarts");
+        drop(conn);
+        assert_eq!(stored_product_code(&path, "product-coded"), Some(7), "a restart loses no code");
+        assert_eq!(
+            stored_product_code(&path, "product-uncoded"),
+            None,
+            "a product the cloud has not numbered stays NULL across restarts, not 0"
+        );
+        let _ = fs::remove_file(&path);
+    }
+
+    /// The cloud assigns the code; this device only stores what it is told. A payload that does not
+    /// mention codes -- a partial `sale_rate` row, or any product row from a server built before
+    /// the field existed -- must leave the stored code exactly as it was, because a code is
+    /// assigned once and never reused, so silence is not a withdrawal.
+    #[test]
+    fn pulled_product_code_is_stored_only_when_the_payload_names_it() {
+        let path = sync_fix_path("pull-product-code");
+        initialize_at(&path).expect("initialize");
+        let base = serde_json::json!({ "branch_id": 1, "product_name": "Apples", "sale_rate": "120.00" });
+
+        let mut numbered = base.clone();
+        numbered["product_code"] = serde_json::json!(7);
+        pull(&path, &pulled_product("product", "product-code", numbered));
+        assert_eq!(stored_product_code(&path, "product-code"), Some(7));
+
+        pull(&path, &pulled_product("sale_rate", "product-code", base.clone()));
+        assert_eq!(stored_product_code(&path, "product-code"), Some(7), "a rate change says nothing about codes");
+        pull(&path, &pulled_product("product", "product-code", base.clone()));
+        assert_eq!(stored_product_code(&path, "product-code"), Some(7), "an older server's row keeps the code");
+
+        // A product first seen with no code at all has none: NULL, never 0 and never its id.
+        pull(&path, &pulled_product("product", "product-fresh", base.clone()));
+        assert_eq!(stored_product_code(&path, "product-fresh"), None);
+
+        // ...and is filled in the moment the cloud numbers it.
+        let mut later = base.clone();
+        later["product_code"] = serde_json::json!(12);
+        pull(&path, &pulled_product("product", "product-fresh", later));
+        assert_eq!(stored_product_code(&path, "product-fresh"), Some(12));
+
+        // node-postgres hands some numeric columns over as text, and JSON has no integer type.
+        let mut as_text = base.clone();
+        as_text["product_code"] = serde_json::json!("41");
+        pull(&path, &pulled_product("product", "product-text", as_text));
+        assert_eq!(stored_product_code(&path, "product-text"), Some(41));
+        let mut as_real = base.clone();
+        as_real["product_code"] = serde_json::json!(42.0);
+        pull(&path, &pulled_product("product", "product-real", as_real));
+        assert_eq!(stored_product_code(&path, "product-real"), Some(42));
+
+        // An explicit null is the cloud saying this product has no code yet.
+        let mut cleared = base.clone();
+        cleared["product_code"] = serde_json::Value::Null;
+        pull(&path, &pulled_product("product", "product-code", cleared));
+        assert_eq!(stored_product_code(&path, "product-code"), None);
+        let _ = fs::remove_file(&path);
+    }
+
+    /// The gap that caused the bug: the snapshot the desktop app actually reads has to emit the
+    /// field, as a number, with a null for a product that has no code -- never 0 and never the
+    /// product's `id`, which on this path is an opaque `global_id` string.
+    #[test]
+    fn sign_in_cache_and_snapshot_carry_product_code() {
+        let path = sync_fix_path("cache-product-code");
+        initialize_at(&path).expect("initialize");
+        let snapshot = |products: serde_json::Value| {
+            serde_json::json!({
+                "branch_context": { "branch_id": "1" },
+                "device_identity": { "device_id": "device-test" },
+                "categories": [],
+                "products": products,
+                "inventory_lots": [],
+                "customers": [],
+                "settings_bundle": {}
+            })
+        };
+        let codes = |path: &Path| -> Vec<(String, serde_json::Value)> {
+            let loaded = load_reference_snapshot_at(path, None, Some("device-test")).expect("load snapshot");
+            loaded["products"]
+                .as_array()
+                .expect("products")
+                .iter()
+                .map(|product| {
+                    assert!(product.get("product_code").is_some(), "every product carries the key: {product}");
+                    let code = product["product_code"].clone();
+                    assert!(
+                        code.is_null() || code.is_number(),
+                        "a code reaches the frontend as a JSON number or null, never as text: {product}"
+                    );
+                    (product["id"].as_str().unwrap().to_string(), code)
+                })
+                .collect()
+        };
+
+        cache_reference_snapshot_at(
+            &path,
+            &snapshot(serde_json::json!([
+                { "global_id": "product-a", "product_name": "Apples", "product_code": 1 },
+                { "global_id": "product-b", "product_name": "Bananas" },
+                { "global_id": "product-c", "product_name": "Cherries", "product_code": null }
+            ])),
+        )
+        .expect("cache with codes");
+        assert_eq!(
+            codes(&path),
+            vec![
+                ("product-a".to_string(), serde_json::json!(1)),
+                ("product-b".to_string(), serde_json::Value::Null),
+                ("product-c".to_string(), serde_json::Value::Null),
+            ],
+            "a code arrives as a number; no code at all stays null, not 0 and not the global_id"
+        );
+
+        // A source that omits the key keeps every code (these products have no lots, so the cache
+        // deletes and re-inserts them), and a product that had none is filled in once the cloud
+        // numbers it.
+        cache_reference_snapshot_at(
+            &path,
+            &snapshot(serde_json::json!([
+                { "global_id": "product-a", "product_name": "Apples" },
+                { "global_id": "product-b", "product_name": "Bananas", "product_code": 2 },
+                { "global_id": "product-c", "product_name": "Cherries" }
+            ])),
+        )
+        .expect("cache without the key");
+        assert_eq!(
+            codes(&path),
+            vec![
+                ("product-a".to_string(), serde_json::json!(1)),
+                ("product-b".to_string(), serde_json::json!(2)),
+                ("product-c".to_string(), serde_json::Value::Null),
+            ]
+        );
+
+        // The code is never identity: the row is still found by its `global_id`, and the code is a
+        // plain number beside it.
+        let loaded = load_reference_snapshot_at(&path, None, Some("device-test")).expect("load snapshot");
+        let product_b = loaded["products"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|product| product["id"] == serde_json::json!("product-b"))
+            .expect("product-b by its opaque id");
+        assert_eq!(product_b["product_code"], serde_json::json!(2));
+        assert_eq!(product_b["id"], serde_json::json!("product-b"));
+        let _ = fs::remove_file(&path);
+    }
+
+    /// A code that reached this device through the sign-in cache survives a later incremental pull
+    /// that says nothing about codes, and a pulled code reaches the snapshot the app reads.
+    #[test]
+    fn a_pulled_code_reaches_the_snapshot_and_a_cached_one_survives_a_pull() {
+        let path = sync_fix_path("product-code-pull-then-snapshot");
+        initialize_at(&path).expect("initialize");
+        cache_reference_snapshot_at(
+            &path,
+            &serde_json::json!({
+                "branch_context": { "branch_id": "1" },
+                "device_identity": { "device_id": "device-test" },
+                "categories": [],
+                "products": [
+                    { "global_id": "product-cached", "product_name": "Apples", "product_code": 3 },
+                    { "global_id": "product-pulled", "product_name": "Bananas" }
+                ],
+                "inventory_lots": [],
+                "customers": [],
+                "settings_bundle": {}
+            }),
+        )
+        .expect("cache");
+
+        let base = serde_json::json!({ "branch_id": 1, "product_name": "Apples", "sale_rate": "120.00" });
+        pull(&path, &pulled_product("product", "product-cached", base.clone()));
+        let mut numbered = base;
+        numbered["product_name"] = serde_json::json!("Bananas");
+        numbered["product_code"] = serde_json::json!(4);
+        pull(&path, &pulled_product("product", "product-pulled", numbered));
+
+        let loaded = load_reference_snapshot_at(&path, None, Some("device-test")).expect("snapshot");
+        let code_of = |id: &str| {
+            loaded["products"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|product| product["id"] == serde_json::json!(id))
+                .unwrap_or_else(|| panic!("{id} in the snapshot"))["product_code"]
+                .clone()
+        };
+        assert_eq!(code_of("product-cached"), serde_json::json!(3), "a pull without the key keeps the code");
+        assert_eq!(code_of("product-pulled"), serde_json::json!(4), "a pulled code reaches the snapshot");
         let _ = fs::remove_file(&path);
     }
 
