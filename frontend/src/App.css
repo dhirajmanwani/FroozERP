@@ -7762,21 +7762,21 @@ tbody tr:has(> .empty-cell):hover {
     background: #f6f4e5 !important;
   }
 
-  body:has(.invoice-paper) .erp-shell {
+  body:has(.invoice-paper, .purchase-bill-sheet) .erp-shell {
     display: block !important;
     min-height: 0 !important;
     background: #ffffff !important;
   }
 
-  body:has(.invoice-paper) .sidebar,
-  body:has(.invoice-paper) .sidebar-overlay,
-  body:has(.invoice-paper) .content-shell,
-  body:has(.invoice-paper) .topbar,
-  body:has(.invoice-paper) .content-area {
+  body:has(.invoice-paper, .purchase-bill-sheet) .sidebar,
+  body:has(.invoice-paper, .purchase-bill-sheet) .sidebar-overlay,
+  body:has(.invoice-paper, .purchase-bill-sheet) .content-shell,
+  body:has(.invoice-paper, .purchase-bill-sheet) .topbar,
+  body:has(.invoice-paper, .purchase-bill-sheet) .content-area {
     display: none !important;
   }
 
-  body:has(.invoice-paper) .modal-backdrop {
+  body:has(.invoice-paper, .purchase-bill-sheet) .modal-backdrop {
     position: static !important;
     display: block !important;
     width: auto !important;
@@ -7787,7 +7787,7 @@ tbody tr:has(> .empty-cell):hover {
     background: transparent !important;
   }
 
-  body:has(.invoice-paper) .invoice-modal {
+  body:has(.invoice-paper, .purchase-bill-sheet) .invoice-modal {
     position: static !important;
     display: block !important;
     width: auto !important;
@@ -7823,7 +7823,11 @@ tbody tr:has(> .empty-cell):hover {
     break-inside: avoid;
   }
 
-  .invoice-paper.invoice-a4 {
+  /* The purchase bill sheet prints as the same page the A4 invoice does: one sheet, A4 portrait.
+     Added by selector rather than by giving the sheet the invoice's classes, which would have
+     brought the invoice's screen styles with it. */
+  .invoice-paper.invoice-a4,
+  .purchase-bill-sheet {
     page: a4-portrait;
     position: absolute !important;
     left: 0;
@@ -14470,18 +14474,37 @@ td.wrap-cell {
 
 /* Bills -> View bill: a purchase bill on paper. */
 .purchase-bill-modal {
-  width: min(760px, 100%);
+  /* Wide enough to hold a 210mm sheet with the dialog's own padding around it. */
+  width: min(248mm, 100%);
 }
 
+/* One sheet, A4 (11 Dec 2026). The owner: "bill view b hona chahiye ek sheet pr a4 size jesa."
+   `min-height` in millimetres rather than `aspect-ratio`, so a bill with many fruits grows past one
+   page instead of squashing its rows -- a sheet that hides a line to stay a sheet is worse than a
+   second page. `align-content: start` keeps a short bill's rows at the top where a page's content
+   belongs, instead of spreading them down the paper. */
 .purchase-bill-sheet {
   container-type: inline-size;
   display: grid;
+  align-content: start;
   gap: var(--space-4, 16px);
-  margin: 0 var(--space-4, 16px);
-  padding: var(--space-5, 20px);
+  width: min(210mm, 100%);
+  min-height: 297mm;
+  box-sizing: border-box;
+  margin: 0 auto;
+  padding: 14mm 12mm;
   border: 1px solid var(--line);
   border-radius: var(--radius-md, 10px);
   background: var(--card);
+}
+
+/* The pending note sits above the figures it explains, and reads as a state rather than an error:
+   the rates are simply not in yet. */
+.purchase-bill-pending-note {
+  margin: 0;
+  padding: var(--space-2, 8px) var(--space-3, 12px);
+  border-left: 3px solid var(--line-soft);
+  background: var(--veil-faint);
 }
 
 /* Grid children shrink with the sheet instead of holding it open. */

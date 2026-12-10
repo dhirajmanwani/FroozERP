@@ -191,6 +191,14 @@ export const purchaseBillView = (bill = {}) => {
     billDate: dayKey(bill?.bill_date),
     enteredBy: text(bill?.created_by_name),
     status: statusWords(bill),
+    // A pending arrival is a real bill to look at -- the goods are in the shop -- it just has no
+    // rates yet, so most of its money reads as a dash. Said in words on the sheet, because a page
+    // of dashes otherwise looks like something that failed rather than something not yet entered.
+    // CLAUDE.md: a missing figure must have a state of its own, never a zero.
+    pending: text(bill?.purchase_bill_status).toUpperCase() === "BILL_PENDING",
+    pendingNote: text(bill?.purchase_bill_status).toUpperCase() === "BILL_PENDING"
+      ? "Rates have not been entered for this arrival yet, so the amounts below are blank rather than zero. Enter them in Bill received."
+      : "",
     items,
     itemsAmount: readMoney(bill?.basic_amount),
     charges: purchaseChargeLines({

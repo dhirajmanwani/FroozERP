@@ -17289,7 +17289,11 @@ function PurchaseFinder({
               </td>
               <td>
                 <div className="button-row table-actions-row">
-                  {!pending && <button className="table-action" onClick={() => setViewingBill(bill)} type="button">View bill</button>}
+                  {/* A pending arrival is viewable too (11 Dec 2026). The owner: "bill view b
+                      hona chahiye ek sheet pr a4 size jesa. chahe pending ho." The goods are in
+                      the shop, so there is a bill to look at; it simply has no rates yet, and the
+                      sheet says so instead of drawing zeros. */}
+                  <button className="table-action" onClick={() => setViewingBill(bill)} type="button">View bill</button>
                   {canManage && pending && <button className="primary-button compact-button" onClick={() => act(onComplete, bill)} type="button">Bill received</button>}
                   {canManage && !cancelled && <button className="table-action" disabled={Boolean(changeBlock)} onClick={() => act(onEdit, bill)} title={changeBlock || undefined} type="button">{bill.itemCount > 1 ? "Edit bill" : "Edit"}</button>}
                   {canManage && !cancelled && <button className="table-action" onClick={() => act(onAddItem, bill)} type="button">Add item</button>}
@@ -36510,6 +36514,47 @@ function PurchaseSummary({ chargeLines = [], purchaseType = "CREDIT", summary })
 // A saved purchase bill, shown as a bill (Bills -> Completed -> View bill).
 function PurchaseBillDialog({ bill, businessName = "", onClose }) {
   const view = purchaseBillView(bill);
+  const sheetRef = useRef(null);
+  const [sheetBusy, setSheetBusy] = useState(false);
+  const [sheetNotice, setSheetNotice] = useState("");
+  const [sheetError, setSheetError] = useState("");
+  const fileName = `Purchase-bill-${view.billNo || "unsaved"}.pdf`;
+  /**
+   * The sheet on paper, A4.
+   *
+   * The same route an A4 invoice takes (local/silentPrinting.js): on the desktop the window prints
+   * with no dialog at all, straight to whatever Windows is set to -- which on this counter is the
+   * thermal roll -- so an A4 bill leaves the app as a PDF and is printed from the reader, where a
+   * printer can be chosen. A browser build keeps its own dialog.
+   */
+  const printSheet = async () => {
+    setSheetError("");
+    setSheetNotice("");
+    if (printRoute({ mode: "A4", askForPrinter: true, desktop: isDesktopShell() }) !== "PDF_VIEWER") {
+      applyPrintPageProfile("A4_PORTRAIT");
+      withDocumentTitle(fileName, () => setTimeout(() => window.print(), 100));
+      schedulePrintPageProfileCleanup();
+      return;
+    }
+    setSheetBusy(true);
+    try {
+      const made = await exportElementToPdf({
+        element: sheetRef.current,
+        fileName,
+        mode: "A4",
+        printProfile: "A4_PORTRAIT",
+        save: false,
+      });
+      const bytes = Array.from(new Uint8Array(await made.blob.arrayBuffer()));
+      const path = await invokeTauriCommand("stage_pdf_for_printing", { fileName: made.fileName, bytes });
+      if (!path) throw new Error("the file could not be written");
+      setSheetNotice(pdfViewerPrintNote("A4"));
+    } catch (error) {
+      setSheetError(`This bill could not be opened for printing: ${getErrorMessage(error, "try again")}. Nothing about the bill has changed.`);
+    } finally {
+      setSheetBusy(false);
+    }
+  };
   useEffect(() => {
     const onKey = (event) => { if (event.key === "Escape") onClose(); };
     window.addEventListener("keydown", onKey);
@@ -36525,7 +36570,7 @@ function PurchaseBillDialog({ bill, businessName = "", onClose }) {
           </div>
           <button aria-label="Close the bill" className="remove-button" onClick={onClose} type="button"><Icon name="close" /></button>
         </div>
-        <article className="purchase-bill-sheet">
+        <article className="purchase-bill-sheet print-profile-a4-portrait" ref={sheetRef}>
           <header className="purchase-bill-top">
             <div>
               {businessName && <span className="purchase-bill-shop">{businessName}</span>}
@@ -36540,6 +36585,7 @@ function PurchaseBillDialog({ bill, businessName = "", onClose }) {
             <div><dt>Bill date</dt><dd>{view.billDate ? formatDisplayDate(view.billDate) : MISSING_VALUE}</dd></div>
             <div><dt>Entered by</dt><dd>{view.enteredBy || MISSING_VALUE}</dd></div>
           </dl>
+          {view.pendingNote && <p className="form-note purchase-bill-pending-note" role="note">{view.pendingNote}</p>}
           <table className="purchase-bill-items">
             <thead>
               <tr><th>Item</th><th className="numeric">Quantity</th><th className="numeric">Rate</th><th className="numeric">Amount</th></tr>
@@ -36572,7 +36618,10 @@ function PurchaseBillDialog({ bill, businessName = "", onClose }) {
             </dl>
           </div>
         </article>
+        {sheetError && <div className="error-banner" role="alert">{sheetError}</div>}
+        {sheetNotice && <div className="form-note" role="status">{sheetNotice}</div>}
         <div className="button-row purchase-bill-actions">
+          <button className="primary-button" disabled={sheetBusy} onClick={printSheet} type="button"><Icon name="print" /> {sheetBusy ? "Preparing…" : "Print (A4)"}</button>
           <button className="secondary-button" onClick={onClose} type="button">Close</button>
         </div>
       </section>
