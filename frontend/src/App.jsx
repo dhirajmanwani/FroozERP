@@ -138,6 +138,7 @@ import { REMINDER_LAST_SHOWN_KEY, REMINDER_TIME_STORAGE_KEY, normalizeReminderTi
 /** The one standing reminder about rates still to enter; retracted the moment none are. */
 const PENDING_RATE_NOTICE_KEY = "purchases-awaiting-rate";
 import { NEW_SUPPLIER_CHOICE, NEW_SUPPLIER_HINT, canNameNewSupplier, newSupplierNotice, resolvePurchaseSupplier } from "./local/offlineSupplier";
+import { MANDI_TAX_EXEMPT_HINT, MANDI_TAX_EXEMPT_LABEL, mandiTaxApplies, mandiTaxExemptNote, offerMandiTaxChoice } from "./local/mandiTaxChoice";
 import { withProductUnits } from "./local/stockInventory";
 import { POS_LEAVE_PROMPT, shouldConfirmLeavingPos } from "./local/posLeaveGuard";
 import { POS_TAB_LIMIT, canOpenPosTab, closePosTab, emptyPosBillDraft, finishPosTab, openPosTab, parkPosTabs, parkedPosLineCount, posTabCloseQuestion, posTabLabel, posTabsLineCount, resumePosTabs, switchPosTab } from "./local/posTabs";
@@ -3033,6 +3034,9 @@ function App() {
     || connectivityMode === CONNECTIVITY_MODES.LOCAL_ONLY
     || readConnectivityMode() === CONNECTIVITY_MODES.LOCAL_ONLY,
   );
+  // "mandi tax lagega ya nhi lagega ye optional banao ek tick box laga skte he." The rules decide
+  // by the fruit's origin; this is the shopkeeper's say over that one purchase.
+  const [purchaseMandiTaxOff, setPurchaseMandiTaxOff] = useState(false);
   const [purchaseSupplierId, setPurchaseSupplierId] = useState("");
   // A supplier this device has never seen, named on the purchase itself. Only while the cloud is
   // out of reach -- local/offlineSupplier.js says why it is a way past a closed door, not a second
@@ -4940,7 +4944,12 @@ function App() {
     const paidAmount = purchaseType === "CASH" ? Number(purchasePaidAmount || 0) : 0;
     const freightCharges = Number(purchaseFreightCharges || 0);
     const labourCharges = Number(purchaseLabourCharges || 0);
-    const mandiTaxPercent = Number(purchaseRules.mandiTaxRules.find((rule) => rule.origin_type === (selectedPurchaseProduct?.origin_type || "LOCAL"))?.tax_percent || 0);
+    // What the origin rules say on their own, before the person has had their say.
+    const mandiTaxRulePercent = Number(purchaseRules.mandiTaxRules.find((rule) => rule.origin_type === (selectedPurchaseProduct?.origin_type || "LOCAL"))?.tax_percent || 0);
+    // The tick can only take the tax away, never add it (local/mandiTaxChoice.js).
+    const mandiTaxPercent = mandiTaxApplies({ ruleApplies: mandiTaxRulePercent > 0, exempt: purchaseMandiTaxOff })
+      ? mandiTaxRulePercent
+      : 0;
     const basicAmount = quantity * rate;
     const mandiTaxAmount = basicAmount * mandiTaxPercent / 100;
     const grossAmount = basicAmount + mandiTaxAmount + freightCharges + labourCharges + otherCharges;
@@ -4960,6 +4969,8 @@ function App() {
       basicAmount,
       mandiTaxPercent,
       mandiTaxAmount,
+      // What the origin rules said before the tick, so the form knows whether to offer one.
+      mandiTaxRuleApplies: mandiTaxRulePercent > 0,
       freightCharges,
       labourCharges,
       otherCharges,
@@ -9540,6 +9551,7 @@ function App() {
     setPurchaseLotName("");
     setPurchaseLotSize("");
     setPurchaseCart([]);
+    setPurchaseMandiTaxOff(false);
     setEditingPurchaseItemLineId(null);
     setEditingPurchaseId(null);
     setPurchaseAmendmentMode(false);
@@ -9797,6 +9809,7 @@ function App() {
         offline: cloudOutOfReach,
       });
       const payload = {
+        mandi_tax_exempt: purchaseMandiTaxOff,
         supplier_id: purchaseSupplier.supplierId,
         // Carried only when the supplier has no id yet; the cloud finds this name among the
         // company's suppliers or creates it when the purchase lands.
@@ -10338,6 +10351,9 @@ function App() {
     if (givenBillRows?.length) setPurchases((current) => mergePurchaseRows(current, givenBillRows));
     setCompletionLines(null);
     setEditingPurchaseId(purchase.id);
+    // The tick the bill was saved with. `savePurchase` sends this box on an edit too, so leaving it
+    // unticked here would quietly put the mandi tax back on a bill the supplier was never charged.
+    setPurchaseMandiTaxOff(purchase.mandi_tax_exempt === true);
     setPurchaseAmendmentMode(true);
     setAmendmentDate(toDateKey(purchase.purchase_date || new Date()));
     setAmendmentSupplierId(String(purchase.supplier_id || ""));
@@ -12629,6 +12645,15 @@ function App() {
                           </div>
                           <div className="bill-field-row">
                             <Field label="Freight (₹)"><input min="0" step="0.01" type="number" value={purchaseFreightCharges} onChange={(event) => setPurchaseFreightCharges(event.target.value)} /></Field>
+                            {/* The origin rules charge local fruit at one rate and imported at
+                                another; this is the shopkeeper's say over this one purchase. Shown
+                                only where a rule would otherwise charge (local/mandiTaxChoice.js). */}
+                            {offerMandiTaxChoice({ ruleApplies: purchaseSummary.mandiTaxRuleApplies }) && (
+                              <label className="check-field" title={MANDI_TAX_EXEMPT_HINT}>
+                                <input checked={purchaseMandiTaxOff} onChange={(event) => setPurchaseMandiTaxOff(event.target.checked)} type="checkbox" />
+                                <span>{MANDI_TAX_EXEMPT_LABEL}</span>
+                              </label>
+                            )}
                             <Field label="Labour (₹)"><input min="0" step="0.01" type="number" value={purchaseLabourCharges} onChange={(event) => setPurchaseLabourCharges(event.target.value)} /></Field>
                             <Field label="Other (₹)"><input min="0" step="0.01" type="number" value={purchaseOtherCharges} onChange={(event) => setPurchaseOtherCharges(event.target.value)} /></Field>
                           </div>
@@ -31776,6 +31801,9 @@ function PosBilling({ onOpenOrders = null, productPhotoIndex = null, canManualRa
   const [mixedPayments, setMixedPayments] = useState({ CASH: "", UPI: "", CARD: "", BANK_TRANSFER: "" });
   const [customer, setCustomer] = useState({ account_id: "", name: "", mobile: "", notes: "", system_account: false });
   const [creditInfo, setCreditInfo] = useState({ due_date: "", remarks: "" });
+  // The counter's say over this one bill's mandi tax. Off by default: the rules are the rules
+  // until somebody says otherwise, and the tick only ever takes tax away (local/mandiTaxChoice.js).
+  const [billMandiTaxOff, setBillMandiTaxOff] = useState(false);
   const [billDateTime, setBillDateTime] = useState(currentDateTimeLocal);
   // Whether the Owner re-dated this bill on purpose. A bill nobody re-dated is stamped with the
   // time it is saved (local/posCheckout.js), and the field follows the clock so it never shows the
@@ -32251,7 +32279,9 @@ function PosBilling({ onOpenOrders = null, productPhotoIndex = null, canManualRa
     const customerEligible = customerScope === "ALL_CUSTOMERS" || (customerScope === "REGISTERED_CUSTOMERS" && Boolean(customer.account_id) && customer.system_account !== true);
     // A bill dated before the tax's effective date carries none (local/salesMandiTax.js).
     const taxInEffect = salesMandiTaxInEffect({ effectiveDate: paymentSettings.sales_mandi_tax_effective_date, billDate: billDateKey });
-    const taxEligible = customerScope !== "NONE" && paymentSettings.enable_sales_mandi_tax === true && customerEligible && Number(paymentSettings.sales_mandi_tax_percent || 0) > 0 && taxInEffect;
+    const taxRuleApplies = customerScope !== "NONE" && paymentSettings.enable_sales_mandi_tax === true && customerEligible && Number(paymentSettings.sales_mandi_tax_percent || 0) > 0 && taxInEffect;
+    // The counter's say over this one bill. Only ever takes the tax off (local/mandiTaxChoice.js).
+    const taxEligible = mandiTaxApplies({ ruleApplies: taxRuleApplies, exempt: billMandiTaxOff });
     // Lines in a category unticked for Mandi Tax carry none (local/salesMandiTax.js); with every
     // category ticked these are the bill's own figures.
     const taxFigures = taxableBillFigures({
@@ -32297,6 +32327,9 @@ function PosBilling({ onOpenOrders = null, productPhotoIndex = null, canManualRa
       manualBillRoom: manualBill.room,
       taxableAmount,
       mandiTaxRate: taxEligible ? Number(paymentSettings.sales_mandi_tax_percent || 0) : 0,
+      // What the rules said before the counter's tick, so the checkout panel knows whether there
+      // is anything to offer a tick about (local/mandiTaxChoice.js).
+      mandiTaxRuleApplies: taxRuleApplies,
       mandiTaxAmount,
       mandiTaxBasis: basis,
       discount: itemDiscount + invoiceDiscountAmount,
@@ -32953,6 +32986,9 @@ function PosBilling({ onOpenOrders = null, productPhotoIndex = null, canManualRa
       ...slabSnapshot(totals.discountRule),
       taxable_amount: Number(totals.taxableAmount || 0),
       mandi_tax_rate: Number(totals.mandiTaxRate || 0),
+      // Carried even though the rate is already 0 when it is set: a zero that was chosen and a
+      // zero the rules arrived at are different facts, and only the bill can say which this was.
+      mandi_tax_exempt: billMandiTaxOff,
       mandi_tax_basis: totals.mandiTaxBasis,
       tax_config_snapshot: totals.mandiTaxAmount > 0 ? {
         tax_type: "MANDI_TAX",
@@ -33375,6 +33411,7 @@ function PosBilling({ onOpenOrders = null, productPhotoIndex = null, canManualRa
         // Saved. Nothing from here on may report this bill as failed: it exists, with its number.
         heldApprovalRef.current = null;
         setCart([]);
+        setBillMandiTaxOff(false);
         setCustomBuild(null);
         setCustomPacking({});
         setPackPickFor(null);
@@ -33432,6 +33469,7 @@ function PosBilling({ onOpenOrders = null, productPhotoIndex = null, canManualRa
         ...slabSnapshot(totals.discountRule),
         taxable_amount: Number(totals.taxableAmount || 0),
         mandi_tax_rate: Number(totals.mandiTaxRate || 0),
+        mandi_tax_exempt: billMandiTaxOff,
         mandi_tax_basis: totals.mandiTaxBasis,
         tax_total: Number(totals.mandiTaxAmount || 0),
         /*
@@ -34236,6 +34274,17 @@ function PosBilling({ onOpenOrders = null, productPhotoIndex = null, canManualRa
               {mandiTaxPanel.badge}
             </span>
           </div>
+          {/* Offered only where the rules would otherwise charge: a tick box that does nothing
+              teaches that the controls on this screen are decoration. It stays visible once
+              ticked, because the rules still say "charge" -- which is why the exemption has to
+              keep showing itself. */}
+          {offerMandiTaxChoice({ ruleApplies: totals.mandiTaxRuleApplies }) && (
+            <label className="check-field" title={MANDI_TAX_EXEMPT_HINT}>
+              <input checked={billMandiTaxOff} onChange={(event) => setBillMandiTaxOff(event.target.checked)} type="checkbox" />
+              <span>{MANDI_TAX_EXEMPT_LABEL}</span>
+            </label>
+          )}
+          {billMandiTaxOff && <p className="form-note">{mandiTaxExemptNote(true)}</p>}
           {mandiTaxPanel.walkInNote && <p className="form-note">Mandi Tax is not applicable for the official Walk-in Customer by default.</p>}
           {mandiTaxPanel.notYet && <p className="form-note">Mandi Tax starts from {formatDisplayDate(paymentSettings.sales_mandi_tax_effective_date)} (Settings). This bill is dated before that, so it carries none.</p>}
           {mandiTaxPanel.disabled && <p className="form-note">Mandi Tax is disabled in Settings for {mandiTaxPanel.salesLabel}. Enable it only if this business rule applies.</p>}
