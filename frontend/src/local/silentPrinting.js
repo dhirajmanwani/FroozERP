@@ -25,12 +25,24 @@
 // three WebView2 components back on. So the string is kept here, whole, with a test that reads
 // `src-tauri/tauri.conf.json` and fails if the two ever drift or if the defaults are dropped.
 //
-// ## What this deliberately does not do
+// ## What this cost, and what was done about it
 //
-// It does not choose a printer. Kiosk printing always uses the system default, which on a counter
-// is the receipt printer. Anything else printed from the app -- an A4 invoice, a report -- also
-// goes there silently, with no dialog to catch it. That is the cost of the switch, and it is a
-// setting on the shop's Windows, not something this code can narrow.
+// Kiosk printing does not choose a printer. It always uses the **Windows default**, and the
+// assumption written here first -- that on a counter the default is the receipt printer -- was
+// simply wrong on the owner's own laptop. The day the switch shipped (1.0.83, 10 Dec 2026) his
+// receipts stopped appearing: *"thermal pr print b nhi ho rha"*. Nothing had failed. Every receipt
+// was being printed, silently, to whatever Windows had set as default, with no dialog to catch it
+// and no error to notice. Removing the dialog removed the only place a printer could be chosen.
+//
+// Setting the thermal printer as the Windows default fixes it, and that is still the best way to
+// run a counter -- but an app whose printing works only when an outside setting happens to be
+// right is not finished. So there is now a switch, `askForPrinter`, and the way out does not need
+// the dialog back: a receipt that must ask goes out as a PDF through the system's PDF reader,
+// which is exactly how an A4 bill already leaves the app. One path, already built, already tested.
+//
+// `--kiosk-printing` is a flag on the whole webview, set when the window is created, so it cannot
+// be turned off per print or at run time. Routing through the PDF reader is what makes the choice
+// possible without restarting the app, and it is why the switch takes effect immediately.
 //
 // Pure: no React, no Tauri, so `node --test` loads it directly.
 
@@ -82,6 +94,45 @@ export const AUTO_PRINT_CLOSE_DELAY_MS = 1500;
  */
 export const goesThroughPdfViewer = (mode) => String(mode ?? "").trim().toUpperCase() === "A4";
 
+/** Where this device's receipts go. Per device, not per company: it is about one counter's printer. */
+export const ASK_FOR_PRINTER_STORAGE_KEY = "froozerp.printing.askForPrinter";
+
+/** The switch, as the counter reads it. */
+export const ASK_FOR_PRINTER_LABEL = "Ask which printer each time";
+export const ASK_FOR_PRINTER_HINT =
+  "Off: a receipt prints on one press, to the printer Windows is set to use. On: every bill opens in"
+  + " your PDF reader so you can pick the printer there.";
+
+/**
+ * Where one print goes.
+ *
+ *   WINDOW_SILENT  `window.print()` with kiosk printing on: straight to the Windows default.
+ *   PDF_VIEWER     written as a PDF and handed to the system's PDF reader, which asks for a printer.
+ *   WINDOW_DIALOG  `window.print()` without kiosk printing: the webview's own dialog.
+ *
+ * A browser build never has the kiosk switch, so it always keeps its own dialog -- and must, or
+ * the one place it can choose a printer would be taken away for nothing.
+ *
+ * An A4 bill always asks, whatever the switch says: a counter whose default is the thermal printer
+ * would otherwise push an A4 invoice onto the receipt roll with nothing to stop it.
+ */
+export const printRoute = ({ mode, askForPrinter = false, desktop = false } = {}) => {
+  if (desktop !== true) return "WINDOW_DIALOG";
+  if (goesThroughPdfViewer(mode)) return "PDF_VIEWER";
+  return askForPrinter === true ? "PDF_VIEWER" : "WINDOW_SILENT";
+};
+
+/** True when this print will ask for a printer rather than go out on its own. */
+export const printAsksForPrinter = (options) => printRoute(options) !== "WINDOW_SILENT";
+
 /** What the person is told while the PDF is being made and handed over. */
 export const PDF_VIEWER_PRINT_NOTE =
   "The A4 bill is opening in your PDF reader. Choose the printer there and press Print.";
+
+/** The same, for a receipt sent that way because this device asks for a printer. */
+export const RECEIPT_PDF_VIEWER_PRINT_NOTE =
+  "The receipt is opening in your PDF reader. Choose the printer there and press Print.";
+
+/** Whichever of the two notes this print has earned. */
+export const pdfViewerPrintNote = (mode) =>
+  (goesThroughPdfViewer(mode) ? PDF_VIEWER_PRINT_NOTE : RECEIPT_PDF_VIEWER_PRINT_NOTE);
