@@ -91,7 +91,10 @@ test("the A4 button is routed through the PDF reader, and only on the desktop", 
     "kiosk printing is a desktop switch; a browser build still gets its own dialog and must keep it",
   );
   assert.match(app, /stage_pdf_for_printing/, "the bill is written out before it is opened");
-  assert.match(app, /openPath\(path\)/, "and handed to whatever Windows opens PDFs with");
+  // Opened by the shell in the same call that writes it, not by the frontend through the opener
+  // plugin's command: that command checks a capability scope, and a permission with no scope
+  // allows nothing, which refused every print with "try again".
+  assert.doesNotMatch(app, /@tauri-apps\/plugin-opener/, "the frontend must not call the scoped command");
   // The thermal path must stay exactly as it was: that is the one press this all exists to protect.
   assert.match(app, /withDocumentTitle\(invoiceFileName\(\), \(\) => setTimeout\(\(\) => window\.print\(\), 100\)\)/);
 });

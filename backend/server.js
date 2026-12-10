@@ -2329,6 +2329,10 @@ const initializeDatabase = async () => {
     ALTER TABLE purchases ADD COLUMN IF NOT EXISTS supplier_id INTEGER;
     ALTER TABLE purchases ADD COLUMN IF NOT EXISTS mandi_tax_percent NUMERIC(6, 3) DEFAULT 0;
     ALTER TABLE purchases ADD COLUMN IF NOT EXISTS mandi_tax_amount NUMERIC(14, 2) DEFAULT 0;
+    -- The owner's "no mandi tax on this one" tick (10 Dec 2026). Stored so an edit, and the
+    -- evening rate entry that reprices the bill, keep the choice instead of silently adding the
+    -- tax back. A deliberate zero, told apart from a zero the rules happened to produce.
+    ALTER TABLE purchases ADD COLUMN IF NOT EXISTS mandi_tax_exempt BOOLEAN DEFAULT FALSE;
     ALTER TABLE purchases ADD COLUMN IF NOT EXISTS other_charges NUMERIC(14, 2) DEFAULT 0;
     ALTER TABLE purchases ADD COLUMN IF NOT EXISTS gross_amount NUMERIC(14, 2) DEFAULT 0;
     ALTER TABLE purchases ADD COLUMN IF NOT EXISTS rebate_percent NUMERIC(6, 3) DEFAULT 0;
@@ -4201,6 +4205,9 @@ const initializeDatabase = async () => {
     ALTER TABLE sales ADD COLUMN IF NOT EXISTS mandi_tax_basis VARCHAR(40);
     ALTER TABLE sales ADD COLUMN IF NOT EXISTS mandi_tax_effective_date DATE;
     ALTER TABLE sales ADD COLUMN IF NOT EXISTS tax_config_snapshot JSONB;
+    -- The counter's "no mandi tax on this one" tick (10 Dec 2026). Stored so editing the bill
+    -- keeps the choice instead of re-charging the tax the customer was never billed.
+    ALTER TABLE sales ADD COLUMN IF NOT EXISTS mandi_tax_exempt BOOLEAN DEFAULT FALSE;
     -- Other charges land AFTER tax and are absent from taxable_amount. Routing them through the
     -- taxable amount instead would raise Mandi Tax on every bill carrying a delivery -- money the
     -- shop would owe and had never collected. It is a separate column for that reason and no other.
@@ -4778,6 +4785,22 @@ const buildSupplierSummaryPayload = (rows) => {
     outstandingBalance: roundCurrency(totals.outstandingBalance),
     suppliers: rows,
   };
+};
+
+/**
+ * What a supplier may be called, in one place.
+ *
+ * `suppliers.supplier_name` is VARCHAR(160), so a longer name is not a name this database can
+ * hold: it is refused with the rest of the bad input rather than left to fail as a 500 on the
+ * insert. Shared by `POST /suppliers` and by a purchase that brings its supplier with it
+ * (`createPurchaseBillHandler`, 9 Dec 2026), so the two cannot disagree about what a supplier may
+ * be called -- a name one path accepts and the other refuses would be a supplier the shop can
+ * create offline and never create again.
+ */
+const SUPPLIER_NAME_MAX_LENGTH = 160;
+const isUsableSupplierName = (value) => {
+  const name = cleanText(value);
+  return name.length > 0 && name.length <= SUPPLIER_NAME_MAX_LENGTH;
 };
 
 const readSupplierPayload = (body) => {
@@ -6585,7 +6608,19 @@ const loadMandiTaxExcludedCategories = async (client, rawIds) => {
   return result.rows;
 };
 
-const calculateSalesMandiTax = ({ grossAmount: billGross, itemDiscountAmount: billItemDiscount, invoiceDiscountAmount: billInvoiceDiscount, customerAccount, config, billDate = null, lines = [] }) => {
+/**
+ * The counter's "no mandi tax on this one" tick as a request sent it, or `undefined` when it sent no
+ * opinion at all -- an older app, or an edit from a screen that has no tick. `undefined` is the
+ * whole point: an edit with no opinion must keep the bill's stored flag rather than re-charge a tax
+ * the customer never paid, and `false` from an app that does have the tick must still be obeyed.
+ */
+const readSaleMandiTaxExempt = (body) => {
+  const sent = body ? body.mandi_tax_exempt : undefined;
+  if (sent === undefined || sent === null) return undefined;
+  return sent === true || sent === "true";
+};
+
+const calculateSalesMandiTax = ({ grossAmount: billGross, itemDiscountAmount: billItemDiscount, invoiceDiscountAmount: billInvoiceDiscount, customerAccount, config, billDate = null, lines = [], exempt = false }) => {
   // Lines in an unticked category carry none: only the taxed lines, with their share of the bill
   // discount, are worked on (backend/salesMandiTax.js). With every category ticked these are the
   // bill's own figures.
@@ -6602,7 +6637,11 @@ const calculateSalesMandiTax = ({ grossAmount: billGross, itemDiscountAmount: bi
   const customerEligible = config?.customerScope === "ALL_CUSTOMERS" || (config?.customerScope === "REGISTERED_CUSTOMERS" && customerAccount && customerAccount.system_account !== true);
   // A bill dated before the tax's effective date carries none (backend/salesMandiTax.js).
   const inEffect = salesMandiTaxRules.salesMandiTaxInEffect({ effectiveDate: config?.effectiveDate, billDate });
-  const eligible = config?.customerScope !== "NONE" && config?.enabled === true && customerEligible && Number(config.rate || 0) > 0 && inEffect;
+  // The counter's "no mandi tax on this one" tick. It can only ever take the tax off a bill, never
+  // put tax on one the shop's rules would not have charged -- so it is read beside the rules and the
+  // bill still carries the exempt flag, which tells a deliberate zero from a zero the rules produced.
+  const eligible = config?.customerScope !== "NONE" && config?.enabled === true && customerEligible && Number(config.rate || 0) > 0 && inEffect
+    && exempt !== true;
   if (!eligible) {
     return {
       taxableAmount: 0,
@@ -6611,6 +6650,7 @@ const calculateSalesMandiTax = ({ grossAmount: billGross, itemDiscountAmount: bi
       taxBasis: config?.basis || "NET_AFTER_ALL_DISCOUNTS",
       taxEffectiveDate: config?.effectiveDate || null,
       taxConfigSnapshot: null,
+      mandiTaxExempt: exempt === true,
     };
   }
   const gross = roundCurrency(grossAmount);
@@ -6644,6 +6684,7 @@ const calculateSalesMandiTax = ({ grossAmount: billGross, itemDiscountAmount: bi
       excluded_categories: (config.excludedCategories || []).map((category) => category.category_name),
       source: "payment_settings",
     },
+    mandiTaxExempt: false,
   };
 };
 
@@ -7535,6 +7576,10 @@ const buildSalePayload = async (
     // A line claiming both a lot discount and a product slab: refused (400) on a browser edit; on
     // sync the bill is already the customer's, so the lot claim is kept and the slab dropped.
     strictProductSlab = false,
+    // The counter's "no mandi tax on this one" tick (migration 034). `undefined` means the caller
+    // sent no opinion -- an older app, or an edit from a screen without the tick -- and the bill's
+    // own stored flag is then passed in by the caller. It only ever takes tax off a bill.
+    mandiTaxExempt = false,
   }
 ) => {
   const parsedItems = (Array.isArray(items) ? items : []).map((item) => ({
@@ -7846,6 +7891,7 @@ const buildSalePayload = async (
     config: salesMandiTaxConfig,
     billDate,
     lines: invoiceItems.map((item) => ({ gross: item.grossAmount, discount: item.discountAmount, product: item.product })),
+    exempt: mandiTaxExempt === true,
   });
   const taxAmount = salesMandiTax.taxAmount;
   // Charges are priced from the stored charge types, never from the amounts the request carried.
@@ -7898,6 +7944,7 @@ const buildSalePayload = async (
     taxAmount,
     taxableAmount: salesMandiTax.taxableAmount,
     mandiTaxRate: salesMandiTax.taxRate,
+    mandiTaxExempt: mandiTaxExempt === true,
     mandiTaxBasis: salesMandiTax.taxBasis,
     mandiTaxEffectiveDate: salesMandiTax.taxEffectiveDate,
     taxConfigSnapshot: salesMandiTax.taxConfigSnapshot,
@@ -12986,6 +13033,9 @@ const processPosSaleFoundationOperation = async (client, operation, context) => 
     // snapshot. Re-pricing it against the server's current slabs rejected the bill whenever a slab
     // had changed while the counter was offline -- the same trap the charges below avoid.
     invoiceDiscountMode: "AS_BILLED",
+    // The tick the counter billed with. A bill handed to the customer without mandi tax is recorded
+    // without it, whatever the shop's rules say today.
+    mandiTaxExempt: readSaleMandiTaxExempt(payload) === true,
     discountRuleSnapshot: discountRules.readDiscountRuleSnapshot(payload),
     // The cashier's own part of that discount, when the counter has the bill-discount box. Never a
     // reason to refuse the bill; it decides the rule name stored and the 5% trace below.
@@ -13084,11 +13134,11 @@ const processPosSaleFoundationOperation = async (client, operation, context) => 
       discount_rule_payment_mode, profit_status, sale_date, transaction_date,
       bill_datetime, backdated_bill, backdate_reason, due_date, credit_remarks, credit_status,
       global_id, offline_invoice_ref, source_device_id,
-      company_id, operational_location_id, other_charges_amount, entity_version
+      company_id, operational_location_id, other_charges_amount, entity_version, mandi_tax_exempt
     )
     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16,
             $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, $30, $31,
-            $32, $33, $34, $35, $36, $37, $38, $39, 1)
+            $32, $33, $34, $35, $36, $37, $38, $39, 1, $40)
     RETURNING *
     `,
     [
@@ -13131,6 +13181,7 @@ const processPosSaleFoundationOperation = async (client, operation, context) => 
       context.companyId,
       context.operationalLocationId,
       salePayload.otherChargesAmount,
+      salePayload.mandiTaxExempt === true,
     ]
   );
   const sale = saleResult.rows[0];
@@ -13409,6 +13460,9 @@ const processPosSaleEditOperation = async (client, operation, context) => {
       invoiceDiscountAmount: syncEditInvoiceDiscount,
     }),
     billDate: requestedSaleDate,
+    // The bill's own tick unless this edit sent one: re-pricing must not add a tax the customer was
+    // never billed.
+    mandiTaxExempt: readSaleMandiTaxExempt(invoice) ?? (currentSale.mandi_tax_exempt === true),
     priorLotDiscounts: oldSnapshot.items,
     // A line kept at its billed rate is not an override; a changed rate needs what POS needs.
     priorSaleItems: oldSnapshot.items,
@@ -13445,6 +13499,7 @@ const processPosSaleEditOperation = async (client, operation, context) => {
       invoice_discount_amount = $12,
       tax_amount = $13,
       other_charges_amount = $31,
+      mandi_tax_exempt = $32,
       taxable_amount = $14,
       mandi_tax_rate = $15,
       mandi_tax_basis = $16,
@@ -13487,6 +13542,7 @@ const processPosSaleEditOperation = async (client, operation, context) => {
       editedInvoiceNo,
       version,
       salePayload.otherChargesAmount,
+      salePayload.mandiTaxExempt === true,
     ]
   );
   const updatedSale = updateResult.rows[0];
@@ -21883,7 +21939,7 @@ app.get("/suppliers", async (req, res) => {
 app.post("/suppliers", async (req, res) => {
   try {
     const supplier = readSupplierPayload(req.body);
-    if (!supplier.supplier_name || supplier.opening_balance === null || !SUPPLIER_TYPES.has(supplier.supplier_type)) {
+    if (!isUsableSupplierName(supplier.supplier_name) || supplier.opening_balance === null || !SUPPLIER_TYPES.has(supplier.supplier_type)) {
       return res.status(400).json({ message: "Enter valid supplier account details" });
     }
     // `opening_balance` is the supplier's payable balance as the ledger reports it, so writing this
@@ -25275,6 +25331,10 @@ const readPurchaseEntryPayload = (body, actorUserId) => {
   const paymentDateText = body.payment_date === null || body.payment_date === undefined ? "" : String(body.payment_date).trim();
   return {
     supplierId: parsePositiveInteger(body.supplier_id),
+    // The supplier a purchase brings with it when no id exists to send (9 Dec 2026). A device that
+    // was offline when the supplier first arrived has no id, because the supplier does not exist
+    // anywhere yet. Read beside the id and never instead of it: an id, when sent, always wins.
+    supplierName: nullableText(body.supplier_name),
     productId: parsePositiveInteger(body.product_id),
     productGlobalId: nullableText(body.product_global_id),
     purchaseGlobalId: nullableText(body.purchase_global_id),
@@ -25301,6 +25361,13 @@ const readPurchaseEntryPayload = (body, actorUserId) => {
     // one that removed every line.
     purchaseCharges: Array.isArray(body.purchase_charges) ? body.purchase_charges : [],
     hasPurchaseCharges: Array.isArray(body.purchase_charges),
+    // The owner's "no mandi tax on this one" tick. Mandi tax is worked out here from the shop's
+    // rules and never from a number the app sends, so the tick is the one thing the app does decide.
+    // `hasMandiTaxExempt` tells an app that sent no opinion -- an older build, or an edit that only
+    // touched the rate -- from one that sent `false`: an edit without an opinion keeps the bill's
+    // stored tick rather than quietly re-charging the tax.
+    mandiTaxExempt: body.mandi_tax_exempt === true || body.mandi_tax_exempt === "true",
+    hasMandiTaxExempt: body.mandi_tax_exempt !== undefined && body.mandi_tax_exempt !== null,
     purchaseType,
     purchaseBillStatus,
     paymentMode: normalizePaymentMode(body.payment_mode),
@@ -25379,6 +25446,82 @@ const resolveGoodsReceivedAt = async (client, context, entry) => {
     return { error: "That location is not an active part of this business, so goods cannot be received there." };
   }
   return { branchId: found.rows[0].branch_id, locationId: found.rows[0].id };
+};
+
+/**
+ * The supplier a purchase brought with it, resolved by name inside the session's company.
+ *
+ * ## Why a purchase may name its supplier at all
+ *
+ * The shop's cloud was down for a day and a half (Dec 2026). Billing and purchase entry both keep
+ * working offline, but the Add Supplier screen is cloud-only, so a purchase from a supplier the
+ * device had never seen could not be entered at all -- the owner: "new supplier account b nhi bana
+ * paa rha tha ... jisme mera kaam b naa atke aur chori b naa ho". The queued purchase therefore
+ * carries the name that was typed, and the replay resolves it here.
+ *
+ * ## The rules
+ *
+ * Scoped to one company, with `company_id = $2` exactly as the handler's own supplier scope check
+ * is: a strict equality, so a row belonging to another shop -- or to no shop at all -- is neither
+ * matched nor reused. One match is used; none creates the supplier, a *name* and nothing else, with
+ * every other column left at its default (no invented mobile number, firm name or opening balance).
+ * Two rows of the same name in one company is refused rather than guessed at, because picking one
+ * would file this bill's money against an account the owner did not choose.
+ *
+ * Runs on the caller's transaction, so a purchase refused further down leaves no supplier behind,
+ * and takes the company-and-name lock first, so two devices replaying the same new supplier at once
+ * make one row rather than two (the same lock `lockSupplierDayBills` takes on the supplier day).
+ *
+ * @returns {{id: number, supplier_name: string, created: boolean}|{error: {status: number, body: object}}}
+ */
+const resolveSupplierForPurchase = async (client, { companyId, name }) => {
+  if (!companyId) {
+    // A supplier with no company is invisible to every company-scoped reader, the reference
+    // bootstrap included, so a name cannot be resolved into one. Said out loud, not written.
+    return {
+      error: {
+        status: 422,
+        body: {
+          code: "SUPPLIER_NAME_NEEDS_COMPANY",
+          message: "This device has no company scope, so the purchase's supplier cannot be looked up by name.",
+        },
+      },
+    };
+  }
+  const supplierName = cleanText(name);
+  await client.query(
+    "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))",
+    [`supplier-name:${companyId}:${supplierName.toLowerCase()}`]
+  );
+  const existing = await client.query(
+    `SELECT id, supplier_name
+     FROM suppliers
+     WHERE LOWER(supplier_name) = LOWER($1)
+       AND company_id = $2
+       AND active IS DISTINCT FROM FALSE
+     ORDER BY id
+     FOR SHARE`,
+    [supplierName, companyId]
+  );
+  if (existing.rows.length > 1) {
+    return {
+      error: {
+        status: 409,
+        body: {
+          code: "SUPPLIER_NAME_AMBIGUOUS",
+          message: `This shop has ${existing.rows.length} supplier accounts called "${supplierName}", so this purchase cannot choose one. Merge them in Accounts, then save the purchase again.`,
+        },
+      },
+    };
+  }
+  if (existing.rows.length === 1) {
+    return { id: existing.rows[0].id, supplier_name: existing.rows[0].supplier_name, created: false };
+  }
+  const created = await client.query(
+    "INSERT INTO suppliers (supplier_name, company_id) VALUES ($1, $2) RETURNING id, supplier_name",
+    [supplierName, companyId]
+  );
+  return { id: created.rows[0].id, supplier_name: created.rows[0].supplier_name, created: true };
 };
 
 const validatePurchaseEntry = (entry) => {
@@ -25611,7 +25754,10 @@ const buildPurchaseFinancials = async (client, entry, { arrivalDate = null } = {
     return { error: `Set up an active mandi tax rule for ${originType} purchases` };
   }
 
-  const mandiTaxPercent = Number(mandiResult.rows[0].tax_percent);
+  // The tick wins over the rule, and only ever downwards: it can take the tax off a bill, never put
+  // tax on one the rules would not have charged.
+  const mandiTaxExempt = entry.mandiTaxExempt === true;
+  const mandiTaxPercent = mandiTaxExempt ? 0 : Number(mandiResult.rows[0].tax_percent);
   const basicAmount = roundCurrency(entry.quantity * entry.purchaseRate);
   const mandiTaxAmount = roundCurrency(basicAmount * mandiTaxPercent / 100);
   const grossAmount = roundCurrency(basicAmount + mandiTaxAmount + entry.freightCharges + entry.labourCharges + entry.otherCharges);
@@ -25644,6 +25790,7 @@ const buildPurchaseFinancials = async (client, entry, { arrivalDate = null } = {
     rebateDecision,
     financials: {
       mandiTaxPercent,
+      mandiTaxExempt,
       rebatePercent,
       rebateFormula: rebateFormulaText,
       rebateManual: Boolean(rebateDecision.applies && rebateDecision.manual),
@@ -25673,6 +25820,18 @@ const buildPurchaseFinancials = async (client, entry, { arrivalDate = null } = {
  *
  * Writes nothing. Returns `{ completed, totals }` or `{ error: { status, message } }`.
  */
+/**
+ * The "no mandi tax on this one" tick an edit should price with: the app's, when it sent an opinion,
+ * and otherwise the one the bill was already saved with.
+ *
+ * This matters because the tax is worked out again every time the money is: editing a bill, joining
+ * it to the day's bill, and the evening rate entry that prices a credit purchase all run the shop's
+ * mandi tax rules afresh. Those screens do not all carry the tick, so without this a bill billed
+ * without mandi tax would quietly have it added back the next time anything about it was saved.
+ */
+const inheritedMandiTaxExempt = (entry, storedRow) =>
+  (entry && entry.hasMandiTaxExempt ? entry.mandiTaxExempt === true : storedRow?.mandi_tax_exempt === true);
+
 const priceCompletedPurchaseBill = async (client, { billEntry, lines, arrivalDate }) => {
   const itemBasicTotal = lines.reduce((sum, { entry }) => sum + Number(entry.quantity || 0) * Number(entry.purchaseRate || 0), 0);
   if (itemBasicTotal <= 0) return { error: { status: 400, message: "Completed purchase items require valid purchase rates" } };
@@ -25694,6 +25853,9 @@ const priceCompletedPurchaseBill = async (client, { billEntry, lines, arrivalDat
     const itemEntry = {
       ...entry, freightCharges: freight, labourCharges: labour, otherCharges: other, purchaseType: "CREDIT", paidAmountInput: 0,
       manualRebateAmount: null,
+      // One tick for the whole bill, so it is read from the bill and not from whatever the cart line
+      // happened to carry.
+      mandiTaxExempt: billEntry.mandiTaxExempt === true,
     };
     const calculation = await buildPurchaseFinancials(client, itemEntry);
     if (calculation.error) return { error: { status: calculation.status || 400, message: calculation.error } };
@@ -25727,6 +25889,7 @@ const priceCompletedPurchaseBill = async (client, { billEntry, lines, arrivalDat
       balanceAmount,
       paymentStatus: balanceAmount === 0 ? "PAID" : paidAmount > 0 ? "PARTIAL" : "PENDING",
       mandiTaxPercent: basicTotal > 0 ? roundUnitCost(mandiTaxTotal * 100 / basicTotal) : 0,
+      mandiTaxExempt: billEntry.mandiTaxExempt === true,
       rebatePercent: billRebate.percent,
       // The slab formula that decided the rebate (migration 029); null when a percent did.
       rebateFormula: billRebate.applies ? billRebate.formula || null : null,
@@ -26260,9 +26423,9 @@ app.post("/purchase", async (req, res) => {
         payment_timing, effective_cost_per_unit, freight_charges, labour_charges,
         rebate_rule_id, payment_due_days, payment_status, payment_date,
         purchase_type, payment_mode, payment_reference_number, remarks, purchase_bill_status, bill_number, bill_date,
-        purchase_date, rebate_formula
+        purchase_date, rebate_formula, mandi_tax_exempt
       )
-      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, 'BILL_COMPLETED', $28, $29, $30, $31)
+      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, 'BILL_COMPLETED', $28, $29, $30, $31, $32)
       RETURNING *
       `,
       [
@@ -26279,6 +26442,7 @@ app.post("/purchase", async (req, res) => {
         // database's CURRENT_DATE, so a backdated bill was dated the day it was typed in).
         entry.purchaseDate,
         financials.rebateFormula,
+        financials.mandiTaxExempt,
       ]
     );
     const purchase = purchaseResult.rows[0];
@@ -26388,7 +26552,18 @@ const createPurchaseBillHandler = async (req, res) => {
     }
     const baseEntry = readPurchaseEntryPayload(req.body, req.auth.userId);
     const rawItems = Array.isArray(req.body.items) ? req.body.items : [];
-    if (!baseEntry.supplierId) return res.status(400).json({ message: "Add New Supplier" });
+    // A purchase may bring its supplier with it (9 Dec 2026): with no usable id but a name, the
+    // supplier is matched -- or created -- below, once this request's transaction is open. Neither
+    // an id nor a name, and a name that is only spaces, is the refusal it has always been.
+    if (!baseEntry.supplierId && !baseEntry.supplierName) {
+      return res.status(400).json({ message: "Add New Supplier" });
+    }
+    if (!baseEntry.supplierId && !isUsableSupplierName(baseEntry.supplierName)) {
+      return res.status(400).json({
+        code: "SUPPLIER_NAME_INVALID",
+        message: `A supplier name is 1 to ${SUPPLIER_NAME_MAX_LENGTH} characters, so this purchase's supplier cannot be created.`,
+      });
+    }
     if (!baseEntry.branchId) return res.status(400).json({ message: "Select branch before saving purchase" });
     if (!PURCHASE_BILL_STATUSES.has(baseEntry.purchaseBillStatus)) {
       return res.status(400).json({ message: "Select a valid purchase bill status" });
@@ -26445,6 +26620,23 @@ const createPurchaseBillHandler = async (req, res) => {
       return res.status(400).json({ message: receivedAt.error });
     }
 
+    // The supplier, when the purchase named one instead of sending an id. Inside the transaction
+    // and before anything else is written, so the id below is this company's supplier and a
+    // purchase refused further down takes the new supplier back out with it.
+    let resolvedSupplier = null;
+    if (!baseEntry.supplierId) {
+      const resolution = await resolveSupplierForPurchase(client, {
+        companyId: parsePositiveInteger(context?.company_id) || parsePositiveInteger(req.auth?.companyId),
+        name: baseEntry.supplierName,
+      });
+      if (resolution.error) {
+        await client.query("ROLLBACK");
+        return res.status(resolution.error.status).json(resolution.error.body);
+      }
+      resolvedSupplier = resolution;
+      baseEntry.supplierId = resolution.id;
+    }
+
     const operationId = v3OperationKey(req);
     const hasLegacyOfflineIdentity = rawItems.some((item, index) =>
       cleanText(item.purchase_global_id) === `offline-purchase-${operationId}-${index + 1}`
@@ -26492,6 +26684,9 @@ const createPurchaseBillHandler = async (req, res) => {
       return {
         ...readPurchaseEntryPayload({
           ...req.body,
+          // The resolved supplier, not the body's: a purchase that named its supplier has no
+          // `supplier_id` to spread, and every line of a bill is that one supplier's.
+          supplier_id: baseEntry.supplierId,
           product_id: item.product_id,
           product_global_id: item.product_global_id,
           purchase_global_id: purchaseGlobalId,
@@ -26816,6 +27011,7 @@ const createPurchaseBillHandler = async (req, res) => {
           manualRebateAmount: baseEntry.manualRebateAmount !== null
             ? baseEntry.manualRebateAmount
             : bill.rebate_manual === true ? roundCurrency(Number(bill.rebate_amount || 0)) : null,
+          mandiTaxExempt: inheritedMandiTaxExempt(baseEntry, bill),
         }
         : baseEntry);
       const priceBill = (bill, pairs) => priceCompletedPurchaseBill(client, {
@@ -26877,7 +27073,7 @@ const createPurchaseBillHandler = async (req, res) => {
                rebate_rule_id = $15, payment_due_days = $16, payment_status = $17,
                bill_number = COALESCE(NULLIF(bill_number, ''), $18), bill_date = COALESCE(bill_date, $19),
                remarks = COALESCE(NULLIF(remarks, ''), $20), lot_name = NULL, lot_size = NULL,
-               rebate_formula = $22, rebate_manual = $23
+               rebate_formula = $22, rebate_manual = $23, mandi_tax_exempt = $24
            WHERE id = $21
            RETURNING *`,
           [
@@ -26887,7 +27083,7 @@ const createPurchaseBillHandler = async (req, res) => {
             totals.effectiveCostPerUnit, billEntry.freightCharges, billEntry.labourCharges,
             billRule.id, billRule.pay_within_days, totals.paymentStatus,
             baseEntry.billNumber, baseEntry.billDate, baseEntry.remarks, joinBill.id,
-            totals.rebateFormula, totals.rebateManual,
+            totals.rebateFormula, totals.rebateManual, totals.mandiTaxExempt,
           ]
         )).rows[0];
         // The bill's own fruits take their new share of the charges. Quantity, rate and what is
@@ -26931,10 +27127,10 @@ const createPurchaseBillHandler = async (req, res) => {
              rebate_rule_id, payment_due_days, payment_status, payment_date,
              purchase_type, payment_mode, payment_reference_number, remarks, purchase_bill_status,
              bill_number, bill_date, lot_name, lot_size, stock_source, company_id, operational_location_id,
-             purchase_date, rebate_formula, rebate_manual
+             purchase_date, rebate_formula, rebate_manual, mandi_tax_exempt
            ) VALUES (
              $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,
-             $24,$25,$26,$27,'BILL_COMPLETED',$28,$29,$30,$31,'PURCHASE',$32,$33,$34,$35,$36
+             $24,$25,$26,$27,'BILL_COMPLETED',$28,$29,$30,$31,'PURCHASE',$32,$33,$34,$35,$36,$37
            ) RETURNING *`,
           [
             first.supplier.id, first.supplier.supplier_name, totals.netTotal, baseEntry.branchId, baseEntry.actorId,
@@ -26957,6 +27153,8 @@ const createPurchaseBillHandler = async (req, res) => {
             totals.rebateFormula,
             // TRUE when the owner typed the rebate (migration 031).
             totals.rebateManual,
+            // TRUE when the owner ticked "no mandi tax on this one" (migration 034).
+            totals.mandiTaxExempt,
           ]
         );
         purchase = purchaseResult.rows[0];
@@ -27070,6 +27268,14 @@ const createPurchaseBillHandler = async (req, res) => {
       // a new bill was made although the supplier had one that day, why, in the owner's words.
       joined_existing_bill: Boolean(joinBill),
       separate_bill_reason: joinBill ? null : separateBillReason,
+      // The supplier this bill is filed under, and whether this request created them. The owner is
+      // told, because a name typed slightly differently on two offline devices makes two supplier
+      // accounts, and he should see that early -- while merging them is still a minute's work.
+      supplier: {
+        id: purchase.supplier_id,
+        name: purchase.supplier_name,
+        created: Boolean(resolvedSupplier?.created),
+      },
       ...serverTimePayload(),
     };
     await completeV3BusinessOperation(client, req, "purchase", purchase.id, responsePayload, 201);
@@ -27327,7 +27533,10 @@ const updatePurchaseHandler = async (req, res) => {
       }
     }
 
-    // The rebate counts from the stored arrival date, which an edit does not change.
+    // The rebate counts from the stored arrival date, which an edit does not change. The mandi tax
+    // tick is the bill's own unless this screen sent one, so repricing never re-charges a tax the
+    // supplier was never billed.
+    entry.mandiTaxExempt = inheritedMandiTaxExempt(entry, oldPurchase);
     const calculation = await buildPurchaseFinancials(client, entry, { arrivalDate: toDateKey(oldPurchase.purchase_date) });
     if (calculation.error) {
       await client.query("ROLLBACK");
@@ -27351,7 +27560,7 @@ const updatePurchaseHandler = async (req, res) => {
           edited_at = CURRENT_TIMESTAMP, edit_reason = $28,
           purchase_bill_status = 'BILL_COMPLETED', bill_number = $29, bill_date = $30,
           lot_name = $32, lot_size = $33, stock_source = 'PURCHASE', rebate_formula = $34,
-          rebate_manual = $35
+          rebate_manual = $35, mandi_tax_exempt = $36
       WHERE id = $31
       RETURNING *
       `,
@@ -27368,6 +27577,7 @@ const updatePurchaseHandler = async (req, res) => {
         entry.purchaseType === "CASH" ? entry.paymentReferenceNumber : null,
         entry.remarks, manager.id, reason, entry.billNumber, entry.billDate, purchaseId,
         entry.lotName, entry.lotSize, financials.rebateFormula, financials.rebateManual,
+        financials.mandiTaxExempt,
       ]
     );
 
@@ -27724,6 +27934,7 @@ const rewritePurchaseBillLines = async (client, { req, purchaseId, oldPurchase, 
   // charges shared across the fruits that stay by value, and the bill's rebate decided once on the
   // whole gross from the stored arrival date (the day the goods came, not the day the bill was
   // completed). Nothing is written by it.
+  baseEntry.mandiTaxExempt = inheritedMandiTaxExempt(baseEntry, oldPurchase);
   const priced = await priceCompletedPurchaseBill(client, {
     billEntry: baseEntry,
     lines: entries,
@@ -27775,7 +27986,7 @@ const rewritePurchaseBillLines = async (client, { req, purchaseId, oldPurchase, 
         bill_number = $27, bill_date = $28, edited_by = $29,
         edited_at = CURRENT_TIMESTAMP, edit_reason = $30,
         lot_name = $32, lot_size = $33, stock_source = 'PURCHASE', rebate_formula = $35,
-        rebate_manual = $36
+        rebate_manual = $36, mandi_tax_exempt = $37
     WHERE id = $31
     RETURNING *
     `,
@@ -27796,6 +28007,7 @@ const rewritePurchaseBillLines = async (client, { req, purchaseId, oldPurchase, 
       editing ? "EDITED" : "ACTIVE",
       priced.totals.rebateFormula,
       priced.totals.rebateManual,
+      priced.totals.mandiTaxExempt,
     ]
   );
   const charges = await replacePurchaseCharges(client, purchaseId, pricedCharges.lines);
@@ -28003,6 +28215,9 @@ const completePurchaseBillHandler = async (req, res) => {
       }
     }
     // From the stored arrival date: the day the goods came, not the day the bill was completed.
+    // The mandi tax tick is the bill's own unless this screen sent one: the evening rate entry
+    // prices the bill afresh, and must not add a tax the supplier was never billed.
+    entry.mandiTaxExempt = inheritedMandiTaxExempt(entry, oldPurchase);
     const calculation = await buildPurchaseFinancials(client, entry, { arrivalDate: toDateKey(oldPurchase.purchase_date) });
     if (calculation.error) {
       await client.query("ROLLBACK");
@@ -28025,7 +28240,7 @@ const completePurchaseBillHandler = async (req, res) => {
           bill_number = $27, bill_date = $28, edited_by = $29,
           edited_at = CURRENT_TIMESTAMP, edit_reason = $30,
           lot_name = $32, lot_size = $33, stock_source = 'PURCHASE', rebate_formula = $34,
-          rebate_manual = $35
+          rebate_manual = $35, mandi_tax_exempt = $36
       WHERE id = $31
       RETURNING *
       `,
@@ -28043,6 +28258,7 @@ const completePurchaseBillHandler = async (req, res) => {
         entry.remarks, entry.billNumber, entry.billDate, manager.id,
         cleanText(req.body.reason) || "Pending purchase bill completed", purchaseId,
         entry.lotName, entry.lotSize, financials.rebateFormula, financials.rebateManual,
+        financials.mandiTaxExempt,
       ]
     );
     await client.query(
@@ -28622,6 +28838,7 @@ const joinDayBillsHandler = async (req, res) => {
           other_charges: sum("other_charges"),
         }, req.auth.userId),
         manualRebateAmount: typed.length > 0 ? roundCurrency(typed.reduce((total, bill) => total + Number(bill.rebate_amount || 0), 0)) : null,
+        mandiTaxExempt: targetBill.mandi_tax_exempt === true,
       };
       const priced = await priceCompletedPurchaseBill(client, {
         billEntry,
@@ -28665,7 +28882,8 @@ const joinDayBillsHandler = async (req, res) => {
              rebate_rule_id = $15, payment_due_days = $16, payment_status = $17,
              bill_number = COALESCE(NULLIF(bill_number, ''), $18), bill_date = COALESCE(bill_date, $19),
              lot_name = NULL, lot_size = NULL, rebate_formula = $20, rebate_manual = $21,
-             edited_by = $22, edited_at = CURRENT_TIMESTAMP, edit_reason = $23
+             edited_by = $22, edited_at = CURRENT_TIMESTAMP, edit_reason = $23,
+             mandi_tax_exempt = $25
          WHERE id = $24
          RETURNING *`,
         [
@@ -28675,7 +28893,7 @@ const joinDayBillsHandler = async (req, res) => {
           totals.effectiveCostPerUnit, billEntry.freightCharges, billEntry.labourCharges,
           billRule.id, billRule.pay_within_days, totals.paymentStatus,
           billNumber, billDate, totals.rebateFormula, totals.rebateManual,
-          manager.id, reason, targetBill.id,
+          manager.id, reason, targetBill.id, totals.mandiTaxExempt,
         ]
       )).rows[0];
       for (const line of priced.completed) {
@@ -29228,6 +29446,7 @@ const createSaleHandler = async (req, res) => {
       config: salesMandiTaxConfig,
       billDate: transactionDate,
       lines: invoiceItems.map((item) => ({ gross: item.grossAmount, discount: item.discountAmount, product: item.product })),
+      exempt: readSaleMandiTaxExempt(req.body) === true,
     });
     const taxAmount = salesMandiTax.taxAmount;
 
@@ -29293,9 +29512,10 @@ const createSaleHandler = async (req, res) => {
         discount_rule_id, discount_rule_name, discount_rule_type, discount_rule_value,
         discount_rule_payment_mode, profit_status, sale_date, transaction_date,
         bill_datetime, backdated_bill, backdate_reason, due_date, credit_remarks, credit_status,
-        global_id, source_device_id, company_id, operational_location_id, other_charges_amount
+        global_id, source_device_id, company_id, operational_location_id, other_charges_amount,
+        mandi_tax_exempt
       )
-      VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27,$28,$29,$30,$31,$32,$33,$34,$35,$36,$37,$38)
+      VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27,$28,$29,$30,$31,$32,$33,$34,$35,$36,$37,$38,$39)
       RETURNING *
       `,
       [
@@ -29326,6 +29546,7 @@ const createSaleHandler = async (req, res) => {
         context?.company_id || null,
         context?.operational_location_id || null,
         otherChargesAmount,
+        salesMandiTax.mandiTaxExempt === true,
       ]
     );
     const sale = saleResult.rows[0];
@@ -30650,6 +30871,9 @@ const updateSaleHandler = async (req, res) => {
         invoiceDiscountAmount: req.body.invoice_discount,
       }),
       billDate: requestedSaleDate,
+      // The bill's own tick unless this edit sent one: re-pricing must not add a tax the customer
+      // was never billed.
+      mandiTaxExempt: readSaleMandiTaxExempt(req.body) ?? (currentSale.mandi_tax_exempt === true),
       priorLotDiscounts: oldSnapshot.items,
       // A line kept at its billed rate is not an override; a changed rate needs what POS needs.
       priorSaleItems: oldSnapshot.items,
@@ -30691,6 +30915,7 @@ const updateSaleHandler = async (req, res) => {
         invoice_discount_amount = $12,
         tax_amount = $13,
         other_charges_amount = $30,
+        mandi_tax_exempt = $31,
         taxable_amount = $14,
         mandi_tax_rate = $15,
         mandi_tax_basis = $16,
@@ -30731,6 +30956,7 @@ const updateSaleHandler = async (req, res) => {
         saleId,
         editedInvoiceNo,
         salePayload.otherChargesAmount,
+        salePayload.mandiTaxExempt === true,
       ]
     );
     const updatedSale = updateResult.rows[0];
@@ -31616,6 +31842,16 @@ module.exports = {
   // Exported so `purchaseBillRebate.test.js` can run the purchase writes and the bill payments
   // against PGlite: the day-based rebate, and crate charges folded into the bill's other charges.
   createPurchaseBillHandler,
+  // Exported so `offlinePurchaseSupplier.test.js` can run the one rule that decides what a supplier
+  // may be called -- the rule `POST /suppliers` and a purchase that brings its supplier with it
+  // share -- rather than asserting it twice.
+  isUsableSupplierName,
+  // Exported so `mandiTaxExempt.test.js` can pin the "no mandi tax on this one" tick without a
+  // route: which tick a repricing works with, how a sale request's tick is read, and that the tick
+  // only ever takes tax off a bill.
+  inheritedMandiTaxExempt,
+  readSaleMandiTaxExempt,
+  calculateSalesMandiTax,
   updatePurchaseHandler,
   completePurchaseBillHandler,
   cancelPurchaseHandler,

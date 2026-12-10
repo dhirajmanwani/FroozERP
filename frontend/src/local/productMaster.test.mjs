@@ -304,7 +304,7 @@ test("the Products screen can print the list as well as copy it", () => {
   const app = readFileSync(new URL("../App.jsx", import.meta.url), "utf8");
   assert.match(app, /Print codes/, "the button");
   assert.match(app, /codeListPages\(text,/, "it paginates rather than writing off the page");
-  assert.match(app, /stage_pdf_for_printing/, "it goes out through the PDF reader, not this window");
+  assert.match(app, /stage_pdf_for_printing/, "one call writes the file and opens it; see silentPrinting.test.mjs");
   assert.match(app, /doc\.setFont\("courier"/, "monospaced, because the codes are padded to line up");
   assert.match(app, /Copy code list still works/, "a failure names the other way out");
 });

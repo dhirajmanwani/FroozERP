@@ -165,6 +165,12 @@ const migrationFiles = [
   // Both are declared in `initializeDatabase()`, which never runs on a hosted deployment, so
   // without this file `verifyDeclaredSchema` refuses to start the backend. Additive only.
   "backend/migrations/cloud/033_mandi_tax_categories_and_waste_lots.sql",
+  // 034 (10 Dec 2026) adds `purchases.mandi_tax_exempt` and `sales.mandi_tax_exempt` -- the
+  // owner's "no mandi tax on this one" tick. Stored, not just obeyed once: an edit and the evening
+  // rate entry both run the tax rules again, and without the flag they would add the tax back to a
+  // bill that was billed without it. Declared in `initializeDatabase()`, which never runs on a
+  // hosted deployment. Additive, FALSE for every existing row.
+  "backend/migrations/cloud/034_mandi_tax_exempt.sql",
 ];
 
 module.exports = { migrationFiles, deliberatelyNotRun };

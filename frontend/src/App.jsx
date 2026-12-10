@@ -133,6 +133,12 @@ import { billDateHint, counterQuantityWithUnit, invoiceCloseLabel, lotShortMessa
 import { billStockDateFloorMessage, resolveBillStockDateFloor } from "./local/billStockDateFloor";
 import { AUTO_PRINT_CLOSE_DELAY_MS, PDF_VIEWER_PRINT_NOTE, goesThroughPdfViewer } from "./local/silentPrinting";
 import { offlineWorkMessage, summariseOfflineWork } from "./local/offlineBillLedger";
+import { REMINDER_LAST_SHOWN_KEY, REMINDER_TIME_STORAGE_KEY, normalizeReminderTime, pendingRateMessage, shouldRemindNow, summarisePendingRateEntries } from "./local/pendingRateReminder";
+
+/** The one standing reminder about rates still to enter; retracted the moment none are. */
+const PENDING_RATE_NOTICE_KEY = "purchases-awaiting-rate";
+import { NEW_SUPPLIER_CHOICE, NEW_SUPPLIER_HINT, canNameNewSupplier, newSupplierNotice, resolvePurchaseSupplier } from "./local/offlineSupplier";
+import { MANDI_TAX_EXEMPT_HINT, MANDI_TAX_EXEMPT_LABEL, mandiTaxApplies, mandiTaxExemptNote, offerMandiTaxChoice } from "./local/mandiTaxChoice";
 import { withProductUnits } from "./local/stockInventory";
 import { POS_LEAVE_PROMPT, shouldConfirmLeavingPos } from "./local/posLeaveGuard";
 import { POS_TAB_LIMIT, canOpenPosTab, closePosTab, emptyPosBillDraft, finishPosTab, openPosTab, parkPosTabs, parkedPosLineCount, posTabCloseQuestion, posTabLabel, posTabsLineCount, resumePosTabs, switchPosTab } from "./local/posTabs";
@@ -267,7 +273,7 @@ import { expenseRecordStatus, expenseTotalExcludingCancelled } from "./local/exp
 import { MISSING_VALUE, PRODUCT_STATUS_FILTERS, PRODUCT_UNITS, filterProductMasterList, formatOptionalCount, formatOptionalMoney, formatOptionalQuantity, isActiveRecord, isLowStock, lotListEmptyMessage, lotPanelMatchesEdit, pickQuantity, pickRate, codeListPages, productCategoryLabel, productCode, productCodeListText, productCountSummary, productListEmptyMessage, unitDisplayName } from "./local/productMaster";
 import { DEFAULT_BRAND_IDENTITY, checkBrandLogo, createBrandIdentityStore, hasUnusableLogo, resolveBrandIdentity, shrinkBrandLogo } from "./local/brandIdentity";
 import { posTabFor, posTabsFor, posTileBadge, readPosTab, writePosTab } from "./local/posSections";
-import { COMBO_EDIT_REFUSAL, COMBO_IN_USE_NOTE, COMBO_KINDS, COMBO_KIND_LABELS, COMBO_RETURN_REFUSAL, COMBO_TAB_FOR_KIND, COMBO_TYPES, COMBO_TYPE_LABELS, buildComboPayload, cartItemCount, comboAvailability, comboDeletable, comboGroupTitle, comboItemProductNote, comboPickableProducts, comboStockNotifications, comboStockProblems, describeComboStockProblem, emptyComboTabMessage, comboGroupTotal, comboItemsValue, comboLineFields, comboProductsNotOnSale, comboDraftFrom, customComboPrice, customComboTag, describeCustomPricing, expandFixedCombo, findComboProduct, newComboDraft, productListRate, resolveComboAvailability, groupComboLines, isComboLine, isFixedComboLine, readCombos, repriceCustomCombo, saleHasCombos, sortCombos, suggestComboPrice, validateComboCart, validateComboDraft, COMBO_TYPE_FORM_LABELS, applyComboDraftChange, comboActiveTogglePayload, comboFieldId, comboInvalidFields, comboKindMenuLabel, comboMarginNote, comboPriceComparison, comboSectionHeading, orderComboErrors, posTabCountText } from "./local/combos";
+import { COMBO_EDIT_REFUSAL, COMBO_IN_USE_NOTE, COMBO_KINDS, COMBO_KIND_LABELS, COMBO_RETURN_REFUSAL, COMBO_TAB_FOR_KIND, COMBO_TYPES, COMBO_TYPE_LABELS, buildComboPayload, cartItemCount, comboAvailability, comboDeletable, comboGroupTitle, comboItemProductNote, comboPickableProducts, comboStockNotifications, comboStockProblems, describeComboStockProblem, emptyComboTabMessage, comboGroupTotal, comboItemsValue, comboLineFields, comboProductsNotOnSale, comboDraftFrom, customComboPrice, customComboTag, describeCustomPricing, expandFixedCombo, findComboProduct, newComboDraft, productListRate, resolveComboAvailability, groupComboLines, isComboLine, isFixedComboLine, readCombos, repriceCustomCombo, saleHasCombos, sortCombos, suggestComboPrice, validateComboCart, validateComboDraft, COMBO_TYPE_FORM_LABELS, applyComboDraftChange, comboActiveTogglePayload, comboFieldId, comboInvalidFields, comboKindMenuLabel, comboMarginNote, comboPriceComparison, comboSectionHeading, NEW_COMBO_ACTIONS, newComboActionHint, orderComboErrors, posTabCountText } from "./local/combos";
 import { PACKING_PAYMENT_MODES, PACKING_QUICK_START_TYPES, PACKING_SIZE_LABELS, PACKING_SIZE_NAMES, advancePackingPurchaseLine, applyPackingToPurchaseLine, backPackingDrill, buildPackingAdjustmentPayload, checkPackingNodeForm, newPackingPurchaseClientRef, packingSetupStart, startPackingNodeForm, buildPackingPurchasePayload, buildPackingSetupPayload, buildSalePackingUsage, createPackingDrill, createPackingPurchaseLine, createPackingSetupDraft, enterPackingDrill, packingCostOf, packingDrillView, packingEmptyPickerMessage, packingManageView, packingPurchaseDraftTotal, packingPurchaseLineAmount, packingQuickStartOffered, packingSetupChoices, packingSetupPickRow, packingDeletable, PACKING_IN_USE_NOTE, packingPathLabel, packingShortageNotifications, packingShortages, packingSizeLabel, readPackingCatalogue, resolvePackAvailability, PACKING_STATE_WORDS, packingAddHereLabel, packingCountAfter, packingHasPickableSize, applyPackingToTransferLine, buildPackingTransferPayload, changePackingTransferFrom, createPackingTransferDraft, createPackingTransferLine, packingCatalogueAtShop, packingMovementText, packingShopName, packingShopPlace, packingTransferDestinations, packingTransferDoneText, packingTransferLineView, packingTransferOffered, packingTransferSummary, PACKING_TRANSFER_NOTE_MAX, readPackingShops } from "./local/froozPack";
 import { XLSX_MIME, buildReportWorkbook, renderXlsx, reportWorkbookHasContent, reportXlsxFileName } from "./local/reportXlsx";
 import { createPurchaseSubmissionTracker } from "./local/purchaseSubmission";
@@ -3014,7 +3020,28 @@ function App() {
   // swap between the cloud form and the device form between Edit and Save.
   const [editingProductKeys, setEditingProductKeys] = useState([]);
   const [unit, setUnit] = useState("");
+  /**
+   * Is the cloud out of reach right now?
+   *
+   * The same four facts the purchase save already weighs before deciding to queue a bill offline,
+   * read once here so the screen and the save cannot disagree: a form that offers to name a new
+   * supplier and a save that then refuses the name would be worse than not offering it.
+   */
+  const cloudOutOfReach = Boolean(
+    offlineMode
+    || internetAvailable === false
+    || cloudHealth?.online === false
+    || connectivityMode === CONNECTIVITY_MODES.LOCAL_ONLY
+    || readConnectivityMode() === CONNECTIVITY_MODES.LOCAL_ONLY,
+  );
+  // "mandi tax lagega ya nhi lagega ye optional banao ek tick box laga skte he." The rules decide
+  // by the fruit's origin; this is the shopkeeper's say over that one purchase.
+  const [purchaseMandiTaxOff, setPurchaseMandiTaxOff] = useState(false);
   const [purchaseSupplierId, setPurchaseSupplierId] = useState("");
+  // A supplier this device has never seen, named on the purchase itself. Only while the cloud is
+  // out of reach -- local/offlineSupplier.js says why it is a way past a closed door, not a second
+  // door into the supplier list.
+  const [purchaseNewSupplierName, setPurchaseNewSupplierName] = useState("");
   const [purchaseProductId, setPurchaseProductId] = useState("");
   const [purchaseQuantity, setPurchaseQuantity] = useState("");
   const [purchaseRateInput, setPurchaseRateInput] = useState("");
@@ -4010,7 +4037,28 @@ function App() {
     return { refreshed: refreshes.length - failures.length, failed: failures.length };
   };
 
+  /**
+   * Say so when the cloud created a supplier because a queued purchase named one.
+   *
+   * Every sync result passes through `applyCanonicalIdentityFromSync`, so this is said once per
+   * supplier wherever the push happened from -- the timer, Sync Now or Retry Failed. Sticky and
+   * keyed on the supplier, because the thing it is warning about (a second account for one firm,
+   * under a slightly different spelling) is cheap to fix today and expensive to find in a month.
+   */
+  const announceSuppliersCreatedOffline = (status) => {
+    const created = Array.isArray(status?.createdSuppliers) ? status.createdSuppliers : [];
+    if (created.length === 0) return;
+    notify({
+      severity: NOTIFICATION_SEVERITY.WARNING,
+      title: created.length === 1 ? "A new supplier account was created" : "New supplier accounts were created",
+      message: newSupplierNotice(created),
+      source: "Purchases",
+      dedupeKey: `offline-supplier-created-${created.map((supplier) => supplier.id || supplier.name).join("-")}`,
+      sticky: true,
+    });
+  };
   const applyCanonicalIdentityFromSync = (status) => {
+    announceSuppliersCreatedOffline(status);
     if (!status?.canonicalIdentity || !userRef.current) return userRef.current;
     const canonicalUser = reconcileCanonicalIdentity({
       authenticatedUser: userRef.current,
@@ -4896,7 +4944,12 @@ function App() {
     const paidAmount = purchaseType === "CASH" ? Number(purchasePaidAmount || 0) : 0;
     const freightCharges = Number(purchaseFreightCharges || 0);
     const labourCharges = Number(purchaseLabourCharges || 0);
-    const mandiTaxPercent = Number(purchaseRules.mandiTaxRules.find((rule) => rule.origin_type === (selectedPurchaseProduct?.origin_type || "LOCAL"))?.tax_percent || 0);
+    // What the origin rules say on their own, before the person has had their say.
+    const mandiTaxRulePercent = Number(purchaseRules.mandiTaxRules.find((rule) => rule.origin_type === (selectedPurchaseProduct?.origin_type || "LOCAL"))?.tax_percent || 0);
+    // The tick can only take the tax away, never add it (local/mandiTaxChoice.js).
+    const mandiTaxPercent = mandiTaxApplies({ ruleApplies: mandiTaxRulePercent > 0, exempt: purchaseMandiTaxOff })
+      ? mandiTaxRulePercent
+      : 0;
     const basicAmount = quantity * rate;
     const mandiTaxAmount = basicAmount * mandiTaxPercent / 100;
     const grossAmount = basicAmount + mandiTaxAmount + freightCharges + labourCharges + otherCharges;
@@ -4916,6 +4969,8 @@ function App() {
       basicAmount,
       mandiTaxPercent,
       mandiTaxAmount,
+      // What the origin rules said before the tick, so the form knows whether to offer one.
+      mandiTaxRuleApplies: mandiTaxRulePercent > 0,
       freightCharges,
       labourCharges,
       otherCharges,
@@ -5614,6 +5669,79 @@ function App() {
   const clearNotice = useCallback((dedupeKey) => {
     setNotifications((current) => resolveNotification(current, dedupeKey));
   }, []);
+
+  /*
+   * Purchases whose rate was never entered.
+   *
+   * On credit the fruit arrives before anyone knows what it cost, the rate is settled later and
+   * entered in the evening -- and the evening is when the shop is busiest. So it does not get
+   * entered, and they pile up. The app already counted them: "Pending Bills: 7" sat on the Reports
+   * summary beside five other numbers and was walked past for weeks. A number that asks for
+   * nothing is read as scenery.
+   *
+   * Both of the things the owner asked for, because he asked for both. One stays in the way while
+   * anything is waiting and retracts itself the moment nothing is. The other arrives at the hour
+   * he actually does this work. local/pendingRateReminder.js holds the counting and the rules.
+   */
+  const pendingRateSummary = useMemo(
+    () => summarisePendingRateEntries(purchases, { today: toDateKey(new Date()) }),
+    [purchases],
+  );
+  useEffect(() => {
+    const message = pendingRateMessage(pendingRateSummary);
+    if (!message) {
+      // Retracted, not left standing: a reminder that survives the work being done teaches people
+      // to ignore the next one.
+      clearNotice(PENDING_RATE_NOTICE_KEY);
+      return;
+    }
+    notify({
+      severity: NOTIFICATION_SEVERITY.WARNING,
+      title: pendingRateSummary.count === 1 ? "A purchase is waiting for its rate" : `${pendingRateSummary.count} purchases are waiting for their rates`,
+      message,
+      source: "Purchases",
+      dedupeKey: PENDING_RATE_NOTICE_KEY,
+      sticky: true,
+    });
+  }, [pendingRateSummary, clearNotice, notify]);
+  useEffect(() => {
+    const readStored = (key) => {
+      try {
+        return window.localStorage?.getItem(key) || "";
+      } catch {
+        // A private window or blocked site data: the standing reminder above still works, and the
+        // evening one simply behaves as though it had never been shown.
+        return "";
+      }
+    };
+    const check = () => {
+      const now = new Date();
+      const todayKey = toDateKey(now);
+      if (!shouldRemindNow({
+        now,
+        reminderTime: normalizeReminderTime(readStored(REMINDER_TIME_STORAGE_KEY)),
+        lastShownOn: readStored(REMINDER_LAST_SHOWN_KEY),
+        pendingCount: pendingRateSummary.count,
+      })) return;
+      try {
+        window.localStorage?.setItem(REMINDER_LAST_SHOWN_KEY, todayKey);
+      } catch {
+        // Then it may be said twice today, which is better than never being said at all.
+      }
+      notify({
+        severity: NOTIFICATION_SEVERITY.WARNING,
+        title: "Evening check: rates still to enter",
+        message: pendingRateMessage(pendingRateSummary),
+        source: "Purchases",
+        dedupeKey: `${PENDING_RATE_NOTICE_KEY}-evening-${todayKey}`,
+        sticky: true,
+      });
+    };
+    check();
+    // Every minute, because the hour can pass while the app is open and nobody reloads a counter.
+    const timer = window.setInterval(check, 60_000);
+    return () => window.clearInterval(timer);
+  }, [pendingRateSummary, notify]);
 
   /**
    * Ring the bell for orders that need somebody.
@@ -9423,6 +9551,7 @@ function App() {
     setPurchaseLotName("");
     setPurchaseLotSize("");
     setPurchaseCart([]);
+    setPurchaseMandiTaxOff(false);
     setEditingPurchaseItemLineId(null);
     setEditingPurchaseId(null);
     setPurchaseAmendmentMode(false);
@@ -9583,7 +9712,13 @@ function App() {
       }
       return null;
     };
-    if (!purchaseSupplierId) return problem("Choose the supplier.", "purchase-supplier");
+    const purchaseSupplier = resolvePurchaseSupplier({
+      choice: purchaseSupplierId,
+      typedName: purchaseNewSupplierName,
+      suppliers: activeSuppliers,
+      offline: cloudOutOfReach,
+    });
+    if (purchaseSupplier.error) return problem(purchaseSupplier.error, "purchase-supplier");
     if (editingPurchaseId && completionLines) {
       const linesProblem = completionLinesProblem(completionLines);
       if (linesProblem) return problem(linesProblem);
@@ -9665,8 +9800,20 @@ function App() {
       const purchaseDestination = distributionState.destinations.find(
         (row) => String(row.operational_location_id) === String(purchaseDestinationId),
       ) || null;
+      // Resolved from the same inputs the validator used, by the same function, so the bill that
+      // is saved names the supplier the person was shown. local/offlineSupplier.js holds the rule.
+      const purchaseSupplier = resolvePurchaseSupplier({
+        choice: purchaseSupplierId,
+        typedName: purchaseNewSupplierName,
+        suppliers: activeSuppliers,
+        offline: cloudOutOfReach,
+      });
       const payload = {
-        supplier_id: purchaseSupplierId,
+        mandi_tax_exempt: purchaseMandiTaxOff,
+        supplier_id: purchaseSupplier.supplierId,
+        // Carried only when the supplier has no id yet; the cloud finds this name among the
+        // company's suppliers or creates it when the purchase lands.
+        ...(purchaseSupplier.supplierId ? {} : { supplier_name: purchaseSupplier.supplierName }),
         product_id: purchaseProductId,
         quantity: purchaseQuantity,
         purchase_rate: purchaseRateInput,
@@ -10204,6 +10351,9 @@ function App() {
     if (givenBillRows?.length) setPurchases((current) => mergePurchaseRows(current, givenBillRows));
     setCompletionLines(null);
     setEditingPurchaseId(purchase.id);
+    // The tick the bill was saved with. `savePurchase` sends this box on an edit too, so leaving it
+    // unticked here would quietly put the mandi tax back on a bill the supplier was never charged.
+    setPurchaseMandiTaxOff(purchase.mandi_tax_exempt === true);
     setPurchaseAmendmentMode(true);
     setAmendmentDate(toDateKey(purchase.purchase_date || new Date()));
     setAmendmentSupplierId(String(purchase.supplier_id || ""));
@@ -11056,8 +11206,6 @@ function App() {
       const bytes = Array.from(new Uint8Array(doc.output("arraybuffer")));
       const path = await invokeTauriCommand("stage_pdf_for_printing", { fileName, bytes });
       if (!path) throw new Error("the file could not be written");
-      const { openPath } = await import("@tauri-apps/plugin-opener");
-      await openPath(path);
       showProductListNotice(successNotice(PDF_VIEWER_PRINT_NOTE.replace("A4 bill", "code list")));
     } catch (error) {
       showProductListNotice(errorNotice(`The code list could not be prepared for printing: ${getErrorMessage(error, "try again")}. Copy code list still works.`));
@@ -12336,8 +12484,25 @@ function App() {
                           {supplier.supplier_name}{supplier.firm_name ? ` — ${supplier.firm_name}` : ""}
                         </option>
                       ))}
+                      {/* Offered only when Accounts cannot be reached. With the cloud up the right
+                          place to add a supplier is Accounts, which asks for the mobile number and
+                          the rest instead of taking a bare name. */}
+                      {canNameNewSupplier({ offline: cloudOutOfReach }) && <option value={NEW_SUPPLIER_CHOICE}>+ New supplier (type the name)</option>}
                     </select>
                   </Field>
+                  {purchaseSupplierId === NEW_SUPPLIER_CHOICE && (
+                    <Field hint={NEW_SUPPLIER_HINT} label={<RequiredLabel>New supplier name</RequiredLabel>}>
+                      <input
+                        autoFocus
+                        id="purchase-new-supplier-name"
+                        maxLength={160}
+                        onChange={(event) => setPurchaseNewSupplierName(event.target.value)}
+                        placeholder="Supplier name as you say it"
+                        type="text"
+                        value={purchaseNewSupplierName}
+                      />
+                    </Field>
+                  )}
                   <Field label={purchaseBillStatus === "BILL_PENDING" ? "Arrival date" : "Purchase date"}>
                     <input type="date" value={purchaseDate} onChange={(event) => setPurchaseDate(event.target.value)} />
                   </Field>
@@ -12480,6 +12645,15 @@ function App() {
                           </div>
                           <div className="bill-field-row">
                             <Field label="Freight (₹)"><input min="0" step="0.01" type="number" value={purchaseFreightCharges} onChange={(event) => setPurchaseFreightCharges(event.target.value)} /></Field>
+                            {/* The origin rules charge local fruit at one rate and imported at
+                                another; this is the shopkeeper's say over this one purchase. Shown
+                                only where a rule would otherwise charge (local/mandiTaxChoice.js). */}
+                            {offerMandiTaxChoice({ ruleApplies: purchaseSummary.mandiTaxRuleApplies }) && (
+                              <label className="check-field" title={MANDI_TAX_EXEMPT_HINT}>
+                                <input checked={purchaseMandiTaxOff} onChange={(event) => setPurchaseMandiTaxOff(event.target.checked)} type="checkbox" />
+                                <span>{MANDI_TAX_EXEMPT_LABEL}</span>
+                              </label>
+                            )}
                             <Field label="Labour (₹)"><input min="0" step="0.01" type="number" value={purchaseLabourCharges} onChange={(event) => setPurchaseLabourCharges(event.target.value)} /></Field>
                             <Field label="Other (₹)"><input min="0" step="0.01" type="number" value={purchaseOtherCharges} onChange={(event) => setPurchaseOtherCharges(event.target.value)} /></Field>
                           </div>
@@ -18699,8 +18873,10 @@ function CombosModule({ canManage = false, desiredMargin = "", onSaved, saleRate
     });
   };
 
-  const startNew = () => {
-    setDraft(newComboDraft({ kind: "COMBO_OFFER", desiredMargin: targetMargin }));
+  // The kind is chosen before the form opens, so it comes up already being the thing that was
+  // asked for. It used to always start as an Offer whatever the owner meant to make.
+  const startNew = (kind) => {
+    setDraft(newComboDraft({ kind, desiredMargin: targetMargin }));
     setPackPicking(false);
     setMarginTouched(false);
     setAttempted(false);
@@ -18897,7 +19073,25 @@ function CombosModule({ canManage = false, desiredMargin = "", onSaved, saleRate
         title="PEP Menu"
         subtitle="Juices, The Cutting, gift hampers and combo offers, made from your fruits and sold at one price. Each shows on its own POS tab: Bar by PEP, PEP Presents or PEP Drops."
         actions={canManage && !unavailableReason && !failed && !draft && !removal
-          ? <button className="primary-button" disabled={firstLoad} type="button" onClick={startNew}><Icon name="add" size={16} />Add combo</button>
+          ? (
+            <>
+              {/* Four buttons, not one that says "Add combo": a juice, a cutting bowl, a hamper and
+                  an offer are the things a shop makes, and "combo" is this code's word for all
+                  four. local/combos.js says why the kind is chosen before the form opens. */}
+              {NEW_COMBO_ACTIONS.map((action, index) => (
+                <button
+                  className={index === 0 ? "primary-button" : "secondary-button"}
+                  disabled={firstLoad}
+                  key={action.kind}
+                  onClick={() => startNew(action.kind)}
+                  title={newComboActionHint(action.kind)}
+                  type="button"
+                >
+                  <Icon name="add" size={16} />{action.label}
+                </button>
+              ))}
+            </>
+          )
           : null}
       >
         {unavailableReason ? (
@@ -18973,11 +19167,15 @@ function CombosModule({ canManage = false, desiredMargin = "", onSaved, saleRate
                         <p className="form-note">Only fruits with stock are listed. A fruit with no stock appears here again once it arrives.</p>
                       </fieldset>
                       <fieldset className="combo-items combo-packing" disabled={disabled}>
-                        <legend>Packing it goes out in</legend>
+                        {/* "Optional" on the legend, not only in the note below it: the owner named
+                            this box as the part of the form he could not follow, and a fieldset that
+                            does not say it can be left alone reads as one more thing that must be
+                            filled before the juice can exist. */}
+                        <legend>Packing it goes out in — optional</legend>
                         {!Array.isArray(draft.packing) && (
                           <p className="form-note">This combo's packing was not sent with it, so saving leaves its packing as it is. Adding packing here replaces it.</p>
                         )}
-                        {packing.status !== "failed" && draftPacking.length === 0 && Array.isArray(draft.packing) && <p className="form-note">No packing. Add the box, basket or bottle one combo goes out in, so POS counts it off when it sells.</p>}
+                        {packing.status !== "failed" && draftPacking.length === 0 && Array.isArray(draft.packing) && <p className="form-note">No packing chosen, and none is needed — this saves and sells either way. Add the box, basket or bottle only if you want PEP Pack to count one off each time this sells.</p>}
                         {draftPacking.length > 0 && (
                           <div aria-hidden="true" className="combo-item-row combo-row-head">
                             <span>Packing (PEP Pack)</span>
@@ -19093,7 +19291,7 @@ function CombosModule({ canManage = false, desiredMargin = "", onSaved, saleRate
               <div className="discount-block combo-empty">
                 <p className="cart-empty">
                   {canManage
-                    ? "No combos yet. Press Add combo to make a juice, a cutting bowl, a gift hamper or an offer. Each shows on its own POS tab."
+                    ? "Nothing on the menu yet. Press New juice, New cutting bowl, New gift hamper or New offer above. Each one shows on its own POS tab."
                     : "No combos yet."}
                 </p>
               </div>
@@ -19108,7 +19306,7 @@ function CombosModule({ canManage = false, desiredMargin = "", onSaved, saleRate
                   <DataTable className="pm-table combo-table" headers={["Combo", "Price", "Items", "Status", ""]}>
                     {firstLoad && <tr><td className="empty-cell" colSpan={5}>Loading combos…</td></tr>}
                     {!firstLoad && rows.length === 0 && (
-                      <tr><td className="empty-cell" colSpan={5}>{canManage ? "Nothing here yet. Press Add combo to make one." : "Nothing here yet."}</td></tr>
+                      <tr><td className="empty-cell" colSpan={5}>{canManage ? "Nothing here yet. Use the buttons above to make one." : "Nothing here yet."}</td></tr>
                     )}
                     {rows.map((combo) => {
                       const offSale = comboProductsNotOnSale(combo, products);
@@ -31603,6 +31801,9 @@ function PosBilling({ onOpenOrders = null, productPhotoIndex = null, canManualRa
   const [mixedPayments, setMixedPayments] = useState({ CASH: "", UPI: "", CARD: "", BANK_TRANSFER: "" });
   const [customer, setCustomer] = useState({ account_id: "", name: "", mobile: "", notes: "", system_account: false });
   const [creditInfo, setCreditInfo] = useState({ due_date: "", remarks: "" });
+  // The counter's say over this one bill's mandi tax. Off by default: the rules are the rules
+  // until somebody says otherwise, and the tick only ever takes tax away (local/mandiTaxChoice.js).
+  const [billMandiTaxOff, setBillMandiTaxOff] = useState(false);
   const [billDateTime, setBillDateTime] = useState(currentDateTimeLocal);
   // Whether the Owner re-dated this bill on purpose. A bill nobody re-dated is stamped with the
   // time it is saved (local/posCheckout.js), and the field follows the clock so it never shows the
@@ -32078,7 +32279,9 @@ function PosBilling({ onOpenOrders = null, productPhotoIndex = null, canManualRa
     const customerEligible = customerScope === "ALL_CUSTOMERS" || (customerScope === "REGISTERED_CUSTOMERS" && Boolean(customer.account_id) && customer.system_account !== true);
     // A bill dated before the tax's effective date carries none (local/salesMandiTax.js).
     const taxInEffect = salesMandiTaxInEffect({ effectiveDate: paymentSettings.sales_mandi_tax_effective_date, billDate: billDateKey });
-    const taxEligible = customerScope !== "NONE" && paymentSettings.enable_sales_mandi_tax === true && customerEligible && Number(paymentSettings.sales_mandi_tax_percent || 0) > 0 && taxInEffect;
+    const taxRuleApplies = customerScope !== "NONE" && paymentSettings.enable_sales_mandi_tax === true && customerEligible && Number(paymentSettings.sales_mandi_tax_percent || 0) > 0 && taxInEffect;
+    // The counter's say over this one bill. Only ever takes the tax off (local/mandiTaxChoice.js).
+    const taxEligible = mandiTaxApplies({ ruleApplies: taxRuleApplies, exempt: billMandiTaxOff });
     // Lines in a category unticked for Mandi Tax carry none (local/salesMandiTax.js); with every
     // category ticked these are the bill's own figures.
     const taxFigures = taxableBillFigures({
@@ -32124,6 +32327,9 @@ function PosBilling({ onOpenOrders = null, productPhotoIndex = null, canManualRa
       manualBillRoom: manualBill.room,
       taxableAmount,
       mandiTaxRate: taxEligible ? Number(paymentSettings.sales_mandi_tax_percent || 0) : 0,
+      // What the rules said before the counter's tick, so the checkout panel knows whether there
+      // is anything to offer a tick about (local/mandiTaxChoice.js).
+      mandiTaxRuleApplies: taxRuleApplies,
       mandiTaxAmount,
       mandiTaxBasis: basis,
       discount: itemDiscount + invoiceDiscountAmount,
@@ -32780,6 +32986,9 @@ function PosBilling({ onOpenOrders = null, productPhotoIndex = null, canManualRa
       ...slabSnapshot(totals.discountRule),
       taxable_amount: Number(totals.taxableAmount || 0),
       mandi_tax_rate: Number(totals.mandiTaxRate || 0),
+      // Carried even though the rate is already 0 when it is set: a zero that was chosen and a
+      // zero the rules arrived at are different facts, and only the bill can say which this was.
+      mandi_tax_exempt: billMandiTaxOff,
       mandi_tax_basis: totals.mandiTaxBasis,
       tax_config_snapshot: totals.mandiTaxAmount > 0 ? {
         tax_type: "MANDI_TAX",
@@ -33202,6 +33411,7 @@ function PosBilling({ onOpenOrders = null, productPhotoIndex = null, canManualRa
         // Saved. Nothing from here on may report this bill as failed: it exists, with its number.
         heldApprovalRef.current = null;
         setCart([]);
+        setBillMandiTaxOff(false);
         setCustomBuild(null);
         setCustomPacking({});
         setPackPickFor(null);
@@ -33259,6 +33469,7 @@ function PosBilling({ onOpenOrders = null, productPhotoIndex = null, canManualRa
         ...slabSnapshot(totals.discountRule),
         taxable_amount: Number(totals.taxableAmount || 0),
         mandi_tax_rate: Number(totals.mandiTaxRate || 0),
+        mandi_tax_exempt: billMandiTaxOff,
         mandi_tax_basis: totals.mandiTaxBasis,
         tax_total: Number(totals.mandiTaxAmount || 0),
         /*
@@ -34063,6 +34274,17 @@ function PosBilling({ onOpenOrders = null, productPhotoIndex = null, canManualRa
               {mandiTaxPanel.badge}
             </span>
           </div>
+          {/* Offered only where the rules would otherwise charge: a tick box that does nothing
+              teaches that the controls on this screen are decoration. It stays visible once
+              ticked, because the rules still say "charge" -- which is why the exemption has to
+              keep showing itself. */}
+          {offerMandiTaxChoice({ ruleApplies: totals.mandiTaxRuleApplies }) && (
+            <label className="check-field" title={MANDI_TAX_EXEMPT_HINT}>
+              <input checked={billMandiTaxOff} onChange={(event) => setBillMandiTaxOff(event.target.checked)} type="checkbox" />
+              <span>{MANDI_TAX_EXEMPT_LABEL}</span>
+            </label>
+          )}
+          {billMandiTaxOff && <p className="form-note">{mandiTaxExemptNote(true)}</p>}
           {mandiTaxPanel.walkInNote && <p className="form-note">Mandi Tax is not applicable for the official Walk-in Customer by default.</p>}
           {mandiTaxPanel.notYet && <p className="form-note">Mandi Tax starts from {formatDisplayDate(paymentSettings.sales_mandi_tax_effective_date)} (Settings). This bill is dated before that, so it carries none.</p>}
           {mandiTaxPanel.disabled && <p className="form-note">Mandi Tax is disabled in Settings for {mandiTaxPanel.salesLabel}. Enable it only if this business rule applies.</p>}
@@ -35783,10 +36005,12 @@ function InvoiceModal({ autoPrintMode = null, canCancel = false, canEdit = false
     try {
       const made = await exportInvoicePdf("A4", false);
       const bytes = Array.from(new Uint8Array(await made.blob.arrayBuffer()));
+      // One call: the shell writes the file and hands it to the PDF reader itself. It used to
+      // write here and open from the frontend through the opener plugin's own command, which
+      // checks the path against a capability scope -- and a permission granted with no scope
+      // allows nothing, so every print failed with "try again" (owner, 9 Dec 2026).
       const path = await invokeTauriCommand("stage_pdf_for_printing", { fileName: made.fileName, bytes });
       if (!path) throw new Error("the file could not be written");
-      const { openPath } = await import("@tauri-apps/plugin-opener");
-      await openPath(path);
       setPdfViewerNote(PDF_VIEWER_PRINT_NOTE);
     } catch (error) {
       // The bill is saved either way; only this one way of getting it onto paper failed, and the

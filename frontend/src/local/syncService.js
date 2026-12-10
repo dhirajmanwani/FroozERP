@@ -9,6 +9,7 @@ import { repositories } from "./repositories";
 import { classifySyncError } from "./syncClassification";
 import { createSingleFlight } from "./syncSingleFlight.js";
 import { purchaseReplayBody, runPushCycle, runPushThenPull } from "./syncPushCycle.js";
+import { suppliersCreatedByReplay } from "./offlineSupplier.js";
 import { canonicalizeCloudApiUrl, isHostedCloudOrigin } from "./cloudOrigins.js";
 import {
   authoritativeUtcNowIso,
@@ -396,6 +397,9 @@ export async function pushPendingOperations({ apiUrl, user, deviceInfo, branchId
     online: true,
     lastError: "",
     apiUrl: normalizeApiUrl(apiUrl),
+    // Suppliers the cloud created because a queued purchase named one. Carried on the status so
+    // the screen can say so once; local/offlineSupplier.js says why the owner has to hear it.
+    createdSuppliers: suppliersCreatedByReplay(result.purchaseAcknowledgements),
     syncStage: "push",
     syncProgressDone: operations.length,
     syncProgressTotal: operations.length,

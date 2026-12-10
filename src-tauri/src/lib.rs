@@ -2473,7 +2473,7 @@ fn save_pdf_with_dialog(file_name: String, bytes: Vec<u8>) -> Result<Option<Stri
 /// leave two copies behind, and the folder is inside the app's own data directory rather than the
 /// user's Documents.
 #[tauri::command]
-fn stage_pdf_for_printing(file_name: String, bytes: Vec<u8>) -> Result<String, String> {
+fn stage_pdf_for_printing(app: AppHandle, file_name: String, bytes: Vec<u8>) -> Result<String, String> {
     if bytes.is_empty() {
         return Err("PDF file is empty".to_string());
     }
@@ -2484,6 +2484,22 @@ fn stage_pdf_for_printing(file_name: String, bytes: Vec<u8>) -> Result<String, S
         path.set_extension("pdf");
     }
     fs::write(&path, bytes).map_err(|error| error.to_string())?;
+    // Opened here rather than by the frontend calling the opener plugin's own command.
+    //
+    // That command checks the path against a scope declared in `capabilities/`, and a permission
+    // granted with no scope allows *nothing* (`is_path_allowed` requires at least one allowed
+    // entry), which is why the first version of this refused every file with nothing but "try
+    // again". Declaring a scope would only move the problem: it would have to name
+    // `$APPDATA/pdf-print`, and `app_data_dir()` is not always that -- `npm run app:disposable`
+    // isolates it, so the capability would have been right in production and wrong in exactly the
+    // rehearsal CLAUDE.md requires before a release.
+    //
+    // The plugin's Rust API takes no scope. The file was written one line above, so the only path
+    // that can be opened is the one this function just made, which is a stronger guarantee than a
+    // path pattern maintained in a second file.
+    tauri_plugin_opener::OpenerExt::opener(&app)
+        .open_path(path.to_string_lossy().to_string(), None::<String>)
+        .map_err(|error| error.to_string())?;
     Ok(path.to_string_lossy().to_string())
 }
 
