@@ -171,6 +171,15 @@ const migrationFiles = [
   // bill that was billed without it. Declared in `initializeDatabase()`, which never runs on a
   // hosted deployment. Additive, FALSE for every existing row.
   "backend/migrations/cloud/034_mandi_tax_exempt.sql",
+  // 035 (10 Dec 2026) adds `products.product_code` -- the number the owner types at the counter --
+  // with `UNIQUE (company_id, product_code)` and a backfill that numbers every existing product per
+  // company from 1 in id order. The code is a real field because the previous attempt showed the
+  // product's id, and on the desktop that id is the snapshot's opaque `global_id` rather than a
+  // number, so nothing the owner typed ever matched. Declared in `initializeDatabase()`, which never
+  // runs on a hosted deployment, so without this file `verifyDeclaredSchema` refuses to start the
+  // backend and every product create would 500 on the missing column. Must run after 009
+  // (products.company_id), which the index is built on.
+  "backend/migrations/cloud/035_product_code.sql",
 ];
 
 module.exports = { migrationFiles, deliberatelyNotRun };
