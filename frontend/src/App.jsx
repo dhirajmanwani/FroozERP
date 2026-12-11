@@ -4013,7 +4013,12 @@ function App() {
       loadExpenses,
       loadSaleReturns,
       loadWasteEntries,
-      loadReports,
+      // Report Center only while it is on screen (11 Dec 2026). `/reports/summary` is thirty
+      // queries in one request and `/reports/cash-book` another, and this list runs every minute
+      // all day -- about 23,000 report queries per counter per day for a screen nobody had open.
+      // Report Center reloads on open and on every range change, so nothing is lost by it; the
+      // same gate POS uses below.
+      ...(activeViewRef.current?.startsWith("reports") ? [loadReports] : []),
       // An open POS gives the discounts it holds in memory. In a browser they come from the
       // server here; on the desktop from the reference snapshot fetched just below, so the
       // desktop makes no extra request for them.
