@@ -316,7 +316,10 @@ export async function pushPendingOperations({ apiUrl, user, deviceInfo, branchId
     writeSyncLog("INFO", "push-blocked", { code: "APP_LOCAL_ONLY", apiUrl: normalizeApiUrl(apiUrl) });
     return simulatedOfflineStatus(apiUrl, "push");
   }
-  if (!isTauriRuntime() || !context.userId || !context.deviceId) return lastStatus;
+  // No outbox here (a browser, or no signed-in device yet), so this push definitely moved nothing.
+  // A definite 0, not silence: silence means "not known" and would keep the screens refreshing
+  // every minute for no reason (local/syncRefreshPolicy.js).
+  if (!isTauriRuntime() || !context.userId || !context.deviceId) return { ...lastStatus, pushedChanges: 0 };
   const operations = await repositories.outbox.pending(50);
   if (operations.length === 0) {
     writeSyncLog("INFO", "push-skipped", {
@@ -324,7 +327,7 @@ export async function pushPendingOperations({ apiUrl, user, deviceInfo, branchId
       endpoint: endpointUrl(apiUrl, "/api/sync/push"),
       reason: "no-pending-operations",
     });
-    return { ...normalizeLocalStatus(await repositories.status.get()), lastPushResult: "NO_PENDING_CHANGES" };
+    return { ...normalizeLocalStatus(await repositories.status.get()), lastPushResult: "NO_PENDING_CHANGES", pushedChanges: 0 };
   }
   const operationIds = operations.map((operation) => operation.operation_id);
   await repositories.outbox.markSyncing(operationIds);
@@ -400,6 +403,10 @@ export async function pushPendingOperations({ apiUrl, user, deviceInfo, branchId
     // Suppliers the cloud created because a queued purchase named one. Carried on the status so
     // the screen can say so once; local/offlineSupplier.js says why the owner has to hear it.
     createdSuppliers: suppliersCreatedByReplay(result.purchaseAcknowledgements),
+    // How much this push actually settled, so the caller can tell a cycle that moved something
+    // from one that moved nothing (local/syncRefreshPolicy.js). A number, never a guess: absent
+    // means unknown, and unknown must never be read as zero.
+    pushedChanges: Number(result.acknowledgementCount || 0),
     syncStage: "push",
     syncProgressDone: operations.length,
     syncProgressTotal: operations.length,
@@ -465,7 +472,16 @@ export async function pullServerChanges({ apiUrl, user, deviceInfo, branchId }) 
         deviceId: context.deviceId,
         serverTime: response.data?.server_time,
       });
-  lastStatus = { ...normalizeLocalStatus(status), online: true, lastError: "", apiUrl: normalizeApiUrl(apiUrl), syncStage: "pull" };
+  lastStatus = {
+    ...normalizeLocalStatus(status),
+    online: true,
+    lastError: "",
+    apiUrl: normalizeApiUrl(apiUrl),
+    syncStage: "pull",
+    // What this pull brought down, counted from the answer itself rather than inferred.
+    pulledChanges: (response.data?.changes || []).length,
+    bootstrapRecords: (response.data?.reference_bootstrap?.records || []).length,
+  };
   return { ...lastStatus, hasMore: Boolean(response.data?.has_more) };
 }
 
@@ -498,7 +514,20 @@ export async function syncNow({ apiUrl, user, deviceInfo, branchId, force = fals
       writeSyncLog("INFO", "sync-blocked", { code: "APP_LOCAL_ONLY", apiUrl: normalizeApiUrl(apiUrl) });
       return simulatedOfflineStatus(apiUrl, "sync");
     }
-    lastStatus = { ...lastStatus, syncing: true, lastError: "", apiUrl: normalizeApiUrl(apiUrl), syncStage: "starting", pullCompleted: false };
+    // Reset to "not known" (null), never 0: these three decide whether the screens redraw, and a
+    // leftover count from the previous cycle -- or a zero standing in for a phase that never ran --
+    // would be read as fact. Null means refresh, which is what this did before any of them existed.
+    lastStatus = {
+      ...lastStatus,
+      syncing: true,
+      lastError: "",
+      apiUrl: normalizeApiUrl(apiUrl),
+      syncStage: "starting",
+      pullCompleted: false,
+      pulledChanges: null,
+      bootstrapRecords: null,
+      pushedChanges: null,
+    };
     // True once this cycle's pull loop finished, even if the push failed: the caller refreshes POS
     // and business data on it, because new lots arrived either way.
     let pullCompleted = false;
@@ -527,6 +556,16 @@ export async function syncNow({ apiUrl, user, deviceInfo, branchId, force = fals
         pushStatus.lastPushResult || "ACKNOWLEDGED",
       );
       lastStatus = { ...lastStatus, ...normalizeLocalStatus(completed) };
+      // Taken from the two phases' own answers, not from whatever they happened to leave on
+      // `lastStatus`: the no-pending-operations branch of the push returns its status without
+      // assigning it, which is the ordinary case -- nothing queued, nothing new -- and that is
+      // exactly the cycle the refresh is meant to skip (local/syncRefreshPolicy.js).
+      lastStatus = {
+        ...lastStatus,
+        pushedChanges: Number.isFinite(Number(pushStatus?.pushedChanges)) ? Number(pushStatus.pushedChanges) : null,
+        pulledChanges: Number.isFinite(Number(pullStatus?.pulledChanges)) ? Number(pullStatus.pulledChanges) : null,
+        bootstrapRecords: Number.isFinite(Number(pullStatus?.bootstrapRecords)) ? Number(pullStatus.bootstrapRecords) : null,
+      };
       resetBackoff();
       lastStatus = { ...lastStatus, syncing: false, online: true, lastError: "", syncStage: "idle", syncProgressDone: 0, syncProgressTotal: 0, pullCompleted };
       return lastStatus;
