@@ -187,7 +187,9 @@ test("the purchase payload carries the actor rather than reading it", () => {
   const calls = backendCode.match(/readPurchaseEntryPayload\(/g) || [];
   // 7 since 4 Oct 2026: completing a several-fruit pending arrival reads the header and each fruit.
   // 9 since 3 Dec 2026: joining a day's split bills reads the joined bill's header and each fruit.
-  assert.equal(calls.length, 9, "a caller was added or removed; each one must pass the session actor");
+  // 11 since 11 Dec 2026: correcting a pending arrival one line per fruit
+  // (`rewritePendingArrivalLines`) reads its header and each fruit the same way.
+  assert.equal(calls.length, 11, "a caller was added or removed; each one must pass the session actor");
   // 11 Dec 2026: the day-join was lifted out of its handler into `joinSupplierDayBills`, which has
   // no `req`, so its two calls pass that function's own `actorId` parameter. The property is the
   // same and is pinned in two halves now: every call supplies a session actor, and the only way
