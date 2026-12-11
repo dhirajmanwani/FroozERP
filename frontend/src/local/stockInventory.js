@@ -322,6 +322,29 @@ export const resolveInventoryPresentation = ({
   return { ...base, kind: "ready", notice: scopeNote, countLabel: String(rowCount), message: "" };
 };
 
+/**
+ * What the stock list is leaving out right now, in one sentence, or "" when it leaves out nothing.
+ *
+ * The chips say when the screen is *showing* extra lots and never when it is hiding them -- and
+ * hiding is the opening state: `status` starts at `IN_STOCK` and both `showEmpty` and `showInactive`
+ * start false, so the screen opens with sold-out, cancelled and inactive lots dropped and nothing
+ * anywhere saying so. "Any effective filter must be visible to the user."
+ *
+ * Not a chip, because a chip is something you clear and these are the defaults -- clearing one would
+ * put it straight back. A plain line, outside the collapsed panel, where it is read without opening
+ * anything.
+ */
+export const stockHiddenLotsNote = (filters) => {
+  const current = { ...STOCK_FILTER_DEFAULTS, ...(filters || {}) };
+  const hidden = [];
+  if (!current.showEmpty) hidden.push("sold-out");
+  if (!current.showInactive) hidden.push("cancelled");
+  if (current.status === "IN_STOCK") hidden.push("out-of-stock");
+  if (hidden.length === 0) return "";
+  const words = hidden.length === 1 ? hidden[0] : `${hidden.slice(0, -1).join(", ")} and ${hidden[hidden.length - 1]}`;
+  return `Hiding ${words} lots. Open filters to include them.`;
+};
+
 export const activeStockFilterLabels = (filters, { sortBy = "PRODUCT_ASC" } = {}) => {
   const current = { ...STOCK_FILTER_DEFAULTS, ...(filters || {}) };
   const labels = [];

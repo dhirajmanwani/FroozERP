@@ -3878,12 +3878,7 @@ tbody tr:has(> .empty-cell):hover {
   position: sticky;
   top: calc(var(--topbar-height, 0px) + 10px);
   z-index: 8;
-  align-items: end;
-  padding: 12px;
   border: 1px solid var(--line);
-  border-radius: 16px;
-  background: var(--veil-solid);
-  backdrop-filter: blur(14px);
 }
 
 .stock-inventory-report .supplier-payment-preview {
@@ -3946,7 +3941,6 @@ tbody tr:has(> .empty-cell):hover {
 
 .stock-search-row .stock-filter-actions {
   flex: 0 0 auto;
-  align-items: center;
 }
 
 .stock-inventory-report .stock-search-bar .active-filter-chip-row {
@@ -3969,7 +3963,6 @@ tbody tr:has(> .empty-cell):hover {
 
 .stock-filter-row {
   display: grid;
-  align-items: end;
   gap: 8px;
 }
 
@@ -3978,19 +3971,30 @@ tbody tr:has(> .empty-cell):hover {
   grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
 }
 
+/* Names each group of filters across the whole grid, so the panel reads as four short lists
+   instead of thirteen equal boxes. */
+.stock-filter-group-label {
+  grid-column: 1 / -1;
+  margin: var(--space-2, 8px) 0 0;
+  color: var(--ink-muted);
+  font-size: 12px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+}
+
+.stock-filter-group-label:first-child {
+  margin-top: 0;
+}
+
 /* Each field's box fills its row, label on top and control below at the row's full height, so a
    text box beside a dropdown no longer sits a little lower with its label. */
-.stock-filter-row-secondary > label {
+/* A checkbox is not one of these: it is a control with its text beside it, and this rule's grid
+   would have stacked the box above the words. */
+.stock-filter-row-secondary > label:not(.check-field) {
   display: grid;
   grid-template-rows: auto 1fr;
   align-self: stretch;
-}
-
-.stock-toggle-row {
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 8px;
 }
 
 .stock-clear-button {
@@ -4016,7 +4020,7 @@ tbody tr:has(> .empty-cell):hover {
 .stock-inventory-report .quick-filter-row,
 .stock-inventory-report .active-filter-chip-row {
   gap: 6px;
-  margin: 6px 0;
+  margin: 0;
 }
 
 .stock-inventory-report .filter-chip {

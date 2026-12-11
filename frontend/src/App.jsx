@@ -235,6 +235,7 @@ import {
   normalizeLocalInventorySnapshot,
   normalizeStockViewMode,
   paginateLots,
+  stockHiddenLotsNote,
   resolveInventoryPresentation,
   resolveInventoryAuditEndpoint,
   resolveInventoryHydrationPolicy,
@@ -430,7 +431,7 @@ import { describeWasteLots, productStockKeyResolver, wasteEntryProductId, wasteL
 import { UNDRAWN_TRANSFER_ACTION_NOTE, crateAllocationsForApproval, drawableTransferActions, transferActionId, transferItemsForSend } from "./local/distributionWrites";
 import { buildLocalOnlyReportsData, reportFlagsAfterServerLoad, resolveReportAvailability, shouldReloadReportsOnReconnect } from "./local/reportCenterOffline";
 import { UNKNOWN_FIGURE, briefingCardFigure, customerDueCard, formatKnownFigure, insightCardValue, formatChartRupees, pickDashboardMetric, presentSignedFigure, unavailableBriefingNote } from "./local/figurePresentation";
-import { UPI_BANK_PAYMENT_MODES, dayBookVoucherLabel, paymentModeInOut, paymentReportTotals, reportExpensesOrUnknown, reportWasteCostOrUnknown, saleGrossAmount, salePaymentAmountIn, salesCashAfterExpenses, salesHistoryMoneyTotals } from "./local/salesReportTotals";
+import { UPI_BANK_PAYMENT_MODES, dayBookVoucherLabel, lotWiseSalesGroups, paymentModeInOut, paymentReportTotals, reportExpensesOrUnknown, reportWasteCostOrUnknown, saleGrossAmount, salePaymentAmountIn, salesCashAfterExpenses, salesHistoryMoneyTotals } from "./local/salesReportTotals";
 import { checkoutFingerprint, heldApprovalFor, resolveCheckoutRef } from "./local/checkoutRetry";
 import { shouldRefreshAfterSync, shouldSyncAfterLocalSale, shouldSyncAfterPurchaseSave } from "./local/syncRefreshPolicy";
 import { POS_DISCOUNT_REFRESH_MS, keepDiscountListIfSame, shouldRefreshPosDiscounts } from "./local/posDiscountRefresh";
@@ -20957,6 +20958,7 @@ function ReportsModule({ accounts = [], loadPackingStock = null, canCancelSales,
           sale_id: row.id,
           item_id: item.id,
           sale_item_id: item.sale_item_id || item.id,
+          product_id: item.product_id,
           inventory_batch_id: item.inventory_batch_id,
           display_key: `sale-${row.id}-item-${item.id || index}-lot-${item.inventory_batch_id || "fifo"}-${index}`,
           item_name: item.product_name || "Item",
@@ -21064,10 +21066,22 @@ function ReportsModule({ accounts = [], loadPackingStock = null, canCancelSales,
         };
       });
     }
+    if (salesFilters.viewMode === "LOT") {
+      // One group per (product, lot) with its own sale lines under it, in date order
+      // (local/salesReportTotals.js). The select has offered "Lot-wise" since it was written and
+      // nothing read it, so it drew the Item-wise table instead.
+      return lotWiseSalesGroups(filteredSalesHistoryRows.flatMap(buildItemRows), {
+        canonicalId: canonicalInventoryId,
+        dayKey: (row) => toDateKey(row.sale_date),
+        unitOf: normalizeSaleUnit,
+        isCancelled: (row) => row.status_label === "Cancelled",
+      });
+    }
     return filteredSalesHistoryRows.flatMap(buildItemRows);
   })();
-  const salesHasItemDiscount = salesHistoryRows.some((row) => row.row_type !== "CUSTOMER_GROUP" && Number(row.item_discount_total || 0) > 0);
-  const salesHasBillDiscount = salesHistoryRows.some((row) => row.row_type !== "CUSTOMER_GROUP" && Number(row.bill_discount_total || 0) > 0);
+  const salesIsGroupHeadingRow = (row) => row.row_type === "CUSTOMER_GROUP" || row.row_type === "LOT_GROUP";
+  const salesHasItemDiscount = salesHistoryRows.some((row) => !salesIsGroupHeadingRow(row) && Number(row.item_discount_total || 0) > 0);
+  const salesHasBillDiscount = salesHistoryRows.some((row) => !salesIsGroupHeadingRow(row) && Number(row.bill_discount_total || 0) > 0);
   const salesHistoryHeaders = (() => {
     if (salesFilters.viewMode === "CUSTOMER") {
       return [
@@ -21380,7 +21394,7 @@ function ReportsModule({ accounts = [], loadPackingStock = null, canCancelSales,
       title: "Sales History",
       rows: salesHistoryRows,
       summary: (rows) => {
-        const activeRows = rows.filter((row) => row.row_type !== "CUSTOMER_GROUP" && row.status_label !== "Cancelled");
+        const activeRows = rows.filter((row) => !salesIsGroupHeadingRow(row) && row.status_label !== "Cancelled");
         const activeInvoices = filteredSalesHistoryRows.filter((row) => saleStatusLabel(row) !== "Cancelled");
         const invoiceCount = new Set(activeInvoices.map((row) => row.id)).size;
         const itemLineCount = activeRows.reduce((sum, row) => sum + (row.item_rows?.length || 1), 0);
@@ -21399,6 +21413,7 @@ function ReportsModule({ accounts = [], loadPackingStock = null, canCancelSales,
             : [["Cash expenses", money(afterExpenses.cashExpenses)], ["Cash after expenses", money(afterExpenses.cashAfter), true]];
         return [
           ["Total Quantity", combineSaleQuantityGroups(activeRows), true],
+          ...(salesFilters.viewMode === "LOT" ? [["Lots", number(rows.filter((row) => row.row_type === "LOT_GROUP").length)]] : []),
           ["Invoices", invoiceCount],
           ["Item Lines", number(itemLineCount)],
           ["Cash from sales", money(totalCash)],
@@ -21425,6 +21440,24 @@ function ReportsModule({ accounts = [], loadPackingStock = null, canCancelSales,
                   <span>Cash {money(row.cash_total)}</span>
                   <span>UPI/Bank {money(row.upi_bank_total)}</span>
                   {Number(row.credit_total || 0) > 0 && <span>Credit {money(row.credit_total)}</span>}
+                </div>
+              </td>
+            </tr>
+          );
+        }
+        if (row.row_type === "LOT_GROUP") {
+          const lotLabel = [row.lot_name || "No Lot Number", row.lot_size].filter(Boolean).join(" / ");
+          return (
+            <tr className="date-total-row customer-sales-group-row" key={row.display_key}>
+              <td colSpan={salesHistoryHeaders.length}>
+                <div className="customer-sales-group-summary">
+                  <strong>{row.item_name}</strong>
+                  <span>{lotLabel}</span>
+                  <span>{row.day_count} day{row.day_count === 1 ? "" : "s"}</span>
+                  <span>{row.invoice_count} bill{row.invoice_count === 1 ? "" : "s"}</span>
+                  <span>{formatSaleQuantityGroups(row.quantity_groups) || MISSING_VALUE}</span>
+                  <span>Gross {money(row.gross_total)}</span>
+                  <span>Net {money(row.net_total)}</span>
                 </div>
               </td>
             </tr>
@@ -22830,7 +22863,6 @@ export function StockInventoryReport({ auditEndpoint, auditUnavailableMessage = 
   const [sortBy, setSortBy] = useState("PRODUCT_ASC");
   const [pageSize, setPageSize] = useState(50);
   const [filtersOpen, setFiltersOpen] = useState(false);
-  const [moreOpen, setMoreOpen] = useState(false);
   const [expandedProductId, setExpandedProductId] = useState("");
   const [auditRows, setAuditRows] = useState([]);
   const [auditLoading, setAuditLoading] = useState(false);
@@ -23242,21 +23274,22 @@ export function StockInventoryReport({ auditEndpoint, auditUnavailableMessage = 
             <option value="LOT">By lot</option>
           </select>
           <div className="stock-filter-actions">
+            {/* One button, not two. The screen had "Filters (n)" and "More" side by side, with
+                eleven controls behind the first and two checkboxes plus an action behind the
+                second, so the same job was in two places and neither said what was in it: "more
+                filters pr ekdum bikhri hui chize aa rhi he" (owner, 11 Dec 2026). Worded by
+                `moreFiltersLabel`, so it reads as it does on every other report he opens. */}
             <button
               aria-expanded={filtersOpen}
               className={filtersOpen ? "secondary-button stock-disclosure-button is-open" : "secondary-button stock-disclosure-button"}
               onClick={() => setFiltersOpen((open) => !open)}
+              type="button"
             >
-              {activeFilterChips.length > 0 ? "Filters (" + activeFilterChips.length + ")" : "Filters"}
+              {moreFiltersLabel(activeFilterChips.length)}
             </button>
-            <button
-              aria-expanded={moreOpen}
-              className={moreOpen ? "secondary-button stock-disclosure-button is-open" : "secondary-button stock-disclosure-button"}
-              onClick={() => setMoreOpen((open) => !open)}
-            >
-              More
-            </button>
-            {activeFilterChips.length > 0 && <button className="secondary-button stock-clear-button" onClick={clearFilters}>Clear filters</button>}
+            {activeFilterChips.length > 0 && <button className="secondary-button stock-clear-button" onClick={clearFilters} type="button">Clear filters</button>}
+            {/* An action, not a filter: it was the last thing inside the filter panel. */}
+            <button className="secondary-button compact-button" onClick={() => openAudit()} type="button">Audit trail</button>
           </div>
         </div>
         {/* Every effective filter stays named here, pinned with the search, even while the panel below is collapsed. */}
@@ -23265,6 +23298,9 @@ export function StockInventoryReport({ auditEndpoint, auditUnavailableMessage = 
             {activeFilterChips.map(([key, label]) => <button className="filter-chip" key={key} onClick={() => clearActiveFilter(key)}>{label} x</button>)}
           </div>
         )}
+        {/* The chips name what is switched on; this names what the opening state leaves out, which
+            nothing said before (local/stockInventory.js). */}
+        {stockHiddenLotsNote(filters) && <small className="cell-note no-print">{stockHiddenLotsNote(filters)}</small>}
       </div>
       <div className="stock-inventory-toolbar no-print">
         <div className="quick-filter-row no-print">
@@ -23285,8 +23321,16 @@ export function StockInventoryReport({ auditEndpoint, auditUnavailableMessage = 
           <button className="filter-chip" onClick={() => setFilters({ ...filters, origin: "LOCAL" })}>Local</button>
           <button className="filter-chip" onClick={() => { setSortBy("UPDATED_NEW"); setFilters({ ...filters, dateType: "MOVEMENT" }); }}>Recently updated</button>
         </div>
+        {/* One panel in four plain groups -- what stock, which dates, which lot, how the list is
+            shown -- instead of thirteen equal boxes in one undifferentiated grid, which is what
+            read as scattered. Every label is sentence case, every control is a `Field` with its
+            label above it, and the two checkboxes that lived behind the second button are now the
+            last of the list group where they belong. Order within a group matters: the Lot dropdown
+            comes before the box that searches inside it, and both are dead until a product is
+            picked. */}
         {filtersOpen && (
           <div className="stock-filter-row stock-filter-row-secondary">
+            <p className="stock-filter-group-label">Stock</p>
             <Field label="Category">
               <select value={filters.category} onChange={(event) => setFilters({ ...filters, category: event.target.value })}>
                 <option value="">All categories</option>
@@ -23309,32 +23353,24 @@ export function StockInventoryReport({ auditEndpoint, auditUnavailableMessage = 
             <Field label="Status">
               <select value={filters.status} onChange={(event) => setFilters({ ...filters, status: event.target.value })}>
                 <option value="ALL">All</option>
-                <option value="IN_STOCK">In Stock</option>
-                <option value="LOW_STOCK">Low Stock</option>
-                <option value="OUT_OF_STOCK">Out of Stock</option>
-                <option value="NEGATIVE">Negative Stock</option>
+                <option value="IN_STOCK">In stock</option>
+                <option value="LOW_STOCK">Low stock</option>
+                <option value="OUT_OF_STOCK">Out of stock</option>
+                <option value="NEGATIVE">Negative stock</option>
                 <option value="CONFLICT">Conflict</option>
               </select>
             </Field>
-            <Field label="Date Type">
+            <p className="stock-filter-group-label">Dates</p>
+            <Field label="Date type">
               <select value={filters.dateType} onChange={(event) => setFilters({ ...filters, dateType: event.target.value })}>
-                <option value="ARRIVAL">Arrival Date</option>
-                <option value="BILL">Purchase Bill Date</option>
-                <option value="MOVEMENT">Last Stock Movement Date</option>
+                <option value="ARRIVAL">Arrival date</option>
+                <option value="BILL">Purchase bill date</option>
+                <option value="MOVEMENT">Last stock movement date</option>
               </select>
             </Field>
-            <Field label="Date From"><input type="date" value={filters.date_from} onChange={(event) => setFilters({ ...filters, date_from: event.target.value })} /></Field>
-            <Field label="Date To"><input type="date" value={filters.date_to} onChange={(event) => setFilters({ ...filters, date_to: event.target.value })} /></Field>
-            {/* Two fields of their own, so they line up with the rest of the row instead of one
-                double-height box that pushed its label above the others. */}
-            <Field label="Search lots">
-              <input
-                disabled={!filters.product}
-                placeholder={filters.product ? "Lot no., date, stock or rate" : "Pick product first"}
-                value={filters.lotSearch}
-                onChange={(event) => setFilters({ ...filters, lotSearch: event.target.value })}
-              />
-            </Field>
+            <Field label="Date from"><input type="date" value={filters.date_from} onChange={(event) => setFilters({ ...filters, date_from: event.target.value })} /></Field>
+            <Field label="Date to"><input type="date" value={filters.date_to} onChange={(event) => setFilters({ ...filters, date_to: event.target.value })} /></Field>
+            <p className="stock-filter-group-label">Lots</p>
             <Field label="Lot">
               <select
                 disabled={!filters.product}
@@ -23346,18 +23382,29 @@ export function StockInventoryReport({ auditEndpoint, auditUnavailableMessage = 
                 {lotOptions.map(([id, name]) => <option key={id} value={id}>{name}</option>)}
               </select>
             </Field>
-            <Field label="Sort By">
+            {/* Two fields of their own, so they line up with the rest of the row instead of one
+                double-height box that pushed its label above the others. */}
+            <Field label="Search lots">
+              <input
+                disabled={!filters.product}
+                placeholder={filters.product ? "Lot no., date, stock or rate" : "Pick product first"}
+                value={filters.lotSearch}
+                onChange={(event) => setFilters({ ...filters, lotSearch: event.target.value })}
+              />
+            </Field>
+            <p className="stock-filter-group-label">List</p>
+            <Field label="Sort by">
               <select value={sortBy} onChange={(event) => setSortBy(event.target.value)}>
-                <option value="PRODUCT_ASC">Product Name</option>
-                <option value="LOT_ASC">Lot Number</option>
-                <option value="ARRIVAL_OLD">Arrival Date - Oldest</option>
-                <option value="ARRIVAL_NEW">Arrival Date - Newest</option>
-                <option value="STOCK_HIGH">Available Stock - High</option>
-                <option value="STOCK_LOW">Available Stock - Low</option>
-                <option value="RATE_HIGH">Sale Rate - High</option>
-                <option value="RATE_LOW">Sale Rate - Low</option>
+                <option value="PRODUCT_ASC">Product name</option>
+                <option value="LOT_ASC">Lot number</option>
+                <option value="ARRIVAL_OLD">Arrival date - oldest</option>
+                <option value="ARRIVAL_NEW">Arrival date - newest</option>
+                <option value="STOCK_HIGH">Available stock - high</option>
+                <option value="STOCK_LOW">Available stock - low</option>
+                <option value="RATE_HIGH">Sale rate - high</option>
+                <option value="RATE_LOW">Sale rate - low</option>
                 <option value="SUPPLIER_ASC">Supplier</option>
-                <option value="UPDATED_NEW">Last Updated</option>
+                <option value="UPDATED_NEW">Last updated</option>
               </select>
             </Field>
             <Field label="Rows">
@@ -23368,13 +23415,8 @@ export function StockInventoryReport({ auditEndpoint, auditUnavailableMessage = 
                 <option value="0">All</option>
               </select>
             </Field>
-          </div>
-        )}
-        {moreOpen && (
-          <div className="stock-toggle-row">
-            <label className="check-field report-check-field"><input checked={filters.showEmpty} type="checkbox" onChange={(event) => setFilters({ ...filters, showEmpty: event.target.checked })} /><span>Show Empty Lots</span></label>
-            <label className="check-field report-check-field"><input checked={filters.showInactive} type="checkbox" onChange={(event) => setFilters({ ...filters, showInactive: event.target.checked })} /><span>Show Inactive / Cancelled Lots</span></label>
-            <button className="secondary-button compact-button" onClick={() => openAudit()}>View Audit Trail</button>
+            <label className="check-field report-check-field"><input checked={filters.showEmpty} type="checkbox" onChange={(event) => setFilters({ ...filters, showEmpty: event.target.checked })} /><span>Show sold-out lots</span></label>
+            <label className="check-field report-check-field"><input checked={filters.showInactive} type="checkbox" onChange={(event) => setFilters({ ...filters, showInactive: event.target.checked })} /><span>Show cancelled lots</span></label>
           </div>
         )}
       </div>

@@ -193,3 +193,94 @@ export const paymentModeInOut = (rows = []) => {
   const round = (value) => Math.round((value + Number.EPSILON) * 100) / 100;
   return { moneyIn: round(moneyIn), moneyOut: round(moneyOut), net: round(moneyIn - moneyOut) };
 };
+
+/**
+ * Lot-wise sales: which lot of which product sold, and on which days.
+ *
+ * The owner: "me ye chahta hu ki lot wise entry b dikhe -- konse product ka konsa lot kis kis din
+ * bika vo b entries mere pass honi chahiye. aur complicated mt banana."
+ *
+ * Report Center's View select has offered "Lot-wise" since it was written, and nothing read it: no
+ * branch tested for `"LOT"`, so the option fell through and drew the Item-wise table. The data was
+ * never the problem. A sale line is split across lots in `sale_batch_allocations`, every write path
+ * fills it, and `/sales-history` already returns one item per lot allocation with `lot_name`,
+ * `lot_size` and its share of the money. This groups those rows; it fetches nothing and computes no
+ * new money.
+ *
+ * One group per (product, lot), its own sale lines under it in date order, so both of his questions
+ * are answered in one table: the group row says how much of that lot went and over how many days,
+ * and the lines under it are the entries he asked to keep.
+ *
+ * Grouped on `canonicalInventoryId`, never `Number()`: on the device a lot id is a string like
+ * `offline-lot-7-2`, and `"004"` and `4` are different lots.
+ *
+ * A line with no lot recorded is kept, in a group of its own labelled by the caller ("No Lot
+ * Number"). Every sales-history query joins the allocations with `LEFT JOIN` and falls back to the
+ * item's own quantity, so such rows can exist in older bills. Dropping them would have quietly made
+ * the lot view sell less than the Item-wise view beside it.
+ *
+ * Cancelled bills are listed but are no money, exactly as the tiles above the table treat them.
+ */
+export const lotWiseSalesGroups = (itemRows = [], {
+  canonicalId = (value) => String(value ?? "").trim(),
+  dayKey = (row) => String(row?.sale_date ?? "").slice(0, 10),
+  unitOf = (row) => String(row?.unit ?? "").trim().toUpperCase(),
+  isCancelled = (row) => row?.status_label === "Cancelled",
+} = {}) => {
+  const groups = new Map();
+  for (const row of Array.isArray(itemRows) ? itemRows : []) {
+    const productId = canonicalId(row?.product_id);
+    const lotId = canonicalId(row?.inventory_batch_id);
+    const key = `${productId}|${lotId}`;
+    const group = groups.get(key) || {
+      row_type: "LOT_GROUP",
+      display_key: `lot-group-${key}`,
+      group_key: key,
+      product_id: productId,
+      lot_id: lotId,
+      item_name: row?.item_name || "Item",
+      lot_name: row?.lot_name || "",
+      lot_size: row?.lot_size || "",
+      days: new Set(),
+      invoices: new Set(),
+      item_lines: 0,
+      gross_total: 0,
+      item_discount_total: 0,
+      bill_discount_total: 0,
+      net_total: 0,
+      profit: 0,
+      quantity_groups: new Map(),
+      rows: [],
+    };
+    group.item_lines += 1;
+    const day = dayKey(row);
+    if (day) group.days.add(day);
+    if (row?.sale_id !== undefined && row?.sale_id !== null) group.invoices.add(canonicalId(row.sale_id));
+    if (!isCancelled(row)) {
+      group.gross_total += amountOf(row?.gross_total);
+      group.item_discount_total += amountOf(row?.item_discount_total);
+      group.bill_discount_total += amountOf(row?.bill_discount_total);
+      group.net_total += amountOf(row?.net_total);
+      group.profit += amountOf(row?.profit);
+      const unit = unitOf(row);
+      group.quantity_groups.set(unit, (group.quantity_groups.get(unit) || 0) + amountOf(row?.quantity));
+    }
+    group.rows.push({ ...row, row_type: "LOT_ITEM", display_key: `lot-item-${key}-${row?.display_key ?? group.rows.length}` });
+    groups.set(key, group);
+  }
+  const sorted = [...groups.values()].sort((left, right) => {
+    const byProduct = String(left.item_name).localeCompare(String(right.item_name));
+    if (byProduct !== 0) return byProduct;
+    return String(left.lot_name).localeCompare(String(right.lot_name));
+  });
+  return sorted.flatMap((group) => [
+    {
+      ...group,
+      day_count: group.days.size,
+      invoice_count: group.invoices.size,
+    },
+    // Oldest first inside a lot: a lot is bought once and sold down, so reading it in the order it
+    // went is how he checks it off.
+    ...[...group.rows].sort((left, right) => String(dayKey(left)).localeCompare(String(dayKey(right)))),
+  ]);
+};

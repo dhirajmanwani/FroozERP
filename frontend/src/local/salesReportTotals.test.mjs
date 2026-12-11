@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 
 import { readFileSync } from "node:fs";
-import { dayBookVoucherLabel, paymentModeInOut, paymentReportTotals, reportExpensesOrUnknown, saleGrossAmount, salesCashAfterExpenses, salesHistoryMoneyTotals } from "./salesReportTotals.js";
+import { dayBookVoucherLabel, lotWiseSalesGroups, paymentModeInOut, paymentReportTotals, reportExpensesOrUnknown, saleGrossAmount, salesCashAfterExpenses, salesHistoryMoneyTotals } from "./salesReportTotals.js";
 
 test("card is bank money, and a mixed bill splits by its payments", () => {
   const totals = salesHistoryMoneyTotals([
@@ -122,4 +122,81 @@ test("Sales by Date: waste at cost is known only when every row's cost came back
   assert.equal(reportWasteCostOrUnknown({ failedSections: ["wasteReport"], wasteReport: [] }), undefined);
   const app = readFileSync(new URL("../App.jsx", import.meta.url), "utf8");
   assert.match(app, /"Profit after expenses and waste", money\(profit - expenses - waste\)/);
+});
+
+test("lot-wise sales: which lot of which product sold, and on which days", () => {
+  const rows = [
+    { sale_id: 7, display_key: "a", product_id: "11", inventory_batch_id: "501", item_name: "Apple", lot_name: "A-1", lot_size: "10kg", sale_date: "2026-12-02", unit: "KG", quantity: 4, gross_total: 400, net_total: 400 },
+    { sale_id: 8, display_key: "b", product_id: "11", inventory_batch_id: "501", item_name: "Apple", lot_name: "A-1", lot_size: "10kg", sale_date: "2026-12-01", unit: "KG", quantity: 6, gross_total: 600, net_total: 600 },
+    { sale_id: 8, display_key: "c", product_id: "12", inventory_batch_id: "502", item_name: "Banana", lot_name: "B-1", sale_date: "2026-12-01", unit: "KG", quantity: 5, gross_total: 250, net_total: 250 },
+  ];
+  const out = lotWiseSalesGroups(rows);
+  // Two lots, each a heading with its own entries under it.
+  const headings = out.filter((row) => row.row_type === "LOT_GROUP");
+  assert.equal(headings.length, 2);
+  assert.deepEqual(headings.map((row) => row.item_name), ["Apple", "Banana"], "products in name order");
+  const apple = headings[0];
+  assert.equal(apple.day_count, 2, "the lot went on two days");
+  assert.equal(apple.invoice_count, 2);
+  assert.equal(apple.gross_total, 1000);
+  assert.deepEqual([...apple.quantity_groups], [["KG", 10]]);
+  // The entries are what he asked to keep, oldest first inside a lot.
+  const appleEntries = out.filter((row) => row.row_type === "LOT_ITEM" && row.lot_name === "A-1");
+  assert.deepEqual(appleEntries.map((row) => row.sale_date), ["2026-12-01", "2026-12-02"]);
+  assert.equal(out[0].row_type, "LOT_GROUP", "a heading opens each lot");
+  assert.equal(out[1].row_type, "LOT_ITEM");
+  assert.equal(out.length, 5, "two headings and three entries, nothing dropped");
+});
+
+test("lot-wise sales keeps the awkward rows instead of quietly selling less", () => {
+  // Every sales-history query joins the lot allocations with LEFT JOIN and falls back to the item's
+  // own quantity, so an older bill can carry a line with no lot. Dropping it would have made this
+  // view sell less than the Item-wise view beside it.
+  const noLot = lotWiseSalesGroups([
+    { sale_id: 1, product_id: "11", item_name: "Apple", sale_date: "2026-12-01", unit: "KG", quantity: 3, net_total: 300 },
+    { sale_id: 2, product_id: "12", item_name: "Banana", sale_date: "2026-12-01", unit: "KG", quantity: 2, net_total: 100 },
+  ]);
+  const headings = noLot.filter((row) => row.row_type === "LOT_GROUP");
+  assert.equal(headings.length, 2, "an unlotted line stays with its own product, not in one bucket");
+  assert.equal(headings[0].lot_name, "", "the caller labels it: No Lot Number");
+
+  // Ids are opaque strings. "004" and 4 are different lots and must never be coerced together.
+  const separate = lotWiseSalesGroups([
+    { sale_id: 1, product_id: "11", inventory_batch_id: "004", item_name: "Apple", sale_date: "2026-12-01", unit: "KG", quantity: 1 },
+    { sale_id: 2, product_id: "11", inventory_batch_id: 4, item_name: "Apple", sale_date: "2026-12-01", unit: "KG", quantity: 1 },
+  ]);
+  assert.equal(separate.filter((row) => row.row_type === "LOT_GROUP").length, 2);
+
+  // A cancelled bill is listed but is no money, as the tiles above the table already treat it.
+  const cancelled = lotWiseSalesGroups([
+    { sale_id: 1, product_id: "11", inventory_batch_id: "501", item_name: "Apple", sale_date: "2026-12-01", unit: "KG", quantity: 5, gross_total: 500, net_total: 500 },
+    { sale_id: 2, product_id: "11", inventory_batch_id: "501", item_name: "Apple", sale_date: "2026-12-02", unit: "KG", quantity: 5, gross_total: 500, net_total: 500, status_label: "Cancelled" },
+  ]);
+  const heading = cancelled.find((row) => row.row_type === "LOT_GROUP");
+  assert.equal(heading.net_total, 500, "the cancelled bill adds no money");
+  assert.deepEqual([...heading.quantity_groups], [["KG", 5]], "and no quantity");
+  assert.equal(heading.item_lines, 2, "but it is still listed");
+
+  // Mixed units stay apart: one summed figure across kg and pieces would be invented.
+  const mixed = lotWiseSalesGroups([
+    { sale_id: 1, product_id: "11", inventory_batch_id: "501", item_name: "Apple", sale_date: "2026-12-01", unit: "KG", quantity: 2 },
+    { sale_id: 2, product_id: "11", inventory_batch_id: "501", item_name: "Apple", sale_date: "2026-12-01", unit: "PIECE", quantity: 3 },
+  ]);
+  assert.deepEqual([...mixed[0].quantity_groups], [["KG", 2], ["PIECE", 3]]);
+
+  assert.deepEqual(lotWiseSalesGroups([]), []);
+  assert.deepEqual(lotWiseSalesGroups(null), []);
+});
+
+test("App.jsx: the Lot-wise option is actually read", () => {
+  const app = readFileSync(new URL("../App.jsx", import.meta.url), "utf8");
+  // The View select has offered "Lot-wise" since it was written and no branch tested for it, so it
+  // silently drew the Item-wise table. This is the assertion that would have caught that.
+  assert.match(app, /<option value="LOT">Lot-wise<\/option>/);
+  assert.match(app, /if \(salesFilters\.viewMode === "LOT"\) \{\s*\n.*\n.*\n.*\n\s*return lotWiseSalesGroups\(/);
+  assert.match(app, /canonicalId: canonicalInventoryId/, "lot ids stay opaque strings");
+  assert.match(app, /if \(row\.row_type === "LOT_GROUP"\) \{/, "and the heading row renders");
+  // A heading is not a sale line: counting it would have doubled the tiles and the discount columns.
+  assert.match(app, /const salesIsGroupHeadingRow = \(row\) => row\.row_type === "CUSTOMER_GROUP" \|\| row\.row_type === "LOT_GROUP";/);
+  assert.doesNotMatch(app, /row\.row_type !== "CUSTOMER_GROUP" && row\.status_label !== "Cancelled"/);
 });

@@ -347,3 +347,57 @@ test("App.jsx: the stock screen's quantity buttons point at the bill", async () 
   // And the row says why, not only the button's tooltip.
   assert.match(app, /\{lotQuantityBillNote\(lot\) && <small className="cell-note">\{lotQuantityBillNote\(lot\)\}<\/small>\}/);
 });
+
+test("the stock list says what it is leaving out, because the opening state leaves plenty out", async () => {
+  const { createStockFilters, stockHiddenLotsNote } = await import("./stockInventory.js");
+
+  // Opening state: sold-out, cancelled and out-of-stock all dropped, and before this the chips said
+  // nothing -- they only ever named what was switched on.
+  const note = stockHiddenLotsNote(createStockFilters());
+  assert.match(note, /^Hiding sold-out, cancelled and out-of-stock lots\./);
+  assert.match(note, /Open filters to include them\./, "and where to change it");
+
+  assert.equal(stockHiddenLotsNote({ ...createStockFilters(), showEmpty: true, status: "ALL" }),
+    "Hiding cancelled lots. Open filters to include them.", "one left is one word, no stray comma");
+  assert.equal(stockHiddenLotsNote({ ...createStockFilters(), showEmpty: true, showInactive: true, status: "ALL" }), "",
+    "nothing hidden, nothing said");
+  // A status that is itself an explicit choice is chipped already, so it is not repeated here.
+  assert.equal(stockHiddenLotsNote({ showEmpty: true, showInactive: true, status: "OUT_OF_STOCK" }), "");
+  assert.equal(stockHiddenLotsNote(null), "Hiding sold-out, cancelled and out-of-stock lots. Open filters to include them.",
+    "a missing filter set is the defaults, not nothing hidden");
+});
+
+test("App.jsx: the stock filters are one panel in named groups, not two buttons", async () => {
+  const { readFileSync } = await import("node:fs");
+  const app = readFileSync(new URL("../App.jsx", import.meta.url), "utf8");
+  // The screen had "Filters (n)" and "More" side by side with the same job split between them.
+  assert.doesNotMatch(app, /setMoreOpen/, "the second disclosure and its state are gone");
+  assert.doesNotMatch(app, /stock-toggle-row/, "and so is its container");
+  assert.match(app, /\{moreFiltersLabel\(activeFilterChips\.length\)\}/, "worded as every other report");
+  // Four named groups across the grid, in reading order.
+  const groups = [...app.matchAll(/<p className="stock-filter-group-label">([^<]+)<\/p>/g)].map((match) => match[1]);
+  assert.deepEqual(groups, ["Stock", "Dates", "Lots", "List"]);
+  // The dropdown comes before the box that searches inside it.
+  assert.ok(app.indexOf('<Field label="Lot">') < app.indexOf('<Field label="Search lots">'));
+  // The audit trail is an action, so it left the filter panel for the button row.
+  assert.match(app, /className="secondary-button compact-button" onClick=\{\(\) => openAudit\(\)\} type="button">Audit trail</);
+  // And what the opening state hides is said without opening anything.
+  assert.match(app, /\{stockHiddenLotsNote\(filters\) && <small className="cell-note no-print">/);
+});
+
+test("App.css: the stock filter panel's own rules do not fight each other", async () => {
+  const { readFileSync } = await import("node:fs");
+  const css = readFileSync(new URL("../App.css", import.meta.url), "utf8");
+  // A group heading spans the whole auto-fit grid.
+  assert.match(css, /\.stock-filter-group-label \{[^}]*grid-column: 1 \/ -1;/);
+  // A checkbox keeps its text beside it: the panel's label grid would have stacked them.
+  assert.match(css, /\.stock-filter-row-secondary > label:not\(\.check-field\) \{/);
+  // `.stock-search-bar` comes later and overrode every one of these on the one element that
+  // carries both classes, so they were dead weight.
+  const sticky = css.slice(css.indexOf(".sticky-report-filters {"));
+  const stickyBlock = sticky.slice(0, sticky.indexOf("}"));
+  assert.match(stickyBlock, /top: calc\(var\(--topbar-height, 0px\) \+ 10px\)/, "the pinned offset stays");
+  for (const dead of ["padding:", "border-radius:", "background:", "backdrop-filter:", "align-items:"]) {
+    assert.ok(!stickyBlock.includes(dead), `.sticky-report-filters should not set ${dead}`);
+  }
+});
