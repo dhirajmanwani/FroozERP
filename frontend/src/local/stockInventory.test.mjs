@@ -300,3 +300,50 @@ test("the Stock Inventory screen reads in the order the owner asked for", () => 
     "order only applies inside a flex container",
   );
 });
+
+test("a lot that came in on a bill is corrected on the bill, not on the stock screen", async () => {
+  const { lotQuantityBill, lotQuantityBillNote, CORRECT_COUNT_NOTE } = await import("./stockInventory.js");
+
+  // The Products side writes `inventory_batches` and never `purchases`, so a quantity corrected
+  // there moved the stock and left the bill stating the old figure and the old money. The owner:
+  // "ek jagah pr sahi krte he toh b purchases me count vhi ka vhi rhta he."
+  assert.deepEqual(lotQuantityBill({ purchase_id: 41, stock_source: "PURCHASE" }), { billId: "41" });
+  // The column defaults to PURCHASE, so a lot with no source recorded is treated as one.
+  assert.deepEqual(lotQuantityBill({ purchase_id: 41 }), { billId: "41" });
+  assert.deepEqual(lotQuantityBill({ purchase_id: "004" }), { billId: "004" }, "ids stay opaque strings");
+
+  // Opening stock has no bill behind it and no supplier owed, so it keeps every control.
+  assert.equal(lotQuantityBill({ purchase_id: 41, stock_source: "OPENING_STOCK" }), null);
+  assert.equal(lotQuantityBill({ stock_source: "PURCHASE" }), null, "and so does a lot with no bill id");
+  assert.equal(lotQuantityBill({}), null);
+  assert.equal(lotQuantityBill(null), null);
+
+  // The note names both honest homes, which took a correction from the owner to get right: his
+  // regular case is goods the supplier over-sent, which he returns -- and a return must take the
+  // money off the bill, not only the stock.
+  const note = lotQuantityBillNote({ purchase_id: 41 });
+  assert.match(note, /purchase bill #41/);
+  // Worded to match `backend/purchaseLotEdit.js`, which has refused this on the edit form since the
+  // rule was written: one rule, one wording, said before the press as well as after it.
+  assert.match(note, /can only be changed on the bill \(Purchases > All purchases > Edit\)/);
+  assert.match(note, /waste entry/, "and spoiled fruit is the other case");
+  assert.match(note, /supplier is still owed/);
+  assert.equal(lotQuantityBillNote({ stock_source: "OPENING_STOCK", purchase_id: 41 }), "", "nothing to say about opening stock");
+
+  assert.match(CORRECT_COUNT_NOTE, /typed in itself/, "what Correct count is left for");
+});
+
+test("App.jsx: the stock screen's quantity buttons point at the bill", async () => {
+  const { readFileSync } = await import("node:fs");
+  const app = readFileSync(new URL("../App.jsx", import.meta.url), "utf8");
+  // Both quantity actions are gone on a bill's lot -- the owner chose removing them over greying
+  // them out, so the screen offers two honest homes and no dead end.
+  assert.match(app, /\{!lotQuantityBillNote\(lot\) && \(\s*<>/);
+  assert.match(app, /openLotAction\("add", lot\)\} type="button">Add quantity</);
+  assert.match(app, /openLotAction\("adjust", lot\)\} title=\{CORRECT_COUNT_NOTE\} type="button">Correct count</);
+  assert.doesNotMatch(app, /title=\{lotQuantityBillNote\(lot\)/, "no tooltip-only explanation for a held button");
+  // Edit stays: the lot's name, size and sale rate are this screen's own, not the bill's.
+  assert.match(app, /onClick=\{\(\) => openLotAction\("edit", lot\)\} type="button">Edit</);
+  // And the row says why, not only the button's tooltip.
+  assert.match(app, /\{lotQuantityBillNote\(lot\) && <small className="cell-note">\{lotQuantityBillNote\(lot\)\}<\/small>\}/);
+});

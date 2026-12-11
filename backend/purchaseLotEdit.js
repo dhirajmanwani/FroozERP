@@ -73,4 +73,29 @@ const billOwnedLotRefusal = (lot, body = {}, options = {}) => {
   };
 };
 
-module.exports = { billOwnedLotChanges, billOwnedLotRefusal, lotHasPurchaseBill };
+/**
+ * The 409 body for changing a bill's lot quantity from the stock screen, in the same words as the
+ * edit refusal above. Never null for a lot that has a bill, so a caller cannot send an empty body.
+ *
+ * `billOwnedLotRefusal` compares the fields a request sends and answers null when nothing the bill
+ * owns would change -- right for an edit form, wrong for "Add quantity" and "Correct count", where
+ * the whole action is a quantity change. Asking it with a figure that happened to match would have
+ * returned null and sent it as the response body.
+ *
+ * The second sentence is the owner's correction, 11 Dec 2026: "kabhi kabhi jo maal zyda aata he vo
+ * return kr dete he." Returning goods the supplier over-sent must take the money off the bill, not
+ * only the stock -- there is no purchase-return route here, so doing it as a count correction left
+ * the bill asking him to pay for fruit he had sent back. Fruit that spoiled is the other case, and
+ * belongs in a waste entry, where the stock goes and the supplier is still owed.
+ */
+const billOwnedQuantityRefusal = (lot) => {
+  if (!lotHasPurchaseBill(lot)) return null;
+  return {
+    code: "LOT_FROM_PURCHASE_BILL",
+    purchase_id: lot.purchase_id,
+    fields: ["quantity"],
+    message: `This lot came from purchase bill #${lot.purchase_id}, so its quantity can only be changed on the bill (Purchases > All purchases > Edit). Then the bill, the supplier's account and the reports change together. If the fruit spoiled or the crate was short and you kept it, record a waste entry instead: the stock goes and the supplier is still owed. Nothing was changed.`,
+  };
+};
+
+module.exports = { billOwnedLotChanges, billOwnedLotRefusal, billOwnedQuantityRefusal, lotHasPurchaseBill };

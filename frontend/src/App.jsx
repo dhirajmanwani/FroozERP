@@ -224,6 +224,8 @@ import {
   createLatestRequestGate,
   createStockFilters,
   findInventoryProduct,
+  CORRECT_COUNT_NOTE,
+  lotQuantityBillNote,
   groupInventoryLotsByProduct,
   inventoryIdsEqual,
   normalizeInventoryAuditResponse,
@@ -12303,10 +12305,22 @@ function App() {
                               <td className="pm-num">{formatOptionalMoney(pickRate(lot.purchase_rate, lot.effective_cost_per_unit), currency)}</td>
                               <td className="pm-num">{formatOptionalMoney(pickRate(lot.temporary_sale_rate, lot.selling_rate), currency)}</td>
                               <td>
+                                {lotQuantityBillNote(lot) && <small className="cell-note">{lotQuantityBillNote(lot)}</small>}
                                 <div className="pm-row-actions">
+                                  {/* A quantity that came in on a bill is the bill's to change: this screen
+                                      writes the stock and never the bill, so correcting it here left the two
+                                      saying different things -- and a return of over-sent goods has to take
+                                      the money off the bill, which this screen cannot do. Both quantity
+                                      buttons are gone for such a lot and the note above the row says where
+                                      the change belongs. Opening stock has no bill and keeps them
+                                      (local/stockInventory.js). */}
                                   <button className="table-action" onClick={() => openLotAction("edit", lot)} type="button">Edit</button>
-                                  <button className="table-action" disabled={lotCancelled} onClick={() => openLotAction("add", lot)} type="button">Add quantity</button>
-                                  <button className="table-action" disabled={lotCancelled} onClick={() => openLotAction("adjust", lot)} type="button">Correct count</button>
+                                  {!lotQuantityBillNote(lot) && (
+                                    <>
+                                      <button className="table-action" disabled={lotCancelled} onClick={() => openLotAction("add", lot)} type="button">Add quantity</button>
+                                      <button className="table-action" disabled={lotCancelled} onClick={() => openLotAction("adjust", lot)} title={CORRECT_COUNT_NOTE} type="button">Correct count</button>
+                                    </>
+                                  )}
                                   <button className="danger-text-button" disabled={lotCancelled} onClick={() => openLotAction("deactivate", lot)} type="button">Deactivate</button>
                                 </div>
                               </td>

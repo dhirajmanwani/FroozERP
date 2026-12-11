@@ -106,7 +106,7 @@ const rebateFormula = require("./rebateFormula");
 const purchaseBillJoin = require("./purchaseBillJoin");
 const supplierDayPayment = require("./supplierDayPayment");
 const purchaseSearch = require("./purchaseSearch");
-const { billOwnedLotRefusal, lotHasPurchaseBill } = require("./purchaseLotEdit");
+const { billOwnedLotRefusal, billOwnedQuantityRefusal, lotHasPurchaseBill } = require("./purchaseLotEdit");
 const partyLinkRules = require("./partyLinks");
 const saleReturnRules = require("./saleReturns");
 const {
@@ -18928,6 +18928,14 @@ const addInventoryLotQuantityHandler = async (req, res) => {
       await client.query("ROLLBACK");
       return res.status(404).json({ message: "Inventory lot not found" });
     }
+    // More of a lot that came in on a bill is more on that bill. `updateInventoryLotHandler` has
+    // refused this since the rule was written (backend/purchaseLotEdit.js); adding quantity and
+    // correcting a count never did, so those two moved the stock and left the bill short -- which is
+    // the split the owner reported. The same rule, not a second copy of it.
+    if (lotHasPurchaseBill(lot)) {
+      await client.query("ROLLBACK");
+      return res.status(409).json(billOwnedQuantityRefusal(lot));
+    }
     const updateResult = await client.query(
       "UPDATE inventory_batches SET purchase_qty = purchase_qty + $1, remaining_qty = remaining_qty + $1, gross_amount = ROUND(((purchase_qty + $1) * purchase_rate)::NUMERIC, 2), net_payable = ROUND(((purchase_qty + $1) * purchase_rate)::NUMERIC, 2) WHERE id = $2 RETURNING *",
       [quantity, lotId]
@@ -19002,6 +19010,19 @@ const adjustInventoryLotHandler = async (req, res) => {
     if (!lot) {
       await client.query("ROLLBACK");
       return res.status(404).json({ message: "Inventory lot not found" });
+    }
+    // A lot that came in on a bill has two honest homes for a count change and this is neither.
+    //
+    // Goods the supplier over-sent and the shop returned belong on the bill, because the money has
+    // to come off it too -- the owner's own case: "kabhi kabhi jo maal zyda aata he vo return kr
+    // dete he." With no purchase-return route here, doing it as a count correction moved the stock
+    // and left the bill asking him to pay for fruit he had sent back. Fruit that spoiled belongs in
+    // a waste entry, where the stock goes and the supplier is still owed.
+    //
+    // Opening stock keeps this: no bill to correct, no supplier owed.
+    if (lotHasPurchaseBill(lot)) {
+      await client.query("ROLLBACK");
+      return res.status(409).json(billOwnedQuantityRefusal(lot));
     }
     const oldBalance = Number(lot.remaining_qty || 0);
     const diff = roundUnitCost(physicalQuantity - oldBalance);
@@ -32275,6 +32296,11 @@ module.exports = {
   // may be called -- the rule `POST /suppliers` and a purchase that brings its supplier with it
   // share -- rather than asserting it twice.
   isUsableSupplierName,
+  // Exported so `purchaseBillRebate.test.js` can pin the one rule that keeps a lot's quantity and
+  // its bill the same figure: a correction on the stock screen is refused and names the bill.
+  updateInventoryLotHandler,
+  addInventoryLotQuantityHandler,
+  adjustInventoryLotHandler,
   // Exported so `wasteEntryCancel.test.js` can record waste and then cancel it against PGlite:
   // the stock going back to the exact lot it came from is the whole claim, and it is not one to
   // take on trust.

@@ -391,3 +391,60 @@ export const withProductUnits = (lots = [], products = []) => {
     return unit ? { ...lot, unit } : lot;
   });
 };
+
+/**
+ * The bill a lot's quantity belongs to, or null when this screen may still change it.
+ *
+ * The owner: "stock ki count correction bht messy he … ek jagah change krne se uski entry sb jagah
+ * change hojaye. aur sb mere hisab se jaha pending bill he vhi correction (edit bill me hona
+ * chahiye)."
+ *
+ * He was right about the cause. The Products side writes `inventory_batches` and never
+ * `purchases`, so a quantity corrected there moved the stock and left the bill stating the old
+ * figure and the old money -- one fact with two numbers, and the bill is the one the supplier is
+ * paid against. A quantity that came from a bill is now corrected on the bill, where the two move
+ * together.
+ *
+ * Opening stock has no bill behind it -- the shop typed it in itself -- so it keeps every control.
+ * `stock_source` says which a lot is, and a lot with no source recorded is treated as a purchase,
+ * matching the column's own default.
+ */
+export const lotQuantityBill = (lot) => {
+  const source = String(lot?.stock_source ?? "PURCHASE").trim().toUpperCase();
+  if (source && source !== "PURCHASE") return null;
+  const billId = canonicalInventoryId(lot?.purchase_id);
+  return billId ? { billId } : null;
+};
+
+/**
+ * Why this lot's quantity cannot be changed here, and where it is changed instead.
+ *
+ * Says the other thing too, because the two get confused and that confusion is the whole complaint:
+ * a bill typed wrong is a bill correction, while fruit that spoiled or a crate that came short is a
+ * loss. The second does not change what the supplier billed, so it is not a bill correction at all.
+ */
+export const lotQuantityBillNote = (lot) => {
+  const bill = lotQuantityBill(lot);
+  if (!bill) return "";
+  return `This lot came from purchase bill #${bill.billId}, so its quantity can only be changed on the bill`
+    + " (Purchases > All purchases > Edit) — whether the figure was typed wrong or the goods went back to"
+    + " the supplier, the money has to come off the bill too."
+    + " If the fruit spoiled or the crate was short and you kept it, record a waste entry instead: the"
+    + " stock goes and the supplier is still owed.";
+};
+
+/**
+ * Why the two notes above say what they say, which took a correction from the owner.
+ *
+ * The first version kept "Correct count" on a bill's lot, reasoning that a physical shortage is not
+ * a billing error. He answered that his regular case is goods the supplier over-sent, which he
+ * returns -- and a return must take the money off the bill as well as the stock. With no
+ * purchase-return route in the software at all, he had been doing it through Correct count, which
+ * moved the stock and left the bill asking him to pay for fruit he had sent back.
+ *
+ * So a bill's lot has two homes for a count change and Correct count is neither. Opening stock
+ * keeps it: there is no bill to correct and no supplier owed.
+ */
+export const CORRECT_COUNT_NOTE =
+  "For stock the shop typed in itself. A lot that came in on a bill is corrected on the bill, or"
+  + " written off as waste.";
