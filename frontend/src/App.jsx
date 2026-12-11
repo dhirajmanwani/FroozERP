@@ -140,6 +140,7 @@ const PENDING_RATE_NOTICE_KEY = "purchases-awaiting-rate";
 import { NEW_SUPPLIER_CHOICE, NEW_SUPPLIER_HINT, canNameNewSupplier, newSupplierNotice, resolvePurchaseSupplier } from "./local/offlineSupplier";
 import { MANDI_TAX_EXEMPT_HINT, MANDI_TAX_EXEMPT_LABEL, mandiTaxApplies, mandiTaxExemptNote, offerMandiTaxChoice } from "./local/mandiTaxChoice";
 import { withProductUnits } from "./local/stockInventory";
+import { salesListParams } from "./local/salesListWindow";
 import { POS_LEAVE_PROMPT, shouldConfirmLeavingPos } from "./local/posLeaveGuard";
 import { POS_TAB_LIMIT, canOpenPosTab, closePosTab, emptyPosBillDraft, finishPosTab, openPosTab, parkPosTabs, parkedPosLineCount, posTabCloseQuestion, posTabLabel, posTabsLineCount, resumePosTabs, switchPosTab } from "./local/posTabs";
 import { canRetireDeviceId, normalizeMachineFingerprint, previousIdsNote, retireDeviceConfirmText, waitingIdsNote } from "./local/deviceBoxes";
@@ -5073,7 +5074,17 @@ function App() {
       (sum, item) => sum + Number(item.quantity || 0) * Number(item.purchase_rate || 0),
       0
     );
-    const mandiTaxAmount = items.reduce((sum, item) => {
+    // What the origin rules say over the fruits actually on this bill -- not over whichever product
+    // happens to be picked in the add-item form, which is what decided it before (11 Dec 2026).
+    const mandiTaxRuleApplies = items.some((item) => {
+      const rule = purchaseRules.mandiTaxRules.find((taxRule) => taxRule.origin_type === (item.origin_type || "LOCAL"));
+      return Number(rule?.tax_percent || 0) > 0;
+    });
+    // The tick, honoured here. It was read only by `purchaseSummary`, which is used for a one-fruit
+    // edit; every ordinary purchase is a cart and priced here, so ticking the box moved no figure on
+    // screen while the saved bill did lose the tax. The owner: "vo kaam b nhi kr rha."
+    const cartMandiTaxCharged = mandiTaxApplies({ ruleApplies: mandiTaxRuleApplies, exempt: purchaseMandiTaxOff });
+    const mandiTaxAmount = !cartMandiTaxCharged ? 0 : items.reduce((sum, item) => {
       const origin = item.origin_type || "LOCAL";
       const rule = purchaseRules.mandiTaxRules.find((taxRule) => taxRule.origin_type === origin);
       return sum + Number(item.quantity || 0) * Number(item.purchase_rate || 0) * Number(rule?.tax_percent || 0) / 100;
@@ -5100,8 +5111,10 @@ function App() {
       itemCount,
       receivedQuantity,
       basicAmount,
-      mandiTaxPercent: "Mixed",
+      mandiTaxPercent: cartMandiTaxCharged ? "Mixed" : 0,
       mandiTaxAmount,
+      // What the rules said before the tick, so the form knows whether to offer one.
+      mandiTaxRuleApplies,
       freightCharges,
       labourCharges,
       otherCharges,
@@ -5122,7 +5135,11 @@ function App() {
   }, [completionLines, editingPurchaseId, expectedPurchaseRate, purchaseBillStatus, purchaseCart, purchaseChargesPriced, purchaseDate, purchaseFreightCharges, purchaseLabourCharges, purchaseManualRebate, purchaseOtherCharges, purchasePaidAmount, purchasePaymentDate, purchaseQuantity, purchaseRateInput, purchaseRules, purchaseType, selectedPurchaseProduct, user?.role]);
 
   // The rebate line under the payment fields (local/purchaseRebate.js).
-  const purchaseRebateDecision = (editingPurchaseId && !completionLines ? purchaseSummary : purchaseCartSummary).rebateDecision;
+  // The summary actually on screen: a one-fruit edit uses `purchaseSummary`, every ordinary cart
+  // purchase uses `purchaseCartSummary`. Named once so the mandi-tax tick, the totals and the
+  // rebate can never be read from different ones.
+  const activePurchaseSummary = editingPurchaseId && !completionLines ? purchaseSummary : purchaseCartSummary;
+  const purchaseRebateDecision = activePurchaseSummary.rebateDecision;
   const purchaseRebateNote = purchaseRebateDecision?.manual
     ? (purchaseRebateDecision.error
       ? { text: purchaseRebateDecision.error.message, isError: true }
@@ -5139,7 +5156,7 @@ function App() {
     if (value === "CASH" && !String(purchasePaidAmount || "").trim()) {
       const paymentDay = purchasePaymentDate || toDateKey(new Date());
       if (!purchasePaymentDate) setPurchasePaymentDate(paymentDay);
-      const billGrossAmount = (editingPurchaseId && !completionLines ? purchaseSummary : purchaseCartSummary).grossAmount;
+      const billGrossAmount = activePurchaseSummary.grossAmount;
       const typed = typedPurchaseRebate(billGrossAmount);
       setPurchasePaidAmount(paidNowDefault(typed && !typed.error
         ? typed.netPayable
@@ -5466,7 +5483,10 @@ function App() {
       ["settings", "/settings", localBundle],
       ["inventory", "/inventory", localSnapshot?.inventory_lots || inventory],
       ["customers", "/customers", localSnapshot?.customers || customers],
-      ["sales", "/sales", localSnapshot?.sales_history || salesHistory],
+      // The one real consumer of this list: other counters' bills, stored on this computer so they
+      // can be opened and printed offline. Bounded to a quarter, because it grows for ever
+      // otherwise and that is what filled Render's bandwidth (local/salesListWindow.js).
+      ["sales", "/sales", localSnapshot?.sales_history || salesHistory, salesListParams()],
       ["duplicateLog", "/product-duplicate-archive-log", { message: localBundle.productDuplicateWarning || "" }],
       ["lotDiscounts", "/lot-discounts", localBundle.lotDiscounts || lotDiscounts],
       ["purchases", "/purchases", localBundle.offlinePurchases || purchases],
@@ -5477,15 +5497,18 @@ function App() {
       ["saleReturns", "/sale-returns", localBundle.offlineSaleReturns || saleReturns],
       ["wasteEntries", "/waste-entries", localBundle.offlineWasteEntries || wasteEntries],
     ];
-    const { values, failures } = await settleNamedRequests(definitions.map(([key, path, fallback]) => ({
+    // A definition may carry its own query as a fourth element; the two below are spelled out here
+    // because they depend on the signed-in user and this device.
+    const { values, failures } = await settleNamedRequests(definitions.map(([key, path, fallback, ownParams]) => ({
       key,
       method: "GET",
       url: `${API_URL}${path}`,
       fallback,
       run: () => axios.get(`${API_URL}${path}`, {
-        params: path === "/settings"
-          ? { user_id: currentUser?.id, device_id: latestDevice.device_id }
-          : path === "/inventory" ? { include_cancelled: true } : undefined,
+        params: ownParams
+          || (path === "/settings"
+            ? { user_id: currentUser?.id, device_id: latestDevice.device_id }
+            : path === "/inventory" ? { include_cancelled: true } : undefined),
       }).then((response) => {
         const value = preserveVerifiedLocalValue(response.data, fallback);
         if (value === fallback && response.data !== fallback) {
@@ -8413,7 +8436,7 @@ function App() {
       setSalesHistory(localRows.map(localSnapshotToInvoice));
       return;
     }
-    const response = await axios.get(`${API_URL}/sales`);
+    const response = await axios.get(`${API_URL}/sales`, { params: salesListParams() });
     setSalesHistory(response.data);
   };
 
@@ -8528,7 +8551,7 @@ function App() {
     if (isTauriRuntime()) return loadDashboardAnalytics(dashboardRange, dashboardCustomRange);
     const requests = await Promise.allSettled([
       axios.get(`${API_URL}/inventory`),
-      axios.get(`${API_URL}/sales`),
+      axios.get(`${API_URL}/sales`, { params: salesListParams() }),
       axios.get(`${API_URL}/dashboard-metrics`, { params: { user_id: user?.id } }),
       axios.get(`${API_URL}/dashboard-analytics`, { params: getDashboardParams() }),
     ]);
@@ -9828,7 +9851,7 @@ function App() {
         return;
       }
       // A "Paid now" bill paid short leaves the rest as supplier outstanding; say so before saving.
-      const savedSummary = editingPurchaseId && !completionLines ? purchaseSummary : purchaseCartSummary;
+      const savedSummary = activePurchaseSummary;
       const shortfall = savedAsPending ? 0 : paidNowShortfall({ purchaseType, paidAmount: purchasePaidAmount, netPayable: savedSummary.netPayable });
       if (shortfall > 0) {
         const keepBalance = await confirmDialog(paidNowShortfallQuestion({ shortfall, supplierName: savedSupplierName, money: (value) => currency.format(value) }));
@@ -12711,20 +12734,31 @@ function App() {
                           <div className="bill-section-head">
                             <h4 id="bill-charges-heading">Charges</h4>
                           </div>
+                          {/* Three money boxes, and nothing else in the row. The mandi-tax tick used
+                              to sit between Freight and Labour, so a checkbox broke a line of
+                              amounts in half; it now has its own line under them (owner, 11 Dec
+                              2026: "bht messy tarike se lagaya he"). */}
                           <div className="bill-field-row">
                             <Field label="Freight (₹)"><input min="0" step="0.01" type="number" value={purchaseFreightCharges} onChange={(event) => setPurchaseFreightCharges(event.target.value)} /></Field>
-                            {/* The origin rules charge local fruit at one rate and imported at
-                                another; this is the shopkeeper's say over this one purchase. Shown
-                                only where a rule would otherwise charge (local/mandiTaxChoice.js). */}
-                            {offerMandiTaxChoice({ ruleApplies: purchaseSummary.mandiTaxRuleApplies }) && (
-                              <label className="check-field" title={MANDI_TAX_EXEMPT_HINT}>
-                                <input checked={purchaseMandiTaxOff} onChange={(event) => setPurchaseMandiTaxOff(event.target.checked)} type="checkbox" />
-                                <span>{MANDI_TAX_EXEMPT_LABEL}</span>
-                              </label>
-                            )}
                             <Field label="Labour (₹)"><input min="0" step="0.01" type="number" value={purchaseLabourCharges} onChange={(event) => setPurchaseLabourCharges(event.target.value)} /></Field>
                             <Field label="Other (₹)"><input min="0" step="0.01" type="number" value={purchaseOtherCharges} onChange={(event) => setPurchaseOtherCharges(event.target.value)} /></Field>
                           </div>
+                          {/* The origin rules charge local fruit at one rate and imported at
+                              another; this is the shopkeeper's say over this one bill. Offered only
+                              where a rule would otherwise charge, and read from the SAME summary the
+                              totals below are drawn from -- it used to ask `purchaseSummary`, which
+                              is the one-fruit edit's, so on an ordinary cart purchase the box could
+                              be shown or hidden on the strength of whichever product happened to be
+                              picked in the add-item form (local/mandiTaxChoice.js). */}
+                          {offerMandiTaxChoice({ ruleApplies: activePurchaseSummary.mandiTaxRuleApplies }) && (
+                            <div className="bill-field-row bill-mandi-tax-row">
+                              <label className="check-field report-check-field" title={MANDI_TAX_EXEMPT_HINT}>
+                                <input checked={purchaseMandiTaxOff} onChange={(event) => setPurchaseMandiTaxOff(event.target.checked)} type="checkbox" />
+                                <span>{MANDI_TAX_EXEMPT_LABEL}</span>
+                              </label>
+                              {purchaseMandiTaxOff && <small className="cell-note">{mandiTaxExemptNote(true)}</small>}
+                            </div>
+                          )}
                           <OtherChargesPanel
                             amountLabel="Rate each (₹)"
                             canTypeAmount
@@ -12780,7 +12814,7 @@ function App() {
                   {/* Totals are the purchase's money; a role recording arrivals only does not see them. */}
                   {!purchasePlan.arrivalOnly && (
                     <aside className="bill-details-aside">
-                      <PurchaseSummary chargeLines={purchaseChargesPriced.lines} purchaseType={purchaseType} summary={editingPurchaseId && !completionLines ? purchaseSummary : purchaseCartSummary} />
+                      <PurchaseSummary chargeLines={purchaseChargesPriced.lines} purchaseType={purchaseType} summary={activePurchaseSummary} />
                     </aside>
                   )}
                 </div>

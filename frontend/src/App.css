@@ -14150,17 +14150,29 @@ td.wrap-cell {
   grid-template-columns: repeat(4, minmax(0, 1fr));
 }
 
-.bill-field-row label,
-.bill-details-main > label {
+/* A checkbox is not one of these: this grid would stack the box above its words, and the width
+   rule below would stretch the box across the column. */
+.bill-field-row label:not(.check-field),
+.bill-details-main > label:not(.check-field) {
   display: grid;
   gap: 6px;
   min-width: 0;
 }
 
-.bill-field-row input,
+.bill-field-row input:not([type="checkbox"]),
 .bill-field-row select {
   width: 100%;
   min-width: 0;
+}
+
+/* The mandi-tax tick, on its own line under the three money boxes rather than wedged between two
+   of them. One column, so the tick and the note that follows it read as one sentence. */
+.bill-mandi-tax-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--space-2, 8px);
+  grid-template-columns: none;
 }
 
 /* The listed charges sit inside the Charges box: a hairline, not a second card. */

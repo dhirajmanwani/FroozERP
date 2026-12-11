@@ -30224,6 +30224,20 @@ app.post("/api/v3/sales", rateLimitSyncRequest, v3WriteAdapter(createSaleHandler
  * Neither: `{ dateFrom: null }`, and the route answers exactly as it always has, every bill of the
  * branch. Anything else is `{ error }`, answered 400, never read as "no window".
  */
+/**
+ * A ceiling on the bill list, whatever window the caller sent (11 Dec 2026).
+ *
+ * The route's own comment has asked callers to send a window since it was written, and for months
+ * none of the three did -- so it returned every bill the branch had ever rung, three times in every
+ * refresh cycle. That is a share of the 5.78 GB that got the shop's cloud suspended for passing
+ * Render's 5 GB bandwidth, and the only share that grows for ever.
+ *
+ * The callers now send one (frontend/src/local/salesListWindow.js), but a limit here is what makes
+ * that permanent: a caller that forgets again, or a new one written later, is bounded by the route
+ * rather than by the author's memory. Ordered newest first, so the cut falls on the oldest bills.
+ */
+const SALES_LIST_MAX_ROWS = 2000;
+
 const salesListWindow = (query = {}, today = saleReturnRules.indiaBusinessDateKey()) => {
   const rawFrom = query.date_from;
   const rawDays = query.days;
@@ -30303,6 +30317,7 @@ app.get("/sales", async (req, res) => {
         ${window.dateFrom ? "AND s.sale_date >= $2::DATE" : ""}
       GROUP BY s.id, c.customer_name
       ORDER BY s.created_at DESC, s.id DESC
+      LIMIT ${SALES_LIST_MAX_ROWS}
     `, values);
 
     return res.json(result.rows);
