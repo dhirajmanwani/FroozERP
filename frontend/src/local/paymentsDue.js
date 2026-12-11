@@ -155,8 +155,16 @@ const amountOf = (value) => {
 const plural = (count, word) => `${count} ${word}${count === 1 ? "" : "s"}`;
 
 /** "(due today)", "(due 10 Sep, 13 days late)" — the timing half of a row. */
-const describeTiming = (dueKey, overdueDays, dateKey) => {
-  if (!dueKey) return "no due date could be read";
+const describeTiming = (dueKey, overdueDays, dateKey, owedDays = null) => {
+  if (!dueKey) {
+    // No due date was ever given, which is the ordinary case in this shop -- and the reason this
+    // list was empty for ever before 11 Dec 2026. Nothing failed to read: the money is simply owed,
+    // and how long is the useful fact. Never called late, because nobody promised a day.
+    if (typeof owedDays === "number" && Number.isInteger(owedDays) && owedDays >= 0) {
+      return owedDays === 0 ? "owed since today" : `owed ${plural(owedDays, "day")}`;
+    }
+    return "no due date could be read";
+  }
   if (overdueDays === 0) return "due today";
   if (overdueDays > 0) return `due ${describeDay(dueKey, dateKey)}, ${plural(overdueDays, "day")} late`;
   return `due ${describeDay(dueKey, dateKey)}`;
@@ -189,8 +197,13 @@ const toRow = (row, kind, dateKey) => {
     || (isCollect ? "a customer with no name on file" : "a supplier with no name on file");
   const dueDate = dayOf(row.due_date);
   const overdueDays = dueDate ? overdueFor(row, dueDate, dateKey) : null;
+  // Days owed on a bill that was never given a due date. Counted by the server from the oldest
+  // unpaid bill's own day; read here rather than recomputed so the popup, the bell and the panel
+  // cannot disagree with it.
+  const sentOwed = row.owed_days;
+  const owedDays = typeof sentOwed === "number" && Number.isInteger(sentOwed) && sentOwed >= 0 ? sentOwed : null;
   const amountText = formatRupees(amount);
-  const timing = describeTiming(dueDate, overdueDays, dateKey);
+  const timing = describeTiming(dueDate, overdueDays, dateKey, owedDays);
   // An amount that did not survive the trip is said as such. It is still a row: a customer who owes
   // does not vanish from the list because one field was unreadable.
   const lineText = isCollect
@@ -206,6 +219,8 @@ const toRow = (row, kind, dateKey) => {
     amountText,
     dueDate,
     overdueDays,
+    owedDays,
+    owedSince: dayOf(row.owed_since),
     source: text(row.source).toUpperCase() || "BILL",
     reminderId: reminderId || null,
     timing,
@@ -547,4 +562,56 @@ export const buildPaymentPlan = ({ payload, failure = "" } = {}) => {
   } catch {
     return unreadable("Payment dates could not be read.");
   }
+};
+
+/**
+ * How long money with no due date is owed before this counter wants to be reminded.
+ *
+ * Seven days by default -- the owner's own answer. The reminder used to speak only about bills that
+ * were given a due date, and he gives none, so it never spoke at all while he was owed money the
+ * whole time. This number is what makes it speak, so a value that is not a number falls back rather
+ * than switching it off again.
+ *
+ * Per device, like the evening reminder's hour: it is about who is standing at this counter.
+ */
+export const OWED_AFTER_DAYS_STORAGE_KEY = "froozerp_collect_owed_after_days";
+export const DEFAULT_OWED_AFTER_DAYS = 7;
+export const OWED_AFTER_DAYS_MAX = 365;
+
+/** A whole number of days between 0 and a year, or the default. Zero means "from the first day". */
+export const normalizeOwedAfterDays = (value) => {
+  const days = Number(value);
+  if (!Number.isFinite(days)) return DEFAULT_OWED_AFTER_DAYS;
+  return Math.min(OWED_AFTER_DAYS_MAX, Math.max(0, Math.round(days)));
+};
+
+export const readOwedAfterDays = (storage) => {
+  try {
+    const stored = storage?.getItem(OWED_AFTER_DAYS_STORAGE_KEY);
+    // Nothing stored is the default, not 0 -- `Number("")` is 0, which would put every rupee owed
+    // on the list from the day it was billed.
+    if (stored === null || stored === undefined || String(stored).trim() === "") return DEFAULT_OWED_AFTER_DAYS;
+    return normalizeOwedAfterDays(stored);
+  } catch {
+    return DEFAULT_OWED_AFTER_DAYS;
+  }
+};
+
+/** Remember it, and return what actually took effect rather than what was typed. */
+export const saveOwedAfterDays = (storage, value) => {
+  const days = String(value ?? "").trim() === "" ? DEFAULT_OWED_AFTER_DAYS : normalizeOwedAfterDays(value);
+  try {
+    storage?.setItem(OWED_AFTER_DAYS_STORAGE_KEY, String(days));
+  } catch {
+    // A per-device convenience; the list still uses the number for this run.
+  }
+  return days;
+};
+
+/** What the setting will do, in words, because "7" alone does not say what happens on day 7. */
+export const owedAfterDaysNote = (value) => {
+  const days = normalizeOwedAfterDays(value);
+  if (days === 0) return "Every customer who owes anything is on the list from the day they were billed.";
+  return `A customer who owes money on a bill with no due date reaches the list once it is ${plural(days, "day")} old.`
+    + " A bill that was given a due date is listed on that date, whatever this says.";
 };

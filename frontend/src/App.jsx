@@ -133,7 +133,7 @@ import { billDateHint, counterQuantityWithUnit, invoiceCloseLabel, lotShortMessa
 import { billStockDateFloorMessage, resolveBillStockDateFloor } from "./local/billStockDateFloor";
 import { ASK_FOR_PRINTER_HINT, ASK_FOR_PRINTER_LABEL, ASK_FOR_PRINTER_STORAGE_KEY, AUTO_PRINT_CLOSE_DELAY_MS, PDF_VIEWER_PRINT_NOTE, pdfViewerPrintNote, printRoute } from "./local/silentPrinting";
 import { offlineWorkMessage, summariseOfflineWork } from "./local/offlineBillLedger";
-import { REMINDER_LAST_SHOWN_KEY, REMINDER_TIME_STORAGE_KEY, normalizeReminderTime, pendingRateMessage, shouldRemindNow, summarisePendingRateEntries } from "./local/pendingRateReminder";
+import { DEFAULT_REMINDER_TIME, REMINDER_LAST_SHOWN_KEY, pendingRateMessage, readReminderTime, reminderTimeNote, saveReminderTime, shouldRemindNow, summarisePendingRateEntries } from "./local/pendingRateReminder";
 
 /** The one standing reminder about rates still to enter; retracted the moment none are. */
 const PENDING_RATE_NOTICE_KEY = "purchases-awaiting-rate";
@@ -224,6 +224,8 @@ import {
   createLatestRequestGate,
   createStockFilters,
   findInventoryProduct,
+  CORRECT_COUNT_NOTE,
+  lotQuantityBillNote,
   groupInventoryLotsByProduct,
   inventoryIdsEqual,
   normalizeInventoryAuditResponse,
@@ -233,6 +235,7 @@ import {
   normalizeLocalInventorySnapshot,
   normalizeStockViewMode,
   paginateLots,
+  stockHiddenLotsNote,
   resolveInventoryPresentation,
   resolveInventoryAuditEndpoint,
   resolveInventoryHydrationPolicy,
@@ -299,7 +302,7 @@ import {
 } from "./local/cloudAvailability";
 import { PURCHASE_FINDER_STATUSES, findPurchaseBills, mergePurchaseRows, purchaseFinderNote, purchaseFinderStatus, wantsPurchaseSearch } from "./local/purchaseFinder";
 import { PURCHASE_ENTRY_KINDS, PURCHASE_PAYMENT_CHOICES, purchaseEntryDestination, unsentLocalPurchases, unsentPurchaseKind } from "./local/purchaseEntryChoices";
-import { PURCHASE_FORM_AFTER_SAVE, completionLinesPayload, completionLinesProblem, groupPurchaseBills, keptLines, lineRemoved, pendingCompletionLines, pendingItemRate, purchaseHistoryAmounts, purchaseFormAfterSave, purchaseItemCounts, purchaseRowNet, supplierDayBillToJoin, toggleLineRemoved } from "./local/purchaseRows";
+import { PURCHASE_FORM_AFTER_SAVE, completionLinesPayload, completionLinesProblem, groupPurchaseBills, keptLines, lineRemoved, pendingCompletionLines, pendingItemRate, purchaseHistoryAmounts, purchaseFormAfterSave, purchaseEditRefusal, purchaseItemCounts, purchaseRowNet, supplierDayBillToJoin, toggleLineRemoved } from "./local/purchaseRows";
 import {
   describeFrostTransportFailure,
   hasCloudSession,
@@ -327,6 +330,7 @@ import {
   normalizeWhatsappNumber,
 } from "./local/frostDuesOutreach";
 import {
+  OWED_AFTER_DAYS_MAX,
   PAYMENTS_DUE_MEMORY_STORAGE_KEY,
   PAYMENTS_DUE_STATUS,
   PAYMENT_KIND,
@@ -339,8 +343,12 @@ import {
   nextPaymentsDueMemory,
   paymentReminderRequest,
   paymentsDueBellItems,
+  normalizeOwedAfterDays,
+  owedAfterDaysNote,
+  readOwedAfterDays,
   readPaymentsDueMemory,
   reminderDraftLinkFields,
+  saveOwedAfterDays,
   resolvePaymentReminderRequest,
   shiftDateKey,
 } from "./local/paymentsDue";
@@ -419,11 +427,11 @@ import { lotBillRows, lotBillSupplierDiffers, lotEditRequest, lotFromPurchaseBil
 import { canOfferPartyLink, combinePartyRows, defaultSetOffAmount, isSetOffPayment, partyBalanceLine, partyBalanceShort, partyBalanceWords, partyLinkCandidates, partyLinkRequest, partyPaymentShortcut, setOffRefusal } from "./local/partyLinks";
 import { PENDING_BILL_MANAGER_NOTE, accountMasterTypeOptions, accountPaymentShortcut, accountTabsFor, allowedPaymentAction, branchesScreenPlan, mayReadReports, canEditAccountRow, canManagePendingPurchaseBills, canSeeCompletedBills, permissionMatrixDraft, defaultAccountMasterType, isRateManagerRole, missingArrivalRateMessage, purchaseEntryPlan, resolveAccountPermissions, resolveModuleAccess } from "./local/rolePermissions";
 import { findPurchaseSupplier, findSaleCustomer, overpaymentWarning, paymentBalancePreview, resolveOutstandingPresentation, supplierLedgerKey } from "./local/accountsPresentation";
-import { describeWasteLots, productStockKeyResolver, wasteEntryProductId, wasteLotChoices } from "./local/wasteStock";
+import { describeWasteLots, productStockKeyResolver, wasteEntryProductId, wasteLotChoices, wasteQuantityRefusal, wasteStockAvailable } from "./local/wasteStock";
 import { UNDRAWN_TRANSFER_ACTION_NOTE, crateAllocationsForApproval, drawableTransferActions, transferActionId, transferItemsForSend } from "./local/distributionWrites";
 import { buildLocalOnlyReportsData, reportFlagsAfterServerLoad, resolveReportAvailability, shouldReloadReportsOnReconnect } from "./local/reportCenterOffline";
 import { UNKNOWN_FIGURE, briefingCardFigure, customerDueCard, formatKnownFigure, insightCardValue, formatChartRupees, pickDashboardMetric, presentSignedFigure, unavailableBriefingNote } from "./local/figurePresentation";
-import { UPI_BANK_PAYMENT_MODES, dayBookVoucherLabel, paymentModeInOut, paymentReportTotals, reportExpensesOrUnknown, reportWasteCostOrUnknown, saleGrossAmount, salePaymentAmountIn, salesCashAfterExpenses, salesHistoryMoneyTotals } from "./local/salesReportTotals";
+import { UPI_BANK_PAYMENT_MODES, dayBookVoucherLabel, lotWiseSalesGroups, paymentModeInOut, paymentReportTotals, reportExpensesOrUnknown, reportWasteCostOrUnknown, saleGrossAmount, salePaymentAmountIn, salesCashAfterExpenses, salesHistoryMoneyTotals } from "./local/salesReportTotals";
 import { checkoutFingerprint, heldApprovalFor, resolveCheckoutRef } from "./local/checkoutRetry";
 import { shouldRefreshAfterSync, shouldSyncAfterLocalSale, shouldSyncAfterPurchaseSave } from "./local/syncRefreshPolicy";
 import { POS_DISCOUNT_REFRESH_MS, keepDiscountListIfSame, shouldRefreshPosDiscounts } from "./local/posDiscountRefresh";
@@ -5176,6 +5184,9 @@ function App() {
     billStatus: purchaseBillStatus,
     purchaseType,
     joinPreview: purchaseJoinPreview,
+    // While the cloud is out of reach the list on screen is this device's own queue, which cannot
+    // say what the day's bills are -- so the line says that rather than promising a new bill.
+    offline: cloudOutOfReach,
   });
   const unsentPurchases = useMemo(() => unsentLocalPurchases(localPurchaseQueue), [localPurchaseQueue]);
   // The finder's search over every purchase (backend/purchaseSearch.js). Offline, or in Local Only,
@@ -5741,7 +5752,9 @@ function App() {
       const todayKey = toDateKey(now);
       if (!shouldRemindNow({
         now,
-        reminderTime: normalizeReminderTime(readStored(REMINDER_TIME_STORAGE_KEY)),
+        // Read on every check rather than once, so changing the time in Settings takes effect
+        // within the minute instead of at the next restart.
+        reminderTime: readReminderTime(reminderStorage()),
         lastShownOn: readStored(REMINDER_LAST_SHOWN_KEY),
         pendingCount: pendingRateSummary.count,
       })) return;
@@ -6074,7 +6087,14 @@ function App() {
     const dateKey = localDateKey(new Date());
     try {
       const response = await axios.get(`${API_URL}/api/ai/payments-due`, {
-        params: { user_id: user?.id, device_id: deviceInfo?.device_id, date: dateKey },
+        params: {
+          user_id: user?.id,
+          device_id: deviceInfo?.device_id,
+          date: dateKey,
+          // How long money with no due date is owed before it is worth chasing. Read fresh on every
+          // load, so changing it in Settings takes effect on the next read rather than at restart.
+          owed_after_days: readOwedAfterDays(reminderStorage()),
+        },
         timeout: 15000,
       });
       setPaymentsDue({ payload: response.data || null, error: "", read: true, skipped: false, dateKey });
@@ -12286,10 +12306,22 @@ function App() {
                               <td className="pm-num">{formatOptionalMoney(pickRate(lot.purchase_rate, lot.effective_cost_per_unit), currency)}</td>
                               <td className="pm-num">{formatOptionalMoney(pickRate(lot.temporary_sale_rate, lot.selling_rate), currency)}</td>
                               <td>
+                                {lotQuantityBillNote(lot) && <small className="cell-note">{lotQuantityBillNote(lot)}</small>}
                                 <div className="pm-row-actions">
+                                  {/* A quantity that came in on a bill is the bill's to change: this screen
+                                      writes the stock and never the bill, so correcting it here left the two
+                                      saying different things -- and a return of over-sent goods has to take
+                                      the money off the bill, which this screen cannot do. Both quantity
+                                      buttons are gone for such a lot and the note above the row says where
+                                      the change belongs. Opening stock has no bill and keeps them
+                                      (local/stockInventory.js). */}
                                   <button className="table-action" onClick={() => openLotAction("edit", lot)} type="button">Edit</button>
-                                  <button className="table-action" disabled={lotCancelled} onClick={() => openLotAction("add", lot)} type="button">Add quantity</button>
-                                  <button className="table-action" disabled={lotCancelled} onClick={() => openLotAction("adjust", lot)} type="button">Correct count</button>
+                                  {!lotQuantityBillNote(lot) && (
+                                    <>
+                                      <button className="table-action" disabled={lotCancelled} onClick={() => openLotAction("add", lot)} type="button">Add quantity</button>
+                                      <button className="table-action" disabled={lotCancelled} onClick={() => openLotAction("adjust", lot)} title={CORRECT_COUNT_NOTE} type="button">Correct count</button>
+                                    </>
+                                  )}
                                   <button className="danger-text-button" disabled={lotCancelled} onClick={() => openLotAction("deactivate", lot)} type="button">Deactivate</button>
                                 </div>
                               </td>
@@ -12458,8 +12490,11 @@ function App() {
                       // per fruit, and one fruit can be taken off it (local/purchaseRows.js). A
                       // pending arrival with several fruits is corrected through Complete bill.
                       const itemCount = amendmentItemCounts.get(canonicalInventoryId(purchase.id)) || 1;
-                      const pendingSeveral = itemCount > 1 && purchase.purchase_bill_status === "BILL_PENDING";
-                      const changeBlock = pendingSeveral ? PENDING_SEVERAL_FRUITS_NOTE : "";
+                      // Every reason a bill cannot be corrected, in one place
+                      // (local/purchaseRows.js): cancelled, a pending arrival carrying several
+                      // fruits, and a payment in Accounts against it. A cancelled bill used to go
+                      // grey here with no note and no tooltip at all.
+                      const changeBlock = purchaseEditRefusal(purchase, { itemCount });
                       const rowNet = purchaseRowNet(purchase, itemCount);
                       // The lot as staff named it; the internal batch code is not shown.
                       const lotWords = [purchase.lot_name || purchase.item_lot_name, purchase.lot_size || purchase.item_lot_size].filter(Boolean).join(" / ");
@@ -12475,13 +12510,13 @@ function App() {
                           {/* Edit, complete and cancel are Owner/Admin on the server (requireRateManager). */}
                           {canManagePendingPurchaseBills(user.role) ? (
                             <div className="button-row table-actions-row">
-                              <button className="table-action" disabled={purchase.purchase_status === "CANCELLED" || Boolean(changeBlock)} onClick={() => editPurchase(purchase)} title={changeBlock || undefined}>{itemCount > 1 ? "Edit bill" : "Edit"}</button>
+                              <button className="table-action" disabled={Boolean(changeBlock)} onClick={() => editPurchase(purchase)} title={changeBlock || undefined}>{itemCount > 1 ? "Edit bill" : "Edit"}</button>
                               {purchase.purchase_bill_status === "BILL_PENDING" && <button className="primary-button compact-button" disabled={purchase.purchase_status === "CANCELLED"} onClick={() => completePendingPurchase(purchase)}>Bill received</button>}
                               {itemCount > 1 && <button aria-label={`Cancel only ${purchase.product_name || "this fruit"} on bill #${purchase.id}`} className="danger-text-button" disabled={purchase.purchase_status === "CANCELLED"} onClick={() => cancelPurchaseFruit(purchase)} title="The other fruits stay on the bill">Cancel this fruit</button>}
                               <button className="danger-text-button" disabled={purchase.purchase_status === "CANCELLED"} onClick={() => cancelPurchase(purchase)}>{itemCount > 1 ? "Cancel whole bill" : "Cancel"}</button>
                             </div>
                           ) : <small className="cell-note">Only the Owner or an Admin can edit, complete or cancel a purchase.</small>}
-                          {changeBlock && purchase.purchase_status !== "CANCELLED" && <small className="cell-note">{changeBlock}</small>}
+                          {changeBlock && <small className="cell-note">{changeBlock}</small>}
                         </td>
                       </tr>
                       );
@@ -12833,6 +12868,8 @@ function App() {
               entries={wasteEntries}
               inventory={inventory}
               loadState={wasteLoad}
+              // The shop's own weighing-scale switch, the same one POS reads: one switch, not two.
+              scaleEnabled={settingsData.posSettings?.enable_weighing_scale === true}
               onReload={async () => {
                 await Promise.all([loadWasteEntries(), loadDashboardData()]);
               }}
@@ -17098,7 +17135,6 @@ const matchesPendingBillSearch = (values, search) => {
 
 // A pending arrival with several fruits is corrected through Complete bill (a rate, quantity or
 // Take off per fruit); Edit is for a bill that is complete.
-const PENDING_SEVERAL_FRUITS_NOTE = "Use Bill received to correct each fruit or take one off.";
 
 const CUSTOMER_PAYMENT_MODES = Object.freeze([["CASH", "Cash"], ["UPI", "UPI"], ["CARD", "Card"], ["BANK_TRANSFER", "Bank transfer"]]);
 
@@ -17249,7 +17285,7 @@ function PurchaseFinder({
         {bills.slice(0, shown).map((bill) => {
           const pending = bill.status === "PENDING";
           const cancelled = bill.status === "CANCELLED";
-          const changeBlock = bill.itemCount > 1 && pending ? PENDING_SEVERAL_FRUITS_NOTE : "";
+          const changeBlock = purchaseEditRefusal(bill, { itemCount: bill.itemCount });
           return (
             <tr className={cancelled ? "is-cancelled" : undefined} key={bill.key}>
               <td>
@@ -17271,7 +17307,11 @@ function PurchaseFinder({
               </td>
               <td>
                 <div className="button-row table-actions-row">
-                  {!pending && <button className="table-action" onClick={() => setViewingBill(bill)} type="button">View bill</button>}
+                  {/* A pending arrival is viewable too (11 Dec 2026). The owner: "bill view b
+                      hona chahiye ek sheet pr a4 size jesa. chahe pending ho." The goods are in
+                      the shop, so there is a bill to look at; it simply has no rates yet, and the
+                      sheet says so instead of drawing zeros. */}
+                  <button className="table-action" onClick={() => setViewingBill(bill)} type="button">View bill</button>
                   {canManage && pending && <button className="primary-button compact-button" onClick={() => act(onComplete, bill)} type="button">Bill received</button>}
                   {canManage && !cancelled && <button className="table-action" disabled={Boolean(changeBlock)} onClick={() => act(onEdit, bill)} title={changeBlock || undefined} type="button">{bill.itemCount > 1 ? "Edit bill" : "Edit"}</button>}
                   {canManage && !cancelled && <button className="table-action" onClick={() => act(onAddItem, bill)} type="button">Add item</button>}
@@ -20918,6 +20958,7 @@ function ReportsModule({ accounts = [], loadPackingStock = null, canCancelSales,
           sale_id: row.id,
           item_id: item.id,
           sale_item_id: item.sale_item_id || item.id,
+          product_id: item.product_id,
           inventory_batch_id: item.inventory_batch_id,
           display_key: `sale-${row.id}-item-${item.id || index}-lot-${item.inventory_batch_id || "fifo"}-${index}`,
           item_name: item.product_name || "Item",
@@ -21025,10 +21066,22 @@ function ReportsModule({ accounts = [], loadPackingStock = null, canCancelSales,
         };
       });
     }
+    if (salesFilters.viewMode === "LOT") {
+      // One group per (product, lot) with its own sale lines under it, in date order
+      // (local/salesReportTotals.js). The select has offered "Lot-wise" since it was written and
+      // nothing read it, so it drew the Item-wise table instead.
+      return lotWiseSalesGroups(filteredSalesHistoryRows.flatMap(buildItemRows), {
+        canonicalId: canonicalInventoryId,
+        dayKey: (row) => toDateKey(row.sale_date),
+        unitOf: normalizeSaleUnit,
+        isCancelled: (row) => row.status_label === "Cancelled",
+      });
+    }
     return filteredSalesHistoryRows.flatMap(buildItemRows);
   })();
-  const salesHasItemDiscount = salesHistoryRows.some((row) => row.row_type !== "CUSTOMER_GROUP" && Number(row.item_discount_total || 0) > 0);
-  const salesHasBillDiscount = salesHistoryRows.some((row) => row.row_type !== "CUSTOMER_GROUP" && Number(row.bill_discount_total || 0) > 0);
+  const salesIsGroupHeadingRow = (row) => row.row_type === "CUSTOMER_GROUP" || row.row_type === "LOT_GROUP";
+  const salesHasItemDiscount = salesHistoryRows.some((row) => !salesIsGroupHeadingRow(row) && Number(row.item_discount_total || 0) > 0);
+  const salesHasBillDiscount = salesHistoryRows.some((row) => !salesIsGroupHeadingRow(row) && Number(row.bill_discount_total || 0) > 0);
   const salesHistoryHeaders = (() => {
     if (salesFilters.viewMode === "CUSTOMER") {
       return [
@@ -21341,7 +21394,7 @@ function ReportsModule({ accounts = [], loadPackingStock = null, canCancelSales,
       title: "Sales History",
       rows: salesHistoryRows,
       summary: (rows) => {
-        const activeRows = rows.filter((row) => row.row_type !== "CUSTOMER_GROUP" && row.status_label !== "Cancelled");
+        const activeRows = rows.filter((row) => !salesIsGroupHeadingRow(row) && row.status_label !== "Cancelled");
         const activeInvoices = filteredSalesHistoryRows.filter((row) => saleStatusLabel(row) !== "Cancelled");
         const invoiceCount = new Set(activeInvoices.map((row) => row.id)).size;
         const itemLineCount = activeRows.reduce((sum, row) => sum + (row.item_rows?.length || 1), 0);
@@ -21360,6 +21413,7 @@ function ReportsModule({ accounts = [], loadPackingStock = null, canCancelSales,
             : [["Cash expenses", money(afterExpenses.cashExpenses)], ["Cash after expenses", money(afterExpenses.cashAfter), true]];
         return [
           ["Total Quantity", combineSaleQuantityGroups(activeRows), true],
+          ...(salesFilters.viewMode === "LOT" ? [["Lots", number(rows.filter((row) => row.row_type === "LOT_GROUP").length)]] : []),
           ["Invoices", invoiceCount],
           ["Item Lines", number(itemLineCount)],
           ["Cash from sales", money(totalCash)],
@@ -21386,6 +21440,24 @@ function ReportsModule({ accounts = [], loadPackingStock = null, canCancelSales,
                   <span>Cash {money(row.cash_total)}</span>
                   <span>UPI/Bank {money(row.upi_bank_total)}</span>
                   {Number(row.credit_total || 0) > 0 && <span>Credit {money(row.credit_total)}</span>}
+                </div>
+              </td>
+            </tr>
+          );
+        }
+        if (row.row_type === "LOT_GROUP") {
+          const lotLabel = [row.lot_name || "No Lot Number", row.lot_size].filter(Boolean).join(" / ");
+          return (
+            <tr className="date-total-row customer-sales-group-row" key={row.display_key}>
+              <td colSpan={salesHistoryHeaders.length}>
+                <div className="customer-sales-group-summary">
+                  <strong>{row.item_name}</strong>
+                  <span>{lotLabel}</span>
+                  <span>{row.day_count} day{row.day_count === 1 ? "" : "s"}</span>
+                  <span>{row.invoice_count} bill{row.invoice_count === 1 ? "" : "s"}</span>
+                  <span>{formatSaleQuantityGroups(row.quantity_groups) || MISSING_VALUE}</span>
+                  <span>Gross {money(row.gross_total)}</span>
+                  <span>Net {money(row.net_total)}</span>
                 </div>
               </td>
             </tr>
@@ -22791,7 +22863,6 @@ export function StockInventoryReport({ auditEndpoint, auditUnavailableMessage = 
   const [sortBy, setSortBy] = useState("PRODUCT_ASC");
   const [pageSize, setPageSize] = useState(50);
   const [filtersOpen, setFiltersOpen] = useState(false);
-  const [moreOpen, setMoreOpen] = useState(false);
   const [expandedProductId, setExpandedProductId] = useState("");
   const [auditRows, setAuditRows] = useState([]);
   const [auditLoading, setAuditLoading] = useState(false);
@@ -23203,21 +23274,22 @@ export function StockInventoryReport({ auditEndpoint, auditUnavailableMessage = 
             <option value="LOT">By lot</option>
           </select>
           <div className="stock-filter-actions">
+            {/* One button, not two. The screen had "Filters (n)" and "More" side by side, with
+                eleven controls behind the first and two checkboxes plus an action behind the
+                second, so the same job was in two places and neither said what was in it: "more
+                filters pr ekdum bikhri hui chize aa rhi he" (owner, 11 Dec 2026). Worded by
+                `moreFiltersLabel`, so it reads as it does on every other report he opens. */}
             <button
               aria-expanded={filtersOpen}
               className={filtersOpen ? "secondary-button stock-disclosure-button is-open" : "secondary-button stock-disclosure-button"}
               onClick={() => setFiltersOpen((open) => !open)}
+              type="button"
             >
-              {activeFilterChips.length > 0 ? "Filters (" + activeFilterChips.length + ")" : "Filters"}
+              {moreFiltersLabel(activeFilterChips.length)}
             </button>
-            <button
-              aria-expanded={moreOpen}
-              className={moreOpen ? "secondary-button stock-disclosure-button is-open" : "secondary-button stock-disclosure-button"}
-              onClick={() => setMoreOpen((open) => !open)}
-            >
-              More
-            </button>
-            {activeFilterChips.length > 0 && <button className="secondary-button stock-clear-button" onClick={clearFilters}>Clear filters</button>}
+            {activeFilterChips.length > 0 && <button className="secondary-button stock-clear-button" onClick={clearFilters} type="button">Clear filters</button>}
+            {/* An action, not a filter: it was the last thing inside the filter panel. */}
+            <button className="secondary-button compact-button" onClick={() => openAudit()} type="button">Audit trail</button>
           </div>
         </div>
         {/* Every effective filter stays named here, pinned with the search, even while the panel below is collapsed. */}
@@ -23226,6 +23298,9 @@ export function StockInventoryReport({ auditEndpoint, auditUnavailableMessage = 
             {activeFilterChips.map(([key, label]) => <button className="filter-chip" key={key} onClick={() => clearActiveFilter(key)}>{label} x</button>)}
           </div>
         )}
+        {/* The chips name what is switched on; this names what the opening state leaves out, which
+            nothing said before (local/stockInventory.js). */}
+        {stockHiddenLotsNote(filters) && <small className="cell-note no-print">{stockHiddenLotsNote(filters)}</small>}
       </div>
       <div className="stock-inventory-toolbar no-print">
         <div className="quick-filter-row no-print">
@@ -23246,8 +23321,16 @@ export function StockInventoryReport({ auditEndpoint, auditUnavailableMessage = 
           <button className="filter-chip" onClick={() => setFilters({ ...filters, origin: "LOCAL" })}>Local</button>
           <button className="filter-chip" onClick={() => { setSortBy("UPDATED_NEW"); setFilters({ ...filters, dateType: "MOVEMENT" }); }}>Recently updated</button>
         </div>
+        {/* One panel in four plain groups -- what stock, which dates, which lot, how the list is
+            shown -- instead of thirteen equal boxes in one undifferentiated grid, which is what
+            read as scattered. Every label is sentence case, every control is a `Field` with its
+            label above it, and the two checkboxes that lived behind the second button are now the
+            last of the list group where they belong. Order within a group matters: the Lot dropdown
+            comes before the box that searches inside it, and both are dead until a product is
+            picked. */}
         {filtersOpen && (
           <div className="stock-filter-row stock-filter-row-secondary">
+            <p className="stock-filter-group-label">Stock</p>
             <Field label="Category">
               <select value={filters.category} onChange={(event) => setFilters({ ...filters, category: event.target.value })}>
                 <option value="">All categories</option>
@@ -23270,32 +23353,24 @@ export function StockInventoryReport({ auditEndpoint, auditUnavailableMessage = 
             <Field label="Status">
               <select value={filters.status} onChange={(event) => setFilters({ ...filters, status: event.target.value })}>
                 <option value="ALL">All</option>
-                <option value="IN_STOCK">In Stock</option>
-                <option value="LOW_STOCK">Low Stock</option>
-                <option value="OUT_OF_STOCK">Out of Stock</option>
-                <option value="NEGATIVE">Negative Stock</option>
+                <option value="IN_STOCK">In stock</option>
+                <option value="LOW_STOCK">Low stock</option>
+                <option value="OUT_OF_STOCK">Out of stock</option>
+                <option value="NEGATIVE">Negative stock</option>
                 <option value="CONFLICT">Conflict</option>
               </select>
             </Field>
-            <Field label="Date Type">
+            <p className="stock-filter-group-label">Dates</p>
+            <Field label="Date type">
               <select value={filters.dateType} onChange={(event) => setFilters({ ...filters, dateType: event.target.value })}>
-                <option value="ARRIVAL">Arrival Date</option>
-                <option value="BILL">Purchase Bill Date</option>
-                <option value="MOVEMENT">Last Stock Movement Date</option>
+                <option value="ARRIVAL">Arrival date</option>
+                <option value="BILL">Purchase bill date</option>
+                <option value="MOVEMENT">Last stock movement date</option>
               </select>
             </Field>
-            <Field label="Date From"><input type="date" value={filters.date_from} onChange={(event) => setFilters({ ...filters, date_from: event.target.value })} /></Field>
-            <Field label="Date To"><input type="date" value={filters.date_to} onChange={(event) => setFilters({ ...filters, date_to: event.target.value })} /></Field>
-            {/* Two fields of their own, so they line up with the rest of the row instead of one
-                double-height box that pushed its label above the others. */}
-            <Field label="Search lots">
-              <input
-                disabled={!filters.product}
-                placeholder={filters.product ? "Lot no., date, stock or rate" : "Pick product first"}
-                value={filters.lotSearch}
-                onChange={(event) => setFilters({ ...filters, lotSearch: event.target.value })}
-              />
-            </Field>
+            <Field label="Date from"><input type="date" value={filters.date_from} onChange={(event) => setFilters({ ...filters, date_from: event.target.value })} /></Field>
+            <Field label="Date to"><input type="date" value={filters.date_to} onChange={(event) => setFilters({ ...filters, date_to: event.target.value })} /></Field>
+            <p className="stock-filter-group-label">Lots</p>
             <Field label="Lot">
               <select
                 disabled={!filters.product}
@@ -23307,18 +23382,29 @@ export function StockInventoryReport({ auditEndpoint, auditUnavailableMessage = 
                 {lotOptions.map(([id, name]) => <option key={id} value={id}>{name}</option>)}
               </select>
             </Field>
-            <Field label="Sort By">
+            {/* Two fields of their own, so they line up with the rest of the row instead of one
+                double-height box that pushed its label above the others. */}
+            <Field label="Search lots">
+              <input
+                disabled={!filters.product}
+                placeholder={filters.product ? "Lot no., date, stock or rate" : "Pick product first"}
+                value={filters.lotSearch}
+                onChange={(event) => setFilters({ ...filters, lotSearch: event.target.value })}
+              />
+            </Field>
+            <p className="stock-filter-group-label">List</p>
+            <Field label="Sort by">
               <select value={sortBy} onChange={(event) => setSortBy(event.target.value)}>
-                <option value="PRODUCT_ASC">Product Name</option>
-                <option value="LOT_ASC">Lot Number</option>
-                <option value="ARRIVAL_OLD">Arrival Date - Oldest</option>
-                <option value="ARRIVAL_NEW">Arrival Date - Newest</option>
-                <option value="STOCK_HIGH">Available Stock - High</option>
-                <option value="STOCK_LOW">Available Stock - Low</option>
-                <option value="RATE_HIGH">Sale Rate - High</option>
-                <option value="RATE_LOW">Sale Rate - Low</option>
+                <option value="PRODUCT_ASC">Product name</option>
+                <option value="LOT_ASC">Lot number</option>
+                <option value="ARRIVAL_OLD">Arrival date - oldest</option>
+                <option value="ARRIVAL_NEW">Arrival date - newest</option>
+                <option value="STOCK_HIGH">Available stock - high</option>
+                <option value="STOCK_LOW">Available stock - low</option>
+                <option value="RATE_HIGH">Sale rate - high</option>
+                <option value="RATE_LOW">Sale rate - low</option>
                 <option value="SUPPLIER_ASC">Supplier</option>
-                <option value="UPDATED_NEW">Last Updated</option>
+                <option value="UPDATED_NEW">Last updated</option>
               </select>
             </Field>
             <Field label="Rows">
@@ -23329,13 +23415,8 @@ export function StockInventoryReport({ auditEndpoint, auditUnavailableMessage = 
                 <option value="0">All</option>
               </select>
             </Field>
-          </div>
-        )}
-        {moreOpen && (
-          <div className="stock-toggle-row">
-            <label className="check-field report-check-field"><input checked={filters.showEmpty} type="checkbox" onChange={(event) => setFilters({ ...filters, showEmpty: event.target.checked })} /><span>Show Empty Lots</span></label>
-            <label className="check-field report-check-field"><input checked={filters.showInactive} type="checkbox" onChange={(event) => setFilters({ ...filters, showInactive: event.target.checked })} /><span>Show Inactive / Cancelled Lots</span></label>
-            <button className="secondary-button compact-button" onClick={() => openAudit()}>View Audit Trail</button>
+            <label className="check-field report-check-field"><input checked={filters.showEmpty} type="checkbox" onChange={(event) => setFilters({ ...filters, showEmpty: event.target.checked })} /><span>Show sold-out lots</span></label>
+            <label className="check-field report-check-field"><input checked={filters.showInactive} type="checkbox" onChange={(event) => setFilters({ ...filters, showInactive: event.target.checked })} /><span>Show cancelled lots</span></label>
           </div>
         )}
       </div>
@@ -23757,7 +23838,7 @@ const returnInvoiceLabel = (sale) => returnInvoiceOptionLabel(sale, {
   formatMoney: (amount) => currency.format(amount),
 });
 
-function WasteManagementModule({ entries, inventory, loadState = { status: "idle", message: "" }, onReload, products, user }) {
+function WasteManagementModule({ entries, inventory, loadState = { status: "idle", message: "" }, onReload, products, scaleEnabled = false, user }) {
   const loadFailed = loadState.status === "failed";
   const [draft, setDraft] = useState({
     product_id: "",
@@ -23768,6 +23849,45 @@ function WasteManagementModule({ entries, inventory, loadState = { status: "idle
     waste_date: toDateKey(new Date()),
     remarks: "",
   });
+  // Cancelling an entry (11 Dec 2026). A waste entry takes stock out the moment it is saved and
+  // there was no way back, so a mistyped quantity made the shop's stock wrong for ever. The reason
+  // is asked for in the row itself rather than through a browser prompt, which the desktop shell
+  // can refuse to show. Nothing is cancelled until Confirm.
+  const [cancelId, setCancelId] = useState(null);
+  const [cancelReason, setCancelReason] = useState("");
+  const [cancelBusy, setCancelBusy] = useState(false);
+  const askToCancel = (entry) => {
+    setCancelId(entry.id);
+    setCancelReason("");
+    clearWasteNotice();
+  };
+  const keepEntry = () => {
+    setCancelId(null);
+    setCancelReason("");
+  };
+  const confirmCancel = async (entry) => {
+    const reason = String(cancelReason || "").trim();
+    if (!reason) {
+      showWasteNotice(errorNotice("Say why this entry is being cancelled."));
+      return;
+    }
+    setCancelBusy(true);
+    try {
+      const write = createOperationalWrite(user, { reason });
+      await axios.post(`${API_URL}/api/v3/waste-entries/${entry.id}/cancel`, write.body, write.config);
+      keepEntry();
+      const words = `${formatQuantityWithUnit(entry.quantity, entry.unit)} of ${entry.product_name || "the product"}`;
+      const refresh = await onReload().then(() => "", (error) => getErrorMessage(error, "the list did not refresh"));
+      const done = `${words} is no longer counted as waste. The stock is back on its lot.`;
+      showWasteNotice(refresh ? warningNotice(`${done} But ${refresh}; press Try again on the register.`) : successNotice(done));
+    } catch (error) {
+      // The server refuses rather than restoring a guess when the lot trail is missing, does not add
+      // up, or the lot was cancelled since -- so its message is the useful one.
+      showWasteNotice(errorNotice(getErrorMessage(error, "The waste entry could not be cancelled. Nothing was changed.")));
+    } finally {
+      setCancelBusy(false);
+    }
+  };
   // Keyed and read with the canonical id on both sides. It used to be `Number()` on both, which
   // folds "004" into 4 and turns a non-numeric id into NaN, so a product could show another's stock
   // or none at all. A lot may name its product by the other form of id ("12" against the snapshot's
@@ -23792,8 +23912,38 @@ function WasteManagementModule({ entries, inventory, loadState = { status: "idle
   const [wasteNotice, showWasteNotice, clearWasteNotice] = useSaveNotice();
   const wasteProducts = products.filter((product) => product.active !== false);
   const draftProduct = wasteProducts.find((product) => String(product.id) === String(draft.product_id)) || null;
+  // The weighing scale on the waste screen (11 Dec 2026). The owner: "uspr weight machine b
+  // integrated nahi he" -- the machinery was all there (local/weighingScale.js,
+  // src-tauri/src/weighing_scale.rs) and wired to POS only, so damaged fruit was weighed on the
+  // counter and then typed in here by hand.
+  //
+  // Polled only while it can be of use: the shop's switch on, and a product sold by weight chosen.
+  // Anything else and the 250ms loop would run for nothing.
+  const weighable = scaleEnabled && isWeighedUnit(draftProduct?.unit);
+  const scale = useWeighingScale(weighable);
+  // The steady weight already taken, so one weighing is not read twice. Cleared when the product
+  // changes, because a weight belongs to the fruit it was taken for.
+  const [takenReading, setTakenReading] = useState(null);
+  const scaleQuantity = scaleQuantityFor(draftProduct?.unit, scale, takenReading);
+  const takeWeight = () => {
+    if (scaleQuantity === null) return;
+    setTakenReading(scale.readingId);
+    setDraft((current) => ({ ...current, quantity: String(scaleQuantity) }));
+    showWasteNotice(successNotice(`${formatKg(scaleQuantity)} taken from the scale.`));
+  };
   // The chosen product's lots with stock, oldest first (local/wasteStock.js).
   const draftLots = wasteLotChoices({ inventory, products, productId: draft.product_id, unit: draftProduct?.unit });
+  // How much can still be written off, and why this figure cannot (local/wasteStock.js). The owner:
+  // "manually kitna b waste daal paa rha he, jitna stock me he b nahi." The server always refused
+  // it and nothing wrong was ever saved -- but the form took any number and only objected after the
+  // press, which at a counter is the same complaint.
+  const wasteAvailable = wasteStockAvailable(draftLots, draft.inventory_batch_id);
+  const wasteRefusal = wasteQuantityRefusal({
+    quantity: draft.quantity,
+    available: wasteAvailable,
+    unit: draftProduct?.unit,
+    lotChosen: Boolean(draft.inventory_batch_id),
+  });
   // One save at a time: a double click used to record the same waste twice and take the stock twice.
   const [wasteSaving, runWasteSave] = useSaveInFlight();
   const saveWaste = () => runWasteSave(async () => {
@@ -23806,6 +23956,14 @@ function WasteManagementModule({ entries, inventory, loadState = { status: "idle
     }
     if (!(Number(draft.quantity) > 0)) {
       showWasteNotice(errorNotice("Enter the quantity wasted.", "waste-quantity"));
+      focusField("waste-quantity", { scroll: false });
+      return;
+    }
+    // More than there is. The server refuses this too and always has; said here so it is said
+    // before the press. Nothing is refused on a figure this device does not know
+    // (local/wasteStock.js returns null, and the refusal is then "").
+    if (wasteRefusal) {
+      showWasteNotice(errorNotice(wasteRefusal, "waste-quantity"));
       focusField("waste-quantity", { scroll: false });
       return;
     }
@@ -23838,7 +23996,7 @@ function WasteManagementModule({ entries, inventory, loadState = { status: "idle
       <ModuleCard eyebrow="Record waste" title="Fruit taken off the shelf" onChange={clearWasteNotice} subtitle="Daagi, sampling, personal use or anything else. Stock goes down straight away, from the lot you choose (oldest lot first when none is chosen).">
         <div className="form-grid supplier-form-grid">
           <Field label={<RequiredLabel>Product</RequiredLabel>}>
-            <select autoFocus id="waste-product" value={draft.product_id} onChange={(event) => setDraft({ ...draft, product_id: event.target.value, inventory_batch_id: "" })}>
+            <select autoFocus id="waste-product" value={draft.product_id} onChange={(event) => { setTakenReading(null); setDraft({ ...draft, product_id: event.target.value, inventory_batch_id: "" }); }}>
               <option value="">Choose a product</option>
               {/* "—" when this product's stock is not known here, never "Stock 0" (logic E). */}
               {wasteProducts.map((product) => <option key={product.id} value={product.id}>{wasteProductOptionLabel(product, stockByProduct.get(canonicalInventoryId(product.id)))}</option>)}
@@ -23850,7 +24008,39 @@ function WasteManagementModule({ entries, inventory, loadState = { status: "idle
               {draftLots.map((lot) => <option key={lot.id} value={lot.id}>{lot.label}</option>)}
             </select>
           </Field>
-          <Field label={<RequiredLabel>{draftProduct ? `Quantity (${unitDisplayName(draftProduct.unit)})` : "Quantity"}</RequiredLabel>}><input id="waste-quantity" min="0" step="0.001" type="number" value={draft.quantity} onChange={(event) => setDraft({ ...draft, quantity: event.target.value })} /></Field>
+          <Field label={<RequiredLabel>{draftProduct ? `Quantity (${unitDisplayName(draftProduct.unit)})` : "Quantity"}</RequiredLabel>}>
+            <input
+              id="waste-quantity"
+              max={wasteAvailable === null ? undefined : wasteAvailable}
+              min="0"
+              onChange={(event) => setDraft({ ...draft, quantity: event.target.value })}
+              step="0.001"
+              type="number"
+              value={draft.quantity}
+            />
+            {/* What is left, so the ceiling is not a surprise, and why a figure is refused. Neither
+                is shown while this device cannot say what is in stock. */}
+            {wasteRefusal
+              ? <small className="form-note stock-low">{wasteRefusal}</small>
+              : wasteAvailable !== null && <small className="form-note">{wasteAvailable}{draftProduct?.unit ? ` ${unitDisplayName(draftProduct.unit)}` : ""} left{draft.inventory_batch_id ? " in this lot" : ""}.</small>}
+            {/* Only for fruit sold by weight, and only once the shop has the scale switched on.
+                The button is held until the pan settles, so a figure is never taken mid-swing --
+                and it says why it is held rather than just being dead. */}
+            {weighable && (
+              <div className="waste-scale-row">
+                <button
+                  className="secondary-button"
+                  disabled={scaleQuantity === null}
+                  onClick={takeWeight}
+                  title={scaleQuantity === null ? scale.message : `Put ${formatKg(scaleQuantity)} in the quantity box`}
+                  type="button"
+                >
+                  Take weight
+                </button>
+                <small className={`form-note scale-note ${SCALE_VIEW_TONE[scale.state] || ""}`}>{scale.message}</small>
+              </div>
+            )}
+          </Field>
           <Field label="Type of waste">
             <select value={draft.waste_type} onChange={(event) => setDraft({ ...draft, waste_type: event.target.value })}>
               {["DAAGI", "SAMPLING", "PERSONAL_USE", "OTHER"].map((type) => <option key={type} value={type}>{labelFor("wasteType", type)}</option>)}
@@ -23881,12 +24071,16 @@ function WasteManagementModule({ entries, inventory, loadState = { status: "idle
             <button className="secondary-button" onClick={() => onReload().catch(() => null)}>Try again</button>
           </div>
         )}
-        <DataTable headers={markNumericColumns(["Date", "Product", "Lot", "Type", "Quantity", "Cost", "Notes"])}>
+        <DataTable headers={markNumericColumns(["Date", "Product", "Lot", "Type", "Quantity", "Cost", "Notes", "Status", ""])}>
           {entries.map((entry) => {
             // Entries saved before 5 Dec 2026 never recorded their lot: "Not recorded", never a guess.
             const lots = describeWasteLots(entry, entry.unit);
+            // A cancelled entry stays on the register, struck through. Every total excludes it, but
+            // a correction nobody can see is a correction nobody trusts.
+            const cancelled = String(entry.waste_status || "ACTIVE").toUpperCase() === "CANCELLED";
+            const asking = cancelId === entry.id;
             return (
-            <tr key={entry.id}>
+            <tr key={entry.id} className={cancelled ? "waste-entry-cancelled" : undefined}>
               <td>{formatDisplayDate(entry.waste_date)}</td>
               <td className="primary-cell">{entry.product_name}</td>
               <td className={lots.recorded ? undefined : "waste-lot-unrecorded"}>{lots.text}</td>
@@ -23894,10 +24088,34 @@ function WasteManagementModule({ entries, inventory, loadState = { status: "idle
               <td>{formatQuantityWithUnit(entry.quantity, entry.unit)}</td>
               <td>{currency.format(Number(entry.cost_amount || 0))}</td>
               <td>{entry.remarks || MISSING_VALUE}</td>
+              <td>
+                {cancelled
+                  ? <span className="tag tag-muted" title={entry.cancellation_reason || ""}>Cancelled{entry.cancelled_by_name ? ` by ${entry.cancelled_by_name}` : ""}</span>
+                  : <span className="tag">Counted</span>}
+              </td>
+              <td>
+                {cancelled
+                  ? <span className="form-note">{entry.cancellation_reason || MISSING_VALUE}</span>
+                  : asking
+                    ? (
+                      <span className="waste-cancel-ask">
+                        <input
+                          aria-label="Why is this entry being cancelled?"
+                          disabled={cancelBusy}
+                          onChange={(event) => setCancelReason(event.target.value)}
+                          placeholder="Why?"
+                          value={cancelReason}
+                        />
+                        <button className="remove-button" disabled={cancelBusy} onClick={() => confirmCancel(entry)} type="button">{cancelBusy ? "Cancelling…" : "Confirm"}</button>
+                        <button className="secondary-button" disabled={cancelBusy} onClick={keepEntry} type="button">Keep</button>
+                      </span>
+                    )
+                    : <button className="secondary-button" onClick={() => askToCancel(entry)} type="button">Cancel entry</button>}
+              </td>
             </tr>
             );
           })}
-          {entries.length === 0 && !loadFailed && <tr><td className="empty-cell" colSpan={7}>No waste entries yet. Record one above.</td></tr>}
+          {entries.length === 0 && !loadFailed && <tr><td className="empty-cell" colSpan={9}>No waste entries yet. Record one above.</td></tr>}
         </DataTable>
       </ModuleCard>
     </section>
@@ -27281,6 +27499,7 @@ function SettingsModule({
    */
   const sectionContent = {
     "settings/display-typography": <AppearanceAccessibilitySettings applicationFontSize={applicationFontSize} setApplicationFontSize={setApplicationFontSize} setThemeMode={setThemeMode} systemPrefersDark={systemPrefersDark} themeMode={themeMode} />,
+    "settings/rate-reminder": <RateReminderSettings />,
     "settings/business-identity": <BusinessSettingsSection businessSettings={settingsData.businessSettings} canManage={canManage} onReload={onReload} user={user} />,
     "settings/weighing-scale": <PosSettingsSection canManage={canManage} onReload={onReload} posSettings={settingsData.posSettings} user={user} />,
     "settings/payment-tax": <PaymentSettingsSection canManage={canManage} onReload={onReload} paymentSettings={settingsData.paymentSettings} user={user} />,
@@ -27384,6 +27603,89 @@ function SettingsModule({
         })}
       </section>
     </section>
+  );
+}
+
+/** This device's own storage, or nothing when a private window blocks it. */
+const reminderStorage = () => {
+  try {
+    return window.localStorage;
+  } catch {
+    return null;
+  }
+};
+
+/**
+ * When the evening reminder about unentered rates speaks.
+ *
+ * The owner: "bas rate entry sham ko hoti he jo me bhul jata hu daalni". The reminder was built at
+ * a fixed 19:00, read from this device's storage with nothing anywhere to change it -- so when he
+ * asked "time kese badlu?" the honest answer was that he could not. This is that box.
+ *
+ * On this computer only, like the display settings: it is about when somebody is standing at this
+ * counter, and a shop whose counters close at different times wants different hours. So it is not
+ * company settings and does not go to the cloud.
+ */
+function RateReminderSettings() {
+  const [time, setTime] = useState(() => readReminderTime(reminderStorage()));
+  const [owedDays, setOwedDays] = useState(() => String(readOwedAfterDays(reminderStorage())));
+  const [saved, setSaved] = useState("");
+  const applyOwedDays = (value) => {
+    setOwedDays(value);
+    // Stored as a whole number of days; an empty or impossible box goes back to the default rather
+    // than putting every rupee owed on the list from the day it was billed.
+    const stored = saveOwedAfterDays(reminderStorage(), value);
+    setSaved(`Saved. ${owedAfterDaysNote(stored)}`);
+  };
+  const apply = (value) => {
+    setTime(value);
+    // Stored only once it is a time the clock could show: a half-typed "1" must not become the
+    // reminder, and `saveReminderTime` returns what actually took effect rather than what was typed.
+    const stored = saveReminderTime(reminderStorage(), value);
+    if (stored === value) setSaved(`Saved. ${reminderTimeNote(stored)}`);
+    else setSaved("");
+  };
+  return (
+    <ModuleCard
+      eyebrow="Reminders"
+      title="Evening rate-entry reminder"
+      subtitle="When this computer reminds you about purchases that still have no rate. On this computer only."
+    >
+      <div className="form-grid supplier-form-grid">
+        <Field label="Remind me from">
+          <input onChange={(event) => apply(event.target.value)} type="time" value={time} />
+        </Field>
+        {/* The reminder about customers who owe money used to speak only about bills that were given
+            a due date. The owner gives none, so it never spoke while he was owed money the whole
+            time. This is the number that makes it speak. */}
+        <Field label="Chase a customer's unpaid bill after (days)">
+          <input
+            max={OWED_AFTER_DAYS_MAX}
+            min="0"
+            onChange={(event) => applyOwedDays(event.target.value)}
+            step="1"
+            type="number"
+            value={owedDays}
+          />
+        </Field>
+        <div className="accessibility-preview-card">
+          <span>What happens</span>
+          <strong>{readReminderTime(time)}</strong>
+          <small>{reminderTimeNote(time)}</small>
+        </div>
+        <div className="accessibility-preview-card">
+          <span>Customers who owe</span>
+          <strong>{normalizeOwedAfterDays(owedDays) === 0 ? "From day one" : `After ${normalizeOwedAfterDays(owedDays)} days`}</strong>
+          <small>{owedAfterDaysNote(owedDays)}</small>
+        </div>
+      </div>
+      {saved && <p className="form-note" role="status">{saved}</p>}
+      <p className="form-note">
+        The standing count beside Purchases does not wait for this hour -- it is there whenever
+        something is pending. This is the once-a-day nudge on top of it.
+        {" "}Leave it empty to go back to {DEFAULT_REMINDER_TIME}.
+      </p>
+    </ModuleCard>
   );
 }
 
@@ -27840,7 +28142,7 @@ function PosSettingsSection({ canManage, onReload, posSettings, user }) {
   return (
     <ModuleCard eyebrow="POS Settings" title="Weighing Scale Integration" onChange={posSave.clearNotice} subtitle="A scale on the counter puts the weight straight into the bill. Weights can always be typed in by hand.">
       <div className="form-grid supplier-form-grid">
-        <label className="check-field"><input checked={draft.enable_weighing_scale === true} disabled={!canManage} type="checkbox" onChange={(event) => updateDraft("enable_weighing_scale", event.target.checked)} /><span>Use the weighing scale in POS (all counters)</span></label>
+        <label className="check-field"><input checked={draft.enable_weighing_scale === true} disabled={!canManage} type="checkbox" onChange={(event) => updateDraft("enable_weighing_scale", event.target.checked)} /><span>Use the weighing scale in POS and on the waste screen (all counters)</span></label>
       </div>
       <p className="form-note">In POS, put the fruit on the scale and add the item: its steady weight becomes the quantity (kg items only). F6 reads the weight again into the item being edited. Weighing the same fruit again after lifting the last crate off adds to its line by itself (7 + 8 = 15 kg); F8 (or the + key on the number pad) adds the weight on the scale to the item at any time.</p>
       <div className="button-row">
@@ -36271,6 +36573,47 @@ function PurchaseSummary({ chargeLines = [], purchaseType = "CREDIT", summary })
 // A saved purchase bill, shown as a bill (Bills -> Completed -> View bill).
 function PurchaseBillDialog({ bill, businessName = "", onClose }) {
   const view = purchaseBillView(bill);
+  const sheetRef = useRef(null);
+  const [sheetBusy, setSheetBusy] = useState(false);
+  const [sheetNotice, setSheetNotice] = useState("");
+  const [sheetError, setSheetError] = useState("");
+  const fileName = `Purchase-bill-${view.billNo || "unsaved"}.pdf`;
+  /**
+   * The sheet on paper, A4.
+   *
+   * The same route an A4 invoice takes (local/silentPrinting.js): on the desktop the window prints
+   * with no dialog at all, straight to whatever Windows is set to -- which on this counter is the
+   * thermal roll -- so an A4 bill leaves the app as a PDF and is printed from the reader, where a
+   * printer can be chosen. A browser build keeps its own dialog.
+   */
+  const printSheet = async () => {
+    setSheetError("");
+    setSheetNotice("");
+    if (printRoute({ mode: "A4", askForPrinter: true, desktop: isDesktopShell() }) !== "PDF_VIEWER") {
+      applyPrintPageProfile("A4_PORTRAIT");
+      withDocumentTitle(fileName, () => setTimeout(() => window.print(), 100));
+      schedulePrintPageProfileCleanup();
+      return;
+    }
+    setSheetBusy(true);
+    try {
+      const made = await exportElementToPdf({
+        element: sheetRef.current,
+        fileName,
+        mode: "A4",
+        printProfile: "A4_PORTRAIT",
+        save: false,
+      });
+      const bytes = Array.from(new Uint8Array(await made.blob.arrayBuffer()));
+      const path = await invokeTauriCommand("stage_pdf_for_printing", { fileName: made.fileName, bytes });
+      if (!path) throw new Error("the file could not be written");
+      setSheetNotice(pdfViewerPrintNote("A4"));
+    } catch (error) {
+      setSheetError(`This bill could not be opened for printing: ${getErrorMessage(error, "try again")}. Nothing about the bill has changed.`);
+    } finally {
+      setSheetBusy(false);
+    }
+  };
   useEffect(() => {
     const onKey = (event) => { if (event.key === "Escape") onClose(); };
     window.addEventListener("keydown", onKey);
@@ -36286,7 +36629,7 @@ function PurchaseBillDialog({ bill, businessName = "", onClose }) {
           </div>
           <button aria-label="Close the bill" className="remove-button" onClick={onClose} type="button"><Icon name="close" /></button>
         </div>
-        <article className="purchase-bill-sheet">
+        <article className="purchase-bill-sheet print-profile-a4-portrait" ref={sheetRef}>
           <header className="purchase-bill-top">
             <div>
               {businessName && <span className="purchase-bill-shop">{businessName}</span>}
@@ -36301,6 +36644,7 @@ function PurchaseBillDialog({ bill, businessName = "", onClose }) {
             <div><dt>Bill date</dt><dd>{view.billDate ? formatDisplayDate(view.billDate) : MISSING_VALUE}</dd></div>
             <div><dt>Entered by</dt><dd>{view.enteredBy || MISSING_VALUE}</dd></div>
           </dl>
+          {view.pendingNote && <p className="form-note purchase-bill-pending-note" role="note">{view.pendingNote}</p>}
           <table className="purchase-bill-items">
             <thead>
               <tr><th>Item</th><th className="numeric">Quantity</th><th className="numeric">Rate</th><th className="numeric">Amount</th></tr>
@@ -36333,7 +36677,10 @@ function PurchaseBillDialog({ bill, businessName = "", onClose }) {
             </dl>
           </div>
         </article>
+        {sheetError && <div className="error-banner" role="alert">{sheetError}</div>}
+        {sheetNotice && <div className="form-note" role="status">{sheetNotice}</div>}
         <div className="button-row purchase-bill-actions">
+          <button className="primary-button" disabled={sheetBusy} onClick={printSheet} type="button"><Icon name="print" /> {sheetBusy ? "Preparing…" : "Print (A4)"}</button>
           <button className="secondary-button" onClick={onClose} type="button">Close</button>
         </div>
       </section>

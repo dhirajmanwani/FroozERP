@@ -121,3 +121,49 @@ export const shouldRemindNow = ({ now = new Date(), reminderTime = DEFAULT_REMIN
 
 /** A stored reminder time, or the default. Never a time the clock could not show. */
 export const normalizeReminderTime = (value) => (minutesOf(value) === null ? DEFAULT_REMINDER_TIME : text(value));
+
+/**
+ * The reminder time this device is set to, read from storage, and never a time the clock could not
+ * show. A device with nothing stored, or with storage blocked, gets the default evening hour rather
+ * than no reminder at all.
+ *
+ * Here rather than in `App.jsx` for the same reason `weighingScale.js` keeps its saved port here:
+ * a storage read that can throw is worth having one tested copy of.
+ */
+export const readReminderTime = (storage) => {
+  try {
+    return normalizeReminderTime(storage?.getItem(REMINDER_TIME_STORAGE_KEY) || "");
+  } catch {
+    return DEFAULT_REMINDER_TIME;
+  }
+};
+
+/**
+ * Remember the reminder time. Returns the value actually stored, so a caller shows what took effect
+ * rather than what was typed -- a half-finished "1" in a time box must not become the reminder.
+ *
+ * A device whose storage is blocked keeps working on the default; it simply does not remember.
+ */
+export const saveReminderTime = (storage, value) => {
+  const time = normalizeReminderTime(value);
+  try {
+    storage?.setItem(REMINDER_TIME_STORAGE_KEY, time);
+  } catch {
+    // Nothing to do: the reminder still fires at the default, and the box still shows the choice
+    // for this run.
+  }
+  return time;
+};
+
+/**
+ * What the shopkeeper is told the setting will do, in the words of the thing itself.
+ *
+ * Written out rather than left to the label because "19:00" on its own does not say that it is once
+ * a day, that it only speaks when something is actually waiting, or that a late start still gets
+ * told -- and those three are the whole behaviour.
+ */
+export const reminderTimeNote = (time) => {
+  const at = normalizeReminderTime(time);
+  return `Once a day, from ${at}, and only when some purchase still has no rate entered.`
+    + " Open the app later than that and it still tells you.";
+};

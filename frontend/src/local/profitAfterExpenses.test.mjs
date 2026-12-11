@@ -83,8 +83,14 @@ test("the server takes waste off net profit in P&L, balance sheet and the dashbo
   assert.match(server, /const wasteLoss = figure\("waste_cost"\);/);
   assert.match(server, /netProfit: grossProfit - expenses - wasteLoss/);
   // Both the P&L report and the balance sheet read waste at cost from waste_entries.
-  const wasteSums = server.match(/SUM\(cost_amount\) FROM waste_entries WHERE[^)]*\), 0\) AS waste_cost/g) || [];
+  const wasteSums = server.match(/SUM\(cost_amount\) FROM waste_entries WHERE[\s\S]*?, 0\) AS waste_cost/g) || [];
   assert.ok(wasteSums.length >= 2, `expected waste_cost in P&L and balance sheet SQL, found ${wasteSums.length}`);
+  // And both exclude a cancelled entry (migration 036). A waste entry can now be cancelled, which
+  // puts its stock back on the lot -- so a total that still counted it would leave the stock
+  // restored and the money lost, which is worse than having no cancel at all.
+  for (const sum of wasteSums) {
+    assert.match(sum, /COALESCE\(waste_status, 'ACTIVE'\) <> 'CANCELLED'/, `this waste total would still count a cancelled entry: ${sum}`);
+  }
   assert.match(server, /wasteTrend/);
 });
 

@@ -93,7 +93,10 @@ test("an online sign-in keeps the crate and other charge list, and the screens d
   assert.match(app, /emptyNote="No crate or other listed charges are set up\./, "Purchase Entry says where the list is kept");
   assert.match(app, /<PurchaseSummary chargeLines=\{purchaseChargesPriced\.lines\}/);
   const bills = app.slice(app.indexOf("function PurchaseFinder("), app.indexOf("function PendingBillsModule("));
-  assert.match(bills, /\{!pending && <button[^>]*onClick=\{\(\) => setViewingBill\(bill\)\}[^>]*>View bill</, "completed bills have View bill");
+  // A pending arrival is viewable too (11 Dec 2026): the goods are in the shop, so there is a bill
+  // to look at. It simply has no rates yet, and the sheet says so rather than drawing zeros.
+  assert.match(bills, /<button className="table-action" onClick=\{\(\) => setViewingBill\(bill\)\} type="button">View bill</, "every bill has View bill");
+  assert.doesNotMatch(bills, /\{!pending && <button[^>]*setViewingBill/, "and it is no longer hidden while rates are pending");
   assert.match(bills, /<PurchaseBillDialog bill=\{viewingBill\}/);
 });
 
@@ -160,4 +163,52 @@ test("a bill paid in full reads Paid even when the screen's sum carries a fracti
   assert.equal(purchaseEntryPaymentStatus(10500, 0), "Pending");
   assert.equal(purchaseEntryPaymentStatus(0, 0), "Pending");
   assert.equal(purchaseEntryPaymentStatus(0, 50), "Partial");
+});
+
+test("a pending arrival is a bill to look at, and says its rates are not in yet", async () => {
+  const { purchaseBillView } = await import("./purchaseBillView.js");
+  // The owner: "bill view b hona chahiye ek sheet pr a4 size jesa. chahe pending ho."
+  const pending = purchaseBillView({
+    id: 7,
+    purchase_bill_status: "BILL_PENDING",
+    supplier_name: "Mandi Traders",
+    purchase_date: "2026-12-11",
+    items: [{ product_name: "Apple", quantity: 10, unit: "KG" }],
+  });
+  assert.equal(pending.pending, true);
+  assert.equal(pending.status.label, "Bill pending");
+  assert.match(pending.pendingNote, /Rates have not been entered/);
+  assert.match(pending.pendingNote, /blank rather than zero/, "a page of dashes must not read as a failure");
+  assert.match(pending.pendingNote, /Bill received/, "and it names where the rates go in");
+  // The figures stay blank rather than becoming zero -- CLAUDE.md: an unknown is never a 0.
+  assert.equal(pending.items[0].rate, null);
+  assert.equal(pending.items[0].amount, null);
+  // Quantities carry three decimals in this app (CLAUDE.md), and what IS known is still shown.
+  assert.equal(pending.items[0].quantity, "10.000 Kg");
+
+  const complete = purchaseBillView({ id: 8, purchase_bill_status: "BILL_COMPLETED", supplier_name: "Mandi Traders" });
+  assert.equal(complete.pending, false);
+  assert.equal(complete.pendingNote, "", "a completed bill explains nothing it does not need to");
+});
+
+test("App.jsx: the bill sheet is one A4 page and can be printed", async () => {
+  const { readFileSync } = await import("node:fs");
+  const app = readFileSync(new URL("../App.jsx", import.meta.url), "utf8");
+  const css = readFileSync(new URL("../App.css", import.meta.url), "utf8");
+
+  // A4 on screen, in millimetres, and a bill with many fruits runs onto a second page rather than
+  // squashing its rows to stay one sheet.
+  assert.match(css, /\.purchase-bill-sheet \{[^}]*width: min\(210mm, 100%\)/);
+  assert.match(css, /\.purchase-bill-sheet \{[^}]*min-height: 297mm/);
+  // And the same page the A4 invoice prints, by selector rather than by borrowing its classes.
+  assert.match(css, /\.purchase-bill-sheet \{\s*\n\s*page: a4-portrait;/);
+  assert.match(css, /body:has\(\.invoice-paper, \.purchase-bill-sheet\)/, "the invoice's print path, shared");
+
+  // Printed through the A4 route, which on the desktop leaves the app as a PDF: the window itself
+  // prints with no dialog, straight to the thermal roll (local/silentPrinting.js).
+  assert.match(app, /printRoute\(\{ mode: "A4", askForPrinter: true, desktop: isDesktopShell\(\) \}\) !== "PDF_VIEWER"/);
+  assert.match(app, /stage_pdf_for_printing", \{ fileName: made\.fileName, bytes \}/);
+  assert.match(app, /Print \(A4\)/);
+  // A failed print says nothing about the bill having changed, because it has not.
+  assert.match(app, /Nothing about the bill has changed/);
 });

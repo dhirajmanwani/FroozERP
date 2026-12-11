@@ -2616,7 +2616,10 @@ const registerAiBusinessAssistantRoutes = ({ app, pool, getPermissionUser, getCa
     }
     try {
       const inputs = await getPaymentsDueInputs(pool, req.auth.branchId);
-      return res.json(buildPaymentsDue({ date, ...inputs }));
+      // How long money with no due date is owed before it is worth chasing. The counter's own
+      // number (frontend/src/local/paymentsDue.js), clamped by `buildPaymentsDue` and defaulted
+      // there -- a read-only report narrowed by the person reading it, over their own shop's data.
+      return res.json(buildPaymentsDue({ date, ...inputs, owedAfterDays: req.query.owed_after_days }));
     } catch (error) {
       console.error("FROST payments-due could not be read", error.message);
       return res.status(500).json({

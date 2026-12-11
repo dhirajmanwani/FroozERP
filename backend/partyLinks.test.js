@@ -334,7 +334,10 @@ const SCHEMA = `
     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
   );
   CREATE TABLE waste_entries (
-    id SERIAL PRIMARY KEY, product_id INTEGER, waste_date DATE, quantity NUMERIC(14,3), cost_amount NUMERIC(14,2) DEFAULT 0, branch_id INTEGER
+    id SERIAL PRIMARY KEY, product_id INTEGER, waste_date DATE, quantity NUMERIC(14,3), cost_amount NUMERIC(14,2) DEFAULT 0, branch_id INTEGER,
+    -- Migration 036, as on contra_entries.cancelled above: a cancelled waste entry is excluded
+    -- from every total, so the queries this fixture feeds name the column.
+    waste_status TEXT DEFAULT 'ACTIVE'
   );
   CREATE TABLE contra_entries (
     id SERIAL PRIMARY KEY, contra_date DATE, contra_type TEXT, amount NUMERIC(14,2), cash_account TEXT, bank_account TEXT,

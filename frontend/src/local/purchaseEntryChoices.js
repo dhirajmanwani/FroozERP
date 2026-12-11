@@ -45,6 +45,13 @@ const text = (value) => String(value ?? "").trim();
  * `joinPreview` is `supplierDayBillToJoin`'s answer from the purchases on screen: the server decides
  * on save and says what it did, so this is worded as what will happen, never as done. `dateLabel` is
  * the date as the screen shows it.
+ *
+ * `offline` is why there is a fourth answer. While the cloud is out of reach the purchases on screen
+ * are this device's own queued entries, which carry neither `paid_amount` nor the payment count the
+ * preview needs, so `supplierDayBillToJoin` returns null -- correctly, because nobody knows. Saying
+ * "Starts a new bill" there was a promise the app could not keep: the entry is queued, the cloud
+ * joins it to the day's bill on replay, and the owner had been told the opposite. Not knowing is now
+ * said as not knowing.
  */
 export const purchaseEntryDestination = ({
   editing = false,
@@ -55,6 +62,7 @@ export const purchaseEntryDestination = ({
   billStatus = "BILL_COMPLETED",
   purchaseType = "CREDIT",
   joinPreview = null,
+  offline = false,
 } = {}) => {
   if (editing || !canonicalInventoryId(supplierId) || !text(purchaseDate)) return null;
   const supplier = text(supplierName);
@@ -76,6 +84,14 @@ export const purchaseEntryDestination = ({
       kind: "NEW_PAID",
       title: "Starts its own bill",
       text: `A paid bill is never added to another one. It is saved as a new bill${from} for ${day}.`,
+    };
+  }
+  // Queued on this computer, with no way to see the day's bills. Never promise either outcome.
+  if (offline === true) {
+    return {
+      kind: "NEW_UNKNOWN",
+      title: "Saved here for now",
+      text: `This entry waits on this computer. When it reaches the cloud it joins the bill${from} for ${day} if one is already open, and starts a new one if not. The saved bill will say which.`,
     };
   }
   return {

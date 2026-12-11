@@ -438,3 +438,98 @@ test("a FROST reminder draft's link is passed through the tested helper", () => 
   assert.match(body, /\.\.\.reminderDraftLinkFields\(draft\)/);
   assert.ok(!body.includes('reminder_type: "OWNER_NOTE"'), "the reminder type must come from the draft, not be hard-coded");
 });
+
+test("money owed with no due date is said as owed, never as late", async () => {
+  const { buildPaymentsDuePopup } = await import("./paymentsDue.js");
+  // The server sends such a row with no `due_date` at all, because nobody promised a day. Before
+  // 11 Dec 2026 there were no such rows: a customer with no due date never reached the list, so a
+  // shop that does not type due dates never saw this reminder while it was owed money all along.
+  const popup = buildPaymentsDuePopup({
+    payload: {
+      collect: [{ key: "customer:5", customer_id: 5, customer_name: "Ravi", outstanding_amount: 1200, due_date: null, overdue_days: null, owed_since: "2026-12-02", owed_days: 9, source: "OWED" }],
+      pay: [],
+    },
+    dateKey: "2026-12-11",
+  });
+  assert.equal(popup.collectRows.length, 1);
+  const [row] = popup.collectRows;
+  assert.match(row.text, /Collect/);
+  assert.match(row.text, /Ravi/);
+  assert.match(row.timing, /owed 9 days/, "how long, which is the useful fact");
+  assert.doesNotMatch(row.timing, /late|due/, "nobody promised a day, so it is not late");
+  assert.doesNotMatch(row.timing, /could not be read/, "nothing failed to read");
+  assert.equal(row.owedDays, 9);
+  assert.equal(row.owedSince, "2026-12-02");
+  assert.equal(row.dueDate, "", "no day at all -- the module says that with an empty string");
+  assert.equal(row.source, "OWED");
+});
+
+test("a bill with a due date is still said as late, and the two never swap words", async () => {
+  const { buildPaymentsDuePopup } = await import("./paymentsDue.js");
+  const popup = buildPaymentsDuePopup({
+    payload: {
+      collect: [
+        { key: "customer:5", customer_id: 5, customer_name: "Ravi", outstanding_amount: 500, due_date: "2026-12-08", overdue_days: 3, source: "BILL" },
+        { key: "customer:6", customer_id: 6, customer_name: "Sita", outstanding_amount: 700, due_date: null, owed_days: 0, source: "OWED" },
+      ],
+      pay: [],
+    },
+    dateKey: "2026-12-11",
+  });
+  const [ravi, sita] = popup.collectRows;
+  assert.match(ravi.timing, /3 days late/);
+  // Owed since today reads as that rather than "owed 0 days", which is not something anybody says.
+  assert.match(sita.timing, /owed since today/);
+});
+
+test("an unreadable owed count falls back to saying the due date could not be read", async () => {
+  const { buildPaymentsDuePopup } = await import("./paymentsDue.js");
+  for (const owed of [null, undefined, -1, 2.5, "9", NaN]) {
+    const popup = buildPaymentsDuePopup({
+      payload: { collect: [{ key: "customer:5", customer_id: 5, customer_name: "Ravi", outstanding_amount: 100, due_date: null, owed_days: owed, source: "OWED" }], pay: [] },
+      dateKey: "2026-12-11",
+    });
+    assert.match(popup.collectRows[0].timing, /no due date could be read/, `owed_days ${owed} is not a count of days`);
+  }
+});
+
+test("how long money is chased after, and what that setting says it will do", async () => {
+  const { DEFAULT_OWED_AFTER_DAYS, OWED_AFTER_DAYS_MAX, normalizeOwedAfterDays, owedAfterDaysNote, readOwedAfterDays, saveOwedAfterDays } = await import("./paymentsDue.js");
+  assert.equal(DEFAULT_OWED_AFTER_DAYS, 7, "the owner's own answer when asked");
+
+  const values = new Map();
+  const storage = { getItem: (k) => (values.has(k) ? values.get(k) : null), setItem: (k, v) => values.set(k, String(v)) };
+  assert.equal(readOwedAfterDays(storage), 7, "nothing stored is the default");
+  assert.equal(saveOwedAfterDays(storage, "3"), 3);
+  assert.equal(readOwedAfterDays(storage), 3);
+
+  // Nothing stored must not read as 0 -- `Number("")` is 0, which would put every rupee owed on the
+  // list from the day it was billed.
+  assert.equal(saveOwedAfterDays(storage, ""), 7);
+  assert.equal(readOwedAfterDays(storage), 7);
+  // Zero is a real choice and must survive, which a truthiness check would eat.
+  assert.equal(saveOwedAfterDays(storage, "0"), 0);
+  assert.equal(readOwedAfterDays(storage), 0);
+
+  assert.equal(normalizeOwedAfterDays("banana"), 7, "not a number falls back rather than switching it off");
+  assert.equal(normalizeOwedAfterDays(-5), 0);
+  assert.equal(normalizeOwedAfterDays(99999), OWED_AFTER_DAYS_MAX);
+  assert.equal(normalizeOwedAfterDays(6.6), 7, "whole days only");
+
+  // A storage that throws still leaves the list working on the default.
+  const blocked = { getItem() { throw new Error("blocked"); }, setItem() { throw new Error("blocked"); } };
+  assert.equal(readOwedAfterDays(blocked), 7);
+  assert.equal(saveOwedAfterDays(blocked, 4), 4, "the choice still takes effect for this run");
+
+  assert.match(owedAfterDaysNote(7), /7 days old/);
+  assert.match(owedAfterDaysNote(7), /given a due date is listed on that date/, "and that this never overrides a real due date");
+  assert.match(owedAfterDaysNote(0), /from the day they were billed/);
+});
+
+test("App.jsx: the counter's number is sent with the read, and has a box in Settings", async () => {
+  const { readFileSync } = await import("node:fs");
+  const app = readFileSync(new URL("../App.jsx", import.meta.url), "utf8");
+  assert.match(app, /owed_after_days: readOwedAfterDays\(reminderStorage\(\)\)/, "read fresh on every load");
+  assert.match(app, /Chase a customer's unpaid bill after \(days\)/);
+  assert.match(app, /onChange=\{\(event\) => applyOwedDays\(event\.target\.value\)\}/);
+});

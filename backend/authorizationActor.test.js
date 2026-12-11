@@ -188,12 +188,23 @@ test("the purchase payload carries the actor rather than reading it", () => {
   // 7 since 4 Oct 2026: completing a several-fruit pending arrival reads the header and each fruit.
   // 9 since 3 Dec 2026: joining a day's split bills reads the joined bill's header and each fruit.
   assert.equal(calls.length, 9, "a caller was added or removed; each one must pass the session actor");
+  // 11 Dec 2026: the day-join was lifted out of its handler into `joinSupplierDayBills`, which has
+  // no `req`, so its two calls pass that function's own `actorId` parameter. The property is the
+  // same and is pinned in two halves now: every call supplies a session actor, and the only way
+  // `actorId` is ever filled is from `req.auth.userId`.
   assert.equal(
     countOf(/readPurchaseEntryPayload\(req\.body, req\.auth\.userId\)/g)
-      + countOf(/\}, req\.auth\.userId\)/g),
+      + countOf(/\}, req\.auth\.userId\)/g)
+      + countOf(/\}, actorId\)/g),
     calls.length,
-    "every readPurchaseEntryPayload call must supply req.auth.userId as the actor",
+    "every readPurchaseEntryPayload call must supply the session actor",
   );
+  const joinCalls = backendCode.match(/joinSupplierDayBills\(client, \{[\s\S]*?\n *\}\)/g) || [];
+  assert.ok(joinCalls.length >= 2, "both the repair screen and completing an arrival join the day");
+  for (const call of joinCalls) {
+    assert.match(call, /actorId: req\.auth\.userId,/, "the day-join actor must be the session");
+    assert.doesNotMatch(call, /actorId: [^\n]*body/, "and never read out of the body it is meant to attribute");
+  }
 });
 
 test("the POS sale actor is the session, not the bill's created_by", () => {

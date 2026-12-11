@@ -547,3 +547,89 @@ test("a slab formula that cannot be worked out refuses the bill rather than savi
     assert.equal(payment.body.code, "REBATE_FORMULA_INVALID");
   });
 });
+
+/**
+ * A lot that came in on a bill is corrected on the bill (11 Dec 2026).
+ *
+ * The owner: "stock ki count correction bht messy he … ek jagah pr sahi krte he toh b purchases me
+ * count vhi ka vhi rhta he." He was right about the cause: `updateInventoryLotHandler`,
+ * `addInventoryLotQuantityHandler` and `adjustInventoryLotHandler` all write `inventory_batches` and
+ * none of them touches `purchases` or `purchase_items`, so the stock moved and the bill kept the old
+ * figure and the old money -- and the bill is what the supplier is paid against.
+ *
+ * Correct count is refused too, and that took a correction from him. The first version kept it,
+ * reasoning that a physical shortage is not a billing error. He answered: "kabhi kabhi jo maal zyda
+ * aata he vo return kr dete he" -- his regular case is goods the supplier over-sent, which he
+ * returns, and a return must take the money off the bill as well as the stock. There is no
+ * purchase-return route in this backend at all, so he had been doing it through Correct count, which
+ * left the bill asking him to pay for fruit he had sent back.
+ *
+ * Two homes, and only two: the bill for a wrong quantity or a return, a waste entry for fruit that
+ * spoiled and is still owed for. Opening stock keeps every control -- no bill, no supplier.
+ */
+test("the stock screen refuses a quantity change on a bill's lot, and names where it belongs", async () => {
+  await withDatabase(async ({ db }) => {
+    const saved = await callHandler(server.createPurchaseBillHandler, { body: creditBill() });
+    assert.equal(saved.status, 201, JSON.stringify(saved.body));
+    const lot = await one(db, "SELECT * FROM inventory_batches WHERE purchase_id = $1", [saved.body.purchase_id]);
+    const beforeRemaining = Number(lot.remaining_qty);
+    const beforePurchase = Number(lot.purchase_qty);
+
+    for (const [name, handler, body] of [
+      ["add", server.addInventoryLotQuantityHandler, { quantity: 5 }],
+      // A figure that happens to match the lot's own: the refusal must still be a refusal, not an
+      // empty body. `billOwnedLotRefusal` answers null when nothing would change, which is right for
+      // an edit form and wrong here, where the whole action is a quantity change.
+      ["adjust", server.adjustInventoryLotHandler, { physical_quantity: 4, reason: "Counted short" }],
+      ["adjust-same", server.adjustInventoryLotHandler, { physical_quantity: 10, reason: "Counted the same" }],
+      ["edit", server.updateInventoryLotHandler, { purchase_qty: 99, purchase_rate: Number(lot.purchase_rate), lot_name: "A" }],
+    ]) {
+      const answer = await callHandler(handler, { params: { lotId: String(lot.id) }, body });
+      assert.equal(answer.status, 409, `${name}: ${JSON.stringify(answer.body)}`);
+      // The rule and its wording already existed for the edit form (backend/purchaseLotEdit.js);
+      // what was missing was asking it on the other two. One code, one message, three callers.
+      assert.equal(answer.body.code, "LOT_FROM_PURCHASE_BILL", name);
+      assert.equal(Number(answer.body.purchase_id), Number(saved.body.purchase_id), `${name} names the bill`);
+      assert.match(answer.body.message, /can only be changed on the bill/, name);
+      assert.match(answer.body.message, /Nothing was changed\./, name);
+    }
+
+    const after = await one(db, "SELECT * FROM inventory_batches WHERE id = $1", [lot.id]);
+    assert.equal(Number(after.remaining_qty), beforeRemaining, "the stock is untouched");
+    assert.equal(Number(after.purchase_qty), beforePurchase);
+    assert.equal(
+      Number((await one(db, "SELECT COUNT(*)::int AS n FROM stock_adjustments", [])).n),
+      0,
+      "and a refused correction records no adjustment",
+    );
+  });
+});
+
+test("a lot's own fields still save, and opening stock keeps its count correction", async () => {
+  await withDatabase(async ({ db }) => {
+    const saved = await callHandler(server.createPurchaseBillHandler, { body: creditBill() });
+    const lot = await one(db, "SELECT * FROM inventory_batches WHERE purchase_id = $1", [saved.body.purchase_id]);
+
+    // The sale price is the shop's own decision, not the supplier's bill: it still saves on a
+    // bill's lot, and nothing of the purchase moves with it.
+    const edited = await callHandler(server.updateInventoryLotHandler, {
+      params: { lotId: String(lot.id) },
+      body: { sale_rate: 180, remarks: "front rack" },
+    });
+    assert.equal(edited.status, 200, JSON.stringify(edited.body));
+    const afterEdit = await one(db, "SELECT * FROM inventory_batches WHERE id = $1", [lot.id]);
+    assert.equal(Number(afterEdit.temporary_sale_rate), 180);
+    assert.equal(afterEdit.remarks, "front rack");
+    assert.equal(Number(afterEdit.purchase_qty), Number(lot.purchase_qty), "the quantity is exactly as it was");
+    assert.equal(Number(afterEdit.purchase_rate), Number(lot.purchase_rate), "the cost price is exactly as it was");
+
+    // Opening stock has no bill and no supplier owed, so a count correction is the only home it has.
+    await db.query("UPDATE inventory_batches SET stock_source = 'OPENING_STOCK', purchase_id = NULL WHERE id = $1", [lot.id]);
+    const adjusted = await callHandler(server.adjustInventoryLotHandler, {
+      params: { lotId: String(lot.id) },
+      body: { physical_quantity: 3, reason: "Counted the crate" },
+    });
+    assert.equal(adjusted.status, 200, JSON.stringify(adjusted.body));
+    assert.equal(Number((await one(db, "SELECT remaining_qty FROM inventory_batches WHERE id = $1", [lot.id])).remaining_qty), 3);
+  });
+});

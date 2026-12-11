@@ -3878,12 +3878,7 @@ tbody tr:has(> .empty-cell):hover {
   position: sticky;
   top: calc(var(--topbar-height, 0px) + 10px);
   z-index: 8;
-  align-items: end;
-  padding: 12px;
   border: 1px solid var(--line);
-  border-radius: 16px;
-  background: var(--veil-solid);
-  backdrop-filter: blur(14px);
 }
 
 .stock-inventory-report .supplier-payment-preview {
@@ -3946,7 +3941,6 @@ tbody tr:has(> .empty-cell):hover {
 
 .stock-search-row .stock-filter-actions {
   flex: 0 0 auto;
-  align-items: center;
 }
 
 .stock-inventory-report .stock-search-bar .active-filter-chip-row {
@@ -3969,7 +3963,6 @@ tbody tr:has(> .empty-cell):hover {
 
 .stock-filter-row {
   display: grid;
-  align-items: end;
   gap: 8px;
 }
 
@@ -3978,19 +3971,30 @@ tbody tr:has(> .empty-cell):hover {
   grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
 }
 
+/* Names each group of filters across the whole grid, so the panel reads as four short lists
+   instead of thirteen equal boxes. */
+.stock-filter-group-label {
+  grid-column: 1 / -1;
+  margin: var(--space-2, 8px) 0 0;
+  color: var(--ink-muted);
+  font-size: 12px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+}
+
+.stock-filter-group-label:first-child {
+  margin-top: 0;
+}
+
 /* Each field's box fills its row, label on top and control below at the row's full height, so a
    text box beside a dropdown no longer sits a little lower with its label. */
-.stock-filter-row-secondary > label {
+/* A checkbox is not one of these: it is a control with its text beside it, and this rule's grid
+   would have stacked the box above the words. */
+.stock-filter-row-secondary > label:not(.check-field) {
   display: grid;
   grid-template-rows: auto 1fr;
   align-self: stretch;
-}
-
-.stock-toggle-row {
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 8px;
 }
 
 .stock-clear-button {
@@ -4016,7 +4020,7 @@ tbody tr:has(> .empty-cell):hover {
 .stock-inventory-report .quick-filter-row,
 .stock-inventory-report .active-filter-chip-row {
   gap: 6px;
-  margin: 6px 0;
+  margin: 0;
 }
 
 .stock-inventory-report .filter-chip {
@@ -7762,21 +7766,21 @@ tbody tr:has(> .empty-cell):hover {
     background: #f6f4e5 !important;
   }
 
-  body:has(.invoice-paper) .erp-shell {
+  body:has(.invoice-paper, .purchase-bill-sheet) .erp-shell {
     display: block !important;
     min-height: 0 !important;
     background: #ffffff !important;
   }
 
-  body:has(.invoice-paper) .sidebar,
-  body:has(.invoice-paper) .sidebar-overlay,
-  body:has(.invoice-paper) .content-shell,
-  body:has(.invoice-paper) .topbar,
-  body:has(.invoice-paper) .content-area {
+  body:has(.invoice-paper, .purchase-bill-sheet) .sidebar,
+  body:has(.invoice-paper, .purchase-bill-sheet) .sidebar-overlay,
+  body:has(.invoice-paper, .purchase-bill-sheet) .content-shell,
+  body:has(.invoice-paper, .purchase-bill-sheet) .topbar,
+  body:has(.invoice-paper, .purchase-bill-sheet) .content-area {
     display: none !important;
   }
 
-  body:has(.invoice-paper) .modal-backdrop {
+  body:has(.invoice-paper, .purchase-bill-sheet) .modal-backdrop {
     position: static !important;
     display: block !important;
     width: auto !important;
@@ -7787,7 +7791,7 @@ tbody tr:has(> .empty-cell):hover {
     background: transparent !important;
   }
 
-  body:has(.invoice-paper) .invoice-modal {
+  body:has(.invoice-paper, .purchase-bill-sheet) .invoice-modal {
     position: static !important;
     display: block !important;
     width: auto !important;
@@ -7823,7 +7827,11 @@ tbody tr:has(> .empty-cell):hover {
     break-inside: avoid;
   }
 
-  .invoice-paper.invoice-a4 {
+  /* The purchase bill sheet prints as the same page the A4 invoice does: one sheet, A4 portrait.
+     Added by selector rather than by giving the sheet the invoice's classes, which would have
+     brought the invoice's screen styles with it. */
+  .invoice-paper.invoice-a4,
+  .purchase-bill-sheet {
     page: a4-portrait;
     position: absolute !important;
     left: 0;
@@ -14470,18 +14478,37 @@ td.wrap-cell {
 
 /* Bills -> View bill: a purchase bill on paper. */
 .purchase-bill-modal {
-  width: min(760px, 100%);
+  /* Wide enough to hold a 210mm sheet with the dialog's own padding around it. */
+  width: min(248mm, 100%);
 }
 
+/* One sheet, A4 (11 Dec 2026). The owner: "bill view b hona chahiye ek sheet pr a4 size jesa."
+   `min-height` in millimetres rather than `aspect-ratio`, so a bill with many fruits grows past one
+   page instead of squashing its rows -- a sheet that hides a line to stay a sheet is worse than a
+   second page. `align-content: start` keeps a short bill's rows at the top where a page's content
+   belongs, instead of spreading them down the paper. */
 .purchase-bill-sheet {
   container-type: inline-size;
   display: grid;
+  align-content: start;
   gap: var(--space-4, 16px);
-  margin: 0 var(--space-4, 16px);
-  padding: var(--space-5, 20px);
+  width: min(210mm, 100%);
+  min-height: 297mm;
+  box-sizing: border-box;
+  margin: 0 auto;
+  padding: 14mm 12mm;
   border: 1px solid var(--line);
   border-radius: var(--radius-md, 10px);
   background: var(--card);
+}
+
+/* The pending note sits above the figures it explains, and reads as a state rather than an error:
+   the rates are simply not in yet. */
+.purchase-bill-pending-note {
+  margin: 0;
+  padding: var(--space-2, 8px) var(--space-3, 12px);
+  border-left: 3px solid var(--line-soft);
+  background: var(--veil-faint);
 }
 
 /* Grid children shrink with the sheet instead of holding it open. */
@@ -15210,6 +15237,45 @@ td.wrap-cell {
 /* Waste register: an entry saved before lots were recorded says so, quietly. */
 .waste-lot-unrecorded {
   color: var(--ink-muted);
+}
+
+/* The weighing scale beside the waste quantity (11 Dec 2026). The button and the scale's own words
+   sit on one line, and wrap together on a narrow counter screen. */
+.waste-scale-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-1);
+  align-items: center;
+  margin-top: 4px;
+}
+.waste-scale-row .scale-note {
+  margin: 0;
+}
+
+/* A cancelled waste entry (11 Dec 2026). It stays on the register, struck through: every total
+   excludes it, but a correction nobody can see is a correction nobody trusts. The strike is on the
+   figures, not on the reason -- the reason is the part somebody has come to read. */
+.waste-entry-cancelled td {
+  color: var(--ink-muted);
+}
+.waste-entry-cancelled td:nth-child(2),
+.waste-entry-cancelled td:nth-child(5),
+.waste-entry-cancelled td:nth-child(6) {
+  text-decoration: line-through;
+}
+.tag-muted {
+  color: var(--ink-muted);
+}
+/* The reason is typed in the row itself: the desktop shell can refuse a browser prompt. */
+.waste-cancel-ask {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  align-items: center;
+}
+.waste-cancel-ask input {
+  min-width: 9rem;
+  flex: 1 1 9rem;
 }
 
 /* Sold, returned and wasted for the chosen dates, above the stock list (owner, 5 Dec 2026). */

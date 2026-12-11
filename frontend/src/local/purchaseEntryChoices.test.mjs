@@ -82,3 +82,34 @@ test("an unsent entry is named by what was chosen for it", () => {
   assert.equal(unsentPurchaseKind({ bill_status: "BILL_COMPLETED", purchase_type: "CASH" }), "Bill received, paid now");
   assert.deepEqual(unsentLocalPurchases(null), []);
 });
+
+test("offline, the entry line does not promise a new bill it cannot promise", async () => {
+  const { purchaseEntryDestination } = await import("./purchaseEntryChoices.js");
+  const base = {
+    supplierId: "40",
+    supplierName: "Mandi Traders",
+    purchaseDate: "2026-12-11",
+    dateLabel: "11 Dec 2026",
+  };
+
+  // Online, with nothing open: it really does start a new bill.
+  assert.equal(purchaseEntryDestination({ ...base }).kind, "NEW");
+  assert.match(purchaseEntryDestination({ ...base }).title, /Starts a new bill/);
+
+  // Offline the purchases on screen are this device's own queue, which carries neither
+  // `paid_amount` nor the payment count the preview needs -- so nobody knows, and the entry is
+  // joined cloud-side on replay. "Starts a new bill" was the opposite of what then happened.
+  const offline = purchaseEntryDestination({ ...base, offline: true });
+  assert.equal(offline.kind, "NEW_UNKNOWN");
+  assert.match(offline.title, /Saved here for now/);
+  assert.match(offline.text, /joins the bill/, "it may join");
+  assert.match(offline.text, /starts a new one if not/, "or it may not");
+  assert.match(offline.text, /saved bill will say which/, "and the saved bill is where the answer comes from");
+  assert.doesNotMatch(offline.text, /Later "Pay later" entries/, "no promise about what later entries do either");
+
+  // A bill paid now never joins, whatever the connection: that answer is known offline too.
+  const paidOffline = purchaseEntryDestination({ ...base, purchaseType: "CASH", offline: true });
+  assert.equal(paidOffline.kind, "NEW_PAID");
+  // And a known join is still a known join.
+  assert.equal(purchaseEntryDestination({ ...base, offline: true, joinPreview: { id: 41 } }).kind, "JOIN");
+});

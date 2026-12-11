@@ -300,3 +300,104 @@ test("the Stock Inventory screen reads in the order the owner asked for", () => 
     "order only applies inside a flex container",
   );
 });
+
+test("a lot that came in on a bill is corrected on the bill, not on the stock screen", async () => {
+  const { lotQuantityBill, lotQuantityBillNote, CORRECT_COUNT_NOTE } = await import("./stockInventory.js");
+
+  // The Products side writes `inventory_batches` and never `purchases`, so a quantity corrected
+  // there moved the stock and left the bill stating the old figure and the old money. The owner:
+  // "ek jagah pr sahi krte he toh b purchases me count vhi ka vhi rhta he."
+  assert.deepEqual(lotQuantityBill({ purchase_id: 41, stock_source: "PURCHASE" }), { billId: "41" });
+  // The column defaults to PURCHASE, so a lot with no source recorded is treated as one.
+  assert.deepEqual(lotQuantityBill({ purchase_id: 41 }), { billId: "41" });
+  assert.deepEqual(lotQuantityBill({ purchase_id: "004" }), { billId: "004" }, "ids stay opaque strings");
+
+  // Opening stock has no bill behind it and no supplier owed, so it keeps every control.
+  assert.equal(lotQuantityBill({ purchase_id: 41, stock_source: "OPENING_STOCK" }), null);
+  assert.equal(lotQuantityBill({ stock_source: "PURCHASE" }), null, "and so does a lot with no bill id");
+  assert.equal(lotQuantityBill({}), null);
+  assert.equal(lotQuantityBill(null), null);
+
+  // The note names both honest homes, which took a correction from the owner to get right: his
+  // regular case is goods the supplier over-sent, which he returns -- and a return must take the
+  // money off the bill, not only the stock.
+  const note = lotQuantityBillNote({ purchase_id: 41 });
+  assert.match(note, /purchase bill #41/);
+  // Worded to match `backend/purchaseLotEdit.js`, which has refused this on the edit form since the
+  // rule was written: one rule, one wording, said before the press as well as after it.
+  assert.match(note, /can only be changed on the bill \(Purchases > All purchases > Edit\)/);
+  assert.match(note, /waste entry/, "and spoiled fruit is the other case");
+  assert.match(note, /supplier is still owed/);
+  assert.equal(lotQuantityBillNote({ stock_source: "OPENING_STOCK", purchase_id: 41 }), "", "nothing to say about opening stock");
+
+  assert.match(CORRECT_COUNT_NOTE, /typed in itself/, "what Correct count is left for");
+});
+
+test("App.jsx: the stock screen's quantity buttons point at the bill", async () => {
+  const { readFileSync } = await import("node:fs");
+  const app = readFileSync(new URL("../App.jsx", import.meta.url), "utf8");
+  // Both quantity actions are gone on a bill's lot -- the owner chose removing them over greying
+  // them out, so the screen offers two honest homes and no dead end.
+  assert.match(app, /\{!lotQuantityBillNote\(lot\) && \(\s*<>/);
+  assert.match(app, /openLotAction\("add", lot\)\} type="button">Add quantity</);
+  assert.match(app, /openLotAction\("adjust", lot\)\} title=\{CORRECT_COUNT_NOTE\} type="button">Correct count</);
+  assert.doesNotMatch(app, /title=\{lotQuantityBillNote\(lot\)/, "no tooltip-only explanation for a held button");
+  // Edit stays: the lot's name, size and sale rate are this screen's own, not the bill's.
+  assert.match(app, /onClick=\{\(\) => openLotAction\("edit", lot\)\} type="button">Edit</);
+  // And the row says why, not only the button's tooltip.
+  assert.match(app, /\{lotQuantityBillNote\(lot\) && <small className="cell-note">\{lotQuantityBillNote\(lot\)\}<\/small>\}/);
+});
+
+test("the stock list says what it is leaving out, because the opening state leaves plenty out", async () => {
+  const { createStockFilters, stockHiddenLotsNote } = await import("./stockInventory.js");
+
+  // Opening state: sold-out, cancelled and out-of-stock all dropped, and before this the chips said
+  // nothing -- they only ever named what was switched on.
+  const note = stockHiddenLotsNote(createStockFilters());
+  assert.match(note, /^Hiding sold-out, cancelled and out-of-stock lots\./);
+  assert.match(note, /Open filters to include them\./, "and where to change it");
+
+  assert.equal(stockHiddenLotsNote({ ...createStockFilters(), showEmpty: true, status: "ALL" }),
+    "Hiding cancelled lots. Open filters to include them.", "one left is one word, no stray comma");
+  assert.equal(stockHiddenLotsNote({ ...createStockFilters(), showEmpty: true, showInactive: true, status: "ALL" }), "",
+    "nothing hidden, nothing said");
+  // A status that is itself an explicit choice is chipped already, so it is not repeated here.
+  assert.equal(stockHiddenLotsNote({ showEmpty: true, showInactive: true, status: "OUT_OF_STOCK" }), "");
+  assert.equal(stockHiddenLotsNote(null), "Hiding sold-out, cancelled and out-of-stock lots. Open filters to include them.",
+    "a missing filter set is the defaults, not nothing hidden");
+});
+
+test("App.jsx: the stock filters are one panel in named groups, not two buttons", async () => {
+  const { readFileSync } = await import("node:fs");
+  const app = readFileSync(new URL("../App.jsx", import.meta.url), "utf8");
+  // The screen had "Filters (n)" and "More" side by side with the same job split between them.
+  assert.doesNotMatch(app, /setMoreOpen/, "the second disclosure and its state are gone");
+  assert.doesNotMatch(app, /stock-toggle-row/, "and so is its container");
+  assert.match(app, /\{moreFiltersLabel\(activeFilterChips\.length\)\}/, "worded as every other report");
+  // Four named groups across the grid, in reading order.
+  const groups = [...app.matchAll(/<p className="stock-filter-group-label">([^<]+)<\/p>/g)].map((match) => match[1]);
+  assert.deepEqual(groups, ["Stock", "Dates", "Lots", "List"]);
+  // The dropdown comes before the box that searches inside it.
+  assert.ok(app.indexOf('<Field label="Lot">') < app.indexOf('<Field label="Search lots">'));
+  // The audit trail is an action, so it left the filter panel for the button row.
+  assert.match(app, /className="secondary-button compact-button" onClick=\{\(\) => openAudit\(\)\} type="button">Audit trail</);
+  // And what the opening state hides is said without opening anything.
+  assert.match(app, /\{stockHiddenLotsNote\(filters\) && <small className="cell-note no-print">/);
+});
+
+test("App.css: the stock filter panel's own rules do not fight each other", async () => {
+  const { readFileSync } = await import("node:fs");
+  const css = readFileSync(new URL("../App.css", import.meta.url), "utf8");
+  // A group heading spans the whole auto-fit grid.
+  assert.match(css, /\.stock-filter-group-label \{[^}]*grid-column: 1 \/ -1;/);
+  // A checkbox keeps its text beside it: the panel's label grid would have stacked them.
+  assert.match(css, /\.stock-filter-row-secondary > label:not\(\.check-field\) \{/);
+  // `.stock-search-bar` comes later and overrode every one of these on the one element that
+  // carries both classes, so they were dead weight.
+  const sticky = css.slice(css.indexOf(".sticky-report-filters {"));
+  const stickyBlock = sticky.slice(0, sticky.indexOf("}"));
+  assert.match(stickyBlock, /top: calc\(var\(--topbar-height, 0px\) \+ 10px\)/, "the pinned offset stays");
+  for (const dead of ["padding:", "border-radius:", "background:", "backdrop-filter:", "align-items:"]) {
+    assert.ok(!stickyBlock.includes(dead), `.sticky-report-filters should not set ${dead}`);
+  }
+});

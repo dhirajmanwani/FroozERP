@@ -106,7 +106,7 @@ const rebateFormula = require("./rebateFormula");
 const purchaseBillJoin = require("./purchaseBillJoin");
 const supplierDayPayment = require("./supplierDayPayment");
 const purchaseSearch = require("./purchaseSearch");
-const { billOwnedLotRefusal, lotHasPurchaseBill } = require("./purchaseLotEdit");
+const { billOwnedLotRefusal, billOwnedQuantityRefusal, lotHasPurchaseBill } = require("./purchaseLotEdit");
 const partyLinkRules = require("./partyLinks");
 const saleReturnRules = require("./saleReturns");
 const {
@@ -3181,6 +3181,17 @@ const initializeDatabase = async () => {
     ALTER TABLE waste_entries ADD COLUMN IF NOT EXISTS counter_id INTEGER REFERENCES counters(id);
     -- The lots a waste entry took its stock from (5 Dec 2026); NULL on entries saved before.
     ALTER TABLE waste_entries ADD COLUMN IF NOT EXISTS lot_allocations JSONB;
+    -- Cancelling a waste entry (11 Dec 2026). A waste entry takes stock out of a lot the moment
+    -- it is saved, and there was no edit, no cancel and no delete -- so a mistyped quantity made
+    -- the shop's stock permanently wrong with no way back. The owner: "waste entry ko edit nhi kr
+    -- paa rha". The row is never deleted: it is marked CANCELLED, with who and why, and the stock
+    -- it took is put back from lot_allocations, which records exactly which lot gave how much.
+    -- Follows the purchases table's own cancel columns rather than inventing a second spelling.
+    ALTER TABLE waste_entries ADD COLUMN IF NOT EXISTS waste_status VARCHAR(20) DEFAULT 'ACTIVE';
+    ALTER TABLE waste_entries ADD COLUMN IF NOT EXISTS cancelled_by INTEGER REFERENCES users(id);
+    ALTER TABLE waste_entries ADD COLUMN IF NOT EXISTS cancelled_at TIMESTAMP;
+    ALTER TABLE waste_entries ADD COLUMN IF NOT EXISTS cancellation_reason TEXT;
+    UPDATE waste_entries SET waste_status = 'ACTIVE' WHERE waste_status IS NULL;
 
     CREATE TABLE IF NOT EXISTS role_permission_settings (
       role_name VARCHAR(80) PRIMARY KEY,
@@ -5213,7 +5224,7 @@ const getBalanceSheetSnapshot = async ({ dateTo = toDateKey(new Date()), branchI
         COALESCE((SELECT SUM(amount) FROM expenses WHERE branch_id = $2 AND active IS DISTINCT FROM FALSE AND COALESCE(status, 'ACTIVE') <> 'CANCELLED' AND expense_date <= $1), 0) AS expenses,
         COALESCE((SELECT SUM(rebate_amount) FROM purchases WHERE branch_id = $2 AND COALESCE(purchase_status, 'ACTIVE') <> 'CANCELLED' AND purchase_date <= $1), 0) AS purchase_bill_rebate,
         COALESCE((SELECT SUM(rebate_amount) FROM supplier_payments WHERE branch_id = $2 AND cancelled = FALSE AND payment_date <= $1), 0) AS supplier_rebate_received,
-        COALESCE((SELECT SUM(cost_amount) FROM waste_entries WHERE branch_id = $2 AND waste_date <= $1), 0) AS waste_cost
+        COALESCE((SELECT SUM(cost_amount) FROM waste_entries WHERE branch_id = $2 AND waste_date <= $1 AND COALESCE(waste_status, 'ACTIVE') <> 'CANCELLED'), 0) AS waste_cost
       `,
       [asAtDate, branchId]
     ),
@@ -5801,9 +5812,9 @@ const getDashboardSummary = async (branchId) => {
     readDashboardMetric("todayExpenses", "SELECT COALESCE(SUM(amount), 0) AS value FROM expenses WHERE branch_id = $1 AND expense_date = CURRENT_DATE AND active IS DISTINCT FROM FALSE AND COALESCE(status, 'ACTIVE') <> 'CANCELLED'", [branchId]),
     readDashboardMetric("todayReturns", "SELECT COALESCE(SUM(total_return_amount), 0) AS value FROM sale_returns WHERE branch_id = $1 AND return_date = CURRENT_DATE", [branchId]),
     readDashboardMetric("monthlyReturns", "SELECT COALESCE(SUM(total_return_amount), 0) AS value FROM sale_returns WHERE branch_id = $1 AND return_date >= DATE_TRUNC('month', CURRENT_DATE)::date", [branchId]),
-    readDashboardMetric("todayWaste", "SELECT COALESCE(SUM(cost_amount), 0) AS value FROM waste_entries WHERE branch_id = $1 AND waste_date = CURRENT_DATE", [branchId]),
-    readDashboardMetric("monthlyWaste", "SELECT COALESCE(SUM(cost_amount), 0) AS value FROM waste_entries WHERE branch_id = $1 AND waste_date >= DATE_TRUNC('month', CURRENT_DATE)::date", [branchId]),
-    readDashboardMetric("monthlyWasteQuantity", "SELECT COALESCE(SUM(quantity), 0) AS value FROM waste_entries WHERE branch_id = $1 AND waste_date >= DATE_TRUNC('month', CURRENT_DATE)::date", [branchId]),
+    readDashboardMetric("todayWaste", "SELECT COALESCE(SUM(cost_amount), 0) AS value FROM waste_entries WHERE branch_id = $1 AND waste_date = CURRENT_DATE AND COALESCE(waste_status, 'ACTIVE') <> 'CANCELLED'", [branchId]),
+    readDashboardMetric("monthlyWaste", "SELECT COALESCE(SUM(cost_amount), 0) AS value FROM waste_entries WHERE branch_id = $1 AND waste_date >= DATE_TRUNC('month', CURRENT_DATE)::date AND COALESCE(waste_status, 'ACTIVE') <> 'CANCELLED'", [branchId]),
+    readDashboardMetric("monthlyWasteQuantity", "SELECT COALESCE(SUM(quantity), 0) AS value FROM waste_entries WHERE branch_id = $1 AND waste_date >= DATE_TRUNC('month', CURRENT_DATE)::date AND COALESCE(waste_status, 'ACTIVE') <> 'CANCELLED'", [branchId]),
     readDashboardMetric("totalRebateReceived", `
       SELECT
         COALESCE((SELECT SUM(rebate_amount) FROM purchases WHERE branch_id = $1 AND COALESCE(purchase_status, 'ACTIVE') <> 'CANCELLED' AND COALESCE(purchase_bill_status, 'BILL_COMPLETED') = 'BILL_COMPLETED'), 0)
@@ -5930,7 +5941,7 @@ const getDashboardWasteTrend = async (dateFrom, dateTo, branchId) => {
     `
     SELECT TO_CHAR(waste_date::date, 'YYYY-MM-DD') AS date, SUM(cost_amount) AS waste
     FROM waste_entries
-    WHERE branch_id = $3 AND waste_date BETWEEN $1 AND $2
+    WHERE branch_id = $3 AND waste_date BETWEEN $1 AND $2 AND COALESCE(waste_status, 'ACTIVE') <> 'CANCELLED'
     GROUP BY waste_date::date
     ORDER BY waste_date::date
     `,
@@ -18917,6 +18928,14 @@ const addInventoryLotQuantityHandler = async (req, res) => {
       await client.query("ROLLBACK");
       return res.status(404).json({ message: "Inventory lot not found" });
     }
+    // More of a lot that came in on a bill is more on that bill. `updateInventoryLotHandler` has
+    // refused this since the rule was written (backend/purchaseLotEdit.js); adding quantity and
+    // correcting a count never did, so those two moved the stock and left the bill short -- which is
+    // the split the owner reported. The same rule, not a second copy of it.
+    if (lotHasPurchaseBill(lot)) {
+      await client.query("ROLLBACK");
+      return res.status(409).json(billOwnedQuantityRefusal(lot));
+    }
     const updateResult = await client.query(
       "UPDATE inventory_batches SET purchase_qty = purchase_qty + $1, remaining_qty = remaining_qty + $1, gross_amount = ROUND(((purchase_qty + $1) * purchase_rate)::NUMERIC, 2), net_payable = ROUND(((purchase_qty + $1) * purchase_rate)::NUMERIC, 2) WHERE id = $2 RETURNING *",
       [quantity, lotId]
@@ -18991,6 +19010,19 @@ const adjustInventoryLotHandler = async (req, res) => {
     if (!lot) {
       await client.query("ROLLBACK");
       return res.status(404).json({ message: "Inventory lot not found" });
+    }
+    // A lot that came in on a bill has two honest homes for a count change and this is neither.
+    //
+    // Goods the supplier over-sent and the shop returned belong on the bill, because the money has
+    // to come off it too -- the owner's own case: "kabhi kabhi jo maal zyda aata he vo return kr
+    // dete he." With no purchase-return route here, doing it as a count correction moved the stock
+    // and left the bill asking him to pay for fruit he had sent back. Fruit that spoiled belongs in
+    // a waste entry, where the stock goes and the supplier is still owed.
+    //
+    // Opening stock keeps this: no bill to correct, no supplier owed.
+    if (lotHasPurchaseBill(lot)) {
+      await client.query("ROLLBACK");
+      return res.status(409).json(billOwnedQuantityRefusal(lot));
     }
     const oldBalance = Number(lot.remaining_qty || 0);
     const diff = roundUnitCost(physicalQuantity - oldBalance);
@@ -23302,7 +23334,7 @@ app.get("/reports/day-book", async (req, res) => {
           COALESCE(we.remarks, we.waste_type) AS narration
         FROM waste_entries we
         JOIN products p ON p.id = we.product_id
-        WHERE we.branch_id = $3 AND we.waste_date BETWEEN $1 AND $2
+        WHERE we.branch_id = $3 AND we.waste_date BETWEEN $1 AND $2 AND COALESCE(we.waste_status, 'ACTIVE') <> 'CANCELLED'
         UNION ALL
         SELECT ib.created_at::date AS date, 'Opening Stock' AS transaction_type,
           p.product_name AS party_name,
@@ -23949,7 +23981,7 @@ app.get("/reports/summary", async (req, res) => {
           SUM(quantity) AS waste_quantity,
           SUM(cost_amount) AS waste_cost
         FROM waste_entries
-        WHERE waste_date BETWEEN $1 AND $2 AND branch_id = $3
+        WHERE waste_date BETWEEN $1 AND $2 AND branch_id = $3 AND COALESCE(waste_status, 'ACTIVE') <> 'CANCELLED'
         GROUP BY waste_date, waste_type
         ORDER BY waste_date DESC, waste_type
         `,
@@ -23964,7 +23996,7 @@ app.get("/reports/summary", async (req, res) => {
           SUM(we.cost_amount) AS waste_cost
         FROM waste_entries we
         JOIN products p ON p.id = we.product_id
-        WHERE we.waste_date BETWEEN $1 AND $2 AND we.branch_id = $3
+        WHERE we.waste_date BETWEEN $1 AND $2 AND we.branch_id = $3 AND COALESCE(we.waste_status, 'ACTIVE') <> 'CANCELLED'
         GROUP BY p.product_name, p.unit
         ORDER BY waste_quantity DESC, waste_cost DESC
         LIMIT 20
@@ -24095,7 +24127,7 @@ app.get("/reports/summary", async (req, res) => {
             p.product_name || ' ' || TRIM(TRAILING '.' FROM TRIM(TRAILING '0' FROM we.quantity::TEXT)) || COALESCE(p.unit, '') || ' wasted: ' || we.waste_type AS narration
           FROM waste_entries we
           JOIN products p ON p.id = we.product_id
-          WHERE we.waste_date BETWEEN $1 AND $2 AND we.branch_id = $3
+          WHERE we.waste_date BETWEEN $1 AND $2 AND we.branch_id = $3 AND COALESCE(we.waste_status, 'ACTIVE') <> 'CANCELLED'
         ) ledger
         ORDER BY date DESC, transaction_type, party_name
         `,
@@ -24165,7 +24197,7 @@ app.get("/reports/summary", async (req, res) => {
         waste_by_day AS (
           SELECT waste_date::date AS day, SUM(cost_amount) AS waste
           FROM waste_entries
-          WHERE waste_date BETWEEN $1 AND $2 AND branch_id = $3
+          WHERE waste_date BETWEEN $1 AND $2 AND branch_id = $3 AND COALESCE(waste_status, 'ACTIVE') <> 'CANCELLED'
           GROUP BY waste_date
         )
         SELECT
@@ -24495,7 +24527,7 @@ app.get("/reports/summary", async (req, res) => {
           COALESCE((SELECT SUM(rebate_amount) FROM purchases WHERE purchase_date BETWEEN $1 AND $2 AND COALESCE(purchase_status, 'ACTIVE') <> 'CANCELLED' AND branch_id = $3), 0) AS purchase_bill_rebate,
           COALESCE((SELECT SUM(rebate_amount) FROM supplier_payments WHERE cancelled = FALSE AND payment_date BETWEEN $1 AND $2 AND branch_id = $3), 0) AS supplier_rebate_received,
           -- What the fruit thrown away cost to buy: a loss, taken off net profit (profitAndLossFromTotals).
-          COALESCE((SELECT SUM(cost_amount) FROM waste_entries WHERE waste_date BETWEEN $1 AND $2 AND branch_id = $3), 0) AS waste_cost,
+          COALESCE((SELECT SUM(cost_amount) FROM waste_entries WHERE waste_date BETWEEN $1 AND $2 AND branch_id = $3 AND COALESCE(waste_status, 'ACTIVE') <> 'CANCELLED'), 0) AS waste_cost,
           COALESCE((
             SELECT JSON_AGG(JSON_BUILD_OBJECT('category', category, 'amount', total_amount) ORDER BY category)
             FROM (
@@ -24567,7 +24599,7 @@ app.get("/reports/summary", async (req, res) => {
         wasted AS (
           SELECT we.product_id, SUM(we.quantity) AS qty
           FROM waste_entries we
-          WHERE we.branch_id = $3 AND we.waste_date BETWEEN $1 AND $2
+          WHERE we.branch_id = $3 AND we.waste_date BETWEEN $1 AND $2 AND COALESCE(we.waste_status, 'ACTIVE') <> 'CANCELLED'
           GROUP BY we.product_id
         ),
         came_in AS (
@@ -28204,6 +28236,26 @@ const completePurchaseBillHandler = async (req, res) => {
       return res.status(403).json({ message: "Only Owner or Admin can complete pending purchase bills" });
     }
     const context = req.v3OperationalContext;
+    // The supplier-day lock FIRST, before this arrival's own row is locked.
+    //
+    // This handler joins the day's bills at the end (`joinTheDay`), and `lockSupplierDayBills`
+    // takes the day lock and then the rows. Locking the arrival first and the day afterwards would
+    // be the opposite order to every other caller, which is a deadlock: one transaction holding the
+    // day lock and waiting for this row, against this one holding the row and waiting for the day
+    // lock. So the key is read without a lock, taken, and then checked against the locked row below
+    // -- if the bill moved to another supplier or day in between, nothing is written.
+    const keyRow = (await client.query(
+      "SELECT supplier_id, branch_id, TO_CHAR(purchase_date, 'YYYY-MM-DD') AS day FROM purchases WHERE id = $1",
+      [purchaseId]
+    )).rows[0];
+    if (keyRow?.supplier_id && keyRow?.branch_id && isDateInput(keyRow.day)) {
+      await purchaseBillJoin.lockSupplierDay(client, {
+        companyId: context?.company_id || null,
+        branchId: keyRow.branch_id,
+        supplierId: keyRow.supplier_id,
+        purchaseDate: keyRow.day,
+      });
+    }
     const oldPurchaseResult = await client.query(
       `SELECT * FROM purchases
        WHERE id = $1
@@ -28231,13 +28283,83 @@ const completePurchaseBillHandler = async (req, res) => {
       await client.query("ROLLBACK");
       return res.status(400).json({ message: "Only pending purchase bills can be completed" });
     }
+    // The day lock above was taken on the key read before the row was locked. If the bill has moved
+    // supplier or day since, this transaction holds the wrong lock and must not write: a retry
+    // takes the right one. Rare enough to be worth a plain "try again" rather than machinery.
+    if (
+      keyRow
+      && (String(keyRow.supplier_id) !== String(oldPurchase.supplier_id)
+        || String(keyRow.branch_id) !== String(oldPurchase.branch_id)
+        || keyRow.day !== toDateKey(oldPurchase.purchase_date))
+    ) {
+      await client.query("ROLLBACK");
+      return res.status(409).json({
+        code: "PURCHASE_MOVED_WHILE_COMPLETING",
+        message: "This arrival's supplier or date changed while the bill was being completed. Nothing was saved — open it again and complete it.",
+      });
+    }
+    /**
+     * The day's bills, now that this arrival has become a completed bill.
+     *
+     * The rule is one bill per supplier per day, and until 11 Dec 2026 it was enforced only where a
+     * new entry is saved. Completing an arrival wrote `BILL_COMPLETED` without ever taking the
+     * supplier-day lock, so the ordinary day -- goods in the morning, the supplier's own bill typed
+     * in the afternoon (correctly its own bill, the two being different kinds) -- ended with two
+     * completed bills for one supplier. The owner asked for them to join by themselves.
+     *
+     * The same code the repair screen uses (`joinSupplierDayBills`), inside this transaction, so the
+     * joined bill is the same to the paisa as the goods entered at once -- there is no second copy
+     * of the pricing or the moving.
+     *
+     * A refusal is not a failure here. A day whose other bill is already paid, or carries a
+     * different supplier bill number, simply stays two bills: refusing the completion over a bill it
+     * cannot absorb would block work the owner is entitled to do. What was left out is reported.
+     */
+    const joinTheDay = async (payload) => {
+      const supplierId = parsePositiveInteger(oldPurchase.supplier_id);
+      const branchId = parsePositiveInteger(oldPurchase.branch_id) || parsePositiveInteger(req.auth.branchId);
+      const day = toDateKey(oldPurchase.purchase_date);
+      if (!supplierId || !branchId || !isDateInput(day)) return payload;
+      const dayJoin = await joinSupplierDayBills(client, {
+        companyId: context?.company_id || null,
+        branchId,
+        supplierId,
+        purchaseDate: day,
+        manager,
+        actorId: req.auth.userId,
+        reason: "Bill received for this arrival, joined into this supplier's bill for the day",
+        requestedIds: null,
+      });
+      if (!dayJoin.joined) {
+        // NOTHING_TO_JOIN is the ordinary answer and says nothing worth saying; anything else names
+        // a bill that stayed separate, which is worth saying.
+        const code = dayJoin.refusal?.body?.code;
+        return code && code !== "NOTHING_TO_JOIN"
+          ? { ...payload, join_left_out: dayJoin.refusal.body.left_out || [], join_not_done: code }
+          : payload;
+      }
+      // This bill may itself have been absorbed into the day's older one, in which case its own row
+      // is now cancelled -- so what comes back is the bill that survived, never the cancelled one.
+      return {
+        ...payload,
+        purchase_id: dayJoin.targetBill.id,
+        purchase: dayJoin.purchase,
+        items: dayJoin.movedItems,
+        lots: dayJoin.movedLots,
+        charges: dayJoin.charges,
+        joined_bill_ids: dayJoin.absorbedIds,
+        joined_bills: dayJoin.joinedBills,
+        left_out: dayJoin.leftOut,
+        message: `${dayJoin.absorbedCount + 1} bills joined into bill #${dayJoin.targetBill.id}`,
+      };
+    };
     if (completionLines) {
       const completion = await rewritePurchaseBillLines(client, { req, purchaseId, oldPurchase, manager, context, lines: completionLines, mode: "complete" });
       if (completion.error) {
         await client.query("ROLLBACK");
         return res.status(completion.error.status).json(completion.error.body);
       }
-      const linesPayload = { success: true, purchase: completion.purchase, items: completion.items, lots: completion.lots, charges: completion.charges };
+      const linesPayload = await joinTheDay({ success: true, purchase: completion.purchase, items: completion.items, lots: completion.lots, charges: completion.charges });
       await completeV3BusinessOperation(client, req, "purchase", purchaseId, linesPayload);
       await client.query("COMMIT");
       return res.json(linesPayload);
@@ -28406,7 +28528,7 @@ const completePurchaseBillHandler = async (req, res) => {
       "INSERT INTO purchase_audit_trail (purchase_id, action, old_value, new_value, reason, edited_by) VALUES ($1, 'COMPLETE_BILL', $2::jsonb, $3::jsonb, $4, $5)",
       [purchaseId, JSON.stringify(oldSnapshot), JSON.stringify(newSnapshot), cleanText(req.body.reason) || "Pending purchase bill completed", manager.id]
     );
-    const responsePayload = { success: true, purchase: purchaseResult.rows[0], charges: completedCharges };
+    const responsePayload = await joinTheDay({ success: true, purchase: purchaseResult.rows[0], charges: completedCharges });
     await completeV3BusinessOperation(client, req, "purchase", purchaseId, responsePayload);
     await client.query("COMMIT");
     return res.json(responsePayload);
@@ -28763,41 +28885,39 @@ app.post("/api/v3/purchases/:id/cancel", rateLimitSyncRequest, v3WriteAdapter(ca
  * Stock does not move: the lots stay where they are, only their bill changes, and cloud migration
  * 011's trigger publishes each changed lot to the counters as any lot edit is.
  */
-const joinDayBillsHandler = async (req, res) => {
-  const client = await pool.connect();
-  try {
-    const supplierId = parsePositiveInteger(req.body.supplier_id);
-    const purchaseDate = String(req.body.purchase_date || "").trim();
-    const reason = cleanText(req.body.reason) || "Same-day bills from this supplier joined into one bill";
-    if (!supplierId) return res.status(400).json({ code: "SUPPLIER_REQUIRED", message: "Choose the supplier whose bills are to be joined." });
-    if (!isDateInput(purchaseDate)) return res.status(400).json({ code: "INVALID_PURCHASE_DATE", message: "Choose the day of the bills to join." });
-    let requestedIds = null;
-    if (Array.isArray(req.body.purchase_ids) && req.body.purchase_ids.length > 0) {
-      const read = supplierDayPayment.readPurchaseIds(req.body.purchase_ids);
-      if (read.error) return res.status(400).json({ code: "JOIN_BILLS_INVALID", message: "Choose the bills to join again." });
-      requestedIds = read.ids;
-    } else if (req.body.purchase_ids !== undefined && req.body.purchase_ids !== null && !Array.isArray(req.body.purchase_ids)) {
-      return res.status(400).json({ code: "JOIN_BILLS_INVALID", message: "Choose the bills to join again." });
-    }
-
-    await client.query("BEGIN");
-    const replay = await beginV3BusinessOperation(client, req, "purchase");
-    if (replay) return sendV3Replay(client, res, replay);
-    const manager = await requireRateManager(req.auth.userId, client);
-    if (!manager) {
-      await client.query("ROLLBACK");
-      return res.status(403).json({ code: "PURCHASE_JOIN_NOT_ALLOWED", message: "Only the Owner or an Admin can join bills." });
-    }
-    const context = req.v3OperationalContext;
-    const branchId = parsePositiveInteger(req.body.branch_id) || parsePositiveInteger(req.auth.branchId);
-    if (!branchId) {
-      await client.query("ROLLBACK");
-      return res.status(400).json({ message: "Select branch before joining bills" });
-    }
+/**
+ * Join a supplier's open bills of one day into one bill, and report what was left out and why.
+ *
+ * Lifted out of `joinDayBillsHandler` on 11 Dec 2026 so that completing a stock arrival can use
+ * exactly this, rather than a second copy of it. An audit of the one-supplier-one-day rule found it
+ * enforced at only one of the places that write a bill's supplier and date: completing an arrival
+ * took no supplier-day lock and never asked `choosePurchaseBillToJoin`, so the ordinary day --
+ * goods in the morning, the supplier's own bill in the afternoon -- ended with two completed bills
+ * for one supplier. Duplicating this logic to fix that would have been the worse of the two
+ * mistakes: it re-prices every line and moves stock, and one copy drifting from the other is how a
+ * bill and its lots come to disagree.
+ *
+ * Writes inside the caller's transaction and never commits, never rolls back and never answers a
+ * request. A refusal comes back as `{ joined: false, refusal: { status, body } }` for the caller to
+ * use or ignore: the repair screen answers it, and completing an arrival carries on without joining
+ * -- a second bill it cannot absorb is no reason to refuse the completion itself.
+ *
+ * `requestedIds` narrows the candidates to the bills the owner ticked; null means the whole day.
+ */
+const joinSupplierDayBills = async (client, {
+  companyId = null,
+  branchId,
+  supplierId,
+  purchaseDate,
+  manager,
+  actorId,
+  reason,
+  requestedIds = null,
+} = {}) => {
     // The same lock and the same bills a new entry for this shop, supplier and day takes, so a save
     // or a payment arriving meanwhile waits and then sees the joined bill.
     const dayBills = await purchaseBillJoin.lockSupplierDayBills(client, {
-      companyId: context?.company_id || null,
+      companyId: companyId,
       branchId,
       supplierId,
       purchaseDate,
@@ -28818,15 +28938,19 @@ const joinDayBillsHandler = async (req, res) => {
     }
     const plan = purchaseBillJoin.planDayBillJoin(candidates);
     for (const { bill, reason: why } of plan.leftOut) leaveOut(bill, why, plan.target);
-    const nothingToJoin = async () => {
-      await client.query("ROLLBACK");
-      return res.status(409).json({
-        code: "NOTHING_TO_JOIN",
-        message: `There is nothing to join: this supplier has fewer than two open bills of the same kind ${purchaseBillJoin.dayWords(purchaseDate, toDateKey(new Date()))} at this shop.`,
-        left_out: leftOut,
-      });
-    };
-    if (!plan.target || plan.absorbed.length === 0) return await nothingToJoin();
+    const nothingToJoin = () => ({
+      joined: false,
+      refusal: {
+        status: 409,
+        body: {
+          code: "NOTHING_TO_JOIN",
+          message: `There is nothing to join: this supplier has fewer than two open bills of the same kind ${purchaseBillJoin.dayWords(purchaseDate, toDateKey(new Date()))} at this shop.`,
+          left_out: leftOut,
+        },
+      },
+      leftOut,
+    });
+    if (!plan.target || plan.absorbed.length === 0) return nothingToJoin();
 
     const linesOf = async (bill) => {
       const items = (await client.query("SELECT * FROM purchase_items WHERE purchase_id = $1 ORDER BY id FOR UPDATE", [bill.id])).rows;
@@ -28838,12 +28962,18 @@ const joinDayBillsHandler = async (req, res) => {
     };
     const target = await linesOf(plan.target);
     if (!target.paired) {
-      await client.query("ROLLBACK");
-      return res.status(409).json({
-        code: "PURCHASE_JOIN_LINES_UNPAIRED",
-        message: `Bill #${plan.target.id}'s fruits and stock lots do not match up, so nothing was joined. Ask for it to be checked.`,
-        left_out: leftOut,
-      });
+      return {
+        joined: false,
+        refusal: {
+          status: 409,
+          body: {
+            code: "PURCHASE_JOIN_LINES_UNPAIRED",
+            message: `Bill #${plan.target.id}'s fruits and stock lots do not match up, so nothing was joined. Ask for it to be checked.`,
+            left_out: leftOut,
+          },
+        },
+        leftOut,
+      };
     }
     const absorbed = [];
     for (const bill of plan.absorbed) {
@@ -28851,7 +28981,7 @@ const joinDayBillsHandler = async (req, res) => {
       if (lines.paired) absorbed.push(lines);
       else leaveOut(bill, "LINES_UNPAIRED", plan.target);
     }
-    if (absorbed.length === 0) return await nothingToJoin();
+    if (absorbed.length === 0) return nothingToJoin();
 
     const targetBill = plan.target;
     const allBills = [targetBill, ...absorbed.map(({ bill }) => bill)];
@@ -28909,7 +29039,7 @@ const joinDayBillsHandler = async (req, res) => {
           freight_charges: sum("freight_charges"),
           labour_charges: sum("labour_charges"),
           other_charges: sum("other_charges"),
-        }, req.auth.userId),
+        }, actorId),
         manualRebateAmount: typed.length > 0 ? roundCurrency(typed.reduce((total, bill) => total + Number(bill.rebate_amount || 0), 0)) : null,
         mandiTaxExempt: targetBill.mandi_tax_exempt === true,
       };
@@ -28930,19 +29060,22 @@ const joinDayBillsHandler = async (req, res) => {
             lot_name: lot.lot_name || item.lot_name,
             lot_size: lot.lot_size || item.lot_size,
             remarks: lot.remarks,
-          }, req.auth.userId),
+          }, actorId),
           item,
           lot,
         })),
         arrivalDate: purchaseDate,
       });
       if (priced.error) {
-        await client.query("ROLLBACK");
-        return res.status(priced.error.status || 400).json({
+        return {
+          joined: false,
+          refusal: { status: priced.error.status || 400, body: {
           code: priced.error.code || "PURCHASE_JOIN_PRICE_FAILED",
           message: `The bills could not be joined, so nothing was changed: ${priced.error.message}`,
           left_out: leftOut,
-        });
+          } },
+          leftOut,
+        };
       }
       const { totals } = priced;
       const { billRule } = totals;
@@ -29037,16 +29170,76 @@ const joinDayBillsHandler = async (req, res) => {
         manager.id,
       ]
     );
+    return {
+      joined: true,
+      targetBill,
+      purchase,
+      movedItems,
+      movedLots,
+      charges,
+      absorbedIds,
+      joinedBills: joined,
+      absorbedCount: absorbed.length,
+      leftOut,
+    };
+  };
+
+const joinDayBillsHandler = async (req, res) => {
+  const client = await pool.connect();
+  try {
+    const supplierId = parsePositiveInteger(req.body.supplier_id);
+    const purchaseDate = String(req.body.purchase_date || "").trim();
+    const reason = cleanText(req.body.reason) || "Same-day bills from this supplier joined into one bill";
+    if (!supplierId) return res.status(400).json({ code: "SUPPLIER_REQUIRED", message: "Choose the supplier whose bills are to be joined." });
+    if (!isDateInput(purchaseDate)) return res.status(400).json({ code: "INVALID_PURCHASE_DATE", message: "Choose the day of the bills to join." });
+    let requestedIds = null;
+    if (Array.isArray(req.body.purchase_ids) && req.body.purchase_ids.length > 0) {
+      const read = supplierDayPayment.readPurchaseIds(req.body.purchase_ids);
+      if (read.error) return res.status(400).json({ code: "JOIN_BILLS_INVALID", message: "Choose the bills to join again." });
+      requestedIds = read.ids;
+    } else if (req.body.purchase_ids !== undefined && req.body.purchase_ids !== null && !Array.isArray(req.body.purchase_ids)) {
+      return res.status(400).json({ code: "JOIN_BILLS_INVALID", message: "Choose the bills to join again." });
+    }
+
+    await client.query("BEGIN");
+    const replay = await beginV3BusinessOperation(client, req, "purchase");
+    if (replay) return sendV3Replay(client, res, replay);
+    const manager = await requireRateManager(req.auth.userId, client);
+    if (!manager) {
+      await client.query("ROLLBACK");
+      return res.status(403).json({ code: "PURCHASE_JOIN_NOT_ALLOWED", message: "Only the Owner or an Admin can join bills." });
+    }
+    const context = req.v3OperationalContext;
+    const branchId = parsePositiveInteger(req.body.branch_id) || parsePositiveInteger(req.auth.branchId);
+    if (!branchId) {
+      await client.query("ROLLBACK");
+      return res.status(400).json({ message: "Select branch before joining bills" });
+    }
+    const join = await joinSupplierDayBills(client, {
+      companyId: context?.company_id || null,
+      branchId,
+      supplierId,
+      purchaseDate,
+      manager,
+      actorId: req.auth.userId,
+      reason,
+      requestedIds,
+    });
+    if (!join.joined) {
+      await client.query("ROLLBACK");
+      return res.status(join.refusal.status).json(join.refusal.body);
+    }
+    const { targetBill, purchase, movedItems, movedLots, charges, absorbedIds, joinedBills, absorbedCount, leftOut } = join;
     const responsePayload = {
       success: true,
-      message: `${absorbed.length + 1} bills joined into bill #${targetBill.id}`,
+      message: `${absorbedCount + 1} bills joined into bill #${targetBill.id}`,
       purchase_id: targetBill.id,
       purchase,
       items: movedItems,
       lots: movedLots,
       charges,
       joined_bill_ids: absorbedIds,
-      joined_bills: joined,
+      joined_bills: joinedBills,
       left_out: leftOut,
       ...serverTimePayload(),
     };
@@ -30604,10 +30797,16 @@ app.get("/waste-entries", async (req, res) => {
   try {
     const result = await pool.query(
       `
-      SELECT we.*, p.product_name, p.unit, u.full_name AS created_by_name
+      -- Cancelled entries are listed, not hidden: the register is where somebody checks what was
+      -- thrown away and what was taken back, and a correction nobody can see is a correction
+      -- nobody trusts. Every total elsewhere excludes them; the row carries its status so the
+      -- screen can show which is which.
+      SELECT we.*, p.product_name, p.unit, u.full_name AS created_by_name,
+             c.full_name AS cancelled_by_name
       FROM waste_entries we
       JOIN products p ON p.id = we.product_id
       LEFT JOIN users u ON u.id = we.created_by
+      LEFT JOIN users c ON c.id = we.cancelled_by
       WHERE we.branch_id = $1
       ORDER BY we.waste_date DESC, we.created_at DESC, we.id DESC
       `,
@@ -30782,6 +30981,184 @@ const createWasteEntryHandler = async (req, res) => {
   }
 };
 app.post("/waste-entries", createWasteEntryHandler);
+
+/**
+ * Cancelling a waste entry, and putting its stock back.
+ *
+ * The owner: "waste entry ko edit nhi kr paa rha". A waste entry took stock out of a lot the moment
+ * it was saved and had no edit, no cancel and no delete, so one mistyped quantity made the shop's
+ * stock permanently wrong -- and left the loss standing in the balance sheet, the P&L and the
+ * dashboard for ever.
+ *
+ * Cancel rather than edit, on purpose, and the same shape the purchases and bills already use: the
+ * row is never deleted and never rewritten, it is marked CANCELLED with who and why, and the person
+ * enters the right figure afresh. What went wrong stays legible, which an in-place edit would erase.
+ *
+ * The stock goes back to the exact lots it came from. `lot_allocations` (migration 033) records
+ * which lot gave how much, so the reversal is **read, not guessed**. Three things are refused
+ * rather than approximated, because a wrong restoration is worse than a refusal that says why:
+ *
+ *   - an entry saved before migration 033, which carries no allocations at all;
+ *   - allocations that do not add up to the entry's own quantity, which means the trail is already
+ *     inconsistent and nobody should be guessing from it;
+ *   - a lot that has since been cancelled or has gone, which would mean returning stock to a lot
+ *     that is no longer allowed to hold any.
+ *
+ * CLAUDE.md: never fabricate, delete or reassign business data.
+ */
+const cancelWasteEntryHandler = async (req, res) => {
+  const client = await pool.connect();
+  try {
+    const wasteId = parsePositiveInteger(req.params.id);
+    const reason = nullableText(req.body.reason);
+    if (!wasteId) {
+      return res.status(400).json({ code: "WASTE_ENTRY_NOT_NAMED", message: "Which waste entry should be cancelled?" });
+    }
+    if (!reason) {
+      return res.status(400).json({ code: "WASTE_CANCEL_REASON_REQUIRED", message: "Say why this waste entry is being cancelled." });
+    }
+    const manager = await getPermissionUser(req.auth.userId, "waste_management", ["Owner", "Admin"], client);
+    if (!manager) {
+      return res.status(403).json({
+        code: "WASTE_ENTRY_PERMISSION_REQUIRED",
+        message: "You do not have permission to cancel waste entries.",
+      });
+    }
+    await client.query("BEGIN");
+    const replay = await beginV3BusinessOperation(client, req, "waste_entry_cancel");
+    if (replay) return sendV3Replay(client, res, replay);
+    const context = req.v3OperationalContext;
+
+    const entryResult = await client.query("SELECT * FROM waste_entries WHERE id = $1 FOR UPDATE", [wasteId]);
+    const entry = entryResult.rows[0];
+    if (!entry) {
+      await client.query("ROLLBACK");
+      return res.status(404).json({ code: "WASTE_ENTRY_NOT_FOUND", message: "That waste entry was not found." });
+    }
+    // The signed-in shop's own entry, never another one's: a waste entry is a loss in that shop's
+    // books, and `req.auth` is the only identity.
+    const branchId = parsePositiveInteger(req.auth.branchId);
+    if (branchId && parsePositiveInteger(entry.branch_id) !== branchId) {
+      await client.query("ROLLBACK");
+      return res.status(403).json({ code: "WASTE_OTHER_SHOP", message: "That waste entry belongs to another shop." });
+    }
+    if (String(entry.waste_status || "ACTIVE").toUpperCase() === "CANCELLED") {
+      await client.query("ROLLBACK");
+      return res.status(409).json({ code: "WASTE_ALREADY_CANCELLED", message: "That waste entry is already cancelled. Its stock has been put back once." });
+    }
+
+    const allocations = Array.isArray(entry.lot_allocations) ? entry.lot_allocations : [];
+    if (allocations.length === 0) {
+      await client.query("ROLLBACK");
+      return res.status(409).json({
+        code: "WASTE_NO_LOT_TRAIL",
+        message: "This waste entry does not record which lots it took stock from, so the stock cannot be put back exactly. Correct the lot by hand in Inventory instead.",
+      });
+    }
+    const allocatedTotal = allocations.reduce((sum, allocation) => sum + Number(allocation?.quantity || 0), 0);
+    // Quantities carry 3 decimals in this app, so half of the last place is the whole tolerance.
+    if (Math.abs(allocatedTotal - Number(entry.quantity || 0)) > 0.0005) {
+      await client.query("ROLLBACK");
+      return res.status(409).json({
+        code: "WASTE_LOT_TRAIL_MISMATCH",
+        message: "What this waste entry says it took from each lot does not add up to its own quantity, so it cannot be reversed safely. Nothing has been changed.",
+      });
+    }
+
+    // Every lot is checked and locked before anything is written, so a refusal leaves no half-done
+    // restoration behind.
+    const restorable = [];
+    for (const allocation of allocations) {
+      const lotId = parsePositiveInteger(allocation?.inventory_batch_id);
+      const quantity = Number(allocation?.quantity || 0);
+      if (!lotId || !(quantity > 0)) {
+        await client.query("ROLLBACK");
+        return res.status(409).json({ code: "WASTE_LOT_TRAIL_MISMATCH", message: "This waste entry's record of which lots it used is incomplete, so it cannot be reversed safely. Nothing has been changed." });
+      }
+      const lotResult = await client.query(
+        "SELECT id, batch_status, COALESCE(NULLIF(TRIM(lot_name), ''), batch_no) AS lot_name FROM inventory_batches WHERE id = $1 FOR UPDATE",
+        [lotId]
+      );
+      const lot = lotResult.rows[0];
+      if (!lot) {
+        await client.query("ROLLBACK");
+        return res.status(409).json({ code: "WASTE_LOT_GONE", message: "A lot this waste entry took stock from no longer exists, so the stock cannot be put back. Nothing has been changed." });
+      }
+      if (String(lot.batch_status || "ACTIVE").toUpperCase() === "CANCELLED") {
+        await client.query("ROLLBACK");
+        return res.status(409).json({
+          code: "WASTE_LOT_CANCELLED",
+          message: `The lot ${lot.lot_name || lotId} was cancelled after this waste was entered, so its stock cannot be put back. Nothing has been changed.`,
+        });
+      }
+      restorable.push({ lotId, quantity });
+    }
+
+    for (const { lotId, quantity } of restorable) {
+      await client.query(
+        // GREATEST keeps `waste_qty` from going below zero if it was ever adjusted by hand; the
+        // stock itself is restored exactly, because that is the number the shop counts.
+        "UPDATE inventory_batches SET remaining_qty = remaining_qty + $1, waste_qty = GREATEST(COALESCE(waste_qty, 0) - $1, 0) WHERE id = $2",
+        [quantity, lotId]
+      );
+    }
+
+    // The ledger gets the opposite of what the entry wrote, rather than losing its OUT row.
+    await client.query(
+      `
+      INSERT INTO stock_transactions (
+        product_id, quantity, transaction_type, remarks, user_id, branch_id,
+        company_id, operational_location_id
+      )
+      VALUES ($1,$2,'IN',$3,$4,$5,$6,$7)
+      `,
+      [
+        entry.product_id,
+        entry.quantity,
+        `Waste entry ${entry.waste_type} cancelled`,
+        req.auth.userId,
+        entry.branch_id,
+        entry.company_id || null,
+        entry.operational_location_id || null,
+      ]
+    );
+
+    const updated = await client.query(
+      `
+      UPDATE waste_entries
+      SET waste_status = 'CANCELLED', cancelled_by = $2, cancelled_at = CURRENT_TIMESTAMP,
+          cancellation_reason = $3
+      WHERE id = $1
+      RETURNING *
+      `,
+      [wasteId, req.auth.userId, reason]
+    );
+
+    if (context) {
+      await logSyncChange(client, {
+        branchId: context.branch_id,
+        operationalLocationId: context.operational_location_id,
+        assignmentGeneration: context.assignment_generation,
+        entityType: "waste_entry",
+        entityId: String(wasteId),
+        operationType: "UPSERT",
+        version: 2,
+        payload: updated.rows[0],
+      });
+    }
+    await completeV3BusinessOperation(client, req, "waste_entry_cancel", wasteId, updated.rows[0], 200);
+    await client.query("COMMIT");
+    return res.json(updated.rows[0]);
+  } catch (error) {
+    await client.query("ROLLBACK");
+    console.error(error);
+    return res.status(500).json({ message: "Error Cancelling Waste Entry" });
+  } finally {
+    client.release();
+  }
+};
+app.post("/waste-entries/:id/cancel", cancelWasteEntryHandler);
+app.post("/api/v3/waste-entries/:id/cancel", rateLimitSyncRequest, v3WriteAdapter(cancelWasteEntryHandler));
 app.post("/api/v3/waste-entries", rateLimitSyncRequest, v3WriteAdapter(createWasteEntryHandler));
 
 /*
@@ -31919,6 +32296,16 @@ module.exports = {
   // may be called -- the rule `POST /suppliers` and a purchase that brings its supplier with it
   // share -- rather than asserting it twice.
   isUsableSupplierName,
+  // Exported so `purchaseBillRebate.test.js` can pin the one rule that keeps a lot's quantity and
+  // its bill the same figure: a correction on the stock screen is refused and names the bill.
+  updateInventoryLotHandler,
+  addInventoryLotQuantityHandler,
+  adjustInventoryLotHandler,
+  // Exported so `wasteEntryCancel.test.js` can record waste and then cancel it against PGlite:
+  // the stock going back to the exact lot it came from is the whole claim, and it is not one to
+  // take on trust.
+  createWasteEntryHandler,
+  cancelWasteEntryHandler,
   // Exported so `mandiTaxExempt.test.js` can pin the "no mandi tax on this one" tick without a
   // route: which tick a repricing works with, how a sale request's tick is read, and that the tick
   // only ever takes tax off a bill.

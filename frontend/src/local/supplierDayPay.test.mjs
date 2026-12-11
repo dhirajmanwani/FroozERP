@@ -95,3 +95,42 @@ test("App.jsx: Pay Supplier and All purchases use these", () => {
   assert.match(app, /manual_rebate_amount: String\(purchaseManualRebate\)\.trim\(\)/);
   assert.match(app, /const canTypeRebate = \["Owner", "Admin"\]\.includes\(user\?\.role\);/);
 });
+
+test("Join is not offered for bills the server will refuse", async () => {
+  const { joinableDayGroups } = await import("./supplierDayPay.js");
+  const bill = (id, extra = {}) => ({
+    id,
+    status: "RECEIVED",
+    purchase_type: "CREDIT",
+    supplier_id: 40,
+    supplier_name: "Mandi Traders",
+    day: "2026-12-11",
+    purchase_date: "2026-12-11",
+    paid_amount: 0,
+    ...extra,
+  });
+  const ids = (bills) => [...joinableDayGroups(bills).values()].map((group) => group.billIds);
+
+  assert.deepEqual(ids([bill(1), bill(2)]), [[1, 2]], "two open bills of one supplier-day");
+
+  // A payment raised in Accounts locks the bill. This file used to say the count was "only known to
+  // the server", so the app offered the join, the server answered 409, and the owner got an error
+  // for pressing a button the app had put in front of him.
+  assert.deepEqual(ids([bill(1), bill(2, { active_bill_payments: 1 })]), [], "one is locked, so there is no pair");
+  assert.deepEqual(ids([bill(1), bill(2), bill(3, { active_bill_payments: 2 })]), [[1, 2]], "the locked one is left out, the rest still offered");
+
+  // Two of the supplier's own bill numbers are two bills and stay two.
+  assert.deepEqual(ids([bill(1, { bill_number: "A1" }), bill(2, { bill_number: "B2" })]), []);
+  assert.deepEqual(ids([bill(1, { bill_number: "A1" }), bill(2, { bill_number: " a1 " })]), [[1, 2]], "the same number, trimmed and either case");
+  // A bill with no number joins either way, exactly as on the server.
+  assert.deepEqual(ids([bill(1, { bill_number: "A1" }), bill(2)]), [[1, 2]]);
+  assert.deepEqual(ids([bill(1), bill(2, { bill_number: "A1" })]), [[1, 2]]);
+
+  // Missing is unknown, not "paid": an unknown excludes nothing here, and the server still refuses
+  // what it should. The same rule as the purchase row's own payment count.
+  for (const unknown of [null, undefined, ""]) {
+    assert.deepEqual(ids([bill(1, { active_bill_payments: unknown }), bill(2)]), [[1, 2]], `"${unknown}" says nothing either way`);
+  }
+  // And a paid bill is still never offered, as before.
+  assert.deepEqual(ids([bill(1), bill(2, { paid_amount: 100 })]), []);
+});
