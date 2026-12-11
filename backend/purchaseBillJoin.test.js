@@ -756,3 +756,152 @@ test("billing an arrival leaves a bill paid now alone, and joins nothing", async
     assert.equal(active.length, 2, "two bills, because a bill paid now is never absorbed");
   });
 });
+
+/**
+ * Correcting a PENDING arrival of several fruits (11 Dec 2026).
+ *
+ * The owner opened a pending bill of 10 fruits, changed it, pressed save, and was told to update
+ * the app. Updating would not have helped: the one-fruit edit refuses any bill with more than one
+ * fruit, and the lines route refused a pending bill and sent him to Complete bill -- no answer when
+ * the bill has not come and he only wants a quantity or a lot fixed. Both doors were shut.
+ *
+ * What this pins is the money. A pending arrival owes the supplier nothing, so the correction must
+ * leave every completed-bill figure at zero and must not touch the lot's sale rate.
+ */
+const editArrivalLines = async (purchaseId, items, extra = {}) => {
+  let statusCode = 200;
+  let payload;
+  const res = { status(code) { statusCode = code; return this; }, json(value) { payload = value; return this; } };
+  operationCounter += 1;
+  await server.editPurchaseBillLinesHandler({
+    auth: { userId: 1, branchId: 1, companyId: 1 },
+    params: { id: String(purchaseId) },
+    headers: {},
+    v3OperationalContext: undefined,
+    body: {
+      supplier_id: 40, branch_id: 1, purchase_date: "2026-12-02", purchase_bill_status: "BILL_PENDING",
+      reason: "Crate count corrected", idempotency_key: `arrival-lines-${operationCounter}`, items, ...extra,
+    },
+  }, res);
+  return { statusCode, payload };
+};
+
+const pendingArrival = async () => {
+  const base = (items, extra = {}) => save({
+    supplier_id: 40, branch_id: 1, purchase_bill_status: "BILL_PENDING", purchase_date: "2026-12-02",
+    purchase_charges: [], items, ...extra,
+  });
+  const first = await base([{ product_id: 10, quantity: 10, expected_purchase_rate: 90, temporary_sale_rate: 120, lot_name: "A" }]);
+  assert.equal(first.status, 201, JSON.stringify(first.body));
+  const second = await base([{ product_id: 11, quantity: 30, expected_purchase_rate: 70, temporary_sale_rate: 120 }]);
+  assert.equal(second.status, 201, JSON.stringify(second.body));
+  assert.equal(second.body.purchase_id, first.body.purchase_id, "one supplier, one day, one bill");
+  return first.body.purchase_id;
+};
+
+test("a pending arrival is corrected one line per fruit, and stays an arrival", async () => {
+  await withDatabase(async ({ db }) => {
+    const id = await pendingArrival();
+    const items = await all(db, "SELECT id, product_id FROM purchase_items WHERE purchase_id = $1 ORDER BY id", [id]);
+    const before = await all(db, "SELECT id, temporary_sale_rate FROM inventory_batches WHERE purchase_id = $1 ORDER BY id", [id]);
+
+    const { statusCode, payload } = await editArrivalLines(id, [
+      { purchase_item_id: items[0].id, quantity: 12, purchase_rate: 95, lot_name: "A-1", lot_size: "10kg" },
+      { purchase_item_id: items[1].id, quantity: 30, purchase_rate: 70 },
+    ]);
+    assert.equal(statusCode, 200, JSON.stringify(payload));
+
+    const header = await one(db, "SELECT * FROM purchases WHERE id = $1", [id]);
+    // The header is re-weighted from every fruit, not taken from one of them.
+    // 3240 / 42 = 77.142857, written to both columns and each keeping its own precision:
+    // `expected_purchase_rate` is NUMERIC(14,2), `effective_cost_per_unit` NUMERIC(14,4).
+    assert.equal(Number(header.expected_purchase_rate), 77.14, "(12 x 95 + 30 x 70) / 42");
+    assert.equal(Number(header.effective_cost_per_unit), 77.1429);
+    assert.equal(header.purchase_bill_status, "BILL_PENDING", "it is still an arrival");
+    assert.equal(header.purchase_type, "PENDING_BILL");
+    assert.equal(header.edit_reason, "Crate count corrected");
+    // Not one rupee of a completed bill's money.
+    for (const column of ["gross_amount", "net_payable", "balance_amount", "rebate_amount", "mandi_tax_amount", "paid_amount", "other_charges"]) {
+      assert.equal(Number(header[column] || 0), 0, `${column} must stay 0 on an arrival`);
+    }
+
+    const lots = await all(db, "SELECT * FROM inventory_batches WHERE purchase_id = $1 ORDER BY id", [id]);
+    assert.equal(Number(lots[0].purchase_qty), 12);
+    assert.equal(Number(lots[0].remaining_qty), 12);
+    assert.equal(Number(lots[0].purchase_rate), 95);
+    assert.equal(lots[0].lot_name, "A-1");
+    assert.equal(lots[0].lot_size, "10kg");
+    assert.equal(lots[0].purchase_bill_status, "BILL_PENDING");
+    // The sale rate is the lot's own and is never rewritten here, least of all to 0 -- that would
+    // make the arrival's stock unsellable.
+    assert.deepEqual(lots.map((lot) => Number(lot.temporary_sale_rate)), before.map((lot) => Number(lot.temporary_sale_rate)));
+
+    const audit = await one(db, "SELECT action FROM purchase_audit_trail WHERE purchase_id = $1 ORDER BY id DESC LIMIT 1", [id]);
+    assert.equal(audit.action, "EDIT_PENDING_ARRIVAL");
+    const owed = await all(db, "SELECT * FROM supplier_payments WHERE supplier_id = 40");
+    assert.equal(owed.length, 0, "an arrival owes nothing, so correcting it pays nothing");
+  });
+});
+
+test("a pending arrival's correction refuses the things that belong to the bill, changing nothing", async () => {
+  await withDatabase(async ({ db }) => {
+    const id = await pendingArrival();
+    const items = await all(db, "SELECT id FROM purchase_items WHERE purchase_id = $1 ORDER BY id", [id]);
+    const lines = [{ purchase_item_id: items[0].id, quantity: 10 }, { purchase_item_id: items[1].id, quantity: 30 }];
+    const snapshot = async () => JSON.stringify({
+      header: await one(db, "SELECT expected_purchase_rate, net_payable, edit_reason FROM purchases WHERE id = $1", [id]),
+      lots: await all(db, "SELECT purchase_qty, remaining_qty, purchase_rate, temporary_sale_rate FROM inventory_batches WHERE purchase_id = $1 ORDER BY id", [id]),
+    });
+    const untouched = await snapshot();
+
+    // Charges and a typed rebate are the bill's, not the arrival's: refused, not quietly dropped.
+    const charged = await editArrivalLines(id, lines, { purchase_charges: [{ charge_type_id: 1, quantity: 2 }] });
+    assert.equal(charged.statusCode, 400, JSON.stringify(charged.payload));
+    assert.equal(charged.payload.code, "PURCHASE_CHARGES_NEED_BILL");
+    const rebated = await editArrivalLines(id, lines, { manual_rebate_amount: 50 });
+    assert.equal(rebated.statusCode, 400, JSON.stringify(rebated.payload));
+    assert.equal(rebated.payload.code, "MANUAL_REBATE_NEEDS_BILL");
+
+    // Every fruit must be named, and at least one must stay.
+    const half = await editArrivalLines(id, [lines[0]]);
+    assert.equal(half.statusCode, 409, JSON.stringify(half.payload));
+    assert.equal(half.payload.code, "PURCHASE_COMPLETE_LINES_MISMATCH");
+    const none = await editArrivalLines(id, lines.map((line) => ({ ...line, remove: true })));
+    assert.equal(none.statusCode, 409, JSON.stringify(none.payload));
+    assert.equal(none.payload.code, "PURCHASE_LINES_ALL_REMOVED");
+    const noReason = await editArrivalLines(id, lines, { reason: "" });
+    assert.equal(noReason.statusCode, 400, JSON.stringify(noReason.payload));
+
+    assert.equal(await snapshot(), untouched, "every refusal above wrote nothing");
+  });
+});
+
+test("a pending arrival's quantity cannot drop below what has already been sold", async () => {
+  await withDatabase(async ({ db }) => {
+    const id = await pendingArrival();
+    const items = await all(db, "SELECT id FROM purchase_items WHERE purchase_id = $1 ORDER BY id", [id]);
+    const lots = await all(db, "SELECT id FROM inventory_batches WHERE purchase_id = $1 ORDER BY id", [id]);
+    // The arrival's stock is in the shop from the moment it is saved, so it can already have sold.
+    await db.query("UPDATE inventory_batches SET remaining_qty = 4 WHERE id = $1", [lots[0].id]);
+    const before = JSON.stringify(await all(db, "SELECT purchase_qty, remaining_qty FROM inventory_batches WHERE purchase_id = $1 ORDER BY id", [id]));
+
+    const tooLow = await editArrivalLines(id, [
+      { purchase_item_id: items[0].id, quantity: 3 },
+      { purchase_item_id: items[1].id, quantity: 30 },
+    ]);
+    assert.equal(tooLow.statusCode, 409, JSON.stringify(tooLow.payload));
+    assert.match(tooLow.payload.message, /cannot be less than already sold quantity \(6\)/);
+    assert.equal(JSON.stringify(await all(db, "SELECT purchase_qty, remaining_qty FROM inventory_batches WHERE purchase_id = $1 ORDER BY id", [id])), before,
+      "the refusal came before any write");
+
+    // Down to exactly what is sold is allowed, and leaves nothing on the shelf.
+    const toSold = await editArrivalLines(id, [
+      { purchase_item_id: items[0].id, quantity: 6 },
+      { purchase_item_id: items[1].id, quantity: 30 },
+    ]);
+    assert.equal(toSold.statusCode, 200, JSON.stringify(toSold.payload));
+    const lot = await one(db, "SELECT purchase_qty, remaining_qty FROM inventory_batches WHERE id = $1", [lots[0].id]);
+    assert.equal(Number(lot.purchase_qty), 6);
+    assert.equal(Number(lot.remaining_qty), 0);
+  });
+});

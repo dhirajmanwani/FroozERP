@@ -102,11 +102,20 @@ test("one web service, Singapore, free plan, deployed on purpose only", () => {
   assert.equal(service.autoDeploy, "false", "a merge must never move the shop's cloud by itself");
 });
 
-test("the start command runs server.js, and the deploy is gated on /api/health", () => {
+test("the start command runs server.js, and the deploy is gated on a path that does not wake Neon", () => {
   assert.equal(service.startCommand, "npm --prefix backend start");
   const backendPackage = JSON.parse(fs.readFileSync(path.join(__dirname, "package.json"), "utf8"));
   assert.match(backendPackage.scripts.start, /^node server\.js$/);
-  assert.equal(service.healthCheckPath, "/api/health");
+  // /api/time, not /api/health (11 Dec 2026). Neon bills compute for as long as it is awake and
+  // sleeps itself after 5 minutes idle; /api/health runs a database query, so Render's probes kept
+  // it awake all day and that rule never applied. The gate still holds: `app.listen` runs only
+  // after `verifyDeclaredSchema()`, so a bad database never listens on any path.
+  assert.equal(service.healthCheckPath, "/api/time");
+  const serverSource = fs.readFileSync(path.join(__dirname, "server.js"), "utf8");
+  assert.match(serverSource, /app\.get\("\/api\/time", \(_req, res\) => \{/, "the gate path must stay a handler that takes no database");
+  const timeHandler = serverSource.slice(serverSource.indexOf('app.get("/api/time"'));
+  assert.doesNotMatch(timeHandler.slice(0, timeHandler.indexOf("});")), /await|client\.query|pool\./,
+    "/api/time must not touch the database: that is the whole reason it is the gate");
 });
 
 test("the build installs vite despite NODE_ENV=production, and ships the frontend inside the backend", () => {

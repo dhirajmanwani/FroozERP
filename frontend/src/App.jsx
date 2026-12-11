@@ -9762,9 +9762,12 @@ function App() {
     });
     if (purchaseSupplier.error) return problem(purchaseSupplier.error, "purchase-supplier");
     if (editingPurchaseId && completionLines) {
-      const linesProblem = completionLinesProblem(completionLines);
+      // Correcting an arrival whose bill has not come: its rate is an estimate, and charges,
+      // payment and rebate belong to the completion, exactly as the form itself says.
+      const correctingArrival = purchaseBillStatus === "BILL_PENDING" && !purchaseCompleting;
+      const linesProblem = completionLinesProblem(completionLines, { pending: correctingArrival });
       if (linesProblem) return problem(linesProblem);
-      return billMoneyProblem();
+      return correctingArrival ? null : billMoneyProblem();
     }
     if (editingPurchaseId) {
       const productName = selectedPurchaseProduct?.product_name || "the item";
@@ -10442,7 +10445,10 @@ function App() {
     // A completed bill with several fruits is corrected as the bill, one line per fruit (1 Dec
     // 2026): any fruit's quantity, rate or lot, or a fruit taken off (local/purchaseRows.js).
     const billRows = givenBillRows?.length ? givenBillRows : purchases.filter((row) => inventoryIdsEqual(row.id, purchase.id));
-    if (billRows.length > 1 && purchase.purchase_bill_status !== "BILL_PENDING") {
+    // A pending arrival is corrected the same way (11 Dec 2026). It used to be left out here, so
+    // the save fell back to the one-fruit route, which refuses a bill with several fruits and told
+    // him to update the app -- which would not have helped, because there was no other way in.
+    if (billRows.length > 1) {
       const prepared = pendingCompletionLines(billRows);
       if (prepared.error) {
         setEditingPurchaseId(null);

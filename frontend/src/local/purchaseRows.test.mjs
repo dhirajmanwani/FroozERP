@@ -192,7 +192,14 @@ test("the purchase screen completes several fruits together and the reports use 
   assert.match(complete, /pendingCompletionLines\(billRows\)/);
   assert.match(complete, /setCompletionLines\(lines\)/);
   assert.match(app, /items: completionLinesPayload\(completionLines\)/);
-  assert.match(app, /completionLinesProblem\(completionLines\)/);
+  // 11 Dec 2026: an arrival whose bill has not come is corrected the same way, and its rate is an
+  // estimate, so the completion's demands (a rate per fruit, charges, payment, rebate) must not be
+  // put to it. Before this, a pending multi-fruit arrival could not be corrected at all.
+  assert.match(app, /completionLinesProblem\(completionLines, \{ pending: correctingArrival \}\)/);
+  assert.match(app, /const correctingArrival = purchaseBillStatus === "BILL_PENDING" && !purchaseCompleting;/);
+  assert.match(app, /return correctingArrival \? null : billMoneyProblem\(\);/);
+  // The per-fruit lines are prepared for a pending bill too; that gate was the whole defect.
+  assert.doesNotMatch(app, /billRows\.length > 1 && purchase\.purchase_bill_status !== "BILL_PENDING"/);
   assert.match(app, /editingPurchaseId && !completionLines \? purchaseSummary : purchaseCartSummary/);
   assert.match(app, /purchaseHistoryAmounts\(row, /);
   assert.doesNotMatch(app, /disabled=\{Boolean\(changeBlock\)\} onClick=\{\(event\) => \{ event\.stopPropagation\(\); onCompletePurchase/, "Complete Bill is offered for a bill with several fruits");
@@ -285,4 +292,31 @@ test("why a purchase bill cannot be corrected, and when it can", async () => {
     purchaseEditRefusal({ purchase_status: "CANCELLED", active_bill_payments: 3, purchase_bill_status: "BILL_PENDING" }, { itemCount: 2 }),
     /cancelled/i,
   );
+});
+
+test("an arrival whose bill has not come is corrected without a final rate", async () => {
+  const { completionLinesProblem } = await import("./purchaseRows.js");
+  const lines = [
+    { purchase_item_id: 1, product_name: "Apple", quantity: "10", purchase_rate: "" },
+    { purchase_item_id: 2, product_name: "Banana", quantity: "5", purchase_rate: "0" },
+  ];
+  // The expected rate on a pending arrival is an estimate -- legitimately blank or zero until the
+  // bill arrives. Demanding it blocked the very correction the owner opened the bill to make.
+  assert.equal(completionLinesProblem(lines, { pending: true }), "");
+  // Completing the same bill still needs a real rate for every fruit: that is the final money.
+  assert.match(completionLinesProblem(lines), /Please enter final purchase rate for Apple/);
+
+  // The quantity is required either way -- it is the stock already standing in the shop.
+  assert.match(completionLinesProblem([{ product_name: "Apple", quantity: "", purchase_rate: "" }], { pending: true }),
+    /Please enter quantity for Apple/);
+  assert.match(completionLinesProblem([{ product_name: "Apple", quantity: "0", purchase_rate: "90" }], { pending: true }),
+    /Please enter quantity for Apple/);
+  // A rate typed in must still be a number.
+  assert.match(completionLinesProblem([{ product_name: "Apple", quantity: "10", purchase_rate: "abc" }], { pending: true }),
+    /Please enter a valid expected rate for Apple/);
+  // A fruit marked to come off needs neither, and at least one must stay.
+  assert.equal(completionLinesProblem([{ product_name: "Apple", quantity: "10" }, { product_name: "Banana", remove: true }], { pending: true }), "");
+  assert.match(completionLinesProblem([{ product_name: "Apple", remove: true }], { pending: true }), /Every fruit is marked to come off/);
+  // No option object means completion, as every existing caller expects.
+  assert.match(completionLinesProblem(lines, {}), /Please enter final purchase rate/);
 });

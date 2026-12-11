@@ -29,9 +29,19 @@ services:
       rm -rf backend/public && mkdir -p backend/public &&
       cp -R frontend/dist/. backend/public/
     startCommand: npm --prefix backend start
-    # Deploy gate: answers only after the database is verified, and touches the database each time.
-    # /api/time is DB-free if Neon compute hours become the constraint (see the runbook).
-    healthCheckPath: /api/health
+    # Deploy gate. /api/time, not /api/health, since 11 Dec 2026: Neon compute hours became the
+    # constraint the runbook warned about. The owner's Neon free allowance ran out, he is on a paid
+    # plan, and the whole bill is compute -- 13.33 compute hours in the first three days, storage
+    # and transfer both nil. Compute is billed for as long as Neon is awake, and Neon's own plan
+    # sleeps it after 5 minutes idle; /api/health runs a database query, so Render's probes kept
+    # waking it and that 5-minute rule never got a chance to apply.
+    #
+    # Safe as the gate: `app.listen` runs only after `verifyDeclaredSchema()` in the startup chain,
+    # and a failure there goes to the catch and never listens. So an unreachable or drifted database
+    # still fails the deploy -- the process answers nothing at all, whichever path is probed. What
+    # is given up is noticing a database that dies AFTER a healthy boot; `/api/health` stays
+    # available and says so when it is asked.
+    healthCheckPath: /api/time
     envVars:
       # --- Runtime identity (plain values; these three must agree or the server refuses to start) ---
       - key: NODE_VERSION

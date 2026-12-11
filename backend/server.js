@@ -27781,7 +27781,9 @@ app.put("/api/v3/purchases/:id", rateLimitSyncRequest, v3WriteAdapter(updatePurc
  * clicked) and set the bill's totals to one line's figures, and completing it priced only the
  * first fruit, left the others pending for good and under-stated what the supplier is owed.
  * The one-fruit edit still refuses such a bill; it is corrected through `PUT /api/v3/purchases/:id/lines`
- * (1 Dec 2026). Completing it goes through `rewritePurchaseBillLines`, which takes a final rate for
+ * (1 Dec 2026), a pending arrival included (`rewritePendingArrivalLines`, 11 Dec 2026: that route
+ * used to refuse a pending bill, so a pending multi-fruit arrival could not be corrected at all).
+ * Completing it goes through `rewritePurchaseBillLines`, which takes a final rate for
  * every fruit; only a request without those lines (an app from before that) is refused here.
  * Cancelling handles every line, and one fruit comes off with `rewritePurchaseBillLines` or
  * `cancelPurchaseItemHandler`.
@@ -27799,7 +27801,7 @@ const refuseMultiItemPurchaseChange = async (client, purchaseId, action) => {
       items,
       message: action === "complete"
         ? `This arrival has ${items} fruits on one bill, and the final rate came for only one of them, so nothing was changed. Update the app, then complete the bill again with a rate for every fruit.`
-        : `This bill has ${items} fruits, so it is edited one line per fruit. Update the app, then open the bill with Edit again.`,
+        : `This bill has ${items} fruits, so it is corrected one line per fruit — open it in Bills and change or remove each fruit there. Nothing was changed.`,
     },
   };
 };
@@ -27936,6 +27938,214 @@ const splitOutCancelledPurchaseItem = async (client, { purchase, item, lot, mana
     ]
   );
   return { cancelledPurchase, item: movedItem, lot: movedLot };
+};
+
+/**
+ * Corrects a PENDING arrival with several fruits, one line per fruit (11 Dec 2026).
+ *
+ * The owner opened a pending bill of 10 fruits, changed it, pressed save, and was told "This bill
+ * has 10 fruits, so it is edited one line per fruit. Update the app, then open the bill with Edit
+ * again." Updating would not have helped: a pending multi-fruit arrival could not be corrected at
+ * all. The one-fruit edit refuses any bill with more than one fruit
+ * (`refuseMultiItemPurchaseChange`), and the lines route refused a pending bill and sent him to
+ * Complete bill -- which is no answer when the bill has not come yet and he only wants to fix a
+ * quantity, a lot or a fruit entered by mistake. Both doors were shut.
+ *
+ * This is `rewritePurchaseBillLines`' pending sibling, and deliberately a separate function rather
+ * than a flag on it. That one is committed to completion in half a dozen places: it forces
+ * `BILL_COMPLETED` into every payload it reads, prices the charges, and runs
+ * `priceCompletedPurchaseBill` to decide the gross, the mandi tax, the rebate and the net. Missing
+ * any one of them while pending would put final money on a bill the supplier has not sent -- and
+ * the moment the status flipped, the supplier's outstanding would carry money he was never billed.
+ *
+ * So what is written here is exactly what a pending arrival already holds, and nothing else: the
+ * header's provisional figures from `arrivalProvisionalHeader` (the same helper the create path and
+ * the take-a-fruit-off path use, so the three cannot drift), each fruit's quantity, expected rate
+ * and lot, and each lot's quantity and cost. No gross, no mandi tax, no rebate, no net, no balance,
+ * no supplier money -- a pending arrival owes nothing yet. The lot's sale rate is left exactly as
+ * it is, never rewritten and never zeroed.
+ *
+ * Charges and a typed rebate are refused, not ignored, in the create path's own words: sent at an
+ * arrival they would sit on no bill at all.
+ *
+ * The supplier, the date and the branch are not writable here. Moving a bill's supplier-day key
+ * needs the advisory lock of `purchaseBillJoin.js` taken before any row lock, and this function is
+ * called with the rows already locked. It stays on the lines.
+ *
+ * `lines` is one entry per purchase item: `{ purchase_item_id, quantity?, purchase_rate?,
+ * lot_name?, lot_size?, remove? }`. Every item must be named exactly once, so a bill can never come
+ * out half corrected, and at least one fruit must stay. A fruit is never swapped for another: a
+ * wrong fruit is taken off and entered again.
+ *
+ * @returns {Promise<{error: {status: number, body: object}} | {purchase: object, items: object[], lots: object[], removed: object[]}>}
+ */
+const rewritePendingArrivalLines = async (client, { req, purchaseId, oldPurchase, manager, context, lines }) => {
+  const refuse = (status, message, code) => ({ error: { status, body: code ? { code, message } : { message } } });
+  const reason = cleanText(req.body.reason);
+  if (!reason) return refuse(400, "Edit reason is required");
+  const baseEntry = readPurchaseEntryPayload({ ...req.body, purchase_bill_status: "BILL_PENDING" }, req.auth.userId);
+  if (baseEntry.manualRebateError) return refuse(400, baseEntry.manualRebateError.message, baseEntry.manualRebateError.code);
+  // Refused rather than quietly stripped, in the create path's own words (createPurchaseBillHandler).
+  if (baseEntry.manualRebateAmount !== null) {
+    return refuse(400, "A rebate is entered when the bill is completed. Leave the rebate box empty on a stock arrival.", "MANUAL_REBATE_NEEDS_BILL");
+  }
+  if (baseEntry.purchaseCharges.length > 0) {
+    return refuse(400, "Crate and other charges are entered when the bill is completed. Remove them from this arrival.", "PURCHASE_CHARGES_NEED_BILL");
+  }
+
+  const items = (await client.query("SELECT * FROM purchase_items WHERE purchase_id = $1 ORDER BY id FOR UPDATE", [purchaseId])).rows;
+  const lots = (await client.query("SELECT * FROM inventory_batches WHERE purchase_id = $1 ORDER BY id FOR UPDATE", [purchaseId])).rows;
+  if (items.length === 0) return refuse(404, "Linked pending inventory batch not found");
+
+  const linesByItem = new Map();
+  for (const line of lines) {
+    const itemId = parsePositiveInteger(line?.purchase_item_id);
+    if (!itemId || linesByItem.has(itemId)) {
+      return refuse(409, "The fruits sent do not match this arrival, so nothing was changed. Reload Bills and try again.", "PURCHASE_COMPLETE_LINES_MISMATCH");
+    }
+    linesByItem.set(itemId, line);
+  }
+  if (linesByItem.size !== items.length || items.some((item) => !linesByItem.has(Number(item.id)))) {
+    return refuse(409, `This arrival has ${items.length} fruits and every one of them must be sent, so nothing was changed. Reload Bills and try again.`, "PURCHASE_COMPLETE_LINES_MISMATCH");
+  }
+
+  const paired = pairPurchaseItemsWithLots(items, lots);
+  const removals = paired.filter(({ item }) => purchaseLineRemoved(linesByItem.get(Number(item.id))));
+  if (removals.length === paired.length) {
+    return refuse(409, "Every fruit on this arrival would be taken off, so nothing was changed. Cancel the whole bill instead.", "PURCHASE_LINES_ALL_REMOVED");
+  }
+
+  // Every fruit that stays is read and checked before a single row is written, so a refusal on the
+  // last fruit leaves the arrival exactly as it was.
+  const staying = [];
+  for (const { item, lot } of paired) {
+    if (!lot) return refuse(404, "Linked pending inventory batch not found");
+    const line = linesByItem.get(Number(item.id));
+    if (purchaseLineRemoved(line)) continue;
+    const oldQuantity = Number(lot.purchase_qty || item.quantity || 0);
+    const hasQuantity = line.quantity !== undefined && line.quantity !== null && line.quantity !== "";
+    // Explicitly, never `||` and never `??`: `parseNonNegativeNumber("")` is 0, so a cleared rate
+    // box would otherwise zero this fruit and re-weight the whole arrival's header around it.
+    const hasRate = line.purchase_rate !== undefined && line.purchase_rate !== null && line.purchase_rate !== "";
+    const entry = readPurchaseEntryPayload({
+      ...req.body,
+      purchase_bill_status: "BILL_PENDING",
+      // From the stored rows, never the body: the supplier, the date and the branch are not this
+      // function's to move, and validation needs them present.
+      supplier_id: oldPurchase.supplier_id,
+      branch_id: lot.branch_id || oldPurchase.branch_id,
+      purchase_date: toDateKey(oldPurchase.purchase_date),
+      product_id: item.product_id,
+      quantity: hasQuantity ? line.quantity : oldQuantity,
+      // While pending, `purchase_items.purchase_rate` IS the expected rate (the create path writes
+      // it there), so the stored figure is the right fallback for a line that sends none.
+      expected_purchase_rate: hasRate ? line.purchase_rate : item.purchase_rate,
+      // The lot's own, never the form's. Moving a sale rate is products.selling_rate plus
+      // sale_rate_history plus a master-data publication -- a different feature, not this one.
+      temporary_sale_rate: lot.temporary_sale_rate,
+      unit: item.unit,
+      origin_type: item.origin_type,
+      lot_name: line.lot_name !== undefined ? line.lot_name : (lot.lot_name || item.lot_name),
+      lot_size: line.lot_size !== undefined ? line.lot_size : (lot.lot_size || item.lot_size),
+      remarks: lot.remarks,
+    }, req.auth.userId);
+    const validationMessage = validatePurchaseEntry(entry);
+    if (validationMessage) return refuse(400, validationMessage);
+    // A pending arrival's stock is already in the shop and can already have been sold.
+    const oldRemaining = Number(lot.remaining_qty || 0);
+    const soldQuantity = roundUnitCost(oldQuantity - oldRemaining);
+    const nextRemaining = roundUnitCost(oldRemaining + (entry.quantity - oldQuantity));
+    const productName = (await client.query("SELECT product_name FROM products WHERE id = $1", [item.product_id])).rows[0]?.product_name || "this fruit";
+    if (entry.quantity < soldQuantity) {
+      return refuse(409, `Quantity of ${productName} cannot be less than already sold quantity (${soldQuantity}).`);
+    }
+    if (nextRemaining < 0) return refuse(409, "Inventory would become negative. Reduce sold stock first.");
+    staying.push({ entry, item, lot, oldQuantity, nextRemaining, productName });
+  }
+
+  // Taken off only once every fruit that stays has passed, so a refusal changes nothing.
+  const removed = [];
+  for (const { item, lot } of removals) {
+    const productName = (await client.query("SELECT product_name FROM products WHERE id = $1", [item.product_id])).rows[0]?.product_name || "A fruit";
+    const split = await splitOutCancelledPurchaseItem(client, {
+      purchase: oldPurchase, item, lot, manager, reason: `${productName} taken off: ${reason}`, productName,
+    });
+    if (split.error) return { error: split.error };
+    removed.push(split.cancelledPurchase);
+  }
+
+  // The header is re-weighted from the fruits that stay, by the same helper the create path and the
+  // take-a-fruit-off path use, so a multi-fruit arrival never takes one fruit's rate as its own.
+  const header = arrivalProvisionalHeader(staying.map(({ entry }) => ({
+    quantity: entry.quantity,
+    expectedRate: Number(entry.expectedPurchaseRate || 0),
+    temporarySaleRate: entry.temporarySaleRate,
+    lotName: entry.lotName,
+    lotSize: entry.lotSize,
+  })));
+  const purchaseResult = await client.query(
+    `UPDATE purchases
+     SET expected_purchase_rate = $1, effective_cost_per_unit = $1, temporary_sale_rate = $2,
+         lot_name = $3, lot_size = $4, edited_by = $5, edited_at = CURRENT_TIMESTAMP, edit_reason = $6
+     WHERE id = $7
+     RETURNING *`,
+    [header.expectedRate, header.temporarySaleRate, header.lotName, header.lotSize, manager.id, reason, purchaseId]
+  );
+
+  const savedItems = [];
+  const savedLots = [];
+  for (const { entry, item, lot, oldQuantity, nextRemaining } of staying) {
+    const expectedRate = Number(entry.expectedPurchaseRate || 0);
+    const itemResult = await client.query(
+      `UPDATE purchase_items
+       SET quantity = $1, purchase_rate = $2, amount = $3, effective_cost_per_unit = $2,
+           lot_name = $4, lot_size = $5
+       WHERE id = $6
+       RETURNING *`,
+      [entry.quantity, expectedRate, roundCurrency(entry.quantity * expectedRate), entry.lotName, entry.lotSize, item.id]
+    );
+    savedItems.push(itemResult.rows[0]);
+    const lotResult = await client.query(
+      `UPDATE inventory_batches
+       SET purchase_qty = $1, remaining_qty = $2, purchase_rate = $3, effective_cost_per_unit = $3,
+           purchase_bill_status = 'BILL_PENDING', lot_name = $4, lot_size = $5
+       WHERE id = $6
+       RETURNING *`,
+      [entry.quantity, nextRemaining, expectedRate, entry.lotName, entry.lotSize, lot.id]
+    );
+    savedLots.push(lotResult.rows[0]);
+    if (entry.quantity !== oldQuantity) {
+      const delta = roundUnitCost(entry.quantity - oldQuantity);
+      await client.query(
+        `INSERT INTO stock_transactions (
+           product_id, quantity, transaction_type, remarks, user_id, branch_id,
+           company_id, operational_location_id
+         ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
+        [
+          item.product_id,
+          Math.abs(delta),
+          delta > 0 ? "IN" : "OUT",
+          `Pending arrival #${purchaseId} edited`,
+          manager.id,
+          lot.branch_id || oldPurchase.branch_id,
+          context?.company_id || oldPurchase.company_id || null,
+          lot.operational_location_id || context?.operational_location_id || oldPurchase.operational_location_id || null,
+        ]
+      );
+    }
+  }
+
+  await client.query(
+    "INSERT INTO purchase_audit_trail (purchase_id, action, old_value, new_value, reason, edited_by) VALUES ($1, 'EDIT_PENDING_ARRIVAL', $2::jsonb, $3::jsonb, $4, $5)",
+    [
+      purchaseId,
+      JSON.stringify({ purchase: oldPurchase, items, batches: lots }),
+      JSON.stringify({ purchase: purchaseResult.rows[0], items: savedItems, batches: savedLots, removed: removed.map((row) => row.id) }),
+      reason,
+      manager.id,
+    ]
+  );
+  return { purchase: purchaseResult.rows[0], items: savedItems, lots: savedLots, removed };
 };
 
 /**
@@ -28598,16 +28808,17 @@ const editPurchaseBillLinesHandler = async (req, res) => {
       await client.query("ROLLBACK");
       return res.status(loaded.error.status).json(loaded.error.body);
     }
-    if (loaded.purchase.purchase_bill_status === "BILL_PENDING") {
-      await client.query("ROLLBACK");
-      return res.status(409).json({
-        code: "PURCHASE_LINES_BILL_PENDING",
-        message: "This arrival's bill has not come yet. Use Complete bill to enter its final rates.",
+    // A pending arrival is corrected here too, by its own writer: the bill stays pending and its
+    // money stays an estimate (`rewritePendingArrivalLines`). It used to be refused and sent to
+    // Complete bill, which is no answer when the bill has not come and only a quantity, a lot or a
+    // fruit entered by mistake needs fixing (owner, 11 Dec 2026).
+    const edit = loaded.purchase.purchase_bill_status === "BILL_PENDING"
+      ? await rewritePendingArrivalLines(client, {
+        req, purchaseId, oldPurchase: loaded.purchase, manager, context: req.v3OperationalContext, lines,
+      })
+      : await rewritePurchaseBillLines(client, {
+        req, purchaseId, oldPurchase: loaded.purchase, manager, context: req.v3OperationalContext, lines, mode: "edit",
       });
-    }
-    const edit = await rewritePurchaseBillLines(client, {
-      req, purchaseId, oldPurchase: loaded.purchase, manager, context: req.v3OperationalContext, lines, mode: "edit",
-    });
     if (edit.error) {
       await client.query("ROLLBACK");
       return res.status(edit.error.status).json(edit.error.body);

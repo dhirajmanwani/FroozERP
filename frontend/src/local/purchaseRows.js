@@ -124,14 +124,24 @@ export const pendingCompletionLines = (rows = []) => {
  * The first thing stopping these lines from being saved, in plain words, or "". A fruit marked to
  * come off needs no rate, but at least one fruit has to stay: a bill with none is cancelled instead.
  */
-export const completionLinesProblem = (lines = []) => {
+export const completionLinesProblem = (lines = [], { pending = false } = {}) => {
   if (!Array.isArray(lines) || lines.length === 0) return "This arrival has no fruits to complete.";
   if (lines.every(lineRemoved)) return "Every fruit is marked to come off. Keep at least one, or cancel the whole bill instead.";
   for (const line of lines) {
     if (lineRemoved(line)) continue;
     const quantity = finiteNumber(line?.quantity);
     if (quantity === null || quantity <= 0) return `Please enter quantity for ${line?.product_name || "every fruit"}`;
+    // `pending`: correcting an arrival whose bill has not come (11 Dec 2026). The rate on such a
+    // bill is the expected one -- an estimate, legitimately blank or zero until the bill arrives --
+    // so demanding it would have blocked the very correction he opened the bill to make. A rate
+    // typed in must still be a real number; the quantity is required either way, because that is
+    // the stock already standing in the shop.
     const rate = finiteNumber(line?.purchase_rate);
+    if (pending) {
+      const given = line?.purchase_rate !== undefined && line?.purchase_rate !== null && String(line.purchase_rate).trim() !== "";
+      if (given && (rate === null || rate < 0)) return `Please enter a valid expected rate for ${line?.product_name || "every fruit"}`;
+      continue;
+    }
     if (rate === null || rate <= 0) return `Please enter final purchase rate for ${line?.product_name || "every fruit"}`;
   }
   return "";
