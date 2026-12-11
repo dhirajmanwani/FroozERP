@@ -216,6 +216,19 @@ const supplierDayLockKey = (entry = {}) => {
  *
  * Returns the rows, each with `active_bill_payments` and `purchase_day` (`YYYY-MM-DD`).
  */
+/**
+ * The shop+supplier+day lock on its own, with no read.
+ *
+ * For a caller that must take this lock BEFORE it locks a bill row. Completing an arrival does: it
+ * locks the arrival first and joins the day afterwards, and `lockSupplierDayBills` takes the
+ * advisory lock and then the rows -- so one transaction holding the day lock and waiting for a row,
+ * against another holding that row and waiting for the day lock, is a deadlock. Both orders have to
+ * be the same order, and the lock-first order is the one every other caller already uses.
+ */
+const lockSupplierDay = async (client, entry = {}) => {
+  await client.query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", [supplierDayLockKey(entry)]);
+};
+
 const lockSupplierDayBills = async (client, entry = {}) => {
   const key = entryKey(entry);
   await client.query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", [supplierDayLockKey(entry)]);
@@ -345,6 +358,7 @@ module.exports = {
   choosePurchaseBillToJoin,
   separateBillReason,
   supplierDayLockKey,
+  lockSupplierDay,
   lockSupplierDayBills,
   dayWords,
 };

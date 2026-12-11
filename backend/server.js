@@ -28215,6 +28215,26 @@ const completePurchaseBillHandler = async (req, res) => {
       return res.status(403).json({ message: "Only Owner or Admin can complete pending purchase bills" });
     }
     const context = req.v3OperationalContext;
+    // The supplier-day lock FIRST, before this arrival's own row is locked.
+    //
+    // This handler joins the day's bills at the end (`joinTheDay`), and `lockSupplierDayBills`
+    // takes the day lock and then the rows. Locking the arrival first and the day afterwards would
+    // be the opposite order to every other caller, which is a deadlock: one transaction holding the
+    // day lock and waiting for this row, against this one holding the row and waiting for the day
+    // lock. So the key is read without a lock, taken, and then checked against the locked row below
+    // -- if the bill moved to another supplier or day in between, nothing is written.
+    const keyRow = (await client.query(
+      "SELECT supplier_id, branch_id, TO_CHAR(purchase_date, 'YYYY-MM-DD') AS day FROM purchases WHERE id = $1",
+      [purchaseId]
+    )).rows[0];
+    if (keyRow?.supplier_id && keyRow?.branch_id && isDateInput(keyRow.day)) {
+      await purchaseBillJoin.lockSupplierDay(client, {
+        companyId: context?.company_id || null,
+        branchId: keyRow.branch_id,
+        supplierId: keyRow.supplier_id,
+        purchaseDate: keyRow.day,
+      });
+    }
     const oldPurchaseResult = await client.query(
       `SELECT * FROM purchases
        WHERE id = $1
@@ -28242,13 +28262,83 @@ const completePurchaseBillHandler = async (req, res) => {
       await client.query("ROLLBACK");
       return res.status(400).json({ message: "Only pending purchase bills can be completed" });
     }
+    // The day lock above was taken on the key read before the row was locked. If the bill has moved
+    // supplier or day since, this transaction holds the wrong lock and must not write: a retry
+    // takes the right one. Rare enough to be worth a plain "try again" rather than machinery.
+    if (
+      keyRow
+      && (String(keyRow.supplier_id) !== String(oldPurchase.supplier_id)
+        || String(keyRow.branch_id) !== String(oldPurchase.branch_id)
+        || keyRow.day !== toDateKey(oldPurchase.purchase_date))
+    ) {
+      await client.query("ROLLBACK");
+      return res.status(409).json({
+        code: "PURCHASE_MOVED_WHILE_COMPLETING",
+        message: "This arrival's supplier or date changed while the bill was being completed. Nothing was saved — open it again and complete it.",
+      });
+    }
+    /**
+     * The day's bills, now that this arrival has become a completed bill.
+     *
+     * The rule is one bill per supplier per day, and until 11 Dec 2026 it was enforced only where a
+     * new entry is saved. Completing an arrival wrote `BILL_COMPLETED` without ever taking the
+     * supplier-day lock, so the ordinary day -- goods in the morning, the supplier's own bill typed
+     * in the afternoon (correctly its own bill, the two being different kinds) -- ended with two
+     * completed bills for one supplier. The owner asked for them to join by themselves.
+     *
+     * The same code the repair screen uses (`joinSupplierDayBills`), inside this transaction, so the
+     * joined bill is the same to the paisa as the goods entered at once -- there is no second copy
+     * of the pricing or the moving.
+     *
+     * A refusal is not a failure here. A day whose other bill is already paid, or carries a
+     * different supplier bill number, simply stays two bills: refusing the completion over a bill it
+     * cannot absorb would block work the owner is entitled to do. What was left out is reported.
+     */
+    const joinTheDay = async (payload) => {
+      const supplierId = parsePositiveInteger(oldPurchase.supplier_id);
+      const branchId = parsePositiveInteger(oldPurchase.branch_id) || parsePositiveInteger(req.auth.branchId);
+      const day = toDateKey(oldPurchase.purchase_date);
+      if (!supplierId || !branchId || !isDateInput(day)) return payload;
+      const dayJoin = await joinSupplierDayBills(client, {
+        companyId: context?.company_id || null,
+        branchId,
+        supplierId,
+        purchaseDate: day,
+        manager,
+        actorId: req.auth.userId,
+        reason: "Bill received for this arrival, joined into this supplier's bill for the day",
+        requestedIds: null,
+      });
+      if (!dayJoin.joined) {
+        // NOTHING_TO_JOIN is the ordinary answer and says nothing worth saying; anything else names
+        // a bill that stayed separate, which is worth saying.
+        const code = dayJoin.refusal?.body?.code;
+        return code && code !== "NOTHING_TO_JOIN"
+          ? { ...payload, join_left_out: dayJoin.refusal.body.left_out || [], join_not_done: code }
+          : payload;
+      }
+      // This bill may itself have been absorbed into the day's older one, in which case its own row
+      // is now cancelled -- so what comes back is the bill that survived, never the cancelled one.
+      return {
+        ...payload,
+        purchase_id: dayJoin.targetBill.id,
+        purchase: dayJoin.purchase,
+        items: dayJoin.movedItems,
+        lots: dayJoin.movedLots,
+        charges: dayJoin.charges,
+        joined_bill_ids: dayJoin.absorbedIds,
+        joined_bills: dayJoin.joinedBills,
+        left_out: dayJoin.leftOut,
+        message: `${dayJoin.absorbedCount + 1} bills joined into bill #${dayJoin.targetBill.id}`,
+      };
+    };
     if (completionLines) {
       const completion = await rewritePurchaseBillLines(client, { req, purchaseId, oldPurchase, manager, context, lines: completionLines, mode: "complete" });
       if (completion.error) {
         await client.query("ROLLBACK");
         return res.status(completion.error.status).json(completion.error.body);
       }
-      const linesPayload = { success: true, purchase: completion.purchase, items: completion.items, lots: completion.lots, charges: completion.charges };
+      const linesPayload = await joinTheDay({ success: true, purchase: completion.purchase, items: completion.items, lots: completion.lots, charges: completion.charges });
       await completeV3BusinessOperation(client, req, "purchase", purchaseId, linesPayload);
       await client.query("COMMIT");
       return res.json(linesPayload);
@@ -28417,7 +28507,7 @@ const completePurchaseBillHandler = async (req, res) => {
       "INSERT INTO purchase_audit_trail (purchase_id, action, old_value, new_value, reason, edited_by) VALUES ($1, 'COMPLETE_BILL', $2::jsonb, $3::jsonb, $4, $5)",
       [purchaseId, JSON.stringify(oldSnapshot), JSON.stringify(newSnapshot), cleanText(req.body.reason) || "Pending purchase bill completed", manager.id]
     );
-    const responsePayload = { success: true, purchase: purchaseResult.rows[0], charges: completedCharges };
+    const responsePayload = await joinTheDay({ success: true, purchase: purchaseResult.rows[0], charges: completedCharges });
     await completeV3BusinessOperation(client, req, "purchase", purchaseId, responsePayload);
     await client.query("COMMIT");
     return res.json(responsePayload);
@@ -28774,41 +28864,39 @@ app.post("/api/v3/purchases/:id/cancel", rateLimitSyncRequest, v3WriteAdapter(ca
  * Stock does not move: the lots stay where they are, only their bill changes, and cloud migration
  * 011's trigger publishes each changed lot to the counters as any lot edit is.
  */
-const joinDayBillsHandler = async (req, res) => {
-  const client = await pool.connect();
-  try {
-    const supplierId = parsePositiveInteger(req.body.supplier_id);
-    const purchaseDate = String(req.body.purchase_date || "").trim();
-    const reason = cleanText(req.body.reason) || "Same-day bills from this supplier joined into one bill";
-    if (!supplierId) return res.status(400).json({ code: "SUPPLIER_REQUIRED", message: "Choose the supplier whose bills are to be joined." });
-    if (!isDateInput(purchaseDate)) return res.status(400).json({ code: "INVALID_PURCHASE_DATE", message: "Choose the day of the bills to join." });
-    let requestedIds = null;
-    if (Array.isArray(req.body.purchase_ids) && req.body.purchase_ids.length > 0) {
-      const read = supplierDayPayment.readPurchaseIds(req.body.purchase_ids);
-      if (read.error) return res.status(400).json({ code: "JOIN_BILLS_INVALID", message: "Choose the bills to join again." });
-      requestedIds = read.ids;
-    } else if (req.body.purchase_ids !== undefined && req.body.purchase_ids !== null && !Array.isArray(req.body.purchase_ids)) {
-      return res.status(400).json({ code: "JOIN_BILLS_INVALID", message: "Choose the bills to join again." });
-    }
-
-    await client.query("BEGIN");
-    const replay = await beginV3BusinessOperation(client, req, "purchase");
-    if (replay) return sendV3Replay(client, res, replay);
-    const manager = await requireRateManager(req.auth.userId, client);
-    if (!manager) {
-      await client.query("ROLLBACK");
-      return res.status(403).json({ code: "PURCHASE_JOIN_NOT_ALLOWED", message: "Only the Owner or an Admin can join bills." });
-    }
-    const context = req.v3OperationalContext;
-    const branchId = parsePositiveInteger(req.body.branch_id) || parsePositiveInteger(req.auth.branchId);
-    if (!branchId) {
-      await client.query("ROLLBACK");
-      return res.status(400).json({ message: "Select branch before joining bills" });
-    }
+/**
+ * Join a supplier's open bills of one day into one bill, and report what was left out and why.
+ *
+ * Lifted out of `joinDayBillsHandler` on 11 Dec 2026 so that completing a stock arrival can use
+ * exactly this, rather than a second copy of it. An audit of the one-supplier-one-day rule found it
+ * enforced at only one of the places that write a bill's supplier and date: completing an arrival
+ * took no supplier-day lock and never asked `choosePurchaseBillToJoin`, so the ordinary day --
+ * goods in the morning, the supplier's own bill in the afternoon -- ended with two completed bills
+ * for one supplier. Duplicating this logic to fix that would have been the worse of the two
+ * mistakes: it re-prices every line and moves stock, and one copy drifting from the other is how a
+ * bill and its lots come to disagree.
+ *
+ * Writes inside the caller's transaction and never commits, never rolls back and never answers a
+ * request. A refusal comes back as `{ joined: false, refusal: { status, body } }` for the caller to
+ * use or ignore: the repair screen answers it, and completing an arrival carries on without joining
+ * -- a second bill it cannot absorb is no reason to refuse the completion itself.
+ *
+ * `requestedIds` narrows the candidates to the bills the owner ticked; null means the whole day.
+ */
+const joinSupplierDayBills = async (client, {
+  companyId = null,
+  branchId,
+  supplierId,
+  purchaseDate,
+  manager,
+  actorId,
+  reason,
+  requestedIds = null,
+} = {}) => {
     // The same lock and the same bills a new entry for this shop, supplier and day takes, so a save
     // or a payment arriving meanwhile waits and then sees the joined bill.
     const dayBills = await purchaseBillJoin.lockSupplierDayBills(client, {
-      companyId: context?.company_id || null,
+      companyId: companyId,
       branchId,
       supplierId,
       purchaseDate,
@@ -28829,15 +28917,19 @@ const joinDayBillsHandler = async (req, res) => {
     }
     const plan = purchaseBillJoin.planDayBillJoin(candidates);
     for (const { bill, reason: why } of plan.leftOut) leaveOut(bill, why, plan.target);
-    const nothingToJoin = async () => {
-      await client.query("ROLLBACK");
-      return res.status(409).json({
-        code: "NOTHING_TO_JOIN",
-        message: `There is nothing to join: this supplier has fewer than two open bills of the same kind ${purchaseBillJoin.dayWords(purchaseDate, toDateKey(new Date()))} at this shop.`,
-        left_out: leftOut,
-      });
-    };
-    if (!plan.target || plan.absorbed.length === 0) return await nothingToJoin();
+    const nothingToJoin = () => ({
+      joined: false,
+      refusal: {
+        status: 409,
+        body: {
+          code: "NOTHING_TO_JOIN",
+          message: `There is nothing to join: this supplier has fewer than two open bills of the same kind ${purchaseBillJoin.dayWords(purchaseDate, toDateKey(new Date()))} at this shop.`,
+          left_out: leftOut,
+        },
+      },
+      leftOut,
+    });
+    if (!plan.target || plan.absorbed.length === 0) return nothingToJoin();
 
     const linesOf = async (bill) => {
       const items = (await client.query("SELECT * FROM purchase_items WHERE purchase_id = $1 ORDER BY id FOR UPDATE", [bill.id])).rows;
@@ -28849,12 +28941,18 @@ const joinDayBillsHandler = async (req, res) => {
     };
     const target = await linesOf(plan.target);
     if (!target.paired) {
-      await client.query("ROLLBACK");
-      return res.status(409).json({
-        code: "PURCHASE_JOIN_LINES_UNPAIRED",
-        message: `Bill #${plan.target.id}'s fruits and stock lots do not match up, so nothing was joined. Ask for it to be checked.`,
-        left_out: leftOut,
-      });
+      return {
+        joined: false,
+        refusal: {
+          status: 409,
+          body: {
+            code: "PURCHASE_JOIN_LINES_UNPAIRED",
+            message: `Bill #${plan.target.id}'s fruits and stock lots do not match up, so nothing was joined. Ask for it to be checked.`,
+            left_out: leftOut,
+          },
+        },
+        leftOut,
+      };
     }
     const absorbed = [];
     for (const bill of plan.absorbed) {
@@ -28862,7 +28960,7 @@ const joinDayBillsHandler = async (req, res) => {
       if (lines.paired) absorbed.push(lines);
       else leaveOut(bill, "LINES_UNPAIRED", plan.target);
     }
-    if (absorbed.length === 0) return await nothingToJoin();
+    if (absorbed.length === 0) return nothingToJoin();
 
     const targetBill = plan.target;
     const allBills = [targetBill, ...absorbed.map(({ bill }) => bill)];
@@ -28920,7 +29018,7 @@ const joinDayBillsHandler = async (req, res) => {
           freight_charges: sum("freight_charges"),
           labour_charges: sum("labour_charges"),
           other_charges: sum("other_charges"),
-        }, req.auth.userId),
+        }, actorId),
         manualRebateAmount: typed.length > 0 ? roundCurrency(typed.reduce((total, bill) => total + Number(bill.rebate_amount || 0), 0)) : null,
         mandiTaxExempt: targetBill.mandi_tax_exempt === true,
       };
@@ -28941,19 +29039,22 @@ const joinDayBillsHandler = async (req, res) => {
             lot_name: lot.lot_name || item.lot_name,
             lot_size: lot.lot_size || item.lot_size,
             remarks: lot.remarks,
-          }, req.auth.userId),
+          }, actorId),
           item,
           lot,
         })),
         arrivalDate: purchaseDate,
       });
       if (priced.error) {
-        await client.query("ROLLBACK");
-        return res.status(priced.error.status || 400).json({
+        return {
+          joined: false,
+          refusal: { status: priced.error.status || 400, body: {
           code: priced.error.code || "PURCHASE_JOIN_PRICE_FAILED",
           message: `The bills could not be joined, so nothing was changed: ${priced.error.message}`,
           left_out: leftOut,
-        });
+          } },
+          leftOut,
+        };
       }
       const { totals } = priced;
       const { billRule } = totals;
@@ -29048,16 +29149,76 @@ const joinDayBillsHandler = async (req, res) => {
         manager.id,
       ]
     );
+    return {
+      joined: true,
+      targetBill,
+      purchase,
+      movedItems,
+      movedLots,
+      charges,
+      absorbedIds,
+      joinedBills: joined,
+      absorbedCount: absorbed.length,
+      leftOut,
+    };
+  };
+
+const joinDayBillsHandler = async (req, res) => {
+  const client = await pool.connect();
+  try {
+    const supplierId = parsePositiveInteger(req.body.supplier_id);
+    const purchaseDate = String(req.body.purchase_date || "").trim();
+    const reason = cleanText(req.body.reason) || "Same-day bills from this supplier joined into one bill";
+    if (!supplierId) return res.status(400).json({ code: "SUPPLIER_REQUIRED", message: "Choose the supplier whose bills are to be joined." });
+    if (!isDateInput(purchaseDate)) return res.status(400).json({ code: "INVALID_PURCHASE_DATE", message: "Choose the day of the bills to join." });
+    let requestedIds = null;
+    if (Array.isArray(req.body.purchase_ids) && req.body.purchase_ids.length > 0) {
+      const read = supplierDayPayment.readPurchaseIds(req.body.purchase_ids);
+      if (read.error) return res.status(400).json({ code: "JOIN_BILLS_INVALID", message: "Choose the bills to join again." });
+      requestedIds = read.ids;
+    } else if (req.body.purchase_ids !== undefined && req.body.purchase_ids !== null && !Array.isArray(req.body.purchase_ids)) {
+      return res.status(400).json({ code: "JOIN_BILLS_INVALID", message: "Choose the bills to join again." });
+    }
+
+    await client.query("BEGIN");
+    const replay = await beginV3BusinessOperation(client, req, "purchase");
+    if (replay) return sendV3Replay(client, res, replay);
+    const manager = await requireRateManager(req.auth.userId, client);
+    if (!manager) {
+      await client.query("ROLLBACK");
+      return res.status(403).json({ code: "PURCHASE_JOIN_NOT_ALLOWED", message: "Only the Owner or an Admin can join bills." });
+    }
+    const context = req.v3OperationalContext;
+    const branchId = parsePositiveInteger(req.body.branch_id) || parsePositiveInteger(req.auth.branchId);
+    if (!branchId) {
+      await client.query("ROLLBACK");
+      return res.status(400).json({ message: "Select branch before joining bills" });
+    }
+    const join = await joinSupplierDayBills(client, {
+      companyId: context?.company_id || null,
+      branchId,
+      supplierId,
+      purchaseDate,
+      manager,
+      actorId: req.auth.userId,
+      reason,
+      requestedIds,
+    });
+    if (!join.joined) {
+      await client.query("ROLLBACK");
+      return res.status(join.refusal.status).json(join.refusal.body);
+    }
+    const { targetBill, purchase, movedItems, movedLots, charges, absorbedIds, joinedBills, absorbedCount, leftOut } = join;
     const responsePayload = {
       success: true,
-      message: `${absorbed.length + 1} bills joined into bill #${targetBill.id}`,
+      message: `${absorbedCount + 1} bills joined into bill #${targetBill.id}`,
       purchase_id: targetBill.id,
       purchase,
       items: movedItems,
       lots: movedLots,
       charges,
       joined_bill_ids: absorbedIds,
-      joined_bills: joined,
+      joined_bills: joinedBills,
       left_out: leftOut,
       ...serverTimePayload(),
     };

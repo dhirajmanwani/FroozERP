@@ -610,3 +610,149 @@ test("an edit of a joined bill still works one line per fruit", async () => {
     assert.equal(Number(payload.purchase.net_payable), Number((await one(db, "SELECT net_payable FROM purchases WHERE id = $1", [id])).net_payable));
   });
 });
+
+/**
+ * Completing an arrival joins the day's bill (11 Dec 2026).
+ *
+ * The audit of this rule found it enforced at only one of the places that write a bill's supplier
+ * and date. `completePurchaseBillHandler` took no supplier-day lock and never asked
+ * `choosePurchaseBillToJoin`, so the ordinary day ended with two completed bills for one supplier:
+ *
+ *   morning   goods arrive, rate not known      -> an arrival (BILL_PENDING)
+ *   afternoon the supplier's own bill arrives    -> a completed bill, correctly its own (the two
+ *                                                   are different kinds, reason STATUS_DIFFERS)
+ *   evening   the arrival is billed              -> a SECOND completed bill, same supplier, same day
+ *
+ * Nothing unusual is needed to reach it. The owner: "ek supplier ki ek date pr combine ek hi bill
+ * banega. toh ye saara flow proper kro."
+ */
+const completeArrival = async (purchaseId, body) => {
+  let statusCode = 200;
+  let payload;
+  const res = {
+    status(code) { statusCode = code; return this; },
+    json(value) { payload = value; return this; },
+  };
+  operationCounter += 1;
+  await server.completePurchaseBillHandler({
+    auth: { userId: 1, branchId: 1, companyId: 1 },
+    body: { idempotency_key: `purchase-complete-join-${operationCounter}`, ...body },
+    params: { id: String(purchaseId) },
+    headers: {},
+    v3OperationalContext: undefined,
+  }, res);
+  return { status: statusCode, body: payload };
+};
+
+test("billing an arrival joins the day's bill, and the result equals the goods entered at once", async () => {
+  // What the day should come to: both fruits on one completed credit bill.
+  const reference = await withDatabase(async ({ db }) => {
+    const saved = await save(credit({
+      freight_charges: 50,
+      items: [{ product_id: 10, quantity: 10, purchase_rate: 100 }, { product_id: 11, quantity: 4, purchase_rate: 250 }],
+    }));
+    assert.equal(saved.status, 201, JSON.stringify(saved.body));
+    const bill = await one(db, "SELECT * FROM purchases WHERE id = $1", [saved.body.purchase_id]);
+    return {
+      header: headerOf(bill),
+      lines: linesOf(await all(db, "SELECT * FROM purchase_items WHERE purchase_id = $1 ORDER BY product_id", [bill.id])),
+      lots: lotsOf(await all(db, "SELECT * FROM inventory_batches WHERE purchase_id = $1 ORDER BY product_id", [bill.id])),
+    };
+  });
+
+  await withDatabase(async ({ db }) => {
+    // Morning: Apple arrives, rate not known yet.
+    const arrival = await save({
+      supplier_id: 40, branch_id: 1, purchase_bill_status: "BILL_PENDING", purchase_date: "2026-12-02",
+      purchase_charges: [],
+      items: [{ product_id: 10, quantity: 10, expected_purchase_rate: 90, temporary_sale_rate: 140 }],
+    });
+    assert.equal(arrival.status, 201, JSON.stringify(arrival.body));
+
+    // Afternoon: the supplier's bill for the Mango. Correctly its own bill -- different kind.
+    const typed = await save(credit({ items: [{ product_id: 11, quantity: 4, purchase_rate: 250 }] }));
+    assert.equal(typed.status, 201, JSON.stringify(typed.body));
+    assert.equal(typed.body.joined_existing_bill, false, "an arrival and a completed bill are different kinds");
+    assert.notEqual(typed.body.purchase_id, arrival.body.purchase_id);
+
+    // Evening: the arrival is billed. Before this change that left two completed bills.
+    const item = await one(db, "SELECT id FROM purchase_items WHERE purchase_id = $1", [arrival.body.purchase_id]);
+    const completed = await completeArrival(arrival.body.purchase_id, {
+      supplier_id: 40, branch_id: 1, purchase_type: "CREDIT", purchase_date: "2026-12-02",
+      paid_amount: 0, payment_date: null, freight_charges: 50, labour_charges: 0, other_charges: 0,
+      purchase_charges: [],
+      items: [{ purchase_item_id: item.id, purchase_rate: 100 }],
+    });
+    assert.equal(completed.status, 200, JSON.stringify(completed.body));
+
+    // One bill left standing for the day, and it is the one the response names.
+    const active = await all(
+      db,
+      "SELECT id FROM purchases WHERE supplier_id = 40 AND purchase_date = '2026-12-02' AND COALESCE(purchase_status, 'ACTIVE') <> 'CANCELLED' ORDER BY id",
+      [],
+    );
+    assert.equal(active.length, 1, "one supplier, one day, one bill");
+    assert.equal(Number(completed.body.purchase_id), Number(active[0].id), "and the response returns the bill that survived, never a cancelled one");
+    assert.match(completed.body.message, /bills joined into bill #/);
+    assert.equal(completed.body.joined_bill_ids.length, 1);
+
+    // The other bill is cancelled as a cancel does it, with its figures kept and the reason said.
+    const cancelled = await one(db, "SELECT * FROM purchases WHERE id = $1", [completed.body.joined_bill_ids[0]]);
+    assert.equal(cancelled.purchase_status, "CANCELLED");
+    assert.match(cancelled.cancellation_reason, /Joined into bill #/);
+    assert.equal(Number(cancelled.balance_amount), 0, "nothing is owed on a bill that was absorbed");
+
+    // And the money is the same, to the paisa, as the goods entered at once.
+    const bill = await one(db, "SELECT * FROM purchases WHERE id = $1", [active[0].id]);
+    assert.deepEqual(headerOf(bill), reference.header, "the joined bill's header");
+    assert.deepEqual(
+      linesOf(await all(db, "SELECT * FROM purchase_items WHERE purchase_id = $1 ORDER BY product_id", [bill.id])),
+      reference.lines,
+      "one line per fruit, priced as if entered together",
+    );
+    assert.deepEqual(
+      lotsOf(await all(db, "SELECT * FROM inventory_batches WHERE purchase_id = $1 ORDER BY product_id", [bill.id])),
+      reference.lots,
+      "and the stock moved once per fruit, at the joined bill's costs",
+    );
+  });
+});
+
+test("billing an arrival leaves a bill paid now alone, and joins nothing", async () => {
+  await withDatabase(async ({ db }) => {
+    const arrival = await save({
+      supplier_id: 40, branch_id: 1, purchase_bill_status: "BILL_PENDING", purchase_date: "2026-12-02",
+      purchase_charges: [],
+      items: [{ product_id: 10, quantity: 10, expected_purchase_rate: 90, temporary_sale_rate: 140 }],
+    });
+    // A bill paid at entry is never absorbed, so the day keeps two bills -- and completing the
+    // arrival must still succeed. Refusing it over a bill it cannot absorb would block work the
+    // owner is entitled to do.
+    const paid = await save(credit({
+      purchase_type: "CASH", payment_mode: "CASH", paid_amount: 900, payment_date: "2026-12-02",
+      items: [{ product_id: 11, quantity: 4, purchase_rate: 250 }],
+    }));
+    assert.equal(paid.status, 201, JSON.stringify(paid.body));
+
+    const item = await one(db, "SELECT id FROM purchase_items WHERE purchase_id = $1", [arrival.body.purchase_id]);
+    const completed = await completeArrival(arrival.body.purchase_id, {
+      supplier_id: 40, branch_id: 1, purchase_type: "CREDIT", purchase_date: "2026-12-02",
+      paid_amount: 0, payment_date: null, freight_charges: 0, labour_charges: 0, other_charges: 0,
+      purchase_charges: [],
+      items: [{ purchase_item_id: item.id, purchase_rate: 100 }],
+    });
+    assert.equal(completed.status, 200, JSON.stringify(completed.body), "the completion itself still succeeds");
+    assert.equal(completed.body.joined_bill_ids, undefined, "nothing was joined");
+    assert.equal(Number(completed.body.purchase.id), Number(arrival.body.purchase_id), "its own bill is what comes back");
+
+    const paidBill = await one(db, "SELECT * FROM purchases WHERE id = $1", [paid.body.purchase_id]);
+    assert.equal(paidBill.purchase_status, "ACTIVE", "the paid bill was not touched");
+    assert.equal(Number(paidBill.paid_amount), 900, "its payment is untouched");
+    const active = await all(
+      db,
+      "SELECT id FROM purchases WHERE supplier_id = 40 AND purchase_date = '2026-12-02' AND COALESCE(purchase_status, 'ACTIVE') <> 'CANCELLED' ORDER BY id",
+      [],
+    );
+    assert.equal(active.length, 2, "two bills, because a bill paid now is never absorbed");
+  });
+});
