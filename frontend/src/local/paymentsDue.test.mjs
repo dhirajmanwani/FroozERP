@@ -331,14 +331,19 @@ test("only a customer the outreach list can send to gets a WhatsApp link, joined
   const outreach = {
     status: "ok",
     rows: [
-      { customer_id: "4", action: "SEND", link: "https://wa.me/919800000004?text=wrong" },
-      { customer_id: "004", action: "SEND", link: "https://wa.me/919800000000?text=hi" },
-      { customer_id: 9, action: "OPTED_OUT", link: "" },
+      { customer_id: "4", action: "SEND", whatsappNumber: "919800000004", prepared_message: "wrong", link: "https://wa.me/919800000004?text=wrong" },
+      { customer_id: "004", action: "SEND", whatsappNumber: "919800000000", prepared_message: "hi", link: "https://wa.me/919800000000?text=hi" },
+      { customer_id: 9, action: "OPTED_OUT", whatsappNumber: "", prepared_message: "", link: "" },
     ],
   };
   const rows = attachWhatsappLinks(popup.collectRows, outreach, "SEND");
   assert.equal(rows[0].whatsappLink, "https://wa.me/919800000000?text=hi", "004 must not match 4");
+  // 11 Dec 2026: the number and the message travel too, because the Windows app cannot open a
+  // plain link and hands them to `open_whatsapp_chat` instead.
+  assert.equal(rows[0].whatsappNumber, "919800000000");
+  assert.equal(rows[0].whatsappMessage, "hi");
   assert.equal(rows[1].whatsappLink, "");
+  assert.equal(rows[1].whatsappNumber, "");
   assert.deepEqual(attachWhatsappLinks(popup.collectRows, { status: "unreadable", rows: [] }).map((row) => row.whatsappLink), ["", ""]);
 });
 
@@ -430,7 +435,11 @@ test("nothing in the popup sends a message by itself", () => {
   const body = slice("function PaymentsDuePopup", "\n}\n");
   assert.ok(!body.includes("send-document"), "the popup must never post to the WhatsApp send route");
   assert.ok(!/send all/i.test(body), "no bulk send");
-  assert.match(body, /whatsappLink/);
+  // The button opens WhatsApp with the message typed and the owner presses send himself. It reads
+  // `whatsappNumber` now, not `whatsappLink`: a plain link opened nothing in the Windows app.
+  assert.match(body, /\{item\.whatsappNumber && \(/);
+  assert.match(body, /onAct\(item, "whatsapp"\)/);
+  assert.ok(!body.includes("href="), "no plain link: the Windows app cannot open one");
 });
 
 test("a FROST reminder draft's link is passed through the tested helper", () => {
@@ -532,4 +541,64 @@ test("App.jsx: the counter's number is sent with the read, and has a box in Sett
   assert.match(app, /owed_after_days: readOwedAfterDays\(reminderStorage\(\)\)/, "read fresh on every load");
   assert.match(app, /Chase a customer's unpaid bill after \(days\)/);
   assert.match(app, /onChange=\{\(event\) => applyOwedDays\(event\.target\.value\)\}/);
+});
+
+test("the dues row carries the number and the message, not only a wa.me address", async () => {
+  const { attachWhatsappLinks } = await import("./paymentsDue.js");
+  const rows = [
+    { key: "a", kind: "collect", entityId: "41", entityName: "Ramesh" },
+    { key: "b", kind: "collect", entityId: "42", entityName: "Sita" },
+    { key: "c", kind: "pay", entityId: "41", entityName: "A supplier" },
+  ];
+  const outreach = {
+    status: "ok",
+    rows: [
+      { customer_id: "41", action: "SEND", whatsappNumber: "919812345678", prepared_message: "₹500 is due", link: "https://wa.me/919812345678?text=x" },
+      { customer_id: "42", action: "OPTED_OUT", whatsappNumber: "", prepared_message: "", link: "" },
+    ],
+  };
+  const out = attachWhatsappLinks(rows, outreach, "SEND");
+  // The Windows app cannot open a plain link at all, so the panel needs the number and the message
+  // to hand to `open_whatsapp_chat`. A link alone was why the button did nothing.
+  assert.equal(out[0].whatsappNumber, "919812345678");
+  assert.equal(out[0].whatsappMessage, "₹500 is due");
+  assert.equal(out[0].whatsappLink, "https://wa.me/919812345678?text=x", "kept for the browser");
+
+  // A customer who opted out, or has no number, gets nothing -- the button must not appear.
+  assert.equal(out[1].whatsappNumber, "");
+  assert.equal(out[1].whatsappMessage, "");
+  // "You owe suppliers" rows are never messaged from here.
+  assert.equal(out[2].whatsappNumber, "");
+
+  // Ids stay opaque strings: "041" and 41 are different customers.
+  const opaque = attachWhatsappLinks(
+    [{ key: "a", kind: "collect", entityId: "041" }],
+    { status: "ok", rows: [{ customer_id: 41, action: "SEND", whatsappNumber: "919812345678", prepared_message: "x", link: "y" }] },
+    "SEND",
+  );
+  assert.equal(opaque[0].whatsappNumber, "", "no coercion joined two different customers");
+
+  assert.deepEqual(attachWhatsappLinks([], null, "SEND"), []);
+  assert.equal(attachWhatsappLinks(rows, { status: "unreadable", rows: [] }, "SEND")[0].whatsappNumber, "");
+});
+
+test("App.jsx: the dues reminder opens WhatsApp the way the Windows app can", async () => {
+  const { readFileSync } = await import("node:fs");
+  const app = readFileSync(new URL("../App.jsx", import.meta.url), "utf8");
+
+  // It was `<a href={item.whatsappLink} target="_blank">`, and the app's capabilities are core,
+  // updater and process only -- no shell, no opener -- so that link opened nothing, silently.
+  assert.doesNotMatch(app, /<a className="table-action" href=\{item\.whatsappLink\}/,
+    "a plain link to wa.me does nothing in the Windows app");
+  assert.match(app, /\{item\.whatsappNumber && \(\s*\n\s*<button className="table-action" disabled=\{Boolean\(busyKey\)\} onClick=\{\(\) => onAct\(item, "whatsapp"\)\}/);
+  // Through the one hand-off that works, which picks the Rust command on the desktop.
+  assert.match(app, /const openCustomerWhatsapp = async \(\{ phone, text \}\) => \{/);
+  assert.match(app, /openCustomerWhatsapp\(\{ phone: row\.whatsappNumber, text: row\.whatsappMessage \}\)/);
+  assert.match(app, /invokeTauriCommand\("open_whatsapp_chat", \{ phone: normalized, text: text \|\| "" \}\)/);
+  assert.doesNotMatch(app, /openDeliveryWhatsapp/, "named for the customer now, since the dues panel uses it too");
+  // Opening WhatsApp is not a save: the row stays, because the owner still presses send himself.
+  const handler = app.slice(app.indexOf("const actOnPaymentRow = async (row, action) => {"));
+  const whatsappBranch = handler.slice(0, handler.indexOf("setPaymentsAction({ busyKey: row.key, failure: \"\" });\n    try {"));
+  assert.doesNotMatch(whatsappBranch, /rememberPaymentsDue/, "the reminder is done when the money comes in, not when WhatsApp opens");
+  assert.match(whatsappBranch, /failure: opened\.ok \? "" : /, "a refusal is said in words");
 });

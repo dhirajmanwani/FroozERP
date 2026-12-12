@@ -6905,6 +6905,14 @@ function App() {
    * on the reload, and the button would look as if it had done nothing.
    */
   const actOnPaymentRow = async (row, action) => {
+    // Opening WhatsApp is not a save: the row stays where it is, because the owner still has to
+    // press send in WhatsApp himself, and the reminder is only done once the money comes in.
+    if (action === "whatsapp") {
+      setPaymentsAction({ busyKey: row.key, failure: "" });
+      const opened = await openCustomerWhatsapp({ phone: row.whatsappNumber, text: row.whatsappMessage });
+      setPaymentsAction({ busyKey: "", failure: opened.ok ? "" : `${row.entityName}: ${opened.message}` });
+      return;
+    }
     setPaymentsAction({ busyKey: row.key, failure: "" });
     try {
       if (action === "done") {
@@ -14451,8 +14459,14 @@ function PaymentsDuePopup({ busyKey = "", collectRows = [], collectTotal = 0, fa
     <li className="payments-due-row" key={item.key}>
       <span className="payments-due-text">{item.text}</span>
       <div className="button-row payments-due-actions">
-        {item.whatsappLink && (
-          <a className="table-action" href={item.whatsappLink} rel="noopener noreferrer" target="_blank">Prepare WhatsApp</a>
+        {/* A button, not an <a href>. This was a plain link to `wa.me`, and the Windows app has
+            no shell permission, so clicking it did nothing at all; the hand-off that works goes
+            through the `open_whatsapp_chat` command, which `openCustomerWhatsapp` picks for the
+            desktop and falls back to a new tab in a browser (owner, 11 Dec 2026). */}
+        {item.whatsappNumber && (
+          <button className="table-action" disabled={Boolean(busyKey)} onClick={() => onAct(item, "whatsapp")} type="button">
+            {busyKey === item.key ? "Opening…" : "Prepare WhatsApp"}
+          </button>
         )}
         <button className="table-action" disabled={Boolean(busyKey)} onClick={() => onAct(item, "done")} type="button">
           {busyKey === item.key ? "Saving…" : "Done"}
@@ -25451,8 +25465,14 @@ function NewOrderSheet({ busy = false, draft, error = "", onChange, onClear, onC
  * when installed, else the browser); elsewhere a `wa.me` link in a new tab. The number is checked
  * first, because a wa.me link with no number opens a contact picker, which is how a message reaches
  * the wrong customer.
+ *
+ * Named for the customer, not the delivery screen: the dues reminder uses it too (11 Dec 2026), and
+ * it is the ONLY way a message reaches WhatsApp from the Windows app. That app's capabilities are
+ * `core`, `updater` and `process` only -- no shell, no opener -- so an `<a href>` or a
+ * `window.open` to `wa.me` does nothing there, and does it silently. Anything new that hands a
+ * message to WhatsApp goes through here.
  */
-const openDeliveryWhatsapp = async ({ phone, text }) => {
+const openCustomerWhatsapp = async ({ phone, text }) => {
   const normalized = normalizeIndianMobile(phone);
   if (!normalized) {
     return { ok: false, message: "The customer's mobile number is not a valid Indian mobile, so WhatsApp cannot be opened. Fix the number in the delivery details." };
@@ -25640,7 +25660,7 @@ function DeliveryControls({ busy = false, delivery, onEdit = null, onMove, order
   const whatsappCustomer = async () => {
     setWorking("whatsapp");
     const text = buildCustomerMessage({ kind: deliveryMessageKind(status), delivery, order, settings, shopName });
-    const opened = await openDeliveryWhatsapp({ phone: delivery?.customer_phone || order?.customer_mobile, text });
+    const opened = await openCustomerWhatsapp({ phone: delivery?.customer_phone || order?.customer_mobile, text });
     setWorking("");
     setNotice({ tone: opened.ok ? "success" : "error", text: opened.message });
   };
