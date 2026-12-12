@@ -499,13 +499,29 @@ export const attachWhatsappLinks = (collectRows, outreach, sendAction = "SEND") 
   if (outreach && outreach.status === "ok" && Array.isArray(outreach.rows)) {
     for (const row of outreach.rows) {
       const id = canonicalInventoryId(row?.customer_id);
-      if (id && row.action === sendAction && text(row.link) && !byId.has(id)) byId.set(id, row.link);
+      if (id && row.action === sendAction && text(row.whatsappNumber) && !byId.has(id)) {
+        byId.set(id, {
+          number: text(row.whatsappNumber),
+          message: text(row.prepared_message),
+          link: text(row.link),
+        });
+      }
     }
   }
-  return (Array.isArray(collectRows) ? collectRows : []).map((row) => ({
-    ...row,
-    whatsappLink: row.kind === PAYMENT_KIND.COLLECT ? (byId.get(canonicalInventoryId(row.entityId)) || "") : "",
-  }));
+  return (Array.isArray(collectRows) ? collectRows : []).map((row) => {
+    const sendable = row.kind === PAYMENT_KIND.COLLECT ? byId.get(canonicalInventoryId(row.entityId)) : null;
+    return {
+      ...row,
+      // The number and the message, not only the `wa.me` address built from them (11 Dec 2026).
+      // The panel used to render that address as a plain link, and in the Windows app a plain link
+      // to an outside site opens nothing at all -- the app has no shell permission, and every
+      // WhatsApp hand-off that works goes through the `open_whatsapp_chat` command instead. The
+      // owner: "WHATSAPP WALA BUTTON KAAM NHI KR RHA USME."
+      whatsappNumber: sendable ? sendable.number : "",
+      whatsappMessage: sendable ? sendable.message : "",
+      whatsappLink: sendable ? sendable.link : "",
+    };
+  });
 };
 
 /**
