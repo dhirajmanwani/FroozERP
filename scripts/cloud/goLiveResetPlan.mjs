@@ -149,6 +149,7 @@ export const CLEAR = Object.freeze({
   supplier_payments: "supplier payments",
   supplier_payment_audit: "supplier payment edit history",
   contra_entries: "cash/bank contra entries",
+  capital_entries: "owner capital, drawings, loans and deposits",
   payment_allocations: "v3 payment allocations",
   expenses: "expenses",
   expense_audit_trail: "expense edit history",
@@ -231,6 +232,7 @@ export const SYNC_TRANSACTION_ENTITY_TYPES = Object.freeze([
   "purchase",        // server.js purchase entry
   "sale_return",     // server.js returns
   "waste_entry",     // server.js waste
+  "capital_entry",   // server.js capital, drawings, loans and deposits
   "customer_order",  // server.js customer orders
   "inventory_lot",   // migration 011 trigger on inventory_batches
   "packing_stock",   // froozPack.js publishPackingStock; the table is cleared, so its rows go too

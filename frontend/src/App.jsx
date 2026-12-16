@@ -274,6 +274,7 @@ import { adminWritePayload } from "./local/adminWritePayload";
 import { checkProductPhoto, imageFromTransfer, indexProductPhotos, photoForProduct, readCachedProductPhotos, shrinkProductPhoto, withProductPhoto, writeCachedProductPhotos } from "./local/productPhotos";
 import { findDuplicateProductName, isSameProduct, isServerProductId, productGlobalIdFrom, productIdentityKeys, resolveServerProductId } from "./local/productIdentity";
 import { expenseRecordStatus, expenseTotalExcludingCancelled } from "./local/expenses";
+import { capitalDraftRefusal, capitalEntryAllowsInterest, capitalEntryPayload, capitalEntryTypeChoices, capitalEntryTypeLabel, capitalPartyLabel, capitalPositionTiles, isCapitalEntryCancelled } from "./local/capitalEntries";
 import { MISSING_VALUE, PRODUCT_STATUS_FILTERS, PRODUCT_UNITS, filterProductMasterList, formatOptionalCount, formatOptionalMoney, formatOptionalQuantity, isActiveRecord, isLowStock, lotListEmptyMessage, lotPanelMatchesEdit, matchesProductCode, pickQuantity, pickRate, codeListPages, productCategoryLabel, productCode, productCodeListText, productCountSummary, productListEmptyMessage, unitDisplayName } from "./local/productMaster";
 import { DEFAULT_BRAND_IDENTITY, checkBrandLogo, createBrandIdentityStore, hasUnusableLogo, resolveBrandIdentity, shrinkBrandLogo } from "./local/brandIdentity";
 import { posTabFor, posTabsFor, posTileBadge, readPosTab, writePosTab } from "./local/posSections";
@@ -1343,6 +1344,7 @@ const icons = {
   distribution: "truck",
   branches: "shopfront",
   "all-shops": "layers",
+  capital: "rupee",
   frost: "message",
 };
 
@@ -1363,6 +1365,9 @@ const navigationItems = [
   ["frooz-pack", "PEP Pack"],
   ["sale-rates", "Sale Rate Update"],
   ["expenses", "Expenses"],
+  // Beside Expenses: the same question ("where did the money go?") asked of the owner's own money,
+  // a loan and a deposit, which the books had nowhere to put before 16 Dec 2026.
+  ["capital", "Capital & Loans"],
   ["distribution", "Stock Distribution"],
   ["reports", "Reports"],
   ["all-shops", "All Shops"],
@@ -1371,7 +1376,7 @@ const navigationItems = [
 ];
 
 const offlineLocalDataViews = new Set(["dashboard", "products", "sales", "reports", "settings", "orders"]);
-const offlineBackendRequiredViews = new Set(["purchase", "pending-bills", "accounts", "returns", "waste", "discounts", "combos", "frooz-pack", "sale-rates", "expenses", "all-shops"]);
+const offlineBackendRequiredViews = new Set(["purchase", "pending-bills", "accounts", "returns", "waste", "discounts", "combos", "frooz-pack", "sale-rates", "expenses", "capital", "all-shops"]);
 
 const getErrorMessage = (error, fallback) =>
   plainServerMessage(error.response?.data?.message) || fallback;
@@ -2046,6 +2051,10 @@ const modulePermissionMap = {
   // The server checks `expenses` on every expense write (a map without the key falls back to
   // `reports`, which opened the screen before the keys were split: local/rolePermissions.js).
   expenses: "expenses",
+  // The same authority as moving money between cash and the bank, which is what the server checks
+  // on every capital write (`contra_entries`): treasury movement that settles no customer or
+  // supplier. A shop does not have to be told about a new permission before it can record capital.
+  capital: "contra_entries",
   orders: "billing",
   reports: "reports",
   settings: "settings",
@@ -2708,6 +2717,12 @@ function App() {
   const [salesHistory, setSalesHistory] = useState([]);
   const [saleReturns, setSaleReturns] = useState([]);
   const [wasteEntries, setWasteEntries] = useState([]);
+  // Capital, drawings, loans and deposits, and what they add up to. The position is kept as the
+  // server sent it and starts as null, which is "not read yet" -- a zeroed object here would be a
+  // settled loan the shop still owes.
+  const [capitalEntries, setCapitalEntries] = useState([]);
+  const [capitalPosition, setCapitalPosition] = useState(null);
+  const [capitalTypes, setCapitalTypes] = useState(null);
   const [purchaseRules, setPurchaseRules] = useState(defaultPurchaseRules);
   const [settingsRules, setSettingsRules] = useState(defaultPurchaseRules);
   /**
@@ -2839,6 +2854,7 @@ function App() {
   // register and ₹0.00.
   const [expensesLoad, setExpensesLoad] = useState({ status: "idle", message: "" });
   const [wasteLoad, setWasteLoad] = useState({ status: "idle", message: "" });
+  const [capitalLoad, setCapitalLoad] = useState({ status: "idle", message: "" });
   // Pending Bills reads the purchases list; a failed read must not look like "nothing pending".
   const [purchasesLoad, setPurchasesLoad] = useState({ status: "idle", message: "" });
   // Kept as one object rather than three pieces of state so the view can never render a stale
@@ -8464,6 +8480,26 @@ function App() {
     }
   };
 
+  /**
+   * The capital register and its position.
+   *
+   * `/capital-entries` answers 500 rather than a zeroed position when it cannot read the table, so
+   * a failure here must leave `capitalPosition` alone-ish and mark the load failed: the screen then
+   * says it could not read the figures instead of reporting a loan of nothing.
+   */
+  const loadCapitalEntries = async () => {
+    try {
+      const response = await axios.get(`${API_URL}/capital-entries`, createOperationalReadConfig(user));
+      setCapitalEntries(Array.isArray(response.data?.entries) ? response.data.entries : []);
+      setCapitalPosition(response.data?.position || null);
+      setCapitalTypes(response.data?.types || null);
+      setCapitalLoad({ status: "ready", message: "" });
+    } catch (error) {
+      setCapitalLoad({ status: "failed", message: getErrorMessage(error, "The capital, loan and deposit entries could not be loaded.") });
+      throw error;
+    }
+  };
+
   const getDashboardParams = (range = dashboardRange, customRange = dashboardCustomRange) => {
     const userParam = { user_id: user?.id };
     if (range === "custom") {
@@ -10884,6 +10920,7 @@ function App() {
       if (view === "sales") await loadOrders().catch(() => null);
       if (view === "returns") await loadSaleReturns();
       if (view === "waste") await loadWasteEntries();
+      if (view === "capital") await loadCapitalEntries();
       // The board is a cloud read; it used to load only the first time the screen opened, so a
       // consignment sent since then never appeared. This path is never reached in Local Only.
       if (view === "distribution" && distributionState.loadState !== "idle") await loadDistribution();
@@ -12927,6 +12964,22 @@ function App() {
                 await Promise.all([loadWasteEntries(), loadDashboardData()]);
               }}
               products={products}
+              user={user}
+            />
+          )}
+
+          {activeView === "capital" && (
+            <CapitalEntriesModule
+              entries={capitalEntries}
+              loadState={capitalLoad}
+              onReload={async () => {
+                // The dashboard and the reports read the same money, so a capital entry changes
+                // them too; the register is what this screen shows, so its failure is the one that
+                // stops the save being reported as done.
+                await loadCapitalEntries();
+              }}
+              position={capitalPosition}
+              serverTypes={capitalTypes}
               user={user}
             />
           )}
@@ -20591,6 +20644,20 @@ function ReportsModule({ accounts = [], loadPackingStock = null, canCancelSales,
   };
   const money = (value) => currency.format(Number(value || 0));
   const number = (value) => Number(value || 0).toLocaleString("en-IN");
+  /**
+   * A balance-sheet figure the server did not send, as a figure or as nothing at all.
+   *
+   * An older backend, or a payload that lost a field, must read as "—" and not as a shop with no
+   * loan and no deposits -- a liability shown as ₹0.00 is the one error on this page nobody checks.
+   * `Number.isFinite`, not `||`: a shop that genuinely owes nothing has a real 0 here.
+   */
+  const balanceFigure = (value) => (
+    value === null || value === undefined || value === "" || !Number.isFinite(Number(value)) ? null : Number(value)
+  );
+  const balanceMoney = (value) => {
+    const figure = balanceFigure(value);
+    return figure === null ? MISSING_VALUE : money(figure);
+  };
   const stockRows = filterRows(data.stockReport);
   const lowStockRows = stockRows.filter((row) => Number(row.current_stock || 0) <= Number(row.minimum_stock || 0));
   const ledgerRows = filterRows(data.ledgerReport);
@@ -21877,6 +21944,9 @@ function ReportsModule({ accounts = [], loadPackingStock = null, canCancelSales,
         ...(Array.isArray(data.profitLoss?.expenseCategories) ? data.profitLoss.expenseCategories : []).map((row) => ({ section: "Expenses", particular: row.category, amount: -Number(row.amount || 0) })),
         // Fruit thrown away, at what it cost: a loss taken off net profit (5 Dec 2026).
         ...(Number(data.profitLoss?.wasteLoss || 0) ? [{ section: "Expenses", particular: "Waste (stock thrown away)", amount: -Number(data.profitLoss.wasteLoss) }] : []),
+        // Interest paid on a loan: a cost of the period, not a repayment of the loan itself, which
+        // only moves the balance sheet (16 Dec 2026). Drawn like Waste: only when there is some.
+        ...(Number(data.profitLoss?.loanInterestPaid || 0) ? [{ section: "Expenses", particular: "Interest on Loan", amount: -Number(data.profitLoss.loanInterestPaid) }] : []),
         { section: "Result", particular: Number(data.profitLoss?.netProfit || 0) < 0 ? "Net Loss" : "Net Profit", amount: Number(data.profitLoss?.netProfit || 0), emphasis: true },
       ].filter(matchesSearch),
       summary: () => [
@@ -21885,6 +21955,7 @@ function ReportsModule({ accounts = [], loadPackingStock = null, canCancelSales,
         ...(profitLossOtherIncome(data.profitLoss).lines.length > 0 ? [["Other Income", money(profitLossOtherIncome(data.profitLoss).total)]] : []),
         ["Total Expenses", money(data.profitLoss?.expenses)],
         ["Waste", money(data.profitLoss?.wasteLoss)],
+        ...(Number(data.profitLoss?.loanInterestPaid || 0) ? [["Interest on Loan", money(data.profitLoss.loanInterestPaid)]] : []),
         [Number(data.profitLoss?.netProfit || 0) < 0 ? "Net Loss" : "Net Profit", money(Math.abs(Number(data.profitLoss?.netProfit || 0)))],
       ],
       headers: ["Section", "Particulars", "Amount"],
@@ -21893,20 +21964,33 @@ function ReportsModule({ accounts = [], loadPackingStock = null, canCancelSales,
     balanceSheet: {
       title: "Balance Sheet",
       rows: [
-        { liability: "Capital / Owner Equity", liabilityKey: "owner_equity", liabilityAmount: Number(data.balanceSheet?.ownerCapital || 0), asset: "Cash in Hand", assetKey: "cash_in_hand", assetAmount: Number(data.balanceSheet?.cash || 0) },
-        { liability: Number(data.balanceSheet?.netProfit || 0) < 0 ? "Net Loss" : "Net Profit", liabilityKey: "net_profit", liabilityAmount: Number(data.balanceSheet?.netProfit || 0), asset: "Cash at Bank / Bank Balance", assetKey: "cash_at_bank", assetAmount: Number(data.balanceSheet?.bank || 0) },
-        { liability: "Supplier Payables / Trade Creditors", liabilityKey: "supplier_payables", liabilityAmount: Number(data.balanceSheet?.supplierPayable || 0), asset: "Inventory / Closing Stock", assetKey: "inventory", assetAmount: Number(data.balanceSheet?.inventory || 0) },
-        { liability: "Loans / Credit Balances", liabilityKey: "loans", liabilityAmount: 0, asset: "Customer Receivables / Sundry Debtors", assetKey: "customer_receivables", assetAmount: Number(data.balanceSheet?.customerReceivable || 0) },
-        { liability: "Other Liabilities", liabilityKey: "other_liabilities", liabilityAmount: 0, asset: "Other Assets", assetKey: "other_assets", assetAmount: 0 },
+        // The equity side, split so the owner can see which part has documents behind it (16 Dec
+        // 2026). `ownerCapital` is still the balancing figure the server sends; what is introduced
+        // less what was drawn is the part with documents behind it, entered on Capital & Loans, and
+        // the remainder is what the books cannot explain -- the shop was trading for years before
+        // any of it was recorded. The three add up to `ownerCapital`, so the totals are untouched.
+        { liability: "Capital Introduced", liabilityAmount: balanceFigure(data.balanceSheet?.ownerCapitalIntroduced), asset: "Cash in Hand", assetKey: "cash_in_hand", assetAmount: Number(data.balanceSheet?.cash || 0) },
+        { liability: "Less: Owner Drawings", liabilityAmount: balanceFigure(data.balanceSheet?.ownerDrawings) === null ? null : -balanceFigure(data.balanceSheet?.ownerDrawings), asset: "Cash at Bank / Bank Balance", assetKey: "cash_at_bank", assetAmount: Number(data.balanceSheet?.bank || 0) },
+        { liability: "Opening position (not yet recorded)", liabilityAmount: balanceFigure(data.balanceSheet?.ownerCapitalUnexplained), asset: "Inventory / Closing Stock", assetKey: "inventory", assetAmount: Number(data.balanceSheet?.inventory || 0) },
+        { liability: "Total Owner Equity", liabilityKey: "owner_equity", liabilityAmount: Number(data.balanceSheet?.ownerCapital || 0), asset: "Customer Receivables / Sundry Debtors", assetKey: "customer_receivables", assetAmount: Number(data.balanceSheet?.customerReceivable || 0), subtotal: true },
+        { liability: Number(data.balanceSheet?.netProfit || 0) < 0 ? "Net Loss" : "Net Profit", liabilityKey: "net_profit", liabilityAmount: Number(data.balanceSheet?.netProfit || 0), asset: "Security Deposits Paid", assetAmount: balanceFigure(data.balanceSheet?.depositsReceivable) },
+        { liability: "Supplier Payables / Trade Creditors", liabilityKey: "supplier_payables", liabilityAmount: Number(data.balanceSheet?.supplierPayable || 0), asset: "Other Assets", assetKey: "other_assets", assetAmount: 0 },
+        // Was hardcoded to 0 until the loan documents existed, which read as "this shop owes
+        // nothing" on a shop that had borrowed.
+        { liability: "Loans / Credit Balances", liabilityKey: "loans", liabilityAmount: balanceFigure(data.balanceSheet?.loansPayable) },
+        { liability: "Other Liabilities", liabilityKey: "other_liabilities", liabilityAmount: 0 },
         { liability: "Total Liabilities", liabilityAmount: Number(data.balanceSheet?.totalLiabilities || 0), asset: "Total Assets", assetAmount: Number(data.balanceSheet?.totalAssets || 0), total: true },
       ].filter(matchesSearch),
-      summary: () => [["Total Assets", money(data.balanceSheet?.totalAssets), true], ["Total Liabilities", money(data.balanceSheet?.totalLiabilities)], ["Inventory", money(data.balanceSheet?.inventory)]],
+      summary: () => [["Total Assets", money(data.balanceSheet?.totalAssets), true], ["Total Liabilities", money(data.balanceSheet?.totalLiabilities)], ["Inventory", money(data.balanceSheet?.inventory)], ["Loan Outstanding", balanceMoney(data.balanceSheet?.loansPayable)], ["Deposits Paid", balanceMoney(data.balanceSheet?.depositsReceivable)]],
       headers: ["Liabilities", "Amount", "Assets", "Amount"],
-      render: (row, index) => <tr className={row.total ? "date-total-row" : ""} key={`${row.liability}-${index}`}>
-        <td className="primary-cell">{row.total ? row.liability : <button className="table-link-button" onClick={() => openBalanceSheetDetail(row.liabilityKey)}>{row.liability}</button>}</td>
-        <td>{money(row.liabilityAmount)}</td>
-        <td className="primary-cell">{row.total ? row.asset : <button className="table-link-button" onClick={() => openBalanceSheetDetail(row.assetKey)}>{row.asset}</button>}</td>
-        <td>{money(row.assetAmount)}</td>
+      // A row is drilled into only where the server has a detail for that line; the capital split
+      // and the deposits have no detail route, so they are drawn as plain text rather than as a
+      // button that could only answer 404. A figure the payload did not carry is "—", never ₹0.00.
+      render: (row, index) => <tr className={row.total ? "date-total-row" : row.subtotal ? "report-subtotal-row" : ""} key={`${row.liability}-${index}`}>
+        <td className="primary-cell">{row.total || !row.liabilityKey ? row.liability : <button className="table-link-button" onClick={() => openBalanceSheetDetail(row.liabilityKey)}>{row.liability}</button>}</td>
+        <td>{row.liabilityAmount === null || row.liabilityAmount === undefined ? MISSING_VALUE : money(row.liabilityAmount)}</td>
+        <td className="primary-cell">{!row.asset ? "" : row.total || !row.assetKey ? row.asset : <button className="table-link-button" onClick={() => openBalanceSheetDetail(row.assetKey)}>{row.asset}</button>}</td>
+        <td>{!row.asset ? "" : row.assetAmount === null || row.assetAmount === undefined ? MISSING_VALUE : money(row.assetAmount)}</td>
       </tr>,
     },
     cashBook: {
@@ -21988,7 +22072,10 @@ function ReportsModule({ accounts = [], loadPackingStock = null, canCancelSales,
     const totalExpenses = amount("expenses");
     // Fruit thrown away, at cost: taken off net profit after the expenses (5 Dec 2026).
     const wasteLoss = amount("wasteLoss");
-    const netProfit = Number(pl.netProfit ?? (grossProfit + otherIncome - totalExpenses - wasteLoss));
+    // Interest on a loan, taken off after the waste (16 Dec 2026). The repayment of the principal is
+    // not a cost and never reaches this statement; only the interest does.
+    const loanInterestPaid = amount("loanInterestPaid");
+    const netProfit = Number(pl.netProfit ?? (grossProfit + otherIncome - totalExpenses - wasteLoss - loanInterestPaid));
     const expenseCategories = Array.isArray(pl.expenseCategories) ? pl.expenseCategories : [];
     const knownExpenseLabels = [
       ["Rent", ["rent"]],
@@ -22016,7 +22103,7 @@ function ReportsModule({ accounts = [], loadPackingStock = null, canCancelSales,
     if (otherExpenses > 0) {
       expenseRows.push({ category: "Other Expenses", amount: otherExpenses });
     }
-    const hasTransactions = [salesRevenue, grossSales, otherIncome, purchaseCost, mandiTax, freightCharges, labourCharges, otherPurchaseCharges, supplierRebateReceived, totalExpenses, wasteLoss].some((value) => Math.abs(Number(value || 0)) > 0);
+    const hasTransactions = [salesRevenue, grossSales, otherIncome, purchaseCost, mandiTax, freightCharges, labourCharges, otherPurchaseCharges, supplierRebateReceived, totalExpenses, wasteLoss, loanInterestPaid].some((value) => Math.abs(Number(value || 0)) > 0);
     const periodFrom = data.dateFrom || customRange.date_from || MISSING_VALUE;
     const periodTo = data.dateTo || customRange.date_to || MISSING_VALUE;
     return (
@@ -22064,6 +22151,14 @@ function ReportsModule({ accounts = [], loadPackingStock = null, canCancelSales,
           <h3>LESS: WASTE</h3>
           {profitLossLine("Stock thrown away (at cost)", wasteLoss, { total: true })}
         </section>
+        {/* Only when there is interest to show, exactly as the row above the summary is. A shop
+            with no loan does not need a line saying so. */}
+        {loanInterestPaid !== 0 && (
+          <section className="pl-section">
+            <h3>LESS: INTEREST ON LOAN</h3>
+            {profitLossLine("Interest paid with loan repayments", loanInterestPaid, { total: true })}
+          </section>
+        )}
         <section className={`pl-section pl-net-section ${netProfit >= 0 ? "pl-net-profit" : "pl-net-loss"}`}>
           {profitLossLine(netProfit >= 0 ? "NET PROFIT" : "NET LOSS", netProfit, { highlight: true, positive: netProfit >= 0 })}
         </section>
@@ -23648,6 +23743,46 @@ function SaleReturnModule({ approvalRoute, onSaved, returns, user }) {
   // instead of being booked twice. A changed form gets a new key.
   const pendingWrite = useRef({ fingerprint: "", operationId: "", approvalId: "" });
   const today = toDateKey(new Date());
+  // Cancelling a return (16 Dec 2026). A return put stock back and recorded a refund the moment it
+  // was saved, and there was no way back: a return against the wrong bill, or typed twice, stayed
+  // in the books for ever. The same shape as the waste register -- the reason is typed in the row
+  // itself, because the desktop shell can refuse a browser prompt, and nothing happens until
+  // Confirm. Only the Owner or an Admin sees the button; the server checks it again.
+  const canCancelReturns = ["Owner", "Admin"].includes(String(user?.role || ""));
+  const [cancelId, setCancelId] = useState(null);
+  const [cancelReason, setCancelReason] = useState("");
+  const [cancelBusy, setCancelBusy] = useState(false);
+  const askToCancelReturn = (entry) => {
+    setCancelId(entry.id);
+    setCancelReason("");
+    setOutcome(null);
+  };
+  const keepReturn = () => {
+    setCancelId(null);
+    setCancelReason("");
+  };
+  const confirmCancelReturn = async (entry) => {
+    const reason = String(cancelReason || "").trim();
+    if (!reason) {
+      setOutcome({ tone: "error", text: "Say why this return is being cancelled." });
+      return;
+    }
+    setCancelBusy(true);
+    try {
+      const write = createOperationalWrite(user, { reason });
+      await axios.post(`${API_URL}/api/v3/sale-returns/${entry.id}/cancel`, write.body, write.config);
+      keepReturn();
+      const refresh = await Promise.resolve(onSaved?.()).then(() => "", (error) => getErrorMessage(error, "the lists did not refresh"));
+      const done = `Return ${entry.return_no || entry.id} is cancelled. Its stock is back off the lot and the refund is no longer counted.`;
+      setOutcome(refresh ? { tone: "error", text: `${done} But ${refresh}; reopen Sale Returns to see it.` } : { tone: "success", text: done });
+    } catch (error) {
+      // The server refuses rather than guessing when the lot trail is missing, does not add up, the
+      // lot was cancelled, or the stock has been sold again -- so its own message is the useful one.
+      setOutcome({ tone: "error", text: getErrorMessage(error, "The return could not be cancelled. Nothing was changed.") });
+    } finally {
+      setCancelBusy(false);
+    }
+  };
 
   // `older` is passed in rather than read from state, so the screen's own load stays one function.
   const loadInvoices = async ({ older = false } = {}) => {
@@ -23886,9 +24021,14 @@ function SaleReturnModule({ approvalRoute, onSaved, returns, user }) {
         </div>
       </ModuleCard>
       <ModuleCard eyebrow="Return History" title="Sale Return History" subtitle="Returned goods, refund modes and reasons remain separate from original invoices.">
-        <DataTable className="return-history-table" headers={markNumericColumns(["Return No", "Date", "Invoice", "Customer", "Refund", "Value", "Reason", "Items"], { also: ["Value"] })}>
-          {returns.map((entry) => (
-            <tr key={entry.id}>
+        <DataTable className="return-history-table" headers={markNumericColumns(["Return No", "Date", "Invoice", "Customer", "Refund", "Value", "Reason", "Items", "Status", ""], { also: ["Value"] })}>
+          {returns.map((entry) => {
+            // A cancelled return stays on the register, struck through. Every total excludes it,
+            // but a correction nobody can see is a correction nobody trusts.
+            const cancelled = String(entry.return_status || "ACTIVE").toUpperCase() === "CANCELLED";
+            const asking = cancelId === entry.id;
+            return (
+            <tr key={entry.id} className={cancelled ? "return-entry-cancelled" : undefined}>
               <td><span className="batch-id">{entry.return_no}</span></td>
               <td>{formatDisplayDate(entry.return_date)}</td>
               <td>{entry.invoice_no}</td>
@@ -23897,9 +24037,36 @@ function SaleReturnModule({ approvalRoute, onSaved, returns, user }) {
               <td>{currency.format(Number(entry.total_return_amount || 0))}</td>
               <td className="return-wrap-cell">{entry.return_reason}</td>
               <td className="return-wrap-cell">{returnItemsText(entry.items)}</td>
+              <td>
+                {cancelled
+                  ? <span className="tag tag-muted" title={entry.cancellation_reason || ""}>Cancelled{entry.cancelled_by_name ? ` by ${entry.cancelled_by_name}` : ""}</span>
+                  : <span className="tag">Counted</span>}
+              </td>
+              <td>
+                {cancelled
+                  ? <span className="form-note">{entry.cancellation_reason || MISSING_VALUE}</span>
+                  : !canCancelReturns
+                    ? <span className="form-note">Owner or Admin only</span>
+                    : asking
+                      ? (
+                        <span className="waste-cancel-ask">
+                          <input
+                            aria-label="Why is this return being cancelled?"
+                            disabled={cancelBusy}
+                            onChange={(event) => setCancelReason(event.target.value)}
+                            placeholder="Why?"
+                            value={cancelReason}
+                          />
+                          <button className="remove-button" disabled={cancelBusy} onClick={() => confirmCancelReturn(entry)} type="button">{cancelBusy ? "Cancelling…" : "Confirm"}</button>
+                          <button className="secondary-button" disabled={cancelBusy} onClick={keepReturn} type="button">Keep</button>
+                        </span>
+                      )
+                      : <button className="secondary-button" onClick={() => askToCancelReturn(entry)} type="button">Cancel return</button>}
+              </td>
             </tr>
-          ))}
-          {returns.length === 0 && <tr><td className="empty-cell" colSpan="8">No returns recorded yet.</td></tr>}
+            );
+          })}
+          {returns.length === 0 && <tr><td className="empty-cell" colSpan="10">No returns recorded yet.</td></tr>}
         </DataTable>
       </ModuleCard>
     </section>
@@ -24190,6 +24357,281 @@ function WasteManagementModule({ entries, inventory, loadState = { status: "idle
             );
           })}
           {entries.length === 0 && !loadFailed && <tr><td className="empty-cell" colSpan={9}>No waste entries yet. Record one above.</td></tr>}
+        </DataTable>
+      </ModuleCard>
+    </section>
+  );
+}
+
+/**
+ * Capital, drawings, loans and deposits: the money that is neither a sale, a purchase nor an
+ * expense (16 Dec 2026).
+ *
+ * The owner put his own money in, took some out, borrowed, and paid a deposit for the shop, and the
+ * books had nowhere to put any of it -- which is why "owner capital" on the balance sheet was a
+ * remainder worked backwards from everything else rather than a figure with documents behind it.
+ * `backend/capitalEntries.js` decides what each of the six document types means; everything this
+ * screen judges for itself lives in `local/capitalEntries.js`, where it is tested.
+ *
+ * Modelled on the waste register, including the two things that register got right: the reason for
+ * a cancellation is typed in the row rather than in a browser prompt, which the desktop shell can
+ * refuse to show, and a cancelled entry stays on the register struck through, because a correction
+ * nobody can see is a correction nobody trusts.
+ */
+function CapitalEntriesModule({ entries = [], loadState = { status: "idle", message: "" }, onReload, position = null, serverTypes = null, user }) {
+  const loadFailed = loadState.status === "failed";
+  const emptyDraft = () => ({
+    entry_type: "CAPITAL_IN",
+    amount: "",
+    interest_amount: "",
+    entry_date: toDateKey(new Date()),
+    payment_mode: "CASH",
+    party_name: "",
+    reference_number: "",
+    remarks: "",
+  });
+  const [draft, setDraft] = useState(emptyDraft);
+  const [capitalNotice, showCapitalNotice, clearCapitalNotice] = useSaveNotice();
+  const [registerNotice, showRegisterNotice, clearRegisterNotice] = useSaveNotice();
+  // Cancelling, asked for in the row itself. Nothing is cancelled until Confirm.
+  const [cancelId, setCancelId] = useState(null);
+  const [cancelReason, setCancelReason] = useState("");
+  const [cancelBusy, setCancelBusy] = useState(false);
+  // Owner and Admin only, which is what the server checks (`contra_entries`, default Owner/Admin).
+  // The server is the refusal; this keeps a button from appearing that could only fail.
+  const mayCancel = ["Owner", "Admin"].includes(String(user?.role || ""));
+  // The server's own wording for the six types where it has answered, this device's mirror before
+  // that (local/capitalEntries.js).
+  const typeChoices = capitalEntryTypeChoices(serverTypes);
+  const showsInterest = capitalEntryAllowsInterest(draft.entry_type);
+  const refusal = capitalDraftRefusal(draft);
+  // The position, or an admission that it could not be read. Never a zero on a failed load: a loan
+  // of ₹0.00 on a shop that owes two lakh is the mistake CLAUDE.md names.
+  const tiles = capitalPositionTiles(position, { status: loadState.status });
+
+  // One save at a time: a double click used to book the same money twice on the other money screens.
+  const [capitalSaving, runCapitalSave] = useSaveInFlight();
+  const saveEntry = () => runCapitalSave(async () => {
+    clearCapitalNotice();
+    // The server refuses these too; asked here first so the cursor lands where the gap is.
+    if (refusal.message) {
+      showCapitalNotice(errorNotice(refusal.message, refusal.field));
+      focusField(refusal.field, { scroll: false });
+      return;
+    }
+    const savedWords = `${capitalEntryTypeLabel(draft.entry_type)} of ${currency.format(Number(draft.amount || 0))}`;
+    try {
+      // Through the v3 write path, like every other money screen: a retry after a lost reply is
+      // recognised as the same entry instead of being booked a second time.
+      const write = createOperationalWrite(user, {
+        ...capitalEntryPayload(draft),
+        branch_id: user.branch_id,
+        created_by: user.id,
+      });
+      await axios.post(`${API_URL}/api/v3/capital-entries`, write.body, write.config);
+      setDraft(emptyDraft());
+      // Saved; a register that does not refresh afterwards is a warning, not a failed save.
+      const refresh = await onReload().then(() => "", (error) => getErrorMessage(error, "the register did not refresh"));
+      const saved = `${savedWords} recorded.`;
+      showCapitalNotice(refresh ? warningNotice(`${saved} But ${refresh}; press Try again on the register.`) : successNotice(saved));
+    } catch (error) {
+      showCapitalNotice(errorNotice(getErrorMessage(error, "The entry could not be saved. Nothing was recorded; try again.")));
+    }
+  });
+
+  const askToCancel = (entry) => {
+    setCancelId(entry.id);
+    setCancelReason("");
+    clearRegisterNotice();
+  };
+  const keepEntry = () => {
+    setCancelId(null);
+    setCancelReason("");
+  };
+  const confirmCancel = async (entry) => {
+    const reason = String(cancelReason || "").trim();
+    if (!reason) {
+      showRegisterNotice(errorNotice("Say why this entry is being cancelled."));
+      return;
+    }
+    setCancelBusy(true);
+    try {
+      const write = createOperationalWrite(user, { reason });
+      await axios.post(`${API_URL}/api/v3/capital-entries/${entry.id}/cancel`, write.body, write.config);
+      keepEntry();
+      const words = `${capitalEntryTypeLabel(entry.entry_type)} of ${currency.format(Number(entry.amount || 0))}`;
+      const refresh = await onReload().then(() => "", (error) => getErrorMessage(error, "the register did not refresh"));
+      const done = `${words} is cancelled and counts nowhere. It stays on the register.`;
+      showRegisterNotice(refresh ? warningNotice(`${done} But ${refresh}; press Try again on the register.`) : successNotice(done));
+    } catch (error) {
+      // Already cancelled, another shop's entry, or no permission -- the server's message is the
+      // useful one.
+      showRegisterNotice(errorNotice(getErrorMessage(error, "The entry could not be cancelled. Nothing was changed.")));
+    } finally {
+      setCancelBusy(false);
+    }
+  };
+
+  return (
+    <section className="settings-layout">
+      <ModuleCard
+        eyebrow="Record money in or out"
+        id="capital-form"
+        onChange={clearCapitalNotice}
+        subtitle="The owner's own money going in or coming out, a loan taken or repaid, and a deposit paid for the shop or returned. Not a sale, a purchase or a running expense."
+        title="Capital, loans and deposits"
+      >
+        <div className="form-grid supplier-form-grid">
+          <Field label={<RequiredLabel>What this is</RequiredLabel>}>
+            <select
+              autoFocus
+              id="capital-type"
+              onChange={(event) => {
+                const entryType = event.target.value;
+                // Interest belongs only to a loan repayment, so it is dropped when the type changes
+                // away from one. Left in the draft it would refuse the save over a box the person
+                // can no longer see, with nothing on screen to clear.
+                setDraft({ ...draft, entry_type: entryType, interest_amount: capitalEntryAllowsInterest(entryType) ? draft.interest_amount : "" });
+              }}
+              value={draft.entry_type}
+            >
+              {typeChoices.map((choice) => <option key={choice.value} value={choice.value}>{choice.label}</option>)}
+            </select>
+          </Field>
+          <Field label={<RequiredLabel>Amount (₹)</RequiredLabel>}>
+            <input
+              id="capital-amount"
+              min="0"
+              onChange={(event) => setDraft({ ...draft, amount: event.target.value })}
+              step="0.01"
+              type="number"
+              value={draft.amount}
+            />
+          </Field>
+          {/* Only on a loan repayment. The server refuses interest on every other type, so a box
+              drawn elsewhere could only lose the whole entry at the press. */}
+          {showsInterest && (
+            <Field label="Interest paid with it (₹)">
+              <input
+                id="capital-interest"
+                min="0"
+                onChange={(event) => setDraft({ ...draft, interest_amount: event.target.value })}
+                step="0.01"
+                type="number"
+                value={draft.interest_amount}
+              />
+              <small className="form-note">The principal comes off the loan; the interest is this period&apos;s cost and shows on the Profit &amp; Loss.</small>
+            </Field>
+          )}
+          <Field label="Date">
+            <input onChange={(event) => setDraft({ ...draft, entry_date: event.target.value })} type="date" value={draft.entry_date} />
+          </Field>
+          <Field label="How the money moved">
+            <select onChange={(event) => setDraft({ ...draft, payment_mode: event.target.value })} value={draft.payment_mode}>
+              {EXPENSE_PAYMENT_MODES.map((mode) => <option key={mode} value={mode}>{labelFor("paymentMode", mode)}</option>)}
+            </select>
+          </Field>
+          {/* The question changes with the type: "Who gave the loan" and "Who took it" are not the
+              same question, and one generic "Party" makes the register unreadable a month later. */}
+          <Field label={capitalPartyLabel(draft.entry_type)}>
+            <input onChange={(event) => setDraft({ ...draft, party_name: event.target.value })} placeholder="Person, bank or shop" value={draft.party_name} />
+          </Field>
+          <Field label="Reference number">
+            <input onChange={(event) => setDraft({ ...draft, reference_number: event.target.value })} value={draft.reference_number} />
+          </Field>
+        </div>
+        <Field label="Notes"><textarea onChange={(event) => setDraft({ ...draft, remarks: event.target.value })} rows={2} value={draft.remarks} /></Field>
+        <div className="button-row">
+          <button className="primary-button" disabled={capitalSaving} onClick={saveEntry}>{capitalSaving ? "Saving…" : "Save entry"}</button>
+        </div>
+        <SaveNotice notice={capitalNotice} />
+      </ModuleCard>
+
+      <ModuleCard
+        actions={<button className="secondary-button" onClick={() => onReload().catch(() => null)} type="button"><Icon name="refresh" size={15} />Refresh</button>}
+        eyebrow="Where this leaves the shop"
+        subtitle="Counting the live entries only; a cancelled one counts nowhere."
+        title="Position today"
+      >
+        {loadFailed && (
+          <div className="error-banner" role="alert">
+            {loadState.message || "The capital, loan and deposit entries could not be loaded."}{" "}
+            <button className="secondary-button" onClick={() => onReload().catch(() => null)} type="button">Try again</button>
+          </div>
+        )}
+        {/* A tile says it could not be read rather than showing ₹0.00: a loan of nothing on a shop
+            that owes two lakh reads as a cleared loan (local/capitalEntries.js). A real zero still
+            shows as a zero. */}
+        <div className="purchase-summary-grid supplier-payment-preview">
+          {tiles.map((tile) => (
+            <SummaryMetric
+              featured={tile.key === "loansPayable"}
+              key={tile.key}
+              label={tile.label}
+              value={tile.unknown ? tile.text : currency.format(tile.amount)}
+            />
+          ))}
+        </div>
+      </ModuleCard>
+
+      <ModuleCard eyebrow="History" title="Capital, loan and deposit register" subtitle="Every entry, cancelled ones included. The balance sheet and the Profit & Loss are built from these.">
+        {loadFailed && (
+          <div className="error-banner" role="alert">
+            {loadState.message || "The capital, loan and deposit entries could not be loaded."}{" "}
+            <button className="secondary-button" onClick={() => onReload().catch(() => null)} type="button">Try again</button>
+          </div>
+        )}
+        <SaveNotice notice={registerNotice} />
+        <DataTable className="capital-register" headers={markNumericColumns(["Date", "What this is", "Party", "Amount", "Interest", "How paid", "Reference", "Notes", "Status", ""])}>
+          {entries.map((entry) => {
+            const cancelled = isCapitalEntryCancelled(entry);
+            const asking = cancelId === entry.id;
+            const interest = Number(entry.interest_amount || 0);
+            return (
+              <tr className={cancelled ? "capital-entry-cancelled" : undefined} key={entry.id}>
+                <td>
+                  {formatDisplayDate(entry.entry_date)}
+                  {entry.created_by_name && <small className="cell-note">{entry.created_by_name}</small>}
+                </td>
+                <td className="primary-cell">{capitalEntryTypeLabel(entry.entry_type)}</td>
+                <td>{entry.party_name || MISSING_VALUE}</td>
+                <td>{currency.format(Number(entry.amount || 0))}</td>
+                {/* Interest only exists on a loan repayment, so a dash here is "not applicable",
+                    not a missing figure. */}
+                <td>{interest > 0 ? currency.format(interest) : MISSING_VALUE}</td>
+                <td><span className="tag">{labelFor("paymentMode", entry.payment_mode)}</span></td>
+                <td>{entry.reference_number || MISSING_VALUE}</td>
+                <td>{entry.remarks || MISSING_VALUE}</td>
+                <td>
+                  {cancelled
+                    ? <span className="tag tag-muted" title={entry.cancellation_reason || ""}>Cancelled{entry.cancelled_by_name ? ` by ${entry.cancelled_by_name}` : ""}</span>
+                    : <span className="tag">Counted</span>}
+                </td>
+                <td>
+                  {cancelled
+                    ? <span className="form-note">{entry.cancellation_reason || MISSING_VALUE}</span>
+                    : !mayCancel
+                      ? MISSING_VALUE
+                      : asking
+                        ? (
+                          <span className="waste-cancel-ask">
+                            <input
+                              aria-label="Why is this entry being cancelled?"
+                              disabled={cancelBusy}
+                              onChange={(event) => setCancelReason(event.target.value)}
+                              placeholder="Why?"
+                              value={cancelReason}
+                            />
+                            <button className="remove-button" disabled={cancelBusy} onClick={() => confirmCancel(entry)} type="button">{cancelBusy ? "Cancelling…" : "Confirm"}</button>
+                            <button className="secondary-button" disabled={cancelBusy} onClick={keepEntry} type="button">Keep</button>
+                          </span>
+                        )
+                        : <button className="secondary-button" onClick={() => askToCancel(entry)} type="button">Cancel entry</button>}
+                </td>
+              </tr>
+            );
+          })}
+          {entries.length === 0 && !loadFailed && <tr><td className="empty-cell" colSpan={10}>No capital, loan or deposit entries yet. Record one above.</td></tr>}
         </DataTable>
       </ModuleCard>
     </section>

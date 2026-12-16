@@ -103,6 +103,7 @@ const discountRules = require("./discounts");
 const purchaseRebate = require("./purchaseRebate");
 const salesMandiTaxRules = require("./salesMandiTax");
 const rebateFormula = require("./rebateFormula");
+const capitalEntries = require("./capitalEntries");
 const { FINANCIAL_TOTALS_EARLIEST_DATE, financialTotalsSql, netProfitFromParts, profitAndLossFromTotals } = require("./financialTotals");
 const purchaseBillJoin = require("./purchaseBillJoin");
 const supplierDayPayment = require("./supplierDayPayment");
@@ -3154,6 +3155,14 @@ const initializeDatabase = async () => {
       created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
     );
     ALTER TABLE sale_returns ADD COLUMN IF NOT EXISTS counter_id INTEGER REFERENCES counters(id);
+    -- A return that was entered wrongly used to be permanent: there was no status to put it in,
+    -- so the only way out was to edit rows by hand. It is cancelled the way a waste entry is --
+    -- the row stays, the stock it put back comes out again, and every total skips it.
+    ALTER TABLE sale_returns ADD COLUMN IF NOT EXISTS return_status VARCHAR(20) DEFAULT 'ACTIVE';
+    ALTER TABLE sale_returns ADD COLUMN IF NOT EXISTS cancelled_by INTEGER REFERENCES users(id);
+    ALTER TABLE sale_returns ADD COLUMN IF NOT EXISTS cancelled_at TIMESTAMP;
+    ALTER TABLE sale_returns ADD COLUMN IF NOT EXISTS cancellation_reason TEXT;
+    UPDATE sale_returns SET return_status = 'ACTIVE' WHERE return_status IS NULL;
 
     CREATE TABLE IF NOT EXISTS sale_return_items (
       id SERIAL PRIMARY KEY,
@@ -3165,6 +3174,10 @@ const initializeDatabase = async () => {
       return_amount NUMERIC(14, 2) NOT NULL DEFAULT 0,
       cost_amount NUMERIC(14, 2) NOT NULL DEFAULT 0
     );
+    -- Which lot each returned unit went back into, so a cancelled return can take exactly that
+    -- stock out again. Returns recorded before this column existed carry no trail and are refused
+    -- for cancellation rather than guessed at.
+    ALTER TABLE sale_return_items ADD COLUMN IF NOT EXISTS lot_allocations JSONB;
 
     CREATE TABLE IF NOT EXISTS waste_entries (
       id SERIAL PRIMARY KEY,
@@ -3676,6 +3689,39 @@ const initializeDatabase = async () => {
     ALTER TABLE contra_entries ADD COLUMN IF NOT EXISTS cancelled BOOLEAN DEFAULT FALSE;
     ALTER TABLE contra_entries ADD COLUMN IF NOT EXISTS cancelled_at TIMESTAMP;
     ALTER TABLE contra_entries ADD COLUMN IF NOT EXISTS cancelled_by INTEGER REFERENCES users(id);
+
+    -- Money that is neither a sale, a purchase nor an expense (16 Dec 2026). Until now the books
+    -- had nowhere to put the owner's own money going in or coming out, a loan, or a deposit paid
+    -- for the shop -- which is exactly why the balance sheet's "owner capital" had to be a figure
+    -- worked backwards from everything else. One table, the same shape as contra_entries, with the
+    -- document type saying which way the money went and what it is on the balance sheet.
+    CREATE TABLE IF NOT EXISTS capital_entries (
+      id SERIAL PRIMARY KEY,
+      entry_date DATE NOT NULL DEFAULT CURRENT_DATE,
+      entry_type VARCHAR(30) NOT NULL,
+      amount NUMERIC(14, 2) NOT NULL DEFAULT 0 CHECK (amount >= 0),
+      -- Interest paid with a loan repayment: the principal comes off the loan, the interest is a
+      -- cost of the period. Zero on every other document type.
+      interest_amount NUMERIC(14, 2) NOT NULL DEFAULT 0 CHECK (interest_amount >= 0),
+      payment_mode VARCHAR(20) NOT NULL DEFAULT 'CASH',
+      party_name VARCHAR(160),
+      reference_number VARCHAR(120),
+      remarks TEXT,
+      branch_id INTEGER REFERENCES branches(id),
+      -- Plain integers, as every other table's tenancy columns are: the companies and
+      -- operational_locations tables are created by cloud migration 006, which has not run when
+      -- this bootstrap builds a fresh local database.
+      company_id INTEGER,
+      operational_location_id INTEGER,
+      created_by INTEGER REFERENCES users(id),
+      created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+      entry_status VARCHAR(20) DEFAULT 'ACTIVE',
+      cancelled_at TIMESTAMP,
+      cancelled_by INTEGER REFERENCES users(id),
+      cancellation_reason TEXT
+    );
+    CREATE INDEX IF NOT EXISTS capital_entries_branch_date_idx
+      ON capital_entries (branch_id, entry_date, id);
 
     CREATE TABLE IF NOT EXISTS expenses (
       id SERIAL PRIMARY KEY,
@@ -5103,6 +5149,7 @@ const getCustomerSummaryRows = async ({ active, search, customerId, dateTo, bran
       WHERE ${scope.predicate("s.")}
         AND sr.refund_type IN ${saleReturnRules.CUSTOMER_CREDIT_REFUND_TYPES_SQL}
         AND COALESCE(s.sale_status, 'COMPLETED') <> 'CANCELLED'
+        AND COALESCE(sr.return_status, 'ACTIVE') <> 'CANCELLED'
         ${returnDateFilter}
       GROUP BY matched.customer_id
     ),
@@ -5180,7 +5227,7 @@ const getBalanceSheetSnapshot = async ({ dateTo = toDateKey(new Date()), branchI
   // (`/reports/balance-sheet/details/cash_in_hand`, which reads the cash book) are one figure. A
   // separate SQL here once left out sale-return refunds and contra entries and dated a pending
   // purchase bill paid later by its arrival date, so the two disagreed.
-  const [cashBook, inventoryResult, profitLossResult, supplierRows, customerRows] = await Promise.all([
+  const [cashBook, inventoryResult, profitLossResult, supplierRows, customerRows, capitalResult] = await Promise.all([
     getCashBookReport({ branchId, dateFrom: asAtDate, dateTo: asAtDate }),
     pool.query(
       `
@@ -5195,6 +5242,18 @@ const getBalanceSheetSnapshot = async ({ dateTo = toDateKey(new Date()), branchI
     pool.query(financialTotalsSql(), [FINANCIAL_TOTALS_EARLIEST_DATE, asAtDate, branchId]),
     getSupplierSummaryRows({ dateTo: asAtDate, branchId }),
     getCustomerSummaryRows({ dateTo: asAtDate, branchId }),
+    // Capital, drawings, loans and deposits as at this date (backend/capitalEntries.js). Until
+    // these documents existed, money the owner put in or took out was invisible, which is exactly
+    // why owner capital below had to be a figure worked backwards from everything else.
+    pool.query(
+      `
+      SELECT entry_type, SUM(amount) AS amount, SUM(interest_amount) AS interest_amount
+      FROM capital_entries
+      WHERE branch_id = $2 AND entry_date <= $1 AND ${capitalEntries.CAPITAL_ENTRY_LIVE_SQL}
+      GROUP BY entry_type
+      `,
+      [asAtDate, branchId]
+    ),
   ]);
 
   const figures = profitAndLossFromTotals(profitLossResult.rows[0] || {});
@@ -5204,8 +5263,18 @@ const getBalanceSheetSnapshot = async ({ dateTo = toDateKey(new Date()), branchI
   const { purchaseCost, costOfGoodsSold, grossProfit, netProfit } = figures;
   const cashInHand = Number(cashBook.closing_cash || 0);
   const cashAtBank = Number(cashBook.closing_bank || 0);
-  const totalAssets = cashInHand + cashAtBank + inventoryValue + customerReceivable;
-  const ownerCapital = roundCurrency(totalAssets - supplierPayable - netProfit);
+  const capital = capitalEntries.capitalPositionFromRows(capitalResult.rows, { round: roundCurrency });
+  // A deposit paid for the shop is money the shop still owns, so it is an asset; a loan is money
+  // the shop owes, so it is a liability beside the supplier payable.
+  const totalAssets = cashInHand + cashAtBank + inventoryValue + customerReceivable + capital.depositsReceivable;
+  // Owner capital is still a balancing figure, not a document: what the owner put in and took out
+  // is now recorded (capital.capitalIntroduced, capital.drawings), but the shop's whole history
+  // before these documents existed is not, so the two cannot be the same number yet. The
+  // remainder is reported as what it is -- `ownerCapitalRecorded` is the part that has documents
+  // behind it, `ownerCapitalUnexplained` is the rest -- rather than one figure pretending to be
+  // capital. Phase 6 of docs/accounting-engine-plan.md is where the remainder goes away.
+  const ownerCapitalRecorded = roundCurrency(capital.capitalIntroduced - capital.drawings);
+  const ownerCapital = roundCurrency(totalAssets - supplierPayable - capital.loansPayable - netProfit);
 
   return {
     asAtDate,
@@ -5213,12 +5282,18 @@ const getBalanceSheetSnapshot = async ({ dateTo = toDateKey(new Date()), branchI
     bank: roundCurrency(cashAtBank),
     inventory: roundCurrency(inventoryValue),
     customerReceivable: roundCurrency(customerReceivable),
+    depositsReceivable: capital.depositsReceivable,
     supplierPayable: roundCurrency(supplierPayable),
+    loansPayable: capital.loansPayable,
     netProfit: roundCurrency(netProfit),
     ownerCapital,
-    netPosition: roundCurrency(totalAssets - supplierPayable),
+    ownerCapitalIntroduced: capital.capitalIntroduced,
+    ownerDrawings: capital.drawings,
+    ownerCapitalRecorded,
+    ownerCapitalUnexplained: roundCurrency(ownerCapital - ownerCapitalRecorded),
+    netPosition: roundCurrency(totalAssets - supplierPayable - capital.loansPayable),
     totalAssets: roundCurrency(totalAssets),
-    totalLiabilities: roundCurrency(supplierPayable + netProfit + ownerCapital),
+    totalLiabilities: roundCurrency(supplierPayable + capital.loansPayable + netProfit + ownerCapital),
     profitLoss: {
       salesRevenue: roundCurrency(figures.salesRevenue),
       // Below gross profit, so the shop's gross margin is margin on the fruit alone and matches the
@@ -5230,6 +5305,7 @@ const getBalanceSheetSnapshot = async ({ dateTo = toDateKey(new Date()), branchI
       grossProfit: roundCurrency(grossProfit),
       expenses: roundCurrency(figures.expenses),
       wasteLoss: roundCurrency(figures.wasteLoss),
+      loanInterestPaid: roundCurrency(figures.loanInterestPaid),
       netProfit: roundCurrency(netProfit),
     },
     supplierRows,
@@ -5428,6 +5504,7 @@ const getCashBookReport = async ({
       FROM sale_returns sr
       WHERE sr.branch_id = $2
         AND sr.return_date <= $1
+        AND COALESCE(sr.return_status, 'ACTIVE') <> 'CANCELLED'
         AND sr.refund_type IN ('CASH_REFUND', 'UPI_REFUND')
       UNION ALL
       SELECT
@@ -5505,6 +5582,27 @@ const getCashBookReport = async ({
         AND ce.cancelled = FALSE
         AND ce.contra_type = 'BANK_TO_CASH'
         AND ce.contra_date <= $1
+      UNION ALL
+      -- Capital, drawings, loans and deposits (backend/capitalEntries.js). Which way the money
+      -- went is decided there, once, not by this query. Interest paid with a loan repayment left
+      -- the drawer with the principal, so the cash book carries both together.
+      SELECT
+        ce.entry_date AS date,
+        ce.created_at AS entry_time,
+        ${capitalEntries.capitalVoucherCaseSql("ce.entry_type")} || COALESCE(' - ' || ce.party_name, '') AS account_name,
+        'CAPITAL' AS account_type,
+        COALESCE(ce.party_name, 'Owner') AS party_name,
+        ${capitalEntries.capitalVoucherCaseSql("ce.entry_type")} || COALESCE(' | ' || ce.party_name, '') || ' | ' || ce.payment_mode || COALESCE(' | ' || ce.remarks, '') AS narration,
+        ce.payment_mode,
+        CASE WHEN ce.entry_type IN ${capitalEntries.CAPITAL_MONEY_IN_TYPES_SQL} THEN 'RECEIPT' ELSE 'PAYMENT' END AS direction,
+        ce.amount + COALESCE(ce.interest_amount, 0) AS amount,
+        COALESCE(ce.reference_number, 'CAP-' || ce.id) AS reference_no,
+        ${capitalEntries.capitalVoucherCaseSql("ce.entry_type")} AS source_type,
+        ce.id AS source_id
+      FROM capital_entries ce
+      WHERE ce.branch_id = $2
+        AND ce.entry_date <= $1
+        AND COALESCE(ce.entry_status, 'ACTIVE') <> 'CANCELLED'
     ) cash_rows
     ORDER BY date, entry_time, reference_no
     `,
@@ -5779,8 +5877,8 @@ const getDashboardSummary = async (branchId) => {
     readDashboardMetric("lowStockItems", `SELECT COALESCE(COUNT(*), 0) AS value FROM (${DASHBOARD_LOW_STOCK_SQL}) low_stock`, [branchId]),
     readDashboardMetric("transactions", "SELECT COALESCE(COUNT(*), 0) AS value FROM sales WHERE branch_id = $1 AND sale_date = CURRENT_DATE AND COALESCE(sale_status, 'COMPLETED') <> 'CANCELLED'", [branchId]),
     readDashboardMetric("todayExpenses", "SELECT COALESCE(SUM(amount), 0) AS value FROM expenses WHERE branch_id = $1 AND expense_date = CURRENT_DATE AND active IS DISTINCT FROM FALSE AND COALESCE(status, 'ACTIVE') <> 'CANCELLED'", [branchId]),
-    readDashboardMetric("todayReturns", "SELECT COALESCE(SUM(total_return_amount), 0) AS value FROM sale_returns WHERE branch_id = $1 AND return_date = CURRENT_DATE", [branchId]),
-    readDashboardMetric("monthlyReturns", "SELECT COALESCE(SUM(total_return_amount), 0) AS value FROM sale_returns WHERE branch_id = $1 AND return_date >= DATE_TRUNC('month', CURRENT_DATE)::date", [branchId]),
+    readDashboardMetric("todayReturns", "SELECT COALESCE(SUM(total_return_amount), 0) AS value FROM sale_returns WHERE branch_id = $1 AND return_date = CURRENT_DATE AND COALESCE(return_status, 'ACTIVE') <> 'CANCELLED'", [branchId]),
+    readDashboardMetric("monthlyReturns", "SELECT COALESCE(SUM(total_return_amount), 0) AS value FROM sale_returns WHERE branch_id = $1 AND return_date >= DATE_TRUNC('month', CURRENT_DATE)::date AND COALESCE(return_status, 'ACTIVE') <> 'CANCELLED'", [branchId]),
     readDashboardMetric("todayWaste", "SELECT COALESCE(SUM(cost_amount), 0) AS value FROM waste_entries WHERE branch_id = $1 AND waste_date = CURRENT_DATE AND COALESCE(waste_status, 'ACTIVE') <> 'CANCELLED'", [branchId]),
     readDashboardMetric("monthlyWaste", "SELECT COALESCE(SUM(cost_amount), 0) AS value FROM waste_entries WHERE branch_id = $1 AND waste_date >= DATE_TRUNC('month', CURRENT_DATE)::date AND COALESCE(waste_status, 'ACTIVE') <> 'CANCELLED'", [branchId]),
     readDashboardMetric("monthlyWasteQuantity", "SELECT COALESCE(SUM(quantity), 0) AS value FROM waste_entries WHERE branch_id = $1 AND waste_date >= DATE_TRUNC('month', CURRENT_DATE)::date AND COALESCE(waste_status, 'ACTIVE') <> 'CANCELLED'", [branchId]),
@@ -5901,6 +5999,7 @@ const getDashboardProfitTrend = async (dateFrom, dateTo, branchId) => {
       SELECT return_date::date AS day, SUM(total_return_amount - total_cost_amount) AS return_margin
       FROM sale_returns
       WHERE branch_id = $3 AND return_date BETWEEN $1 AND $2
+        AND COALESCE(return_status, 'ACTIVE') <> 'CANCELLED'
       GROUP BY return_date
     ),
     rebates_by_day AS (
@@ -5908,15 +6007,26 @@ const getDashboardProfitTrend = async (dateFrom, dateTo, branchId) => {
       FROM supplier_payments
       WHERE branch_id = $3 AND cancelled = FALSE AND payment_date BETWEEN $1 AND $2
       GROUP BY payment_date
+    ),
+    -- Interest paid with a loan repayment is a cost of its own day, and the shared P&L totals take
+    -- it off net profit, so the trend has to carry it or the two disagree again.
+    interest_by_day AS (
+      SELECT entry_date::date AS day, SUM(interest_amount) AS interest
+      FROM capital_entries
+      WHERE branch_id = $3 AND entry_date BETWEEN $1 AND $2
+        AND COALESCE(entry_status, 'ACTIVE') <> 'CANCELLED'
+      GROUP BY entry_date
     )
     SELECT TO_CHAR(days.day, 'YYYY-MM-DD') AS date,
       COALESCE(profit_by_day.gross_profit, 0) - COALESCE(returns_by_day.return_margin, 0) AS "grossProfit",
       COALESCE(profit_by_day.other_income, 0) AS "otherIncome",
-      COALESCE(rebates_by_day.rebate, 0) AS "supplierRebateReceived"
+      COALESCE(rebates_by_day.rebate, 0) AS "supplierRebateReceived",
+      COALESCE(interest_by_day.interest, 0) AS "loanInterestPaid"
     FROM days
     LEFT JOIN profit_by_day ON profit_by_day.day = days.day
     LEFT JOIN returns_by_day ON returns_by_day.day = days.day
     LEFT JOIN rebates_by_day ON rebates_by_day.day = days.day
+    LEFT JOIN interest_by_day ON interest_by_day.day = days.day
     ORDER BY days.day
     `,
     [dateFrom, dateTo, branchId]
@@ -5926,6 +6036,7 @@ const getDashboardProfitTrend = async (dateFrom, dateTo, branchId) => {
     grossProfit: Number(row.grossProfit || 0),
     otherIncome: Number(row.otherIncome || 0),
     supplierRebateReceived: Number(row.supplierRebateReceived || 0),
+    loanInterestPaid: Number(row.loanInterestPaid || 0),
   }));
 };
 
@@ -6146,7 +6257,10 @@ const getDashboardAnalyticsPayload = async (query = {}, branchId) => {
   const netProfitDay = (date) => {
     const key = String(date || "").slice(0, 10);
     if (!netProfitDays.has(key)) {
-      netProfitDays.set(key, { date: key, grossProfit: 0, otherIncome: 0, supplierRebateReceived: 0, expenses: 0, waste: 0 });
+      // `wasteLoss` and `loanInterestPaid` are the names netProfitFromParts reads. They were
+      // `waste` here once, which the formula silently ignored, so the trend's net profit was shown
+      // before waste while the P&L was shown after it.
+      netProfitDays.set(key, { date: key, grossProfit: 0, otherIncome: 0, supplierRebateReceived: 0, expenses: 0, wasteLoss: 0, loanInterestPaid: 0 });
     }
     return netProfitDays.get(key);
   };
@@ -6155,9 +6269,10 @@ const getDashboardAnalyticsPayload = async (query = {}, branchId) => {
     day.grossProfit += Number(row.grossProfit || 0);
     day.otherIncome += Number(row.otherIncome || 0);
     day.supplierRebateReceived += Number(row.supplierRebateReceived || 0);
+    day.loanInterestPaid += Number(row.loanInterestPaid || 0);
   });
   expenseTrend.forEach((row) => { netProfitDay(row.date).expenses += Number(row.expenses || 0); });
-  (Array.isArray(wasteTrend) ? wasteTrend : []).forEach((row) => { netProfitDay(row.date).waste += Number(row.waste || 0); });
+  (Array.isArray(wasteTrend) ? wasteTrend : []).forEach((row) => { netProfitDay(row.date).wasteLoss += Number(row.waste || 0); });
   const netProfitTrend = [...netProfitDays.values()]
     .filter((row) => row.date)
     .sort((a, b) => a.date.localeCompare(b.date))
@@ -6167,7 +6282,9 @@ const getDashboardAnalyticsPayload = async (query = {}, branchId) => {
       otherIncome: roundCurrency(row.otherIncome),
       supplierRebateReceived: roundCurrency(row.supplierRebateReceived),
       expenses: roundCurrency(row.expenses),
-      waste: roundCurrency(row.waste),
+      // The screen's chart reads `waste`; the formula reads `wasteLoss`. Both, from one number.
+      waste: roundCurrency(row.wasteLoss),
+      loanInterestPaid: roundCurrency(row.loanInterestPaid),
       // The one net-profit rule, shared with the P&L and the day-to-day report.
       netProfit: roundCurrency(netProfitFromParts(row)),
     }));
@@ -7060,7 +7177,12 @@ const getSaleSnapshot = async (client, saleId) => {
  * committing concurrently is either seen here or waits for this transaction.
  */
 const saleHasReturns = async (client, saleId) => {
-  const result = await client.query("SELECT 1 FROM sale_returns WHERE sale_id = $1 LIMIT 1", [saleId]);
+  // A cancelled return put its stock back out again, so it no longer stands in the way of
+  // editing or cancelling the bill.
+  const result = await client.query(
+    "SELECT 1 FROM sale_returns WHERE sale_id = $1 AND COALESCE(return_status, 'ACTIVE') <> 'CANCELLED' LIMIT 1",
+    [saleId]
+  );
   return result.rows.length > 0;
 };
 
@@ -20971,6 +21093,7 @@ const loadCustomerAccountLedger = async ({ customerId, companyId }) => {
       JOIN sales s ON s.id = sr.sale_id
       ${SALE_CUSTOMER_MATCH_LATERAL_SQL}
       WHERE matched.customer_id = $1
+        AND COALESCE(sr.return_status, 'ACTIVE') <> 'CANCELLED'
         AND sr.refund_type IN ${saleReturnRules.CUSTOMER_CREDIT_REFUND_TYPES_SQL}
         AND COALESCE(s.sale_status, 'COMPLETED') <> 'CANCELLED'
         AND s.branch_id IN (SELECT id FROM branches WHERE company_id = $2)
@@ -22553,6 +22676,7 @@ app.get("/pending-bills/customer", async (req, res) => {
         ${SALE_CUSTOMER_MATCH_LATERAL_SQL}
         WHERE s.branch_id IN (SELECT id FROM branches WHERE company_id = $1)
           AND COALESCE(s.sale_status, 'COMPLETED') <> 'CANCELLED'
+          AND COALESCE(sr.return_status, 'ACTIVE') <> 'CANCELLED'
           AND sr.refund_type IN ${saleReturnRules.CUSTOMER_CREDIT_REFUND_TYPES_SQL}
         GROUP BY sr.sale_id, matched.customer_id
         `,
@@ -22648,6 +22772,7 @@ app.get("/customer-ledger", async (req, res) => {
         WHERE matched.customer_id = ANY($1::INT[])
           AND s.branch_id IN (SELECT id FROM branches WHERE company_id = $2)
           AND COALESCE(s.sale_status, 'COMPLETED') <> 'CANCELLED'
+          AND COALESCE(sr.return_status, 'ACTIVE') <> 'CANCELLED'
           AND sr.refund_type IN ${saleReturnRules.CUSTOMER_CREDIT_REFUND_TYPES_SQL}
         ORDER BY sr.return_date, sr.created_at, sr.id
         `,
@@ -22941,6 +23066,198 @@ app.post("/contra-entries", async (req, res) => {
   } catch (error) {
     console.error(error);
     return res.status(500).json({ message: "Error Saving Contra Entry" });
+  }
+});
+
+/*
+ * Capital, drawings, loans and deposits (16 Dec 2026).
+ *
+ * The owner: "shuruat 0 se kri thi, logo ne credit pr maal diya tha" -- he started with nothing
+ * and suppliers gave goods on credit. So there is no opening capital to enter; what was missing
+ * was any way to record money going in or out from that day on. See backend/capitalEntries.js for
+ * which document type means what.
+ *
+ * Unlike contra entries, these are written through the v3 write path, so a retry after a lost
+ * reply is recognised instead of being booked twice.
+ */
+const createCapitalEntryHandler = async (req, res) => {
+  const client = await pool.connect();
+  try {
+    const read = capitalEntries.readCapitalEntry(req.body, { round: roundCurrency });
+    if (read.error) {
+      return res.status(400).json({ code: "CAPITAL_ENTRY_INVALID_REQUEST", message: read.error });
+    }
+    // The same authority as moving money between cash and the bank: treasury movement that is
+    // neither a customer nor a supplier settlement. Reusing that key rather than inventing one
+    // keeps a shop from having to be told about a new permission before it can record capital.
+    const manager = await getPermissionUser(req.auth.userId, "contra_entries", ["Owner", "Admin"], client);
+    if (!manager) {
+      return res.status(403).json({
+        code: "CAPITAL_ENTRY_PERMISSION_REQUIRED",
+        message: "You do not have permission to record capital, drawings, loans or deposits.",
+      });
+    }
+    await client.query("BEGIN");
+    const replay = await beginV3BusinessOperation(client, req, "capital_entry");
+    if (replay) return sendV3Replay(client, res, replay);
+    const context = req.v3OperationalContext;
+    const entryDate = isDateInput(req.body.entry_date) ? req.body.entry_date : toDateKey(new Date());
+    const result = await client.query(
+      `
+      INSERT INTO capital_entries (
+        entry_date, entry_type, amount, interest_amount, payment_mode, party_name,
+        reference_number, remarks, branch_id, company_id, operational_location_id, created_by
+      )
+      VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)
+      RETURNING *
+      `,
+      [
+        entryDate,
+        read.entryType,
+        read.amount,
+        read.interest,
+        normalizePaymentMode(req.body.payment_mode) || "CASH",
+        nullableText(req.body.party_name),
+        nullableText(req.body.reference_number),
+        nullableText(req.body.remarks),
+        req.auth.branchId,
+        context?.company_id || req.auth.companyId || null,
+        context?.operational_location_id || null,
+        req.auth.userId,
+      ]
+    );
+    if (context) {
+      await logSyncChange(client, {
+        branchId: context.branch_id,
+        operationalLocationId: context.operational_location_id,
+        assignmentGeneration: context.assignment_generation,
+        entityType: "capital_entry",
+        entityId: String(result.rows[0].id),
+        operationType: "UPSERT",
+        version: 1,
+        payload: result.rows[0],
+      });
+    }
+    await completeV3BusinessOperation(client, req, "capital_entry", result.rows[0].id, result.rows[0], 201);
+    await client.query("COMMIT");
+    return res.status(201).json(result.rows[0]);
+  } catch (error) {
+    await client.query("ROLLBACK");
+    console.error(error);
+    return res.status(500).json({ code: "CAPITAL_ENTRY_SAVE_FAILED", message: "Error Saving Capital Entry" });
+  } finally {
+    client.release();
+  }
+};
+app.post("/capital-entries", createCapitalEntryHandler);
+app.post("/api/v3/capital-entries", rateLimitSyncRequest, v3WriteAdapter(createCapitalEntryHandler));
+
+/*
+ * Cancels one. Nothing is reversed in stock, so this only has to stop the money counting: the row
+ * stays on the register saying who cancelled it, when and why, as a cancelled waste entry and a
+ * cancelled sale return do.
+ */
+const cancelCapitalEntryHandler = async (req, res) => {
+  const client = await pool.connect();
+  try {
+    const entryId = parsePositiveInteger(req.params.id);
+    const reason = nullableText(req.body.reason);
+    if (!entryId) {
+      return res.status(400).json({ code: "CAPITAL_ENTRY_NOT_NAMED", message: "Which entry should be cancelled?" });
+    }
+    if (!reason) {
+      return res.status(400).json({ code: "CAPITAL_ENTRY_CANCEL_REASON_REQUIRED", message: "Say why this entry is being cancelled." });
+    }
+    const manager = await getPermissionUser(req.auth.userId, "contra_entries", ["Owner", "Admin"], client);
+    if (!manager) {
+      return res.status(403).json({
+        code: "CAPITAL_ENTRY_PERMISSION_REQUIRED",
+        message: "You do not have permission to cancel capital, loan or deposit entries.",
+      });
+    }
+    await client.query("BEGIN");
+    const replay = await beginV3BusinessOperation(client, req, "capital_entry_cancel");
+    if (replay) return sendV3Replay(client, res, replay);
+    const context = req.v3OperationalContext;
+    const existing = await client.query("SELECT * FROM capital_entries WHERE id = $1 FOR UPDATE", [entryId]);
+    const entry = existing.rows[0];
+    if (!entry) {
+      await client.query("ROLLBACK");
+      return res.status(404).json({ code: "CAPITAL_ENTRY_NOT_FOUND", message: "That entry was not found." });
+    }
+    const branchId = parsePositiveInteger(req.auth.branchId);
+    if (branchId && parsePositiveInteger(entry.branch_id) !== branchId) {
+      await client.query("ROLLBACK");
+      return res.status(403).json({ code: "CAPITAL_ENTRY_OTHER_SHOP", message: "That entry belongs to another shop." });
+    }
+    if (String(entry.entry_status || "ACTIVE").toUpperCase() === "CANCELLED") {
+      await client.query("ROLLBACK");
+      return res.status(409).json({ code: "CAPITAL_ENTRY_ALREADY_CANCELLED", message: "That entry is already cancelled." });
+    }
+    const updated = await client.query(
+      `
+      UPDATE capital_entries
+      SET entry_status = 'CANCELLED', cancelled_by = $2, cancelled_at = CURRENT_TIMESTAMP,
+          cancellation_reason = $3
+      WHERE id = $1
+      RETURNING *
+      `,
+      [entryId, req.auth.userId, reason]
+    );
+    if (context) {
+      await logSyncChange(client, {
+        branchId: context.branch_id,
+        operationalLocationId: context.operational_location_id,
+        assignmentGeneration: context.assignment_generation,
+        entityType: "capital_entry",
+        entityId: String(entryId),
+        operationType: "UPSERT",
+        version: 2,
+        payload: updated.rows[0],
+      });
+    }
+    await completeV3BusinessOperation(client, req, "capital_entry_cancel", entryId, updated.rows[0], 200);
+    await client.query("COMMIT");
+    return res.json(updated.rows[0]);
+  } catch (error) {
+    await client.query("ROLLBACK");
+    console.error(error);
+    return res.status(500).json({ code: "CAPITAL_ENTRY_CANCEL_FAILED", message: "Error Cancelling Capital Entry" });
+  } finally {
+    client.release();
+  }
+};
+app.post("/capital-entries/:id/cancel", cancelCapitalEntryHandler);
+app.post("/api/v3/capital-entries/:id/cancel", rateLimitSyncRequest, v3WriteAdapter(cancelCapitalEntryHandler));
+
+/*
+ * The register, and what it adds up to. Cancelled entries are listed, saying so, exactly as the
+ * waste register and the sale return register list theirs; the position below them counts only the
+ * live ones.
+ */
+app.get("/capital-entries", async (req, res) => {
+  try {
+    const result = await pool.query(
+      `
+      SELECT ce.*, u.full_name AS created_by_name, c.full_name AS cancelled_by_name
+      FROM capital_entries ce
+      LEFT JOIN users u ON u.id = ce.created_by
+      LEFT JOIN users c ON c.id = ce.cancelled_by
+      WHERE ce.branch_id = $1
+      ORDER BY ce.entry_date DESC, ce.created_at DESC, ce.id DESC
+      `,
+      [req.auth.branchId]
+    );
+    const live = result.rows.filter((row) => String(row.entry_status || "ACTIVE").toUpperCase() !== "CANCELLED");
+    return res.json({
+      entries: result.rows,
+      position: capitalEntries.capitalPositionFromRows(live, { round: roundCurrency }),
+      types: capitalEntries.CAPITAL_ENTRY_TYPES,
+    });
+  } catch (error) {
+    console.error(error);
+    // Never a zero position on a failed load: the screen has to be able to say it does not know.
+    return res.status(500).json({ code: "CAPITAL_ENTRIES_LOAD_FAILED", message: "Error Loading Capital, Loans and Deposits" });
   }
 });
 
@@ -23327,6 +23644,22 @@ app.get("/reports/day-book", async (req, res) => {
           COALESCE(sr.return_reason, 'Sale return') AS narration
         FROM sale_returns sr
         WHERE sr.branch_id = $3 AND sr.return_date BETWEEN $1 AND $2
+          AND COALESCE(sr.return_status, 'ACTIVE') <> 'CANCELLED'
+        UNION ALL
+        -- Capital, drawings, loans and deposits. The day book has had labels for "Owner Capital"
+        -- and "Drawings" since it was written; this is the first arm that can produce one.
+        SELECT ce.entry_date AS date,
+          ${capitalEntries.capitalVoucherCaseSql("ce.entry_type")} AS transaction_type,
+          COALESCE(ce.party_name, 'Owner') AS party_name,
+          'CAPITAL' AS account_type,
+          COALESCE(ce.reference_number, 'CAP-' || ce.id) AS voucher_no,
+          ce.payment_mode,
+          CASE WHEN ce.entry_type IN ${capitalEntries.CAPITAL_MONEY_IN_TYPES_SQL} THEN 0 ELSE ce.amount + COALESCE(ce.interest_amount, 0) END::NUMERIC AS debit,
+          CASE WHEN ce.entry_type IN ${capitalEntries.CAPITAL_MONEY_IN_TYPES_SQL} THEN ce.amount + COALESCE(ce.interest_amount, 0) ELSE 0 END::NUMERIC AS credit,
+          COALESCE(ce.remarks, ${capitalEntries.capitalVoucherCaseSql("ce.entry_type")}) AS narration
+        FROM capital_entries ce
+        WHERE ce.branch_id = $3 AND ce.entry_date BETWEEN $1 AND $2
+          AND COALESCE(ce.entry_status, 'ACTIVE') <> 'CANCELLED'
         UNION ALL
         SELECT we.waste_date AS date, 'Waste' AS transaction_type,
           p.product_name AS party_name,
@@ -23958,6 +24291,7 @@ app.get("/reports/summary", async (req, res) => {
           GROUP BY sale_return_id
         ) item_summary ON item_summary.sale_return_id = sr.id
         WHERE sr.return_date BETWEEN $1 AND $2 AND sr.branch_id = $3
+          AND COALESCE(sr.return_status, 'ACTIVE') <> 'CANCELLED'
         GROUP BY sr.return_date
         ORDER BY sr.return_date DESC
         `,
@@ -23971,6 +24305,7 @@ app.get("/reports/summary", async (req, res) => {
           SUM(total_return_amount) AS return_value
         FROM sale_returns
         WHERE return_date BETWEEN $1 AND $2 AND branch_id = $3
+          AND COALESCE(return_status, 'ACTIVE') <> 'CANCELLED'
         GROUP BY return_reason
         ORDER BY return_count DESC, return_value DESC
         `,
@@ -24115,6 +24450,7 @@ app.get("/reports/summary", async (req, res) => {
           LEFT JOIN sale_return_items sri ON sri.sale_return_id = sr.id
           LEFT JOIN products pr ON pr.id = sri.product_id
           WHERE sr.return_date BETWEEN $1 AND $2 AND sr.branch_id = $3
+            AND COALESCE(sr.return_status, 'ACTIVE') <> 'CANCELLED'
           GROUP BY sr.id, s.customer_id
           UNION ALL
           SELECT we.waste_date AS date, 'Waste' AS transaction_type,
@@ -24172,6 +24508,14 @@ app.get("/reports/summary", async (req, res) => {
           WHERE active IS DISTINCT FROM FALSE AND COALESCE(status, 'ACTIVE') <> 'CANCELLED' AND expense_date BETWEEN $1 AND $2 AND branch_id = $3
           GROUP BY expense_date
         ),
+        -- Interest paid with a loan repayment: a finance cost of its own day, taken off net profit
+        -- by the shared totals, so this report carries it too.
+        loan_interest_by_day AS (
+          SELECT entry_date::date AS day, SUM(interest_amount) AS interest
+          FROM capital_entries
+          WHERE COALESCE(entry_status, 'ACTIVE') <> 'CANCELLED' AND entry_date BETWEEN $1 AND $2 AND branch_id = $3
+          GROUP BY entry_date
+        ),
         sales_payments_by_day AS (
           SELECT s.sale_date::date AS day,
             SUM(CASE WHEN sp.payment_mode = 'CASH' THEN sp.amount ELSE 0 END) AS cash_sales,
@@ -24208,6 +24552,7 @@ app.get("/reports/summary", async (req, res) => {
             SUM(CASE WHEN refund_type = 'UPI_REFUND' THEN total_return_amount ELSE 0 END) AS upi_refunds
           FROM sale_returns
           WHERE return_date BETWEEN $1 AND $2 AND branch_id = $3
+            AND COALESCE(return_status, 'ACTIVE') <> 'CANCELLED'
           GROUP BY return_date
         ),
         waste_by_day AS (
@@ -24241,18 +24586,22 @@ app.get("/reports/summary", async (req, res) => {
           COALESCE(waste_by_day.waste, 0) AS waste,
           COALESCE(sales_by_day.other_income, 0) AS other_income,
           COALESCE(supplier_rebates_by_day.rebate, 0) AS supplier_rebate,
+          COALESCE(loan_interest_by_day.interest, 0) AS loan_interest,
           COALESCE(sales_by_day.profit, 0) - COALESCE(returns_by_day.return_margin, 0) AS gross_profit,
           -- The one net-profit rule (backend/financialTotals.js): gross profit on the fruit, net of a
           -- return's margin on the return's own date, plus the day's crate/delivery charges and any
-          -- rebate taken when paying a supplier, less the day's expenses and waste at cost.
+          -- rebate taken when paying a supplier, less the day's expenses, waste at cost and any
+          -- interest paid on a loan.
           COALESCE(sales_by_day.profit, 0) - COALESCE(returns_by_day.return_margin, 0)
             + COALESCE(sales_by_day.other_income, 0) + COALESCE(supplier_rebates_by_day.rebate, 0)
-            - COALESCE(expenses_by_day.expenses, 0) - COALESCE(waste_by_day.waste, 0) AS net_profit
+            - COALESCE(expenses_by_day.expenses, 0) - COALESCE(waste_by_day.waste, 0)
+            - COALESCE(loan_interest_by_day.interest, 0) AS net_profit
         FROM days
         LEFT JOIN sales_by_day ON sales_by_day.day = days.day
         LEFT JOIN purchases_by_day ON purchases_by_day.day = days.day
         LEFT JOIN supplier_rebates_by_day ON supplier_rebates_by_day.day = days.day
         LEFT JOIN expenses_by_day ON expenses_by_day.day = days.day
+        LEFT JOIN loan_interest_by_day ON loan_interest_by_day.day = days.day
         LEFT JOIN sales_payments_by_day ON sales_payments_by_day.day = days.day
         LEFT JOIN customer_receipts_by_day ON customer_receipts_by_day.day = days.day
         LEFT JOIN supplier_payments_by_day ON supplier_payments_by_day.day = days.day
@@ -24505,6 +24854,7 @@ app.get("/reports/summary", async (req, res) => {
         LEFT JOIN sale_return_items sri ON sri.sale_return_id = sr.id
         LEFT JOIN products p ON p.id = sri.product_id
         WHERE sr.return_date BETWEEN $1 AND $2 AND sr.branch_id = $3
+          AND COALESCE(sr.return_status, 'ACTIVE') <> 'CANCELLED'
         GROUP BY sr.id, s.invoice_no
         ORDER BY sr.return_date DESC, sr.id DESC
         `,
@@ -24596,6 +24946,7 @@ app.get("/reports/summary", async (req, res) => {
           FROM sale_return_items sri
           JOIN sale_returns sr ON sr.id = sri.sale_return_id
           WHERE sr.branch_id = $3 AND sr.return_date BETWEEN $1 AND $2
+            AND COALESCE(sr.return_status, 'ACTIVE') <> 'CANCELLED'
           GROUP BY sri.product_id
         ),
         wasted AS (
@@ -30654,6 +31005,7 @@ app.get("/sale-returns", async (req, res) => {
         sr.*,
         s.invoice_no,
         u.full_name AS created_by_name,
+        c.full_name AS cancelled_by_name,
         COALESCE(
           JSON_AGG(
             JSON_BUILD_OBJECT(
@@ -30674,8 +31026,13 @@ app.get("/sale-returns", async (req, res) => {
       LEFT JOIN sale_return_items sri ON sri.sale_return_id = sr.id
       LEFT JOIN products p ON p.id = sri.product_id
       LEFT JOIN users u ON u.id = sr.created_by
+      LEFT JOIN users c ON c.id = sr.cancelled_by
+      -- Cancelled returns are listed, not hidden, exactly as cancelled waste entries are: the
+      -- register is where somebody checks what came back and what was undone, and a correction
+      -- nobody can see is a correction nobody trusts. Every total elsewhere excludes them; the row
+      -- carries its status so the screen can show which is which.
       WHERE sr.branch_id = $1
-      GROUP BY sr.id, s.invoice_no, u.full_name
+      GROUP BY sr.id, s.invoice_no, u.full_name, c.full_name
       ORDER BY sr.return_date DESC, sr.created_at DESC, sr.id DESC
       `,
       [req.auth.branchId]
@@ -30958,11 +31315,21 @@ const createSaleReturnHandler = async (req, res) => {
         `
         INSERT INTO sale_return_items (
           sale_return_id, sale_item_id, product_id, return_quantity,
-          selling_rate, return_amount, cost_amount
+          selling_rate, return_amount, cost_amount, lot_allocations
         )
-        VALUES ($1, $2, $3, $4, $5, $6, $7)
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
         `,
-        [saleReturn.id, saleItemId, saleItem.product_id, returnQuantity, saleItem.selling_rate, returnAmount, costAmount]
+        [
+          saleReturn.id, saleItemId, saleItem.product_id, returnQuantity, saleItem.selling_rate,
+          returnAmount, costAmount,
+          // The lot trail this return put stock into, so cancelling it can take exactly that stock
+          // back out. Without it a cancellation would have to guess a lot, which is how stock
+          // silently moves between lots.
+          JSON.stringify(restoration.lines.map((line) => ({
+            inventory_batch_id: line.inventory_batch_id,
+            quantity: line.quantity,
+          }))),
+        ]
       );
       await client.query(
         `
@@ -31028,6 +31395,211 @@ const createSaleReturnHandler = async (req, res) => {
 };
 app.post("/sale-returns", createSaleReturnHandler);
 app.post("/api/v3/sale-returns", rateLimitSyncRequest, v3WriteAdapter(createSaleReturnHandler));
+
+/*
+ * Cancels a sale return that should not have been recorded.
+ *
+ * Until now a return was permanent: `sale_returns` had no status, so a wrong quantity, a wrong
+ * bill or a return typed twice could only be undone by editing rows by hand. This is the same
+ * correction the waste register already has -- the row stays and says it was cancelled, who
+ * cancelled it, when and why, and every total skips it from then on.
+ *
+ * What it undoes, in one transaction:
+ *   - the stock the return put back comes out of the same lots it went into, by the trail each
+ *     return line stores (`lot_allocations`), never by guessing a lot;
+ *   - `returned_qty` on each lot goes back down, so the line's returnable quantity is right again
+ *     and the same goods can be returned properly afterwards;
+ *   - a matching OUT movement is written, rather than the return's IN row being deleted;
+ *   - the refund stops being money out (cash book, day book, payment reports) and a credit-note
+ *     return stops reducing what the customer owes, because every one of those reads the status.
+ *
+ * It refuses, changing nothing, when:
+ *   - the return belongs to another shop, or is already cancelled;
+ *   - the return has no lot trail, which is every return recorded before migration 038 -- the
+ *     stock cannot be taken out of the right lot, and taking it out of the wrong one would move
+ *     stock between lots silently;
+ *   - a lot it put stock into has since been cancelled or no longer exists;
+ *   - a lot no longer holds the stock the return put into it, because it has been sold again.
+ *     Taking it out anyway would drive `remaining_qty` negative.
+ *
+ * CLAUDE.md: never fabricate, delete or reassign business data.
+ */
+const cancelSaleReturnHandler = async (req, res) => {
+  const client = await pool.connect();
+  try {
+    const returnId = parsePositiveInteger(req.params.id);
+    const reason = nullableText(req.body.reason);
+    if (!returnId) {
+      return res.status(400).json({ code: "SALE_RETURN_NOT_NAMED", message: "Which sale return should be cancelled?" });
+    }
+    if (!reason) {
+      return res.status(400).json({ code: "SALE_RETURN_CANCEL_REASON_REQUIRED", message: "Say why this return is being cancelled." });
+    }
+    // Stricter than recording a return: a return is counter work a Cashier does all day, but
+    // undoing one puts stock and a refund back, so it is the Owner's or Admin's call -- the same
+    // authority that cancels a bill.
+    const manager = await getPermissionUser(req.auth.userId, "invoice_cancellation", ["Owner", "Admin"], client);
+    if (!manager) {
+      return res.status(403).json({
+        code: "SALE_RETURN_CANCEL_PERMISSION_REQUIRED",
+        message: "Only the Owner or an Admin can cancel a sale return.",
+      });
+    }
+    await client.query("BEGIN");
+    const replay = await beginV3BusinessOperation(client, req, "sale_return_cancel");
+    if (replay) return sendV3Replay(client, res, replay);
+    const context = req.v3OperationalContext;
+
+    const returnResult = await client.query("SELECT * FROM sale_returns WHERE id = $1 FOR UPDATE", [returnId]);
+    const saleReturn = returnResult.rows[0];
+    if (!saleReturn) {
+      await client.query("ROLLBACK");
+      return res.status(404).json({ code: "SALE_RETURN_NOT_FOUND", message: "That sale return was not found." });
+    }
+    const branchId = parsePositiveInteger(req.auth.branchId);
+    if (branchId && parsePositiveInteger(saleReturn.branch_id) !== branchId) {
+      await client.query("ROLLBACK");
+      return res.status(403).json({ code: "SALE_RETURN_OTHER_SHOP", message: "That sale return belongs to another shop." });
+    }
+    if (String(saleReturn.return_status || "ACTIVE").toUpperCase() === "CANCELLED") {
+      await client.query("ROLLBACK");
+      return res.status(409).json({ code: "SALE_RETURN_ALREADY_CANCELLED", message: "That return is already cancelled. Its stock has been taken back out once." });
+    }
+
+    const itemsResult = await client.query(
+      "SELECT id, product_id, return_quantity, lot_allocations FROM sale_return_items WHERE sale_return_id = $1 ORDER BY id",
+      [returnId]
+    );
+    const items = itemsResult.rows;
+    if (items.length === 0) {
+      await client.query("ROLLBACK");
+      return res.status(409).json({ code: "SALE_RETURN_NO_LINES", message: "This return has no lines, so there is nothing to take back." });
+    }
+
+    // Everything is checked and locked before a single row is written, so a refusal leaves no
+    // half-undone return behind.
+    const removable = [];
+    for (const item of items) {
+      const allocations = Array.isArray(item.lot_allocations) ? item.lot_allocations : [];
+      if (allocations.length === 0) {
+        await client.query("ROLLBACK");
+        return res.status(409).json({
+          code: "SALE_RETURN_NO_LOT_TRAIL",
+          message: "This return does not record which lots its stock went back into, so it cannot be reversed safely. Returns recorded before this version have no trail -- correct the lot by hand in Inventory instead.",
+        });
+      }
+      const allocatedTotal = allocations.reduce((sum, allocation) => sum + Number(allocation?.quantity || 0), 0);
+      // Quantities carry 3 decimals in this app, so half of the last place is the whole tolerance.
+      if (Math.abs(allocatedTotal - Number(item.return_quantity || 0)) > 0.0005) {
+        await client.query("ROLLBACK");
+        return res.status(409).json({
+          code: "SALE_RETURN_LOT_TRAIL_MISMATCH",
+          message: "What this return says it put into each lot does not add up to its own quantity, so it cannot be reversed safely. Nothing has been changed.",
+        });
+      }
+      for (const allocation of allocations) {
+        const lotId = parsePositiveInteger(allocation?.inventory_batch_id);
+        const quantity = Number(allocation?.quantity || 0);
+        if (!lotId || !(quantity > 0)) {
+          await client.query("ROLLBACK");
+          return res.status(409).json({ code: "SALE_RETURN_LOT_TRAIL_MISMATCH", message: "This return's record of which lots it used is incomplete, so it cannot be reversed safely. Nothing has been changed." });
+        }
+        const lotResult = await client.query(
+          "SELECT id, batch_status, remaining_qty, COALESCE(NULLIF(TRIM(lot_name), ''), batch_no) AS lot_name FROM inventory_batches WHERE id = $1 FOR UPDATE",
+          [lotId]
+        );
+        const lot = lotResult.rows[0];
+        if (!lot) {
+          await client.query("ROLLBACK");
+          return res.status(409).json({ code: "SALE_RETURN_LOT_GONE", message: "A lot this return put stock into no longer exists, so the stock cannot be taken back out. Nothing has been changed." });
+        }
+        if (String(lot.batch_status || "ACTIVE").toUpperCase() === "CANCELLED") {
+          await client.query("ROLLBACK");
+          return res.status(409).json({
+            code: "SALE_RETURN_LOT_CANCELLED",
+            message: `The lot ${lot.lot_name || lotId} was cancelled after this return, so its stock cannot be taken back out. Nothing has been changed.`,
+          });
+        }
+        // The returned goods may already have been sold again. Taking them out anyway would make
+        // the lot hold a negative quantity, which no count can ever match.
+        if (Number(lot.remaining_qty || 0) + 0.0005 < quantity) {
+          await client.query("ROLLBACK");
+          return res.status(409).json({
+            code: "SALE_RETURN_STOCK_ALREADY_GONE",
+            message: `The lot ${lot.lot_name || lotId} no longer holds the stock this return put back -- it has been sold or used since. Nothing has been changed.`,
+          });
+        }
+        removable.push({ lotId, quantity, productId: item.product_id });
+      }
+    }
+
+    for (const { lotId, quantity } of removable) {
+      await client.query(
+        // GREATEST keeps `returned_qty` from going below zero if it was ever adjusted by hand; the
+        // stock itself comes out exactly, because that is the number the shop counts.
+        "UPDATE inventory_batches SET remaining_qty = remaining_qty - $1, returned_qty = GREATEST(COALESCE(returned_qty, 0) - $1, 0) WHERE id = $2",
+        [quantity, lotId]
+      );
+    }
+
+    // The stock ledger gets the opposite of what the return wrote, rather than losing its IN row.
+    for (const item of items) {
+      await client.query(
+        `
+        INSERT INTO stock_transactions (
+          product_id, quantity, transaction_type, remarks, user_id, branch_id,
+          company_id, operational_location_id
+        )
+        VALUES ($1,$2,'OUT',$3,$4,$5,$6,$7)
+        `,
+        [
+          item.product_id,
+          item.return_quantity,
+          `Sale return ${saleReturn.return_no || `RET-${returnId}`} cancelled: ${reason}`,
+          req.auth.userId,
+          saleReturn.branch_id,
+          saleReturn.company_id || null,
+          saleReturn.operational_location_id || null,
+        ]
+      );
+    }
+
+    const updated = await client.query(
+      `
+      UPDATE sale_returns
+      SET return_status = 'CANCELLED', cancelled_by = $2, cancelled_at = CURRENT_TIMESTAMP,
+          cancellation_reason = $3
+      WHERE id = $1
+      RETURNING *
+      `,
+      [returnId, req.auth.userId, reason]
+    );
+
+    if (context) {
+      await logSyncChange(client, {
+        branchId: context.branch_id,
+        operationalLocationId: context.operational_location_id,
+        assignmentGeneration: context.assignment_generation,
+        entityType: "sale_return",
+        entityId: String(returnId),
+        operationType: "UPSERT",
+        version: 2,
+        payload: updated.rows[0],
+      });
+    }
+    await completeV3BusinessOperation(client, req, "sale_return_cancel", returnId, updated.rows[0], 200);
+    await client.query("COMMIT");
+    return res.json(updated.rows[0]);
+  } catch (error) {
+    await client.query("ROLLBACK");
+    console.error(error);
+    return res.status(500).json({ code: "SALE_RETURN_CANCEL_FAILED", message: "Error Cancelling Sale Return" });
+  } finally {
+    client.release();
+  }
+};
+app.post("/sale-returns/:id/cancel", cancelSaleReturnHandler);
+app.post("/api/v3/sale-returns/:id/cancel", rateLimitSyncRequest, v3WriteAdapter(cancelSaleReturnHandler));
 
 app.get("/waste-entries", async (req, res) => {
   try {

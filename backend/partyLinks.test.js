@@ -291,7 +291,7 @@ const SCHEMA = `
   CREATE TABLE sale_returns (
     id SERIAL PRIMARY KEY, return_no TEXT, sale_id INTEGER, customer_name TEXT, return_date DATE, refund_type TEXT,
     return_reason TEXT, total_return_amount NUMERIC(14,2), total_cost_amount NUMERIC(14,2), branch_id INTEGER,
-    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+    return_status VARCHAR(20) DEFAULT 'ACTIVE', created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
   );
   CREATE TABLE purchases (
     id INTEGER PRIMARY KEY, supplier_id INTEGER, supplier_name TEXT, purchase_date DATE, payment_date DATE, payment_mode TEXT,
@@ -339,6 +339,13 @@ const SCHEMA = `
     -- Migration 036, as on contra_entries.cancelled above: a cancelled waste entry is excluded
     -- from every total, so the queries this fixture feeds name the column.
     waste_status TEXT DEFAULT 'ACTIVE'
+  );
+  -- Capital, drawings, loans and deposits (migration 039): the cash book reads these too.
+  CREATE TABLE capital_entries (
+    id SERIAL PRIMARY KEY, entry_date DATE, entry_type VARCHAR(30), amount NUMERIC(14,2) DEFAULT 0,
+    interest_amount NUMERIC(14,2) DEFAULT 0, payment_mode VARCHAR(20), party_name TEXT,
+    reference_number TEXT, remarks TEXT, branch_id INTEGER,
+    entry_status VARCHAR(20) DEFAULT 'ACTIVE', created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
   );
   CREATE TABLE contra_entries (
     id SERIAL PRIMARY KEY, contra_date DATE, contra_type TEXT, amount NUMERIC(14,2), cash_account TEXT, bank_account TEXT,

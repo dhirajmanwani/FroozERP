@@ -55,7 +55,7 @@ export const NAVIGATION_LOOKUP = Object.freeze({
  * the start" key and the one most likely to be hit by accident — so it lands on a read-only
  * overview, where a mis-hit costs nothing.
  *
- * There are ten digits and nineteen modules. The nine opened least get a letter instead, named
+ * There are ten digits and twenty modules. The ten opened least get a letter instead, named
  * after the screen where a letter is free (2 Oct 2026, the owner asked for a key on every screen):
  *
  *   Alt+W  Waste Management       Alt+A  All Shops
@@ -64,6 +64,7 @@ export const NAVIGATION_LOOKUP = Object.freeze({
  *   Alt+P  PEP Pack (baskets, gift boxes, bottles, bowls; P for packing)
  *   Alt+X  Expenses               Alt+S  Settings
  *   Alt+T  Stock Distribution (transfer)
+ *   Alt+L  Capital & Loans (loans)
  *
  * Settings used to carry no key because that is where the damage lives. Opening it changes
  * nothing, every card still needs its own Save, and Owner-only cards stay Owner-only, so a key
@@ -193,6 +194,17 @@ const modules = [
     icon: "wallet",
     shortcut: "X",
     keywords: ["spending", "petty cash", "overheads", "paid out"],
+    sections: [],
+  },
+  {
+    // Beside Expenses (16 Dec 2026): the owner's own money in and out, loans and deposits. Alt+L
+    // for loans; the digits belong to the screens a counter opens all day and this one is opened
+    // when money moves that is not a sale, a purchase or an expense.
+    id: "capital",
+    label: "Capital & Loans",
+    icon: "rupee",
+    shortcut: "L",
+    keywords: ["capital", "owner money", "drawings", "loan", "interest", "deposit", "security deposit", "udhaar liya", "invest"],
     sections: [],
   },
   {

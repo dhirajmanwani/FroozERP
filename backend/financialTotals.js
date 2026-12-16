@@ -12,7 +12,7 @@
  *                   - (sales.total_cost - cost of the stock that came back)
  *                 = SUM(sales.profit) - return margin                       <- what POS shows
  *   net profit    = gross profit + other income + supplier rebate received
- *                   - expenses - waste at cost
+ *                   - expenses - waste at cost - interest paid on a loan
  *
  * Two deliberate choices behind that shape:
  *
@@ -53,10 +53,19 @@ const financialTotalsSql = () => `
     COALESCE((SELECT SUM(COALESCE(other_charges_amount, 0)) FROM sales
       WHERE branch_id = $3 AND COALESCE(sale_status, 'COMPLETED') <> 'CANCELLED'
         AND sale_date BETWEEN $1 AND $2), 0) AS other_charges_income,
+    -- A cancelled return put its stock back out again and its refund was undone, so it is not a
+    -- return any more. The row stays in the register, saying so.
+    -- Interest paid with a loan repayment: a cost of the period, but a finance cost, not an
+    -- operating expense, so it is its own line rather than being folded into expenses.
+    COALESCE((SELECT SUM(interest_amount) FROM capital_entries
+      WHERE branch_id = $3 AND entry_date BETWEEN $1 AND $2
+        AND COALESCE(entry_status, 'ACTIVE') <> 'CANCELLED'), 0) AS loan_interest_paid,
     COALESCE((SELECT SUM(total_return_amount) FROM sale_returns
-      WHERE branch_id = $3 AND return_date BETWEEN $1 AND $2), 0) AS sales_returns,
+      WHERE branch_id = $3 AND return_date BETWEEN $1 AND $2
+        AND COALESCE(return_status, 'ACTIVE') <> 'CANCELLED'), 0) AS sales_returns,
     COALESCE((SELECT SUM(total_cost_amount) FROM sale_returns
-      WHERE branch_id = $3 AND return_date BETWEEN $1 AND $2), 0) AS sales_return_cost,
+      WHERE branch_id = $3 AND return_date BETWEEN $1 AND $2
+        AND COALESCE(return_status, 'ACTIVE') <> 'CANCELLED'), 0) AS sales_return_cost,
     -- The lot cost of what was sold: FIFO, landed, already carrying its share of mandi tax,
     -- freight, labour, other charges and the bill rebate.
     COALESCE((SELECT SUM(total_cost) FROM sales
@@ -90,12 +99,13 @@ const financialTotalsSql = () => `
 `;
 
 /** The one net-profit formula. Every caller reaches it through here. */
-const netProfitFromParts = ({ grossProfit = 0, otherIncome = 0, supplierRebateReceived = 0, expenses = 0, wasteLoss = 0 } = {}) =>
+const netProfitFromParts = ({ grossProfit = 0, otherIncome = 0, supplierRebateReceived = 0, expenses = 0, wasteLoss = 0, loanInterestPaid = 0 } = {}) =>
   Number(grossProfit || 0)
   + Number(otherIncome || 0)
   + Number(supplierRebateReceived || 0)
   - Number(expenses || 0)
-  - Number(wasteLoss || 0);
+  - Number(wasteLoss || 0)
+  - Number(loanInterestPaid || 0);
 
 /**
  * The P&L, from a row of `financialTotalsSql()`.
@@ -118,6 +128,7 @@ const profitAndLossFromTotals = (row = {}) => {
   const supplierRebateReceived = figure("supplier_rebate_received");
   const expenses = figure("expenses");
   const wasteLoss = figure("waste_cost");
+  const loanInterestPaid = figure("loan_interest_paid");
   return {
     grossSales,
     salesReturns,
@@ -131,7 +142,8 @@ const profitAndLossFromTotals = (row = {}) => {
     supplierRebateInOtherIncome: true,
     expenses,
     wasteLoss,
-    netProfit: netProfitFromParts({ grossProfit, otherIncome, supplierRebateReceived, expenses, wasteLoss }),
+    loanInterestPaid,
+    netProfit: netProfitFromParts({ grossProfit, otherIncome, supplierRebateReceived, expenses, wasteLoss, loanInterestPaid }),
     includedInPurchaseCost: {
       mandiTax: figure("mandi_tax"),
       freightCharges: figure("freight_charges"),
