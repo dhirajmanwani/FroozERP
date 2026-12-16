@@ -23648,6 +23648,46 @@ function SaleReturnModule({ approvalRoute, onSaved, returns, user }) {
   // instead of being booked twice. A changed form gets a new key.
   const pendingWrite = useRef({ fingerprint: "", operationId: "", approvalId: "" });
   const today = toDateKey(new Date());
+  // Cancelling a return (16 Dec 2026). A return put stock back and recorded a refund the moment it
+  // was saved, and there was no way back: a return against the wrong bill, or typed twice, stayed
+  // in the books for ever. The same shape as the waste register -- the reason is typed in the row
+  // itself, because the desktop shell can refuse a browser prompt, and nothing happens until
+  // Confirm. Only the Owner or an Admin sees the button; the server checks it again.
+  const canCancelReturns = ["Owner", "Admin"].includes(String(user?.role || ""));
+  const [cancelId, setCancelId] = useState(null);
+  const [cancelReason, setCancelReason] = useState("");
+  const [cancelBusy, setCancelBusy] = useState(false);
+  const askToCancelReturn = (entry) => {
+    setCancelId(entry.id);
+    setCancelReason("");
+    setOutcome(null);
+  };
+  const keepReturn = () => {
+    setCancelId(null);
+    setCancelReason("");
+  };
+  const confirmCancelReturn = async (entry) => {
+    const reason = String(cancelReason || "").trim();
+    if (!reason) {
+      setOutcome({ tone: "error", text: "Say why this return is being cancelled." });
+      return;
+    }
+    setCancelBusy(true);
+    try {
+      const write = createOperationalWrite(user, { reason });
+      await axios.post(`${API_URL}/api/v3/sale-returns/${entry.id}/cancel`, write.body, write.config);
+      keepReturn();
+      const refresh = await Promise.resolve(onSaved?.()).then(() => "", (error) => getErrorMessage(error, "the lists did not refresh"));
+      const done = `Return ${entry.return_no || entry.id} is cancelled. Its stock is back off the lot and the refund is no longer counted.`;
+      setOutcome(refresh ? { tone: "error", text: `${done} But ${refresh}; reopen Sale Returns to see it.` } : { tone: "success", text: done });
+    } catch (error) {
+      // The server refuses rather than guessing when the lot trail is missing, does not add up, the
+      // lot was cancelled, or the stock has been sold again -- so its own message is the useful one.
+      setOutcome({ tone: "error", text: getErrorMessage(error, "The return could not be cancelled. Nothing was changed.") });
+    } finally {
+      setCancelBusy(false);
+    }
+  };
 
   // `older` is passed in rather than read from state, so the screen's own load stays one function.
   const loadInvoices = async ({ older = false } = {}) => {
@@ -23886,9 +23926,14 @@ function SaleReturnModule({ approvalRoute, onSaved, returns, user }) {
         </div>
       </ModuleCard>
       <ModuleCard eyebrow="Return History" title="Sale Return History" subtitle="Returned goods, refund modes and reasons remain separate from original invoices.">
-        <DataTable className="return-history-table" headers={markNumericColumns(["Return No", "Date", "Invoice", "Customer", "Refund", "Value", "Reason", "Items"], { also: ["Value"] })}>
-          {returns.map((entry) => (
-            <tr key={entry.id}>
+        <DataTable className="return-history-table" headers={markNumericColumns(["Return No", "Date", "Invoice", "Customer", "Refund", "Value", "Reason", "Items", "Status", ""], { also: ["Value"] })}>
+          {returns.map((entry) => {
+            // A cancelled return stays on the register, struck through. Every total excludes it,
+            // but a correction nobody can see is a correction nobody trusts.
+            const cancelled = String(entry.return_status || "ACTIVE").toUpperCase() === "CANCELLED";
+            const asking = cancelId === entry.id;
+            return (
+            <tr key={entry.id} className={cancelled ? "return-entry-cancelled" : undefined}>
               <td><span className="batch-id">{entry.return_no}</span></td>
               <td>{formatDisplayDate(entry.return_date)}</td>
               <td>{entry.invoice_no}</td>
@@ -23897,9 +23942,36 @@ function SaleReturnModule({ approvalRoute, onSaved, returns, user }) {
               <td>{currency.format(Number(entry.total_return_amount || 0))}</td>
               <td className="return-wrap-cell">{entry.return_reason}</td>
               <td className="return-wrap-cell">{returnItemsText(entry.items)}</td>
+              <td>
+                {cancelled
+                  ? <span className="tag tag-muted" title={entry.cancellation_reason || ""}>Cancelled{entry.cancelled_by_name ? ` by ${entry.cancelled_by_name}` : ""}</span>
+                  : <span className="tag">Counted</span>}
+              </td>
+              <td>
+                {cancelled
+                  ? <span className="form-note">{entry.cancellation_reason || MISSING_VALUE}</span>
+                  : !canCancelReturns
+                    ? <span className="form-note">Owner or Admin only</span>
+                    : asking
+                      ? (
+                        <span className="waste-cancel-ask">
+                          <input
+                            aria-label="Why is this return being cancelled?"
+                            disabled={cancelBusy}
+                            onChange={(event) => setCancelReason(event.target.value)}
+                            placeholder="Why?"
+                            value={cancelReason}
+                          />
+                          <button className="remove-button" disabled={cancelBusy} onClick={() => confirmCancelReturn(entry)} type="button">{cancelBusy ? "Cancelling…" : "Confirm"}</button>
+                          <button className="secondary-button" disabled={cancelBusy} onClick={keepReturn} type="button">Keep</button>
+                        </span>
+                      )
+                      : <button className="secondary-button" onClick={() => askToCancelReturn(entry)} type="button">Cancel return</button>}
+              </td>
             </tr>
-          ))}
-          {returns.length === 0 && <tr><td className="empty-cell" colSpan="8">No returns recorded yet.</td></tr>}
+            );
+          })}
+          {returns.length === 0 && <tr><td className="empty-cell" colSpan="10">No returns recorded yet.</td></tr>}
         </DataTable>
       </ModuleCard>
     </section>

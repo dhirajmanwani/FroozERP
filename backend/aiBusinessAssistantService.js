@@ -503,7 +503,8 @@ const getCustomerReceivableInputs = async (pool, branchId) => {
       ${SALE_CUSTOMER_MATCH_LATERAL_SQL}
       WHERE s.branch_id = $1
         AND sr.refund_type IN ${CUSTOMER_CREDIT_REFUND_TYPES_SQL}
-        AND s.sale_status <> 'CANCELLED'
+        AND COALESCE(s.sale_status, 'COMPLETED') <> 'CANCELLED'
+        AND COALESCE(sr.return_status, 'ACTIVE') <> 'CANCELLED'
       GROUP BY matched.customer_id
     )
     SELECT

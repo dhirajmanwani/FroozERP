@@ -3154,6 +3154,14 @@ const initializeDatabase = async () => {
       created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
     );
     ALTER TABLE sale_returns ADD COLUMN IF NOT EXISTS counter_id INTEGER REFERENCES counters(id);
+    -- A return that was entered wrongly used to be permanent: there was no status to put it in,
+    -- so the only way out was to edit rows by hand. It is cancelled the way a waste entry is --
+    -- the row stays, the stock it put back comes out again, and every total skips it.
+    ALTER TABLE sale_returns ADD COLUMN IF NOT EXISTS return_status VARCHAR(20) DEFAULT 'ACTIVE';
+    ALTER TABLE sale_returns ADD COLUMN IF NOT EXISTS cancelled_by INTEGER REFERENCES users(id);
+    ALTER TABLE sale_returns ADD COLUMN IF NOT EXISTS cancelled_at TIMESTAMP;
+    ALTER TABLE sale_returns ADD COLUMN IF NOT EXISTS cancellation_reason TEXT;
+    UPDATE sale_returns SET return_status = 'ACTIVE' WHERE return_status IS NULL;
 
     CREATE TABLE IF NOT EXISTS sale_return_items (
       id SERIAL PRIMARY KEY,
@@ -3165,6 +3173,10 @@ const initializeDatabase = async () => {
       return_amount NUMERIC(14, 2) NOT NULL DEFAULT 0,
       cost_amount NUMERIC(14, 2) NOT NULL DEFAULT 0
     );
+    -- Which lot each returned unit went back into, so a cancelled return can take exactly that
+    -- stock out again. Returns recorded before this column existed carry no trail and are refused
+    -- for cancellation rather than guessed at.
+    ALTER TABLE sale_return_items ADD COLUMN IF NOT EXISTS lot_allocations JSONB;
 
     CREATE TABLE IF NOT EXISTS waste_entries (
       id SERIAL PRIMARY KEY,
@@ -5103,6 +5115,7 @@ const getCustomerSummaryRows = async ({ active, search, customerId, dateTo, bran
       WHERE ${scope.predicate("s.")}
         AND sr.refund_type IN ${saleReturnRules.CUSTOMER_CREDIT_REFUND_TYPES_SQL}
         AND COALESCE(s.sale_status, 'COMPLETED') <> 'CANCELLED'
+        AND COALESCE(sr.return_status, 'ACTIVE') <> 'CANCELLED'
         ${returnDateFilter}
       GROUP BY matched.customer_id
     ),
@@ -5428,6 +5441,7 @@ const getCashBookReport = async ({
       FROM sale_returns sr
       WHERE sr.branch_id = $2
         AND sr.return_date <= $1
+        AND COALESCE(sr.return_status, 'ACTIVE') <> 'CANCELLED'
         AND sr.refund_type IN ('CASH_REFUND', 'UPI_REFUND')
       UNION ALL
       SELECT
@@ -5779,8 +5793,8 @@ const getDashboardSummary = async (branchId) => {
     readDashboardMetric("lowStockItems", `SELECT COALESCE(COUNT(*), 0) AS value FROM (${DASHBOARD_LOW_STOCK_SQL}) low_stock`, [branchId]),
     readDashboardMetric("transactions", "SELECT COALESCE(COUNT(*), 0) AS value FROM sales WHERE branch_id = $1 AND sale_date = CURRENT_DATE AND COALESCE(sale_status, 'COMPLETED') <> 'CANCELLED'", [branchId]),
     readDashboardMetric("todayExpenses", "SELECT COALESCE(SUM(amount), 0) AS value FROM expenses WHERE branch_id = $1 AND expense_date = CURRENT_DATE AND active IS DISTINCT FROM FALSE AND COALESCE(status, 'ACTIVE') <> 'CANCELLED'", [branchId]),
-    readDashboardMetric("todayReturns", "SELECT COALESCE(SUM(total_return_amount), 0) AS value FROM sale_returns WHERE branch_id = $1 AND return_date = CURRENT_DATE", [branchId]),
-    readDashboardMetric("monthlyReturns", "SELECT COALESCE(SUM(total_return_amount), 0) AS value FROM sale_returns WHERE branch_id = $1 AND return_date >= DATE_TRUNC('month', CURRENT_DATE)::date", [branchId]),
+    readDashboardMetric("todayReturns", "SELECT COALESCE(SUM(total_return_amount), 0) AS value FROM sale_returns WHERE branch_id = $1 AND return_date = CURRENT_DATE AND COALESCE(return_status, 'ACTIVE') <> 'CANCELLED'", [branchId]),
+    readDashboardMetric("monthlyReturns", "SELECT COALESCE(SUM(total_return_amount), 0) AS value FROM sale_returns WHERE branch_id = $1 AND return_date >= DATE_TRUNC('month', CURRENT_DATE)::date AND COALESCE(return_status, 'ACTIVE') <> 'CANCELLED'", [branchId]),
     readDashboardMetric("todayWaste", "SELECT COALESCE(SUM(cost_amount), 0) AS value FROM waste_entries WHERE branch_id = $1 AND waste_date = CURRENT_DATE AND COALESCE(waste_status, 'ACTIVE') <> 'CANCELLED'", [branchId]),
     readDashboardMetric("monthlyWaste", "SELECT COALESCE(SUM(cost_amount), 0) AS value FROM waste_entries WHERE branch_id = $1 AND waste_date >= DATE_TRUNC('month', CURRENT_DATE)::date AND COALESCE(waste_status, 'ACTIVE') <> 'CANCELLED'", [branchId]),
     readDashboardMetric("monthlyWasteQuantity", "SELECT COALESCE(SUM(quantity), 0) AS value FROM waste_entries WHERE branch_id = $1 AND waste_date >= DATE_TRUNC('month', CURRENT_DATE)::date AND COALESCE(waste_status, 'ACTIVE') <> 'CANCELLED'", [branchId]),
@@ -5901,6 +5915,7 @@ const getDashboardProfitTrend = async (dateFrom, dateTo, branchId) => {
       SELECT return_date::date AS day, SUM(total_return_amount - total_cost_amount) AS return_margin
       FROM sale_returns
       WHERE branch_id = $3 AND return_date BETWEEN $1 AND $2
+        AND COALESCE(return_status, 'ACTIVE') <> 'CANCELLED'
       GROUP BY return_date
     ),
     rebates_by_day AS (
@@ -7060,7 +7075,12 @@ const getSaleSnapshot = async (client, saleId) => {
  * committing concurrently is either seen here or waits for this transaction.
  */
 const saleHasReturns = async (client, saleId) => {
-  const result = await client.query("SELECT 1 FROM sale_returns WHERE sale_id = $1 LIMIT 1", [saleId]);
+  // A cancelled return put its stock back out again, so it no longer stands in the way of
+  // editing or cancelling the bill.
+  const result = await client.query(
+    "SELECT 1 FROM sale_returns WHERE sale_id = $1 AND COALESCE(return_status, 'ACTIVE') <> 'CANCELLED' LIMIT 1",
+    [saleId]
+  );
   return result.rows.length > 0;
 };
 
@@ -20971,6 +20991,7 @@ const loadCustomerAccountLedger = async ({ customerId, companyId }) => {
       JOIN sales s ON s.id = sr.sale_id
       ${SALE_CUSTOMER_MATCH_LATERAL_SQL}
       WHERE matched.customer_id = $1
+        AND COALESCE(sr.return_status, 'ACTIVE') <> 'CANCELLED'
         AND sr.refund_type IN ${saleReturnRules.CUSTOMER_CREDIT_REFUND_TYPES_SQL}
         AND COALESCE(s.sale_status, 'COMPLETED') <> 'CANCELLED'
         AND s.branch_id IN (SELECT id FROM branches WHERE company_id = $2)
@@ -22553,6 +22574,7 @@ app.get("/pending-bills/customer", async (req, res) => {
         ${SALE_CUSTOMER_MATCH_LATERAL_SQL}
         WHERE s.branch_id IN (SELECT id FROM branches WHERE company_id = $1)
           AND COALESCE(s.sale_status, 'COMPLETED') <> 'CANCELLED'
+          AND COALESCE(sr.return_status, 'ACTIVE') <> 'CANCELLED'
           AND sr.refund_type IN ${saleReturnRules.CUSTOMER_CREDIT_REFUND_TYPES_SQL}
         GROUP BY sr.sale_id, matched.customer_id
         `,
@@ -22648,6 +22670,7 @@ app.get("/customer-ledger", async (req, res) => {
         WHERE matched.customer_id = ANY($1::INT[])
           AND s.branch_id IN (SELECT id FROM branches WHERE company_id = $2)
           AND COALESCE(s.sale_status, 'COMPLETED') <> 'CANCELLED'
+          AND COALESCE(sr.return_status, 'ACTIVE') <> 'CANCELLED'
           AND sr.refund_type IN ${saleReturnRules.CUSTOMER_CREDIT_REFUND_TYPES_SQL}
         ORDER BY sr.return_date, sr.created_at, sr.id
         `,
@@ -23327,6 +23350,7 @@ app.get("/reports/day-book", async (req, res) => {
           COALESCE(sr.return_reason, 'Sale return') AS narration
         FROM sale_returns sr
         WHERE sr.branch_id = $3 AND sr.return_date BETWEEN $1 AND $2
+          AND COALESCE(sr.return_status, 'ACTIVE') <> 'CANCELLED'
         UNION ALL
         SELECT we.waste_date AS date, 'Waste' AS transaction_type,
           p.product_name AS party_name,
@@ -23958,6 +23982,7 @@ app.get("/reports/summary", async (req, res) => {
           GROUP BY sale_return_id
         ) item_summary ON item_summary.sale_return_id = sr.id
         WHERE sr.return_date BETWEEN $1 AND $2 AND sr.branch_id = $3
+          AND COALESCE(sr.return_status, 'ACTIVE') <> 'CANCELLED'
         GROUP BY sr.return_date
         ORDER BY sr.return_date DESC
         `,
@@ -23971,6 +23996,7 @@ app.get("/reports/summary", async (req, res) => {
           SUM(total_return_amount) AS return_value
         FROM sale_returns
         WHERE return_date BETWEEN $1 AND $2 AND branch_id = $3
+          AND COALESCE(return_status, 'ACTIVE') <> 'CANCELLED'
         GROUP BY return_reason
         ORDER BY return_count DESC, return_value DESC
         `,
@@ -24115,6 +24141,7 @@ app.get("/reports/summary", async (req, res) => {
           LEFT JOIN sale_return_items sri ON sri.sale_return_id = sr.id
           LEFT JOIN products pr ON pr.id = sri.product_id
           WHERE sr.return_date BETWEEN $1 AND $2 AND sr.branch_id = $3
+            AND COALESCE(sr.return_status, 'ACTIVE') <> 'CANCELLED'
           GROUP BY sr.id, s.customer_id
           UNION ALL
           SELECT we.waste_date AS date, 'Waste' AS transaction_type,
@@ -24208,6 +24235,7 @@ app.get("/reports/summary", async (req, res) => {
             SUM(CASE WHEN refund_type = 'UPI_REFUND' THEN total_return_amount ELSE 0 END) AS upi_refunds
           FROM sale_returns
           WHERE return_date BETWEEN $1 AND $2 AND branch_id = $3
+            AND COALESCE(return_status, 'ACTIVE') <> 'CANCELLED'
           GROUP BY return_date
         ),
         waste_by_day AS (
@@ -24505,6 +24533,7 @@ app.get("/reports/summary", async (req, res) => {
         LEFT JOIN sale_return_items sri ON sri.sale_return_id = sr.id
         LEFT JOIN products p ON p.id = sri.product_id
         WHERE sr.return_date BETWEEN $1 AND $2 AND sr.branch_id = $3
+          AND COALESCE(sr.return_status, 'ACTIVE') <> 'CANCELLED'
         GROUP BY sr.id, s.invoice_no
         ORDER BY sr.return_date DESC, sr.id DESC
         `,
@@ -24596,6 +24625,7 @@ app.get("/reports/summary", async (req, res) => {
           FROM sale_return_items sri
           JOIN sale_returns sr ON sr.id = sri.sale_return_id
           WHERE sr.branch_id = $3 AND sr.return_date BETWEEN $1 AND $2
+            AND COALESCE(sr.return_status, 'ACTIVE') <> 'CANCELLED'
           GROUP BY sri.product_id
         ),
         wasted AS (
@@ -30654,6 +30684,7 @@ app.get("/sale-returns", async (req, res) => {
         sr.*,
         s.invoice_no,
         u.full_name AS created_by_name,
+        c.full_name AS cancelled_by_name,
         COALESCE(
           JSON_AGG(
             JSON_BUILD_OBJECT(
@@ -30674,8 +30705,13 @@ app.get("/sale-returns", async (req, res) => {
       LEFT JOIN sale_return_items sri ON sri.sale_return_id = sr.id
       LEFT JOIN products p ON p.id = sri.product_id
       LEFT JOIN users u ON u.id = sr.created_by
+      LEFT JOIN users c ON c.id = sr.cancelled_by
+      -- Cancelled returns are listed, not hidden, exactly as cancelled waste entries are: the
+      -- register is where somebody checks what came back and what was undone, and a correction
+      -- nobody can see is a correction nobody trusts. Every total elsewhere excludes them; the row
+      -- carries its status so the screen can show which is which.
       WHERE sr.branch_id = $1
-      GROUP BY sr.id, s.invoice_no, u.full_name
+      GROUP BY sr.id, s.invoice_no, u.full_name, c.full_name
       ORDER BY sr.return_date DESC, sr.created_at DESC, sr.id DESC
       `,
       [req.auth.branchId]
@@ -30958,11 +30994,21 @@ const createSaleReturnHandler = async (req, res) => {
         `
         INSERT INTO sale_return_items (
           sale_return_id, sale_item_id, product_id, return_quantity,
-          selling_rate, return_amount, cost_amount
+          selling_rate, return_amount, cost_amount, lot_allocations
         )
-        VALUES ($1, $2, $3, $4, $5, $6, $7)
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
         `,
-        [saleReturn.id, saleItemId, saleItem.product_id, returnQuantity, saleItem.selling_rate, returnAmount, costAmount]
+        [
+          saleReturn.id, saleItemId, saleItem.product_id, returnQuantity, saleItem.selling_rate,
+          returnAmount, costAmount,
+          // The lot trail this return put stock into, so cancelling it can take exactly that stock
+          // back out. Without it a cancellation would have to guess a lot, which is how stock
+          // silently moves between lots.
+          JSON.stringify(restoration.lines.map((line) => ({
+            inventory_batch_id: line.inventory_batch_id,
+            quantity: line.quantity,
+          }))),
+        ]
       );
       await client.query(
         `
@@ -31028,6 +31074,211 @@ const createSaleReturnHandler = async (req, res) => {
 };
 app.post("/sale-returns", createSaleReturnHandler);
 app.post("/api/v3/sale-returns", rateLimitSyncRequest, v3WriteAdapter(createSaleReturnHandler));
+
+/*
+ * Cancels a sale return that should not have been recorded.
+ *
+ * Until now a return was permanent: `sale_returns` had no status, so a wrong quantity, a wrong
+ * bill or a return typed twice could only be undone by editing rows by hand. This is the same
+ * correction the waste register already has -- the row stays and says it was cancelled, who
+ * cancelled it, when and why, and every total skips it from then on.
+ *
+ * What it undoes, in one transaction:
+ *   - the stock the return put back comes out of the same lots it went into, by the trail each
+ *     return line stores (`lot_allocations`), never by guessing a lot;
+ *   - `returned_qty` on each lot goes back down, so the line's returnable quantity is right again
+ *     and the same goods can be returned properly afterwards;
+ *   - a matching OUT movement is written, rather than the return's IN row being deleted;
+ *   - the refund stops being money out (cash book, day book, payment reports) and a credit-note
+ *     return stops reducing what the customer owes, because every one of those reads the status.
+ *
+ * It refuses, changing nothing, when:
+ *   - the return belongs to another shop, or is already cancelled;
+ *   - the return has no lot trail, which is every return recorded before migration 038 -- the
+ *     stock cannot be taken out of the right lot, and taking it out of the wrong one would move
+ *     stock between lots silently;
+ *   - a lot it put stock into has since been cancelled or no longer exists;
+ *   - a lot no longer holds the stock the return put into it, because it has been sold again.
+ *     Taking it out anyway would drive `remaining_qty` negative.
+ *
+ * CLAUDE.md: never fabricate, delete or reassign business data.
+ */
+const cancelSaleReturnHandler = async (req, res) => {
+  const client = await pool.connect();
+  try {
+    const returnId = parsePositiveInteger(req.params.id);
+    const reason = nullableText(req.body.reason);
+    if (!returnId) {
+      return res.status(400).json({ code: "SALE_RETURN_NOT_NAMED", message: "Which sale return should be cancelled?" });
+    }
+    if (!reason) {
+      return res.status(400).json({ code: "SALE_RETURN_CANCEL_REASON_REQUIRED", message: "Say why this return is being cancelled." });
+    }
+    // Stricter than recording a return: a return is counter work a Cashier does all day, but
+    // undoing one puts stock and a refund back, so it is the Owner's or Admin's call -- the same
+    // authority that cancels a bill.
+    const manager = await getPermissionUser(req.auth.userId, "invoice_cancellation", ["Owner", "Admin"], client);
+    if (!manager) {
+      return res.status(403).json({
+        code: "SALE_RETURN_CANCEL_PERMISSION_REQUIRED",
+        message: "Only the Owner or an Admin can cancel a sale return.",
+      });
+    }
+    await client.query("BEGIN");
+    const replay = await beginV3BusinessOperation(client, req, "sale_return_cancel");
+    if (replay) return sendV3Replay(client, res, replay);
+    const context = req.v3OperationalContext;
+
+    const returnResult = await client.query("SELECT * FROM sale_returns WHERE id = $1 FOR UPDATE", [returnId]);
+    const saleReturn = returnResult.rows[0];
+    if (!saleReturn) {
+      await client.query("ROLLBACK");
+      return res.status(404).json({ code: "SALE_RETURN_NOT_FOUND", message: "That sale return was not found." });
+    }
+    const branchId = parsePositiveInteger(req.auth.branchId);
+    if (branchId && parsePositiveInteger(saleReturn.branch_id) !== branchId) {
+      await client.query("ROLLBACK");
+      return res.status(403).json({ code: "SALE_RETURN_OTHER_SHOP", message: "That sale return belongs to another shop." });
+    }
+    if (String(saleReturn.return_status || "ACTIVE").toUpperCase() === "CANCELLED") {
+      await client.query("ROLLBACK");
+      return res.status(409).json({ code: "SALE_RETURN_ALREADY_CANCELLED", message: "That return is already cancelled. Its stock has been taken back out once." });
+    }
+
+    const itemsResult = await client.query(
+      "SELECT id, product_id, return_quantity, lot_allocations FROM sale_return_items WHERE sale_return_id = $1 ORDER BY id",
+      [returnId]
+    );
+    const items = itemsResult.rows;
+    if (items.length === 0) {
+      await client.query("ROLLBACK");
+      return res.status(409).json({ code: "SALE_RETURN_NO_LINES", message: "This return has no lines, so there is nothing to take back." });
+    }
+
+    // Everything is checked and locked before a single row is written, so a refusal leaves no
+    // half-undone return behind.
+    const removable = [];
+    for (const item of items) {
+      const allocations = Array.isArray(item.lot_allocations) ? item.lot_allocations : [];
+      if (allocations.length === 0) {
+        await client.query("ROLLBACK");
+        return res.status(409).json({
+          code: "SALE_RETURN_NO_LOT_TRAIL",
+          message: "This return does not record which lots its stock went back into, so it cannot be reversed safely. Returns recorded before this version have no trail -- correct the lot by hand in Inventory instead.",
+        });
+      }
+      const allocatedTotal = allocations.reduce((sum, allocation) => sum + Number(allocation?.quantity || 0), 0);
+      // Quantities carry 3 decimals in this app, so half of the last place is the whole tolerance.
+      if (Math.abs(allocatedTotal - Number(item.return_quantity || 0)) > 0.0005) {
+        await client.query("ROLLBACK");
+        return res.status(409).json({
+          code: "SALE_RETURN_LOT_TRAIL_MISMATCH",
+          message: "What this return says it put into each lot does not add up to its own quantity, so it cannot be reversed safely. Nothing has been changed.",
+        });
+      }
+      for (const allocation of allocations) {
+        const lotId = parsePositiveInteger(allocation?.inventory_batch_id);
+        const quantity = Number(allocation?.quantity || 0);
+        if (!lotId || !(quantity > 0)) {
+          await client.query("ROLLBACK");
+          return res.status(409).json({ code: "SALE_RETURN_LOT_TRAIL_MISMATCH", message: "This return's record of which lots it used is incomplete, so it cannot be reversed safely. Nothing has been changed." });
+        }
+        const lotResult = await client.query(
+          "SELECT id, batch_status, remaining_qty, COALESCE(NULLIF(TRIM(lot_name), ''), batch_no) AS lot_name FROM inventory_batches WHERE id = $1 FOR UPDATE",
+          [lotId]
+        );
+        const lot = lotResult.rows[0];
+        if (!lot) {
+          await client.query("ROLLBACK");
+          return res.status(409).json({ code: "SALE_RETURN_LOT_GONE", message: "A lot this return put stock into no longer exists, so the stock cannot be taken back out. Nothing has been changed." });
+        }
+        if (String(lot.batch_status || "ACTIVE").toUpperCase() === "CANCELLED") {
+          await client.query("ROLLBACK");
+          return res.status(409).json({
+            code: "SALE_RETURN_LOT_CANCELLED",
+            message: `The lot ${lot.lot_name || lotId} was cancelled after this return, so its stock cannot be taken back out. Nothing has been changed.`,
+          });
+        }
+        // The returned goods may already have been sold again. Taking them out anyway would make
+        // the lot hold a negative quantity, which no count can ever match.
+        if (Number(lot.remaining_qty || 0) + 0.0005 < quantity) {
+          await client.query("ROLLBACK");
+          return res.status(409).json({
+            code: "SALE_RETURN_STOCK_ALREADY_GONE",
+            message: `The lot ${lot.lot_name || lotId} no longer holds the stock this return put back -- it has been sold or used since. Nothing has been changed.`,
+          });
+        }
+        removable.push({ lotId, quantity, productId: item.product_id });
+      }
+    }
+
+    for (const { lotId, quantity } of removable) {
+      await client.query(
+        // GREATEST keeps `returned_qty` from going below zero if it was ever adjusted by hand; the
+        // stock itself comes out exactly, because that is the number the shop counts.
+        "UPDATE inventory_batches SET remaining_qty = remaining_qty - $1, returned_qty = GREATEST(COALESCE(returned_qty, 0) - $1, 0) WHERE id = $2",
+        [quantity, lotId]
+      );
+    }
+
+    // The stock ledger gets the opposite of what the return wrote, rather than losing its IN row.
+    for (const item of items) {
+      await client.query(
+        `
+        INSERT INTO stock_transactions (
+          product_id, quantity, transaction_type, remarks, user_id, branch_id,
+          company_id, operational_location_id
+        )
+        VALUES ($1,$2,'OUT',$3,$4,$5,$6,$7)
+        `,
+        [
+          item.product_id,
+          item.return_quantity,
+          `Sale return ${saleReturn.return_no || `RET-${returnId}`} cancelled: ${reason}`,
+          req.auth.userId,
+          saleReturn.branch_id,
+          saleReturn.company_id || null,
+          saleReturn.operational_location_id || null,
+        ]
+      );
+    }
+
+    const updated = await client.query(
+      `
+      UPDATE sale_returns
+      SET return_status = 'CANCELLED', cancelled_by = $2, cancelled_at = CURRENT_TIMESTAMP,
+          cancellation_reason = $3
+      WHERE id = $1
+      RETURNING *
+      `,
+      [returnId, req.auth.userId, reason]
+    );
+
+    if (context) {
+      await logSyncChange(client, {
+        branchId: context.branch_id,
+        operationalLocationId: context.operational_location_id,
+        assignmentGeneration: context.assignment_generation,
+        entityType: "sale_return",
+        entityId: String(returnId),
+        operationType: "UPSERT",
+        version: 2,
+        payload: updated.rows[0],
+      });
+    }
+    await completeV3BusinessOperation(client, req, "sale_return_cancel", returnId, updated.rows[0], 200);
+    await client.query("COMMIT");
+    return res.json(updated.rows[0]);
+  } catch (error) {
+    await client.query("ROLLBACK");
+    console.error(error);
+    return res.status(500).json({ code: "SALE_RETURN_CANCEL_FAILED", message: "Error Cancelling Sale Return" });
+  } finally {
+    client.release();
+  }
+};
+app.post("/sale-returns/:id/cancel", cancelSaleReturnHandler);
+app.post("/api/v3/sale-returns/:id/cancel", rateLimitSyncRequest, v3WriteAdapter(cancelSaleReturnHandler));
 
 app.get("/waste-entries", async (req, res) => {
   try {

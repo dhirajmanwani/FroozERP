@@ -198,7 +198,7 @@ const SCHEMA = `
     combo_type VARCHAR(10), combo_qty NUMERIC(14,3), combo_price NUMERIC(14,2), line_index INTEGER
   );
   CREATE TABLE inventory_batches (
-    id INTEGER PRIMARY KEY, remaining_qty NUMERIC(14,3), returned_qty NUMERIC(14,3), batch_status TEXT, lot_name TEXT, lot_size TEXT
+    id INTEGER PRIMARY KEY, remaining_qty NUMERIC(14,3), returned_qty NUMERIC(14,3), batch_status TEXT, batch_no TEXT, lot_name TEXT, lot_size TEXT
   );
   CREATE TABLE sale_batch_allocations (
     id INTEGER PRIMARY KEY, sale_item_id INTEGER REFERENCES sale_items(id), inventory_batch_id INTEGER,
@@ -214,12 +214,13 @@ const SCHEMA = `
     customer_mobile TEXT, return_date DATE NOT NULL, refund_type TEXT NOT NULL, return_reason TEXT NOT NULL,
     total_return_amount NUMERIC(14,2) NOT NULL DEFAULT 0, total_cost_amount NUMERIC(14,2) NOT NULL DEFAULT 0,
     branch_id INTEGER, counter_id INTEGER, created_by INTEGER, company_id INTEGER, operational_location_id INTEGER,
+    return_status VARCHAR(20) DEFAULT 'ACTIVE', cancelled_by INTEGER, cancelled_at TIMESTAMP, cancellation_reason TEXT,
     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
   );
   CREATE TABLE sale_return_items (
     id SERIAL PRIMARY KEY, sale_return_id INTEGER NOT NULL REFERENCES sale_returns(id), sale_item_id INTEGER NOT NULL REFERENCES sale_items(id),
     product_id INTEGER NOT NULL, return_quantity NUMERIC(14,3) NOT NULL CHECK (return_quantity > 0),
-    selling_rate NUMERIC(14,2), return_amount NUMERIC(14,2), cost_amount NUMERIC(14,2)
+    selling_rate NUMERIC(14,2), return_amount NUMERIC(14,2), cost_amount NUMERIC(14,2), lot_allocations JSONB
   );
   CREATE TABLE stock_transactions (
     id SERIAL PRIMARY KEY, product_id INTEGER, quantity NUMERIC(14,3), transaction_type TEXT, remarks TEXT,
@@ -227,7 +228,7 @@ const SCHEMA = `
   );
 
   CREATE TABLE roles (id INTEGER PRIMARY KEY, role_name TEXT);
-  CREATE TABLE users (id INTEGER PRIMARY KEY, role_id INTEGER, active BOOLEAN DEFAULT TRUE);
+  CREATE TABLE users (id INTEGER PRIMARY KEY, role_id INTEGER, full_name TEXT, active BOOLEAN DEFAULT TRUE);
   CREATE TABLE sale_change_approvals (
     id TEXT PRIMARY KEY, status VARCHAR(20) NOT NULL, action VARCHAR(20) NOT NULL, sale_ref VARCHAR(180) NOT NULL,
     requester_id INTEGER NOT NULL, approver_id INTEGER, company_id INTEGER, branch_id INTEGER, device_id VARCHAR(160),
@@ -236,7 +237,7 @@ const SCHEMA = `
   );
 
   INSERT INTO roles VALUES (1, 'Owner'), (3, 'Cashier');
-  INSERT INTO users VALUES (7, 1, TRUE), (9, 3, TRUE);
+  INSERT INTO users (id, role_id, full_name, active) VALUES (7, 1, 'Rig Owner', TRUE), (9, 3, 'Rig Cashier', TRUE);
   INSERT INTO branches VALUES (1, 1, TRUE);
   INSERT INTO customers (id, customer_name, mobile_number) VALUES (5, 'Ravi', '9000000001');
   INSERT INTO products VALUES (10, 'Apple', 'KG'), (11, 'Banana', 'KG');
@@ -249,7 +250,8 @@ const SCHEMA = `
   INSERT INTO sale_items VALUES
     (1000, 100, 10, 3.000, 200, 600, 0, 600, 340, 205),
     (1001, 100, 11, 0.300, 1333.33, 400, 0, 400, 150, 214);
-  INSERT INTO inventory_batches VALUES (501, 0, 0, 'ACTIVE', 'L1', NULL), (502, 0, 0, 'ACTIVE', 'L2', NULL), (503, 0, 0, 'ACTIVE', 'L3', NULL);
+  INSERT INTO inventory_batches (id, remaining_qty, returned_qty, batch_status, lot_name, lot_size)
+    VALUES (501, 0, 0, 'ACTIVE', 'L1', NULL), (502, 0, 0, 'ACTIVE', 'L2', NULL), (503, 0, 0, 'ACTIVE', 'L3', NULL);
   INSERT INTO sale_batch_allocations VALUES
     (1, 1000, 501, 1.000, 100, 100),
     (2, 1000, 502, 2.000, 120, 240),
@@ -259,7 +261,8 @@ const SCHEMA = `
     company_id, operational_location_id, gross_amount, item_discount_amount, invoice_discount_amount, tax_amount, global_id)
   VALUES (101, 'FZ-2', 'Walk-in Customer', '2026-01-11', 100, 50, 50, 'CASH', 1, NULL, 2, 100, 0, 0, 0, 'sale-g-101');
   INSERT INTO sale_items VALUES (1010, 101, 10, 1.000, 100, 100, 0, 100, 50, 50);
-  INSERT INTO inventory_batches VALUES (504, 0, 0, 'ACTIVE', 'L4', NULL);
+  INSERT INTO inventory_batches (id, remaining_qty, returned_qty, batch_status, lot_name, lot_size)
+    VALUES (504, 0, 0, 'ACTIVE', 'L4', NULL);
   INSERT INTO sale_batch_allocations VALUES (4, 1010, 504, 1.000, 50, 50);
 `;
 
@@ -951,4 +954,143 @@ test("an offline edit refused for a real reason is still stored as final", async
     assert.equal(ack.error_code, "VALIDATION_ERROR");
     assert.equal(statements.filter((sql) => /^INSERT INTO sync_processed_operations/.test(sql)).length, 1);
   });
+});
+
+/*
+ * Cancelling a return (migration 038). Until it existed, a return typed against the wrong bill or
+ * with the wrong quantity was permanent: `sale_returns` had no status, so the stock it put back
+ * and the refund it recorded could only be undone by editing rows by hand.
+ */
+const cancelReturn = (id, body) => probe(app, "POST", `/api/v3/sale-returns/${id}/cancel`, headers, {
+  reason: "Entered against the wrong bill", idempotency_key: nextKey(), ...body,
+});
+
+test("cancelling a return takes its stock back out of the same lots and off every total", async () => {
+  await withDatabase(async ({ db }) => {
+    const lots = async () => Object.fromEntries(
+      (await db.query("SELECT id, remaining_qty, COALESCE(returned_qty, 0) AS returned_qty FROM inventory_batches ORDER BY id")).rows
+        .map((row) => [row.id, [qty(row.remaining_qty), qty(row.returned_qty)]])
+    );
+    const before = await lots();
+    const made = await postReturn({ items: [{ sale_item_id: 1000, return_quantity: 1.5 }] });
+    assert.equal(made.status, 201, JSON.stringify(made.body));
+    assert.equal(made.body.return_status, "ACTIVE", "a new return is active");
+    // The line was sold 1 out of lot 501 and 2 out of lot 502, so 1.5 goes back as 1 and 0.5.
+    const line = await one(db, "SELECT lot_allocations FROM sale_return_items WHERE sale_return_id = $1", [made.body.id]);
+    assert.deepEqual(line.lot_allocations, [
+      { inventory_batch_id: 501, quantity: 1 },
+      { inventory_batch_id: 502, quantity: 0.5 },
+    ], "the trail says exactly which lot took what");
+    const afterReturn = await lots();
+    assert.equal(afterReturn[501][0], before[501][0] + 1, "the return put the stock back");
+    assert.equal(afterReturn[502][0], before[502][0] + 0.5);
+
+    const cancelled = await cancelReturn(made.body.id);
+    assert.equal(cancelled.status, 200, JSON.stringify(cancelled.body));
+    assert.equal(cancelled.body.return_status, "CANCELLED");
+    assert.equal(cancelled.body.cancellation_reason, "Entered against the wrong bill");
+    assert.equal(cancelled.body.cancelled_by, OWNER_ID);
+    assert.ok(cancelled.body.cancelled_at, "it records when");
+
+    assert.deepEqual(await lots(), before, "every lot is back exactly where it started, returned_qty too");
+
+    // The ledger keeps both movements rather than losing the IN row.
+    const movements = (await db.query("SELECT transaction_type FROM stock_transactions ORDER BY id")).rows;
+    assert.deepEqual(movements.map((row) => row.transaction_type), ["IN", "OUT"]);
+
+    // The money: a credit note that is cancelled stops reducing what the customer owes.
+    const summary = await probe(app, "GET", "/customer-summary?customer_id=5", headers);
+    assert.equal(summary.status, 200, JSON.stringify(summary.body));
+    assert.equal(qty(summary.body.customers[0].total_return_credit), 0, "no credit left");
+
+    const ledger = await probe(app, "GET", "/customer-ledger?customer_id=5", headers);
+    assert.equal(ledger.body.ledger.filter((row) => row.transaction_type === "Sale Return").length, 0);
+
+    // The register still shows it, saying it was cancelled: a correction nobody can see is a
+    // correction nobody trusts.
+    const register = await probe(app, "GET", "/sale-returns", headers);
+    assert.equal(register.status, 200, JSON.stringify(register.body));
+    const listed = register.body.find((row) => row.id === made.body.id);
+    assert.equal(listed.return_status, "CANCELLED");
+    assert.equal(listed.cancelled_by_name, "Rig Owner");
+  });
+});
+
+test("cancelling a return is refused, changing nothing, when it cannot be undone exactly", async () => {
+  await withDatabase(async ({ db }) => {
+    const made = await postReturn({ items: [{ sale_item_id: 1001, return_quantity: 0.3 }] });
+    assert.equal(made.status, 201, JSON.stringify(made.body));
+
+    assert.equal((await cancelReturn(made.body.id, { reason: "" })).status, 400, "a reason is required");
+    assert.equal((await cancelReturn(999999)).status, 404);
+
+    // Sold again since: taking the stock out would leave the lot holding less than nothing.
+    await db.query("UPDATE inventory_batches SET remaining_qty = 0.1 WHERE id = 503");
+    let refused = await cancelReturn(made.body.id);
+    assert.equal(refused.status, 409, JSON.stringify(refused.body));
+    assert.equal(refused.body.code, "SALE_RETURN_STOCK_ALREADY_GONE");
+    assert.equal(qty((await one(db, "SELECT remaining_qty FROM inventory_batches WHERE id = 503")).remaining_qty), 0.1, "nothing was changed");
+    assert.equal((await one(db, "SELECT return_status FROM sale_returns WHERE id = $1", [made.body.id])).return_status, "ACTIVE");
+
+    // A return from before migration 038 has no trail, so no lot can be named.
+    await db.query("UPDATE inventory_batches SET remaining_qty = 0.3 WHERE id = 503");
+    await db.query("UPDATE sale_return_items SET lot_allocations = NULL WHERE sale_return_id = $1", [made.body.id]);
+    refused = await cancelReturn(made.body.id);
+    assert.equal(refused.status, 409, JSON.stringify(refused.body));
+    assert.equal(refused.body.code, "SALE_RETURN_NO_LOT_TRAIL");
+
+    // A lot cancelled since cannot take the stock out either.
+    await db.query("UPDATE sale_return_items SET lot_allocations = $2 WHERE sale_return_id = $1", [
+      made.body.id,
+      JSON.stringify([{ inventory_batch_id: 503, quantity: 0.3 }]),
+    ]);
+    await db.query("UPDATE inventory_batches SET batch_status = 'CANCELLED' WHERE id = 503");
+    refused = await cancelReturn(made.body.id);
+    assert.equal(refused.body.code, "SALE_RETURN_LOT_CANCELLED", JSON.stringify(refused.body));
+
+    // And once it is cancelled, it cannot be cancelled twice.
+    await db.query("UPDATE inventory_batches SET batch_status = 'ACTIVE' WHERE id = 503");
+    assert.equal((await cancelReturn(made.body.id)).status, 200);
+    const twice = await cancelReturn(made.body.id);
+    assert.equal(twice.status, 409);
+    assert.equal(twice.body.code, "SALE_RETURN_ALREADY_CANCELLED");
+  });
+});
+
+test("a Cashier cannot cancel a return, and a cancelled return stops blocking the bill", async () => {
+  await withDatabase(async ({ db }) => {
+    const made = await postReturn({ items: [{ sale_item_id: 1000, return_quantity: 1 }] });
+    assert.equal(made.status, 201, JSON.stringify(made.body));
+    const liveReturn = async () => (await one(
+      db,
+      "SELECT 1 AS found FROM sale_returns WHERE sale_id = 100 AND COALESCE(return_status, 'ACTIVE') <> 'CANCELLED'"
+    ))?.found;
+    assert.equal(await liveReturn(), 1, "the bill has a live return");
+
+    actorRow = CASHIER_ROW;
+    try {
+      const refused = await cancelReturn(made.body.id);
+      assert.equal(refused.status, 403, JSON.stringify(refused.body));
+      assert.equal(refused.body.code, "SALE_RETURN_CANCEL_PERMISSION_REQUIRED");
+    } finally {
+      actorRow = OWNER_ROW;
+    }
+
+    assert.equal((await cancelReturn(made.body.id)).status, 200, "the Owner can");
+    assert.equal(await liveReturn(), undefined, "once cancelled it no longer stands in the way of editing or cancelling the bill");
+  });
+});
+
+test("every money total reads the return's status, and the register deliberately does not", () => {
+  const source = require("fs").readFileSync(require("path").join(__dirname, "server.js"), "utf8");
+  const returnQueries = source.split(/\n/).reduce((count, line) => count + (/FROM sale_returns/.test(line) ? 1 : 0), 0);
+  assert.ok(returnQueries >= 14, `the audit found this many places read sale_returns: ${returnQueries}`);
+  // Every one of them but the register listing and the per-user work count carries the filter.
+  const filters = (source.match(/return_status, 'ACTIVE'\) <> 'CANCELLED'/g) || []).length;
+  assert.ok(filters >= 14, `money totals carrying the status filter: ${filters}`);
+  assert.match(
+    require("fs").readFileSync(require("path").join(__dirname, "financialTotals.js"), "utf8"),
+    /return_status, 'ACTIVE'\) <> 'CANCELLED'/,
+    "the shared P&L totals skip a cancelled return too"
+  );
 });

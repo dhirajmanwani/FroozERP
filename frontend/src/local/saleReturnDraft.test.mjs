@@ -139,3 +139,25 @@ test("the Returns bill list asks for the last 30 days, and Load older bills drop
   assert.match(body, />Load older bills</);
   assert.match(body, /Bills from the last \$\{RETURN_INVOICE_DEFAULT_DAYS\} days are listed/, "the window is said, never silent");
 });
+
+test("the register shows a return's status and offers the Owner a cancel with a typed reason", () => {
+  const app = readFileSync(new URL("../App.jsx", import.meta.url), "utf8");
+  const start = app.indexOf("function SaleReturnModule(");
+  const body = app.slice(start, app.indexOf("\nfunction ", start + 10));
+  // Only the Owner or an Admin; the server checks it again (SALE_RETURN_CANCEL_PERMISSION_REQUIRED).
+  assert.match(body, /canCancelReturns = \["Owner", "Admin"\]\.includes/);
+  assert.match(body, /\/api\/v3\/sale-returns\/\$\{entry\.id\}\/cancel/, "the v3 route, so a retry is not booked twice");
+  // Nothing happens until Confirm, and the reason is typed in the row: the desktop shell can refuse
+  // a browser prompt.
+  assert.match(body, /Say why this return is being cancelled\./);
+  assert.match(body, />Cancel return</);
+  assert.match(body, />Keep</);
+  assert.doesNotMatch(body, /window\.confirm|window\.prompt/, "no native popup");
+  // A cancelled return stays on the register, saying who cancelled it and why.
+  assert.match(body, /return_status \|\| "ACTIVE"\)\.toUpperCase\(\) === "CANCELLED"/);
+  assert.match(body, /return-entry-cancelled/);
+  assert.match(body, /entry\.cancelled_by_name/);
+  // A failure never reads as a success, and a stale list says so.
+  assert.match(body, /The return could not be cancelled\. Nothing was changed\./);
+  assert.match(body, /reopen Sale Returns to see it/);
+});
