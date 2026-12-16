@@ -291,7 +291,7 @@ const SCHEMA = `
   CREATE TABLE sale_returns (
     id SERIAL PRIMARY KEY, return_no TEXT, sale_id INTEGER, customer_name TEXT, return_date DATE, refund_type TEXT,
     return_reason TEXT, total_return_amount NUMERIC(14,2), total_cost_amount NUMERIC(14,2), branch_id INTEGER,
-    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+    return_status VARCHAR(20) DEFAULT 'ACTIVE', created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
   );
   CREATE TABLE purchases (
     id INTEGER PRIMARY KEY, supplier_id INTEGER, supplier_name TEXT, purchase_date DATE, payment_date DATE, payment_mode TEXT,

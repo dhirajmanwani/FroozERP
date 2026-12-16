@@ -39,7 +39,8 @@ const SCHEMA = `
   );
   CREATE TABLE sale_returns (
     id SERIAL PRIMARY KEY, branch_id INTEGER, return_date DATE,
-    total_return_amount NUMERIC(14, 2), total_cost_amount NUMERIC(14, 2)
+    total_return_amount NUMERIC(14, 2), total_cost_amount NUMERIC(14, 2),
+    return_status VARCHAR(20) DEFAULT 'ACTIVE'
   );
   CREATE TABLE purchases (
     id SERIAL PRIMARY KEY, branch_id INTEGER, purchase_date DATE, purchase_status VARCHAR(20),

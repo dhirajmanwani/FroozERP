@@ -53,10 +53,14 @@ const financialTotalsSql = () => `
     COALESCE((SELECT SUM(COALESCE(other_charges_amount, 0)) FROM sales
       WHERE branch_id = $3 AND COALESCE(sale_status, 'COMPLETED') <> 'CANCELLED'
         AND sale_date BETWEEN $1 AND $2), 0) AS other_charges_income,
+    -- A cancelled return put its stock back out again and its refund was undone, so it is not a
+    -- return any more. The row stays in the register, saying so.
     COALESCE((SELECT SUM(total_return_amount) FROM sale_returns
-      WHERE branch_id = $3 AND return_date BETWEEN $1 AND $2), 0) AS sales_returns,
+      WHERE branch_id = $3 AND return_date BETWEEN $1 AND $2
+        AND COALESCE(return_status, 'ACTIVE') <> 'CANCELLED'), 0) AS sales_returns,
     COALESCE((SELECT SUM(total_cost_amount) FROM sale_returns
-      WHERE branch_id = $3 AND return_date BETWEEN $1 AND $2), 0) AS sales_return_cost,
+      WHERE branch_id = $3 AND return_date BETWEEN $1 AND $2
+        AND COALESCE(return_status, 'ACTIVE') <> 'CANCELLED'), 0) AS sales_return_cost,
     -- The lot cost of what was sold: FIFO, landed, already carrying its share of mandi tax,
     -- freight, labour, other charges and the bill rebate.
     COALESCE((SELECT SUM(total_cost) FROM sales

@@ -15278,6 +15278,18 @@ td.wrap-cell {
 .tag-muted {
   color: var(--ink-muted);
 }
+
+/* A cancelled sale return (16 Dec 2026), the same treatment as a cancelled waste entry: the row
+   stays on the register so the correction is visible, with the figures struck through and the
+   reason left plain, because the reason is the part somebody has come to read. */
+.return-entry-cancelled td {
+  color: var(--ink-muted);
+}
+.return-entry-cancelled td:nth-child(1),
+.return-entry-cancelled td:nth-child(6),
+.return-entry-cancelled td:nth-child(8) {
+  text-decoration: line-through;
+}
 /* The reason is typed in the row itself: the desktop shell can refuse a browser prompt. */
 .waste-cancel-ask {
   display: flex;
