@@ -1221,6 +1221,13 @@ input[type="number"] {
   font-weight: 850;
 }
 
+/* A running subtotal inside a report table: marked, but quieter than the grand total, so the
+   balance sheet's "Total Owner Equity" cannot be mistaken for Total Liabilities. */
+.report-subtotal-row td {
+  border-top: 1px solid var(--line-soft);
+  font-weight: 700;
+}
+
 .purchase-print-narration {
   display: grid;
   gap: 10px;
@@ -15277,6 +15284,32 @@ td.wrap-cell {
 }
 .tag-muted {
   color: var(--ink-muted);
+}
+
+/* A cancelled capital, loan or deposit entry (16 Dec 2026), the same treatment as a cancelled waste
+   entry: the row stays on the register so the correction is visible, with the money struck through
+   and the reason left plain. The columns are this register's own -- what the entry is, the party,
+   the amount and the interest -- because striking the wrong column reads as a different correction
+   from the one that was made. */
+.capital-entry-cancelled td {
+  color: var(--ink-muted);
+}
+.capital-entry-cancelled td:nth-child(2),
+.capital-entry-cancelled td:nth-child(3),
+.capital-entry-cancelled td:nth-child(4),
+.capital-entry-cancelled td:nth-child(5) {
+  text-decoration: line-through;
+}
+
+/* Ten columns, two of them free text. At Large and Extra Large text the table scrolls sideways
+   (see the `--font-scale` rules near the top of this file), so all that is needed here is that a
+   long party name or note wraps between words instead of pushing the amounts off the row. */
+.capital-register td:nth-child(3),
+.capital-register td:nth-child(8) {
+  max-width: 260px;
+  white-space: normal;
+  overflow-wrap: break-word;
+  word-break: normal;
 }
 
 /* A cancelled sale return (16 Dec 2026), the same treatment as a cancelled waste entry: the row

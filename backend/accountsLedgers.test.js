@@ -146,6 +146,13 @@ const SCHEMA = `
     vendor_name TEXT, paid_to TEXT, remarks TEXT, branch_id INTEGER, active BOOLEAN DEFAULT TRUE, status TEXT DEFAULT 'ACTIVE',
     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
   );
+  -- Capital, drawings, loans and deposits (migration 039): the cash book reads these too.
+  CREATE TABLE capital_entries (
+    id SERIAL PRIMARY KEY, entry_date DATE, entry_type VARCHAR(30), amount NUMERIC(14,2) DEFAULT 0,
+    interest_amount NUMERIC(14,2) DEFAULT 0, payment_mode VARCHAR(20), party_name TEXT,
+    reference_number TEXT, remarks TEXT, branch_id INTEGER,
+    entry_status VARCHAR(20) DEFAULT 'ACTIVE', created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+  );
   CREATE TABLE contra_entries (
     id SERIAL PRIMARY KEY, contra_date DATE, contra_type TEXT, amount NUMERIC(14,2), cash_account TEXT, bank_account TEXT,
     reference_number TEXT, remarks TEXT, branch_id INTEGER, cancelled BOOLEAN DEFAULT FALSE, created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP

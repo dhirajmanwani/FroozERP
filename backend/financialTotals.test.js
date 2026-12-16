@@ -61,6 +61,11 @@ const SCHEMA = `
     id SERIAL PRIMARY KEY, branch_id INTEGER, waste_date DATE, cost_amount NUMERIC(14, 2),
     waste_status VARCHAR(20) DEFAULT 'ACTIVE'
   );
+  CREATE TABLE capital_entries (
+    id SERIAL PRIMARY KEY, branch_id INTEGER, entry_date DATE, entry_type VARCHAR(30),
+    amount NUMERIC(14, 2) DEFAULT 0, interest_amount NUMERIC(14, 2) DEFAULT 0,
+    entry_status VARCHAR(20) DEFAULT 'ACTIVE'
+  );
 
   -- 2,000 of bills, 150 of it crate charges, costing 1,200. profit = 2000 - 150 - 1200 = 650.
   INSERT INTO sales (branch_id, sale_date, sale_status, total_amount, total_cost, profit, other_charges_amount)
@@ -92,12 +97,24 @@ const SCHEMA = `
     VALUES (1, '${DAY}', 90, 'ACTIVE');
   INSERT INTO waste_entries (branch_id, waste_date, cost_amount, waste_status)
     VALUES (1, '${DAY}', 500, 'CANCELLED');
+  -- A loan repayment: 1,000 of principal, which is not a cost, and 40 of interest, which is.
+  INSERT INTO capital_entries (branch_id, entry_date, entry_type, amount, interest_amount, entry_status)
+    VALUES (1, '${DAY}', 'LOAN_REPAID', 1000, 40, 'ACTIVE');
+  -- Capital the owner put in is not income, and a cancelled entry counts nowhere.
+  INSERT INTO capital_entries (branch_id, entry_date, entry_type, amount, interest_amount, entry_status)
+    VALUES (1, '${DAY}', 'CAPITAL_IN', 5000, 0, 'ACTIVE');
+  INSERT INTO capital_entries (branch_id, entry_date, entry_type, amount, interest_amount, entry_status)
+    VALUES (1, '${DAY}', 'LOAN_REPAID', 2000, 700, 'CANCELLED');
+  -- Another shop's loan interest, which must not reach this shop's profit.
+  INSERT INTO capital_entries (branch_id, entry_date, entry_type, amount, interest_amount, entry_status)
+    VALUES (2, '${DAY}', 'LOAN_REPAID', 100, 55, 'ACTIVE');
 `;
 
 // gross profit = (2000 + 100 - 150 - 400) - (1200 + 60 - 250) = 1550 - 1010 = 540
-// net profit   = 540 + 150 (crate) + 60 (rebate) - 300 (expenses) - 90 (waste) = 360
+// net profit   = 540 + 150 (crate) + 60 (rebate) - 300 (expenses) - 90 (waste)
+//                - 40 (loan interest) = 320
 const EXPECTED_GROSS_PROFIT = 540;
-const EXPECTED_NET_PROFIT = 360;
+const EXPECTED_NET_PROFIT = 320;
 
 const withDatabase = async (run) => {
   const { PGlite } = require("@electric-sql/pglite");
@@ -170,9 +187,11 @@ test("another shop's money never reaches this shop's statement", async () => {
 
 test("net profit has one formula, and every caller reaches it", () => {
   assert.equal(
-    netProfitFromParts({ grossProfit: 540, otherIncome: 150, supplierRebateReceived: 60, expenses: 300, wasteLoss: 90 }),
+    netProfitFromParts({ grossProfit: 540, otherIncome: 150, supplierRebateReceived: 60, expenses: 300, wasteLoss: 90, loanInterestPaid: 40 }),
     EXPECTED_NET_PROFIT
   );
+  // Interest on a loan is a cost of the period; the principal repaid is not.
+  assert.equal(netProfitFromParts({ grossProfit: 100, loanInterestPaid: 25 }), 75);
   // An absent term is nil, not a reason to throw: a day with only an expense is a loss, and was
   // once skipped entirely by the trend that walked profit days alone.
   assert.equal(netProfitFromParts({ expenses: 300 }), -300);
@@ -182,6 +201,11 @@ test("net profit has one formula, and every caller reaches it", () => {
   // The dashboard trend and the day-to-day report carry the two terms they used to be missing.
   assert.match(source, /netProfit: roundCurrency\(netProfitFromParts\(row\)\)/);
   assert.match(source, /\+ COALESCE\(sales_by_day\.other_income, 0\) \+ COALESCE\(supplier_rebates_by_day\.rebate, 0\)/);
+  // Loan interest reaches both of them too, or the three figures disagree again.
+  assert.match(source, /- COALESCE\(loan_interest_by_day\.interest, 0\) AS net_profit/);
+  assert.match(source, /COALESCE\(interest_by_day\.interest, 0\) AS "loanInterestPaid"/);
+  // The trend's waste is carried under the name the formula reads, which it was not at first.
+  assert.match(source, /wasteLoss \+= Number\(row\.waste \|\| 0\)/);
   // And the totals SQL exists once, not twice.
   assert.equal(source.split("financialTotalsSql()").length - 1, 2, "the P&L statement and the balance sheet");
   assert.doesNotMatch(source, /AS sales_revenue/, "the hand-kept copies of the totals SQL are gone");

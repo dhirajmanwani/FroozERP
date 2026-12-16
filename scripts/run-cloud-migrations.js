@@ -196,6 +196,11 @@ const migrationFiles = [
   // stock it put back out of exactly the lots it put it into. Existing returns all become ACTIVE,
   // the state they have always been in; no figure changes.
   "backend/migrations/cloud/038_sale_return_cancel.sql",
+  // 039 (16 Dec 2026) adds capital_entries: the owner's money in and out, loans and deposits --
+  // the documents the books had no place for, and the reason the balance sheet's owner capital was
+  // a remainder rather than a figure. A new table only; nothing in any report changes until an
+  // entry exists. Must run after 006, which creates branches and users.
+  "backend/migrations/cloud/039_capital_entries.sql",
 ];
 
 module.exports = { migrationFiles, deliberatelyNotRun };
