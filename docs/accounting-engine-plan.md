@@ -1,0 +1,521 @@
+# Accounting & Financial Management Engine — Phase 1: audit, plan, migration strategy
+
+Status: **Phase 1 complete (audit + plan only). No code or schema has changed.**
+Date: 16 December 2026.
+Scope of this document: the whole-codebase audit required before anything is built, the gap
+list it produced, the design the engine should take, the phase order, and the migration and
+rollback strategy. It is the source of truth for this track; update it in the same change as
+any code it describes.
+
+Every claim below was read out of the tree at commit `8fe3af9` and carries a `file:line`
+citation. Where a thing could not be determined from source, it says so rather than guessing.
+
+---
+
+## 0. The one-paragraph finding
+
+**FroozERP has no ledger.** Every financial figure in the product — P&L, balance sheet, cash
+book, day book, every ledger, every dashboard tile — is computed live, at query time, by
+`SUM`-ing operational tables (`sales`, `purchases`, `supplier_payments`, `customer_payments`,
+`expenses`, `waste_entries`, `contra_entries`, `inventory_batches`). There is no journal entry,
+no chart of accounts, no voucher record, no posting status, no accounting period and no
+financial year anywhere in the repo. Voucher numbers exist only as strings invented inside
+`SELECT` lists (`backend/server.js:23236-23342`). `accounts` is a table of **parties**
+(customers, suppliers, transport vendors, agents, staff — `backend/server.js:3044`,
+`ACCOUNT_TYPES` at `backend/server.js:1307`), not a chart of accounts.
+
+That architecture is not worthless — the money arithmetic that exists is mostly careful, uses
+`NUMERIC` columns throughout, keeps history with status flags instead of deletes, and has real
+per-lot FIFO costing. But it cannot answer the questions a ledger answers, and it has a small
+number of defects that a ledger would have made impossible. Those are listed in §3.
+
+---
+
+## 1. What exists today
+
+### 1.1 Documents the system records
+
+| Event | Route / function | Tables written |
+|---|---|---|
+| POS sale | `createSaleHandler` `backend/server.js:29470` | `sales`, `sale_items`, `sale_batch_allocations`, `sale_payments`, `sale_charges`, `stock_transactions`, `customer_ledger`, `inventory_batches` (decrement) |
+| Sale edit | `updateSaleHandler` `backend/server.js:31438` | deletes and rewrites the lines, writes `sale_audit_trail` |
+| Sale cancel | `cancelSaleHandler` `backend/server.js:31793` | `sales.sale_status='CANCELLED'`, `sale_payments.status='REVERSED'`, stock restored |
+| Sale return | `createSaleReturnHandler` `backend/server.js:30749` | `sale_returns`, `sale_return_items`, stock restored |
+| Purchase (multi-fruit) | `createPurchaseBillHandler` `backend/server.js:26638` | `purchases`, `purchase_items`, `inventory_batches`, `purchase_charges`, `stock_transactions`, `purchase_audit_trail` |
+| Purchase bill received | `completePurchaseBillHandler` `backend/server.js:28426` | re-prices the lots **and restates already-saved bills** via `recalculateSalesForBatch` `backend/server.js:26179` |
+| Supplier payment | `recordSupplierPayment` `backend/server.js:19979` | `supplier_payments` only |
+| Customer receipt | `POST /customer-payments` `backend/server.js:22373` | `customer_payments` only |
+| Expense | `POST /expenses` `backend/server.js:24796` | `expenses` only |
+| Waste | `createWasteEntryHandler` `backend/server.js:31048` | `waste_entries` + lot decrement |
+| Cash ↔ bank | `POST /contra-entries` `backend/server.js:22893` | `contra_entries` (one row with a direction string) |
+| Stock transfer | `operationalV3.js:1378` onward | `inventory_transfers`, `inventory_transfer_items`, `stock_reservations` |
+| Party set-off | `POST /accounts/party-links/:id/settle` `backend/server.js:21290` | one `customer_payments` + one `supplier_payments` sharing a `set_off_ref` |
+
+The last one is the only paired, two-sided posting in the codebase.
+
+### 1.2 How the statements are produced
+
+- **P&L** — `profitAndLossFromTotals` `backend/server.js:5163`, fed by nine correlated
+  sub-selects at `backend/server.js:5214-5228` (as-at) and a duplicated copy at
+  `backend/server.js:24512-24543` (ranged).
+  `netProfit = (sales.total_amount − sale_returns) − (sales.total_cost − returns cost −
+  supplier_payments.rebate_amount) − expenses − waste_entries.cost_amount`.
+  The field named `purchase_cost` is in fact `SUM(sales.total_cost)`, i.e. real perpetual COGS
+  from lot allocations — the name is misleading but the arithmetic is right, and **waste is not
+  double-counted with COGS** (wasted stock is decremented out of the lot at entry
+  `backend/server.js:31128`, so it can never also be sold).
+- **Balance sheet** — `getBalanceSheetSnapshot` `backend/server.js:5191`. Assets = closing cash
+  + closing bank + inventory value + customer receivable; liabilities = supplier payable + net
+  profit + owner capital — where **`ownerCapital` is a plug**: `roundCurrency(totalAssets −
+  supplierPayable − netProfit)` (`backend/server.js:5243`) and `totalLiabilities` is then
+  defined as `supplierPayable + netProfit + ownerCapital` (`backend/server.js:5255`). The sheet
+  therefore balances by construction and can never reveal an imbalance.
+- **Cash book** — `getCashBookReport` `backend/server.js:5285`: a UNION of nine arms over the
+  operational tables, classified CASH / BANK / dropped by `cashBookModeGroup`
+  (`backend/server.js:5267`), with opening and closing summed in JavaScript
+  (`backend/server.js:5571-5632`). It is the single definition of cash and bank — headline and
+  drill-down read the same function (`backend/server.js:5201`, `:22968`).
+- **Ledgers** — party sub-ledgers assembled per request by UNION, with a synthesised "B/F" row
+  (`getSupplierLedgerOpeningBalances` `backend/server.js:23541`).
+- **Day book** — `backend/server.js:23202`, eight UNION arms whose debit and credit columns are
+  **one-sided literals** (`0::NUMERIC AS debit, sp.amount AS credit`), so it does not balance by
+  construction. It has dead `canonicalVoucher` branches for "Owner Capital" and "Drawings"
+  (`backend/server.js:23227-23228`) that no arm can ever produce.
+
+### 1.3 Costing
+
+Per-line FIFO against stored landed unit cost — lots picked
+`ORDER BY purchase_date, created_at, id ... FOR UPDATE` (`backend/server.js:7697-7721`), cost
+written to `sale_items.cost_amount` and `sale_batch_allocations`. Landed cost is
+`buildPurchaseFinancials` `backend/server.js:25840`: `gross = basic + mandi tax + freight +
+labour + other`, `net = gross − bill rebate`, `effective_cost_per_unit = net / qty` at 4 dp.
+Multi-line bills share freight/labour/other by basic-amount value, last line absorbing the
+rounding (`backend/server.js:25940-25951`). Crate charges are priced into `other_charges`
+before this (`backend/server.js:25764-25790`) — there is no crate column.
+
+So the engine is already **perpetual, lot-level, weighted by landed cost**. The spec's
+"Moving Weighted Average initially, FIFO configurable later" is in practice already FIFO on
+landed cost, which is strictly better traceability. Changing it is not recommended; §4 keeps it.
+
+### 1.4 Schema facts that constrain the design
+
+- Every money column in Postgres is `NUMERIC(14,2)`, every quantity `NUMERIC(14,3)`, unit costs
+  `NUMERIC(14,4)`. **No floating-point money column exists in the cloud schema** (verified by
+  grep for `double precision|float|real|decimal` across `backend/server.js`,
+  `backend/migrations/cloud/**`, `backend/cloudSchemaBaseline.js`).
+- **Local SQLite money is `REAL` — IEEE-754 double.** `local_pos_invoices.net_total`,
+  `local_pos_invoice_items.amount`, `local_payment_postings.amount`,
+  `local_inventory_lots.cost_rate` and every other local money column
+  (`src-tauri/migrations/sqlite/003_local_first_pos.sql:13-17`, `:41-43`, `:77`;
+  `001_local_foundation.sql:112`). The one exception is `deliveries`, which stores integer
+  paise (`032_deliveries.sql:58-59`). `round_money` (`src-tauri/src/local_db.rs:4199`) and
+  `stock_thousandths` (`:2506`) exist to paper over the float noise.
+- `accounts` has **neither `company_id` nor `branch_id`**; `suppliers` has `company_id` but no
+  `branch_id` (verified by grep). Those two gaps already block per-shop scoping of party data.
+- **`sales` has no index on any date column and none on `branch_id`/`company_id`** — its only
+  indexes are three uniques (`sales_global_id_unique_idx` `backend/server.js:3627`,
+  `sales_offline_invoice_ref_unique_idx` `:3630`, `sales_invoice_no_unique_idx` `:4258`).
+  `purchases` has only `purchases_supplier_id_idx` (`:4537`). Every date-range report is
+  an unindexed scan today; a ledger makes that worse, not better.
+- Highest cloud migration: `backend/migrations/cloud/036_waste_entry_cancel.sql` → **the next
+  cloud migration is 037**. Highest SQLite migration: `035_product_code.sql` → **the next local
+  migration is 036** (and `CURRENT_SCHEMA_VERSION` at `src-tauri/src/local_db.rs:12`).
+
+### 1.5 Offline / sync constraints
+
+- POS billing, sale edit, sale cancel, purchase intents, customer orders, deliveries and the
+  packing tables can be written offline and are queued in `sync_outbox`.
+- **Sale returns, expenses, waste entries and account payments cannot be written offline at
+  all** — no local table exists for any of them (grep over all 35 SQLite migrations finds only
+  `waste_qty` on a lot).
+- The device is authoritative for the facts it originates; the cloud is authoritative for
+  everything it computes (expenses, waste, returns, outstanding, P&L, balance sheet, cash book
+  — `frontend/src/local/reportCenterOffline.js:17-24`, `dashboardSnapshot.js:58-69`).
+- A pulled entity type the device does not know is recorded in `local_unapplied_changes` and
+  shown to nobody (`src-tauri/migrations/sqlite/022_customer_order_sync.sql:61-74`). **So a
+  ledger built server-side is invisible offline unless a local mirror is built for it.**
+- `local_customer_ledger_entries` (`004_offline_sale_edit_cancel.sql:23-45`) is a real
+  double-entry-shaped table with `debit_amount`, `credit_amount`, `balance_delta` — written by
+  exactly one path (`src-tauri/src/local_db.rs:6403-6410`, the sale-*edit* path only) and read
+  by nothing in the repo. It is inert.
+
+---
+
+## 2. What the spec asks for that does not exist at all
+
+Chart of accounts · account groups · journal entries · journal entry lines · general ledger ·
+trial balance · accounting periods · period locking · posting status · voucher register ·
+reversal/adjustment entries · financial year · opening-balance carry-forward · cash flow
+statement · bank reconciliation · UPI/card clearing accounts and settlement · petty cash ·
+multiple cash drawers · cash drawer session / counted cash / shortage · owner capital ·
+owner drawings · loans · fixed assets · depreciation · GST / tax codes / input credit /
+output liability · expense approval workflow · recurring expenses · supplier debit notes ·
+customer advances as a tracked liability · stock ageing · drill-down from a statement line to
+its journal · financial audit log.
+
+Nothing in that list is partly built. The day book's "Owner Capital" and "Drawings" labels are
+dead code.
+
+---
+
+## 3. Defects the audit found (these are the reason for the work, not a side quest)
+
+Ordered by what they cost the shop. Each is a source claim with a citation.
+
+**A. Figures that disagree with each other**
+
+1. **Four different net-profit definitions.** Per-bill `sales.profit`
+   (`backend/server.js:29957`) excludes `other_charges_amount`; dashboard net profit
+   (`:6169`) = gross profit − expenses − waste with **no return netting and no rebate**;
+   `/reports/summary` `dayToDayReport.net_profit` (`:24228`) nets the return *margin*; the P&L
+   (`:5180`) nets return revenue and return cost separately and subtracts the period's supplier
+   rebate. The dashboard and the P&L cannot agree on any day with other charges, returns or a
+   rebate.
+2. **`other_charges_amount` is inside `sales.total_amount` but outside `sales.profit`**
+   (`backend/server.js:29954` vs `:29957`). P&L gross profit therefore exceeds dashboard gross
+   profit by the period's POS other-charges total, with no cost against it.
+3. **Supplier payment rebate is subtracted from COGS wholesale** for the period
+   (`backend/server.js:5226`, `:24528`) regardless of whether the related goods were sold, so a
+   rebate on unsold stock inflates that period's gross profit. The code admits the asymmetry
+   (`:5158`).
+4. **Two "purchases per day" figures in one payload disagree**: the cash book, purchase report,
+   supplier summary and supplier ledger all require `purchase_bill_status = 'BILL_COMPLETED'`
+   (`:5399`, `:23787`, `:4740`, `:23466`), but `/reports/summary`'s `purchases_by_day`
+   (`:24148-24152`) does not and includes pending bills.
+5. **`/accounts/outstanding` total payable includes `accounts.opening_balance` rows**
+   (`:19871-19878`) that `getBalanceSheetSnapshot.supplierPayable` never sees. Accounts and
+   the balance sheet disagree whenever a non-customer/supplier party carries an opening balance.
+6. **FROST does not exclude cancelled waste** in three queries
+   (`backend/aiBusinessAssistantService.js:1043-1050`, `:1419-1428`, `:1525-1530`) while every
+   reporting route does; and `:1534` filters `purchase_status IN ('BILL_PENDING','PENDING')`,
+   values that live in `purchase_bill_status`, so that CTE matches nothing.
+7. **`sale_status` predicate style is split** — bare `sale_status <> 'CANCELLED'` (NULL-unsafe,
+   excludes a NULL row) at `:5217`, `:5356`, `:5890`, `:24514` and elsewhere, versus
+   `COALESCE(sale_status,'COMPLETED') <> 'CANCELLED'` (includes it) at `:5805`, `:15959`.
+   The backfill that removes NULLs lives in the startup bootstrap, which is hard-off on hosted.
+   Whether any NULL rows exist on the cloud could not be determined from source.
+
+**B. Things the books cannot represent**
+
+8. **A sale return has no money leg.** `createSaleReturnHandler` writes `sale_returns`,
+   `sale_return_items` and the stock restoration, and nothing else — no customer-ledger row, no
+   payment reversal, no cash-out record (verified by enumerating every
+   `insertCustomerLedgerEntry` call site: `13329`, `13642`, `13650`, `13659`, `13739`, `30148`,
+   `31738`, `31746`, `31755`, `31868` — none is in the return path). The refund exists only as
+   an amount on the return header, and the cash book picks it up by reading `sale_returns`
+   directly (`:5455`).
+9. **`sale_returns` has no status column at all** (DDL `backend/server.js:3139-3154`) and is
+   never filtered anywhere. A return recorded in error cannot be cancelled; only editing data
+   fixes it, which CLAUDE.md forbids.
+10. **No capital, drawings, loans, deposits or petty cash exist.** Money the owner puts in or
+    takes out is invisible, which is exactly why `ownerCapital` has to be a plug.
+11. **UPI and card collections are treated as cash/bank at collection time.**
+    `cashBookModeGroup` (`:5267`) maps the bank payment modes straight to BANK; there is no
+    clearing account, no settlement event, no gateway charge. Collected and settled cannot be
+    shown separately, as §9 of the spec requires.
+12. **The balance sheet's inventory is not as-at.** It multiplies **live** `remaining_qty` by
+    cost while filtering lots on `created_at::date <= $1` (`:5204`, drill-down `:23011`), so an
+    as-at-last-month sheet values last month's lots at today's quantities beside a correctly
+    period-bounded P&L.
+
+**C. Integrity and control**
+
+13. **No accounting period, no period lock, and past figures are restatable.**
+    `recalculateSalesForBatch` (`:26179`) rewrites `sales.total_cost`, `sales.profit` and
+    `profit_status` on already-saved bills when a pending purchase bill is completed; purchase
+    edits re-run `buildPurchaseFinancials` (`:27645`, `:28626`) and rewrite
+    `effective_cost_per_unit` on lots already sold from. Yesterday's profit can change today
+    with nothing recording that it did.
+14. **No idempotency on money routes that are not v3.** `beginV3BusinessOperation` returns
+    `null` when there is no v3 operational context (`:14983`), so these have **no duplicate
+    protection of any kind**: `POST /purchase` (`:26416`), `POST /expenses` (`:24796`) + edit +
+    cancel, `POST /customer-payments` (`:22373`), `POST /supplier-payments` (`:25005`) + edit +
+    cancel, `POST /accounts/payments` (`:21593`) + edit + cancel, `POST /contra-entries`
+    (`:22893`), party set-off (`:21290`), opening-balance writes (`:20624`, `:20754`), and the
+    packing adjustment and transfer routes (`:12090`, `:12094`). `packing_movements` has no
+    `client_ref` at all (`:2630-2662`).
+15. **Several money writes run with no transaction**: a general supplier payment
+    (`:19996`, one bare `pool.query`), a customer receipt (`:22393`), an expense create
+    (`:24818`), `POST /api/v3/supplier-bills` (`operationalV3.js:1286`) and
+    `POST /api/v3/payment-allocations` (`:1321-1352`, read-then-insert on two statements).
+16. **No audit row on create** for supplier payments, customer receipts, expenses, contra
+    entries, party set-offs, legacy `POST /purchase`, sale returns, or opening-balance edits.
+    Audit rows appear only on edit and cancel. Opening-balance edits leave no trace whatsoever.
+17. **`getSupplierOpenBills` reads partly outside its caller's transaction** — it calls
+    `getSupplierSummaryRows` with no `db`, which defaults to `pool` (`:4696`, `:19948`), so the
+    "general payments already covering this bill" figure that gates a supplier payment is read
+    on a different connection, outside the `FOR UPDATE` locks.
+18. **Packing bookkeeping is allowed to drift from bills by design.** `contained()`
+    (`backend/froozPack.js:1720-1745`) swallows every error and rolls back only to its
+    savepoint, so a bill still commits when its packing consumption fails.
+    `packing_stock` has no `>= 0` check and `recordPackingAdjustment` applies a signed delta
+    with no lock and no floor (`:1493`).
+19. **Sale edit and cancel destroy relational history.** Edit deletes and rewrites
+    `sale_items`, `sale_batch_allocations`, `sale_payments`, `sale_charges`
+    (`backend/server.js:31644-31648`); cancel deletes `sale_batch_allocations` outright
+    (`:31845`). The prior state survives only as JSON in `sale_audit_trail.old_value`.
+20. **Money arithmetic happens in JavaScript doubles before every insert.** `roundCurrency`
+    (`:725`) is `Math.round((v + Number.EPSILON) * 100) / 100`; totals, shares, cost-per-unit
+    divisions and the paid-vs-total comparison (with a one-paisa float tolerance, `:29970`) are
+    all double math on the way to a `NUMERIC` column. `frostAccounts.js` is the only module
+    using integer paise, i.e. a different rounding regime from every report.
+21. **`sync_change_log` has no retention or pruning** anywhere in `backend/server.js`; it grows
+    one JSONB row per published change.
+
+None of these require the accounting engine to fix. Several are small, and fixing them first
+makes the ledger's reconciliation meaningful — see Phase 2a below.
+
+---
+
+## 4. The design
+
+### 4.1 Principle: post, don't replace
+
+The operational modules stay exactly as they are. POS, purchases, payments, expenses, waste,
+returns and transfers keep writing the same rows in the same order inside the same
+transactions. The engine adds a **posting step inside each of those existing transactions**
+that writes a balanced journal entry referencing the document. Nothing is recomputed from the
+ledger until the ledger has been proven to tie (§6).
+
+This is the only approach compatible with the hard boundaries: it never rewrites historical
+business data, it cannot half-apply (the posting shares the document's transaction), and if it
+is switched off the product behaves exactly as it does today.
+
+### 4.2 Tables (cloud, Postgres)
+
+Names are chosen to avoid the existing `accounts` table, which is parties.
+
+| Table | Purpose | Notes |
+|---|---|---|
+| `ledger_account_groups` | Assets / Liabilities / Equity / Income / Direct Costs / Operating Expenses / Inventory Losses, with parent for hierarchy | seeded, `system_locked` flag |
+| `ledger_accounts` | the chart of accounts: code, name, group, normal side, `system_key`, `active`, `company_id` | `system_key` is how code finds "Cash in Hand" without hardcoding an id; a system account cannot be deleted or reclassified once posted against |
+| `journal_entries` | voucher header: `voucher_no`, `voucher_type`, `transaction_date`, `posting_date`, `accounting_period_id`, `source_module`, `source_ref`, `status`, `reversal_of_entry_id`, `company_id`, `branch_id`, `operational_location_id`, `created_by`, `idempotency_key` | `UNIQUE (source_module, source_ref, source_event)` is the duplicate-posting guard |
+| `journal_entry_lines` | `entry_id`, `line_no`, `ledger_account_id`, `debit_paise BIGINT`, `credit_paise BIGINT`, `party_type`, `party_id`, `product_id`, `inventory_batch_id`, `narration` | exactly one of debit/credit non-zero per line |
+| `accounting_periods` | financial year + period, `status` OPEN / CLOSED / LOCKED, `closed_by`, `closed_at` | a posting into a non-OPEN period is refused |
+| `accounting_settings` | one row per company: costing method, waste presentation policy, which clearing accounts are in use, whether GST is on | every policy the spec calls configurable lives here, never in code |
+| `financial_audit_log` | who posted, reversed, reopened, or changed a system account | |
+
+Later phases add `tax_codes`, `tax_transactions`, `fixed_assets`, `depreciation_entries`,
+`cash_drawers`, `cash_sessions`, `cash_reconciliations`, `bank_accounts`,
+`bank_reconciliations`, `expense_categories`.
+
+**Money in the ledger is stored as `BIGINT` paise, not `NUMERIC`.** Reason: the defect in §3.20
+is JavaScript double arithmetic, not column type. Integer paise in the column forces the
+posting code to be integer too, makes `SUM(debit) = SUM(credit)` an exact test rather than a
+tolerance, and is already the precedent in this repo (`deliveries.quoted_paise`,
+`frostAccounts.js`). Display converts at the boundary.
+
+**Balance is enforced in the database, not only in tests**: a deferred constraint trigger on
+`journal_entries` that refuses a COMMIT where `SUM(debit_paise) <> SUM(credit_paise)` for the
+entry. A `DROP TRIGGER IF EXISTS` precedes it so the migration replays
+(`backend/cloudMigrationCoverage.test.js:95-127` requires that).
+
+### 4.3 Indexes the ledger needs — and the ones the shop needs anyway
+
+New: `journal_entry_lines (ledger_account_id, entry_id)`; `journal_entries (company_id,
+branch_id, transaction_date, id)`; `journal_entries (source_module, source_ref)`;
+`journal_entry_lines (party_type, party_id)` partial.
+
+Also, because §1.4 found `sales` and `purchases` have no date or location index at all, and a
+dual-run doubles the reporting load: `sales (branch_id, sale_date, id)`,
+`purchases (branch_id, purchase_date, id)`, `expenses (branch_id, expense_date, id)`,
+`sale_payments (branch_id, payment_time)`. These are a one-line win independent of this track
+and should ship in Phase 2a.
+
+### 4.4 Posting map (one row per event — the full version with amounts belongs in Phase 3)
+
+| Event | Dr | Cr |
+|---|---|---|
+| Credit purchase | Inventory (landed) | Supplier Payable |
+| Cash/bank purchase | Inventory (landed) | Cash / Bank |
+| Supplier payment | Supplier Payable | Cash / Bank; rebate → Purchase Rebate Received |
+| Purchase return | Supplier Payable | Inventory |
+| Cash sale | Cash | Sales (by income account per POS section) |
+| UPI / card sale | UPI Clearing / Card Clearing | Sales |
+| Credit sale | Customer Receivable | Sales |
+| Sale, cost leg | Cost of Goods Sold | Inventory |
+| POS other charges | the payment account | Other Operating Income |
+| Customer receipt | Cash / Bank | Customer Receivable |
+| Sale return | Sales Returns | Customer Receivable / Cash; plus Inventory Dr / COGS Cr for stock restored |
+| Expense (paid) | the expense account | Cash / Bank |
+| Expense (unpaid) | the expense account | Outstanding Expenses |
+| Waste | Wastage by reason | Inventory |
+| Cash → bank | Bank | Cash |
+| UPI settlement | Bank + Gateway Charges | UPI Clearing |
+| Capital introduced | Cash / Bank | Owner's Capital |
+| Drawings | Owner's Drawings | Cash / Bank |
+| Loan received / repaid | Bank / Loan Liability + Interest Expense | Loan Liability / Bank |
+| Location transfer | Inventory (destination) | Inventory (source) — same account, different location dimension, so no company-level revenue |
+| Opening balances | per the opening journal, one entry per party and account | |
+
+Costing stays **per-lot FIFO on landed cost** (§1.3). `accounting_settings.costing_method`
+records it so a change is a configuration with a date, not a code edit.
+
+Waste presentation: the P&L already shows waste as its own line below gross profit and does not
+double count it (§1.2). Keep that, and record it in `accounting_settings.waste_presentation` so
+the choice is explicit.
+
+### 4.5 Offline
+
+**The ledger is cloud-only. Devices never post journals.** POS, purchase intents and sale
+edit/cancel keep working offline exactly as they do now; when their operations reach the cloud
+through `/api/sync/push`, the cloud posts the journal at the moment it accepts the document.
+The sync `operation_id` is carried into the journal entry's `idempotency_key`, so a replayed
+push posts once — which is the same guarantee the shop already relies on for the sale itself.
+
+No SQLite migration is needed for Phases 2–5. `local_customer_ledger_entries` stays inert; it
+is not part of this design, and §3's note about it is recorded so a future session does not
+mistake it for a foundation.
+
+Accounting reports stay in the server-only set (`frontend/src/local/reportCenterOffline.js:26`)
+and show the existing "Not available offline" note rather than zeros. A local mirror of the
+ledger is explicitly **out of scope** and would be its own phase.
+
+### 4.6 UI
+
+Nothing changes for a cashier. No journal, debit, credit or voucher word appears on any counter
+screen. The accounting screens go behind a new permission key `accounting` (default: Owner and
+Admin only), following `frontend/src/local/rolePermissions.js:99-122`. Figures follow the
+error-vs-zero pattern of `resolveInventoryPresentation`
+(`frontend/src/local/stockInventory.js:267-374`) — "Unavailable", never `0`. Reports render as
+standard `content-card` + `SummaryMetric` + `<table>` with `data-report-line` on statement rows,
+which gets Excel, PDF and print for free from `reportPdf.js` / `reportXlsx.js`. Text sizes
+Large and Extra Large are swept before any UI PR.
+
+---
+
+## 5. Phases
+
+Each phase is one or more PRs, each with its own gate run on the integrated tree, and each
+leaving the product shippable if the next phase never happens.
+
+- **Phase 1 — Audit.** This document. **Done.**
+- **Phase 2a — Fix the figures first (no new tables).** The disagreements in §3.A and the
+  missing idempotency, transactions and audit rows in §3.C. One shared helper for the P&L
+  totals so the two copies cannot drift; one predicate style for `sale_status`; the four
+  missing indexes. No cloud migration except the indexes. This phase is worth shipping on its
+  own merit and makes the Phase 6 reconciliation honest.
+- **Phase 2b — Accounting foundation.** The seven tables, the balance trigger, the seeded chart
+  of accounts, the period model, the posting function, and a posting-engine test suite. Nothing
+  posts yet. Cloud migration **037**.
+- **Phase 3 — Transaction integration.** Post from each existing write path, behind a
+  per-company switch in `accounting_settings`, inside the document's own transaction. Sale,
+  purchase, payment, receipt, expense, waste, return, contra, transfer, set-off. Plus the
+  missing documents the ledger needs to exist at all: capital, drawings, loans, deposits.
+- **Phase 4 — Inventory accounting.** Reconcile the inventory control account against
+  `inventory_batches` valuation; landed cost into the ledger; transfers as a location dimension,
+  not a sale.
+- **Phase 5 — Statements from the ledger.** Trial balance, GL, and a ledger-sourced P&L,
+  balance sheet and cash flow statement **shown beside** the existing reports, not replacing
+  them, until they tie.
+- **Phase 6 — Backfill and cutover.** §6.
+- **Phase 7 — Advanced.** Clearing accounts and settlement, cash drawer sessions and counted
+  cash, bank reconciliation, GST, fixed assets and depreciation, period closing, the
+  correction/reversal workflow of spec §31.
+- **Phase 8 — Multi-location and production readiness.** Location-wise and consolidated
+  statements, the permission matrix, the acceptance tests of spec §28, performance under a
+  year of data.
+
+GST is Phase 7 and stays configurable: rates, exemptions and eligibility live in `tax_codes`
+and `accounting_settings`, versioned so historical transactions keep their original treatment.
+**No GST rate or exemption is hardcoded and nothing in this track claims a tax position; the
+configuration must be validated by a qualified Indian tax professional before it is switched
+on.**
+
+---
+
+## 6. Migration, backfill and rollback
+
+### 6.1 Schema migration
+
+Two edits per table or column, per CLAUDE.md and
+`backend/cloudSchemaCoverage.test.js`: the declaration in `initializeDatabase()`
+(`backend/server.js:2015`) **and** a migration under `backend/migrations/cloud/` registered in
+the ordered `migrationFiles` array in `scripts/run-cloud-migrations.js:26-188`. The migration
+must carry the identical `CREATE TABLE`, every index name the bootstrap creates on that table,
+and every `ALTER ... ADD COLUMN` the bootstrap performs. `backend/cloudSchemaBaseline.js` is
+**not** touched — its counts are pinned at 82 tables and 255 columns and adding to it fails the
+suite. Next number: **037**.
+
+Every file is replayed inside one `BEGIN` on every run, so each must be re-runnable:
+`CREATE ... IF NOT EXISTS`, and a `DROP ... IF EXISTS` before any trigger or constraint.
+
+Applying is the maintainer's step, never the merge's:
+`node scripts/run-cloud-migrations.js` is a dry run that executes everything and rolls back;
+`--apply` commits. Take the connection string from Render → froozerp-cloud → Environment, with
+`DATABASE_PUBLIC_URL` preferred, and run `npm --prefix backend install` first.
+
+### 6.2 Backfill
+
+The ledger must be able to state history, and history cannot be invented. The plan:
+
+1. `scripts/accounting/replay-ledger.mjs`, dry-run by default, reads every non-cancelled
+   document in date order and posts the journal entries the posting map would have produced,
+   into a **separate batch** marked `source_module` + `backfill_batch_id`.
+2. It produces a reconciliation report: ledger trial balance vs today's P&L, balance sheet,
+   cash book, customer outstanding and supplier outstanding, for every month in range, with
+   every difference itemised down to the document.
+3. Known differences that the backfill **cannot** close, and must report rather than paper over:
+   - the `ownerCapital` plug has no document behind it, so opening equity must be entered by
+     the owner as an opening journal — the backfill records the gap, it does not invent capital;
+   - sale returns with no money leg (§3.8) cannot be allocated between cash refund and customer
+     credit from the data alone;
+   - restated bills (§3.13) mean a historical month's COGS may already differ from what that
+     month's report once showed.
+4. **No historical operational row is modified, ever.** The backfill only inserts journal rows.
+5. The cutover from computed reports to ledger reports happens per statement, only after its
+   reconciliation is clean for the whole period, and only with the owner's go-ahead.
+
+### 6.3 Rollback
+
+- Cloud migrations are forward-only and have no down scripts; the whole list runs in one
+  transaction so there is no half-applied state. Recovery from a committed-but-wrong migration
+  is **restore from the backup taken beforehand**, so a Neon branch of production plus
+  `node scripts/cloud/backup-cloud.mjs` is a precondition of every `--apply` in this track.
+- Posting is switchable: `accounting_settings.posting_enabled = false` stops new journals, and
+  the product falls back to exactly today's behaviour because nothing reads the ledger until
+  Phase 5 and nothing depends on it until the owner's cutover.
+- A wrong journal is corrected by a **reversal entry** referencing the original, never by an
+  edit or a delete. Posted entries are immutable; `financial_audit_log` records who reversed
+  what and why. There is no hard delete of a posted row.
+- The backfill batch is identified by `backfill_batch_id`, so an unsatisfactory backfill is
+  removed by deleting that batch and nothing else — the only deletion this track permits, and
+  only of rows it created itself, before any cutover.
+
+---
+
+## 7. Decisions that are the owner's, not ours
+
+1. **Phase order.** Phase 2a (fix the disagreeing figures, ~1 PR, visible benefit immediately)
+   before Phase 2b (the ledger foundation, no visible benefit until Phase 5), or straight to
+   the foundation.
+2. **Opening equity.** The balance sheet's "owner capital" is a plug today. To state a real
+   balance sheet, the owner has to enter what he actually put into the business as an opening
+   journal. Nobody else can supply that figure.
+3. **GST.** Whether to switch the tax module on at all, and the professional who validates the
+   configuration before it is.
+4. **Cash drawer counting.** Whether staff will actually count and enter closing cash daily —
+   without it, cash shortage and surplus cannot be reported however good the ledger is.
+
+---
+
+## 8. Risks
+
+- **Scale of the ask.** The spec is eight phases of work on a 32.5k-line server file and a
+  37.7k-line component. Nothing here should be read as a promise to land it in one pass.
+- **Performance.** Journal lines are the highest-fan-out table the schema will have. With
+  `sales` currently carrying no date index, Phase 2a's indexes are a precondition, not a nicety.
+- **Reconciliation may expose that historical figures were wrong.** That is the point, and it
+  will still be uncomfortable; §6.2.3 says which differences to expect so they are not a
+  surprise.
+- **PR CI runs only Windows `cargo check` and the Android APK.** Every other gate number in this
+  track is run locally by the lead and reported as ours.
+
+---
+
+## 9. Gate status for this PR
+
+Documentation only — no source file, schema, migration or test changed, so lint, build,
+`backend:check`, both test suites and `cargo check` are unaffected by it and were not re-run
+for a markdown addition. Every code gate will be run and reported on the integrated tree for
+each PR from Phase 2a onward.
