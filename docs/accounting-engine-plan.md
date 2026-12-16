@@ -1,6 +1,9 @@
 # Accounting & Financial Management Engine — Phase 1: audit, plan, migration strategy
 
-Status: **Phase 1 complete (audit + plan only). No code or schema has changed.**
+Status: **Phase 1 complete** (audit + plan, PR #110). **Phase 2a complete** (one definition of
+profit, PR #111). **Defects 2 and 3 complete** (sale-return cancel, PR #112; capital, drawings,
+loans and deposits, PR #113). **Phase 2b complete** (accounting foundation: the tables, the chart,
+the period model and the posting engine — nothing posts yet). Next: Phase 3.
 Date: 16 December 2026.
 Scope of this document: the whole-codebase audit required before anything is built, the gap
 list it produced, the design the engine should take, the phase order, and the migration and
@@ -397,7 +400,9 @@ leaving the product shippable if the next phase never happens.
   own merit and makes the Phase 6 reconciliation honest.
 - **Phase 2b — Accounting foundation.** The seven tables, the balance trigger, the seeded chart
   of accounts, the period model, the posting function, and a posting-engine test suite. Nothing
-  posts yet. Cloud migration **037**.
+  posts yet. Cloud migration **040** (037 went to the Phase 2a indexes, 038 to the sale-return
+  cancel and 039 to the capital entries). The ledger table is `ledger_accounts`, not `accounts`:
+  `accounts` is a table of parties and always has been.
 - **Phase 3 — Transaction integration.** Post from each existing write path, behind a
   per-company switch in `accounting_settings`, inside the document's own transaction. Sale,
   purchase, payment, receipt, expense, waste, return, contra, transfer, set-off. Plus the
