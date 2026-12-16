@@ -205,13 +205,146 @@ const customerReceiptEntryLines = ({ amount, paymentMode, customerId = null } = 
   };
 };
 
+/**
+ * A purchase bill: stock in at landed cost, against the supplier and whatever was paid at once.
+ *
+ * Inventory is valued at **net payable** -- goods plus mandi tax, freight, labour and crates, less
+ * the rebate -- which is the same landed cost `inventory_batches.effective_cost_per_unit` already
+ * carries, so the control account and the lots cannot disagree. The rebate taken at bill time is
+ * therefore NOT income here: it reduced what the stock cost. The rebate earned by paying early is
+ * a different thing and posts as income on the payment, which is also how the P&L already treats
+ * the two (PR #111).
+ *
+ * An arrival whose bill has not come has no supplier liability yet and no priced cost, so it posts
+ * nothing at all -- not a guess at a provisional value that the completion would then have to
+ * restate.
+ */
+const purchaseEntryLines = ({
+  netPayable,
+  paidAmount = 0,
+  supplierId = null,
+  paymentMode = null,
+} = {}) => {
+  const netPaise = toPaise(netPayable);
+  if (!Number.isInteger(netPaise) || netPaise < 0) {
+    return { error: "This purchase bill has no net payable the ledger can post." };
+  }
+  if (netPaise === 0) return { lines: [] };
+
+  const paidPaise = Math.max(0, toPaise(paidAmount) || 0);
+  if (paidPaise > netPaise) {
+    return { error: "This purchase bill was paid more than it is worth." };
+  }
+  const owedPaise = netPaise - paidPaise;
+
+  const party = supplierId ? { party_type: "SUPPLIER", party_id: supplierId } : {};
+  const lines = [debit("INVENTORY", netPaise)];
+  if (owedPaise > 0) lines.push(credit("SUPPLIER_PAYABLE", owedPaise, party));
+  if (paidPaise > 0) {
+    const account = paymentAccountFor(paymentMode) || "CASH_IN_HAND";
+    if (account === "CUSTOMER_RECEIVABLE") {
+      return { error: `This purchase was paid in a way the ledger cannot place: ${paymentMode}.` };
+    }
+    lines.push(credit(account, paidPaise));
+  }
+  return { lines };
+};
+
+/**
+ * A payment to a supplier: the payable goes down, money leaves, and a rebate earned by paying
+ * early is income -- the only part of the payment that is not a movement of money.
+ */
+const supplierPaymentEntryLines = ({
+  amount,
+  rebateAmount = 0,
+  paymentMode,
+  supplierId = null,
+} = {}) => {
+  const paidPaise = toPaise(amount);
+  if (!Number.isInteger(paidPaise) || paidPaise < 0) {
+    return { error: "This payment has no amount the ledger can post." };
+  }
+  const rebatePaise = Math.max(0, toPaise(rebateAmount) || 0);
+  if (paidPaise + rebatePaise === 0) return { lines: [] };
+
+  const account = paymentAccountFor(paymentMode) || "CASH_IN_HAND";
+  if (account === "CUSTOMER_RECEIVABLE") {
+    return { error: `This payment was made in a way the ledger cannot place: ${paymentMode}.` };
+  }
+  const party = supplierId ? { party_type: "SUPPLIER", party_id: supplierId } : {};
+  const lines = [debit("SUPPLIER_PAYABLE", paidPaise + rebatePaise, party)];
+  if (paidPaise > 0) lines.push(credit(account, paidPaise));
+  if (rebatePaise > 0) lines.push(credit("PURCHASE_REBATE_RECEIVED", rebatePaise));
+  return { lines };
+};
+
+/** Waste: stock that left the lot and earned nothing, at what it cost. */
+const wasteEntryLines = ({ costAmount } = {}) => {
+  const paise = toPaise(costAmount);
+  if (!Number.isInteger(paise) || paise < 0) {
+    return { error: "This waste entry has no cost the ledger can post." };
+  }
+  if (paise === 0) return { lines: [] };
+  return { lines: [debit("WASTAGE", paise), credit("INVENTORY", paise)] };
+};
+
+/**
+ * Capital, drawings, loans and deposits -- the six documents `capitalEntries.js` defines.
+ *
+ * Only a loan repayment may carry interest, and only the interest is a cost: the principal is a
+ * liability coming down, not money the shop has lost. That is the same split the one net-profit
+ * formula already makes (PR #113), and the two must stay in step.
+ */
+const CAPITAL_ENTRY_POSTINGS = Object.freeze({
+  CAPITAL_IN: { money: "IN", other: "OWNER_CAPITAL" },
+  DRAWINGS: { money: "OUT", other: "OWNER_DRAWINGS" },
+  LOAN_RECEIVED: { money: "IN", other: "LOANS_PAYABLE" },
+  LOAN_REPAID: { money: "OUT", other: "LOANS_PAYABLE" },
+  DEPOSIT_PAID: { money: "OUT", other: "DEPOSITS_RECEIVABLE" },
+  DEPOSIT_REFUNDED: { money: "IN", other: "DEPOSITS_RECEIVABLE" },
+});
+
+const capitalEntryLines = ({ entryType, amount, interestAmount = 0, paymentMode } = {}) => {
+  const posting = CAPITAL_ENTRY_POSTINGS[String(entryType || "").trim().toUpperCase()];
+  if (!posting) {
+    return { error: `The ledger does not know the entry type ${entryType || "(blank)"}.` };
+  }
+  const principalPaise = Math.max(0, toPaise(amount) || 0);
+  const interestPaise = Math.max(0, toPaise(interestAmount) || 0);
+  if (interestPaise > 0 && entryType !== "LOAN_REPAID") {
+    return { error: "Only a loan repayment can carry interest." };
+  }
+  if (principalPaise + interestPaise === 0) return { lines: [] };
+
+  const account = paymentAccountFor(paymentMode) || "CASH_IN_HAND";
+  if (account === "CUSTOMER_RECEIVABLE") {
+    return { error: `This entry was taken in a way the ledger cannot place: ${paymentMode}.` };
+  }
+  const moneyPaise = principalPaise + interestPaise;
+  const lines = [];
+  if (posting.money === "IN") {
+    lines.push(debit(account, moneyPaise));
+    lines.push(credit(posting.other, principalPaise));
+  } else {
+    lines.push(debit(posting.other, principalPaise));
+    if (interestPaise > 0) lines.push(debit("INTEREST_EXPENSE", interestPaise));
+    lines.push(credit(account, moneyPaise));
+  }
+  return { lines: lines.filter((line) => (line.debit_paise || 0) + (line.credit_paise || 0) > 0) };
+};
+
 module.exports = {
+  CAPITAL_ENTRY_POSTINGS,
   PAYMENT_MODE_ACCOUNTS,
   REFUND_TYPE_ACCOUNTS,
+  capitalEntryLines,
   customerReceiptEntryLines,
   paymentAccountFor,
+  purchaseEntryLines,
   refundAccountFor,
   saleEntryLines,
   salePaymentLegs,
   saleReturnEntryLines,
+  supplierPaymentEntryLines,
+  wasteEntryLines,
 };

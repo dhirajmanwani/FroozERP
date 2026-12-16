@@ -19,17 +19,24 @@ const { readFileSync } = require("node:fs");
 const path = require("node:path");
 
 const {
+  capitalEntryLines,
   customerReceiptEntryLines,
   paymentAccountFor,
+  purchaseEntryLines,
   refundAccountFor,
   saleEntryLines,
   saleReturnEntryLines,
+  supplierPaymentEntryLines,
+  wasteEntryLines,
 } = require("./ledgerPostingMap");
 const {
   LEDGER_POSTING_FAILED,
   isPostingEnabled,
   postDocumentEntry,
+  postPurchaseBillRestated,
+  postPurchaseEntry,
   postSaleEntry,
+  reversePurchaseEntry,
   reverseSaleEntry,
 } = require("./ledgerDocumentPosting");
 
@@ -432,10 +439,212 @@ test("a bill written before the ledger was switched on has nothing to reverse, a
   });
 });
 
+test("a credit purchase bill: stock in at landed cost, the supplier is owed", () => {
+  const { lines } = purchaseEntryLines({ netPayable: "1000.00", paidAmount: 0, supplierId: 3 });
+  assertBalanced(lines);
+  assert.deepEqual(byAccount(lines), { INVENTORY: 100000, SUPPLIER_PAYABLE: -100000 });
+  const payable = lines.find((line) => line.account === "SUPPLIER_PAYABLE");
+  assert.equal(payable.party_id, 3, "the payable names whose it is");
+});
+
+test("a part-paid purchase bill splits between the supplier and the drawer", () => {
+  const { lines } = purchaseEntryLines({
+    netPayable: "1000.00",
+    paidAmount: "400.00",
+    paymentMode: "CASH",
+    supplierId: 3,
+  });
+  assertBalanced(lines);
+  assert.deepEqual(byAccount(lines), {
+    INVENTORY: 100000,
+    SUPPLIER_PAYABLE: -60000,
+    CASH_IN_HAND: -40000,
+  });
+  // Inventory is the bill's net payable, which is what the lots carry as landed cost. The rebate
+  // taken at bill time reduced that cost; it is not income here.
+  const rebated = purchaseEntryLines({ netPayable: "980.00", paidAmount: 0, supplierId: 3 });
+  assert.deepEqual(byAccount(rebated.lines), { INVENTORY: 98000, SUPPLIER_PAYABLE: -98000 });
+});
+
+test("an arrival with no bill posts nothing, and an overpaid bill is refused", () => {
+  assert.deepEqual(purchaseEntryLines({ netPayable: 0 }).lines, [], "an arrival has no money yet");
+  assert.match(
+    purchaseEntryLines({ netPayable: "100.00", paidAmount: "200.00" }).error,
+    /paid more than it is worth/
+  );
+  assert.match(purchaseEntryLines({ netPayable: "abc" }).error, /no net payable/);
+});
+
+test("a supplier payment: the payable goes down, and an early-payment rebate is income", () => {
+  const { lines } = supplierPaymentEntryLines({
+    amount: "980.00",
+    rebateAmount: "20.00",
+    paymentMode: "CASH",
+    supplierId: 3,
+  });
+  assertBalanced(lines);
+  assert.deepEqual(byAccount(lines), {
+    SUPPLIER_PAYABLE: 100000,
+    CASH_IN_HAND: -98000,
+    PURCHASE_REBATE_RECEIVED: -2000,
+  });
+  assert.deepEqual(supplierPaymentEntryLines({ amount: 0, rebateAmount: 0, paymentMode: "CASH" }).lines, []);
+});
+
+test("waste is stock that left the lot and earned nothing, at what it cost", () => {
+  const { lines } = wasteEntryLines({ costAmount: "90.00" });
+  assertBalanced(lines);
+  assert.deepEqual(byAccount(lines), { WASTAGE: 9000, INVENTORY: -9000 });
+  assert.deepEqual(wasteEntryLines({ costAmount: 0 }).lines, []);
+  assert.match(wasteEntryLines({ costAmount: "x" }).error, /no cost/);
+});
+
+test("capital, drawings, loans and deposits each post the way the balance sheet shows them", () => {
+  const cases = [
+    ["CAPITAL_IN", { CASH_IN_HAND: 100000, OWNER_CAPITAL: -100000 }],
+    ["DRAWINGS", { OWNER_DRAWINGS: 100000, CASH_IN_HAND: -100000 }],
+    ["LOAN_RECEIVED", { CASH_IN_HAND: 100000, LOANS_PAYABLE: -100000 }],
+    ["DEPOSIT_PAID", { DEPOSITS_RECEIVABLE: 100000, CASH_IN_HAND: -100000 }],
+    ["DEPOSIT_REFUNDED", { CASH_IN_HAND: 100000, DEPOSITS_RECEIVABLE: -100000 }],
+  ];
+  for (const [entryType, expected] of cases) {
+    const { lines, error } = capitalEntryLines({ entryType, amount: "1000.00", paymentMode: "CASH" });
+    assert.equal(error, undefined, `${entryType}: ${error}`);
+    assertBalanced(lines);
+    assert.deepEqual(byAccount(lines), expected, entryType);
+  }
+});
+
+test("only a loan repayment carries interest, and only the interest is a cost", () => {
+  const { lines } = capitalEntryLines({
+    entryType: "LOAN_REPAID",
+    amount: "1000.00",
+    interestAmount: "40.00",
+    paymentMode: "BANK_TRANSFER",
+  });
+  assertBalanced(lines);
+  assert.deepEqual(byAccount(lines), {
+    LOANS_PAYABLE: 100000,
+    INTEREST_EXPENSE: 4000,
+    BANK: -104000,
+  });
+  assert.match(
+    capitalEntryLines({ entryType: "CAPITAL_IN", amount: "100", interestAmount: "5" }).error,
+    /Only a loan repayment/
+  );
+  assert.match(capitalEntryLines({ entryType: "GIFT", amount: "100" }).error, /does not know/);
+});
+
+test("a bill received posts the arrival for the first time, and a join counts the day once", async () => {
+  await withLedger(async (db) => {
+    await enablePosting(db);
+    const context = { companyId: COMPANY, branchId: 1, transactionDate: DAY, createdBy: 1 };
+
+    // Two bills of the day, each posted when its bill came.
+    for (const id of [21, 22]) {
+      const posted = await inTransaction(db, () =>
+        postPurchaseEntry(db, {
+          purchase: { id, net_payable: "500.00", paid_amount: 0, supplier_id: 3 },
+          context,
+        })
+      );
+      assert.equal(posted.posted, true);
+    }
+    // Then the day is joined: 22 is absorbed into 21, whose total becomes the day's.
+    const joined = await inTransaction(db, () => postPurchaseBillRestated(db, {
+      purchase: { id: 21, net_payable: "1000.00", paid_amount: 0, supplier_id: 3 },
+      absorbedIds: [22],
+      reason: "day joined",
+      context,
+    }));
+    assert.equal(joined.posted, true);
+    assert.match(joined.entry.source_event, /^RESTATE:/, "the restatement names the entry it replaced");
+
+    const payable = await db.query(
+      `SELECT SUM(l.credit_paise - l.debit_paise)::bigint AS owed
+       FROM journal_entry_lines l JOIN ledger_accounts a ON a.id = l.ledger_account_id
+       WHERE a.system_key = 'SUPPLIER_PAYABLE'`
+    );
+    assert.equal(String(payable.rows[0].owed), "100000", "the day is owed once, not twice");
+
+    const live = await db.query(
+      `SELECT source_ref, source_event FROM journal_entries
+       WHERE status = 'POSTED' AND reversal_of_entry_id IS NULL ORDER BY id`
+    );
+    assert.deepEqual(live.rows.map((row) => row.source_ref), ["21"], "only the surviving bill stands");
+  });
+});
+
+test("a restatement run twice leaves the books at the same figure, not at twice it", async () => {
+  await withLedger(async (db) => {
+    await enablePosting(db);
+    const context = { companyId: COMPANY, branchId: 1, transactionDate: DAY, createdBy: 1 };
+    await inTransaction(db, () =>
+      postPurchaseEntry(db, {
+        purchase: { id: 31, net_payable: "500.00", paid_amount: 0, supplier_id: 3 },
+        context,
+      })
+    );
+    // In the app a replayed completion never reaches this code: the v3 operation guard answers it
+    // with the stored response first. This proves the ledger survives it even so -- the second run
+    // reverses the first restatement and posts the same figures again, so the shop still owes 700
+    // once, and every version of the bill is still legible in the journal.
+    for (const run of [1, 2]) {
+      const posting = await inTransaction(db, () =>
+        postPurchaseBillRestated(db, {
+          purchase: { id: 31, net_payable: "700.00", paid_amount: 0, supplier_id: 3 },
+          reason: `bill received (run ${run})`,
+          context,
+        })
+      );
+      assert.equal(posting.posted, true, `run ${run}`);
+      assert.match(posting.entry.source_event, /^RESTATE:/);
+    }
+
+    const payable = await db.query(
+      `SELECT SUM(l.credit_paise - l.debit_paise)::bigint AS owed
+       FROM journal_entry_lines l JOIN ledger_accounts a ON a.id = l.ledger_account_id
+       WHERE a.system_key = 'SUPPLIER_PAYABLE'`
+    );
+    assert.equal(String(payable.rows[0].owed), "70000", "the bill is owed at its new total, once");
+    const live = await db.query(
+      "SELECT COUNT(*)::int AS n FROM journal_entries WHERE status = 'POSTED' AND reversal_of_entry_id IS NULL"
+    );
+    assert.equal(live.rows[0].n, 1, "exactly one version of the bill stands");
+  });
+});
+
+test("a cancelled purchase comes off the books and its stock value with it", async () => {
+  await withLedger(async (db) => {
+    await enablePosting(db);
+    const context = { companyId: COMPANY, branchId: 1, transactionDate: DAY, createdBy: 1 };
+    await inTransaction(db, () =>
+      postPurchaseEntry(db, {
+        purchase: { id: 41, net_payable: "500.00", paid_amount: "500.00", payment_mode: "CASH", supplier_id: 3 },
+        context,
+      })
+    );
+    const cancelled = await inTransaction(db, () =>
+      reversePurchaseEntry(db, { purchaseId: 41, reason: "Purchase cancelled", context })
+    );
+    assert.equal(cancelled.posted, true);
+    const net = await db.query("SELECT SUM(debit_paise - credit_paise)::bigint AS net FROM journal_entry_lines");
+    assert.equal(String(net.rows[0].net), "0");
+    const inventory = await db.query(
+      `SELECT SUM(l.debit_paise - l.credit_paise)::bigint AS value
+       FROM journal_entry_lines l JOIN ledger_accounts a ON a.id = l.ledger_account_id
+       WHERE a.system_key = 'INVENTORY'`
+    );
+    assert.equal(String(inventory.rows[0].value), "0", "the stock value left with the bill");
+  });
+});
+
 test("every call site in server.js refuses the document when its posting fails", () => {
   const server = readFileSync(path.join(__dirname, "server.js"), "utf8");
-  const postings = [...server.matchAll(/\b(postSaleEntry|postSaleReturnEntry|reverseSaleEntry|reverseSaleReturnEntry)\(/g)];
-  assert.ok(postings.length >= 8, `expected the sale paths to be wired, found ${postings.length}`);
+  const postings = [...server.matchAll(
+    /\b(postSaleEntry|postSaleReturnEntry|postPurchaseEntry|postPurchaseBillRestated|postWasteEntry|postCapitalEntry|reverseSaleEntry|reverseSaleReturnEntry|reversePurchaseEntry|reverseWasteEntry|reverseCapitalEntry)\(/g
+  )].filter((match) => match.index > server.indexOf("const rejectLedgerPosting"));
+  assert.ok(postings.length >= 16, `expected every money path to be wired, found ${postings.length}`);
   // Each call's result is checked, and a failure either rolls the request back or refuses the sync
   // operation. A posting whose error is dropped is a document the books do not know about.
   const checks = [...server.matchAll(/if \((\w+)\.error\) (?:return rejectLedgerPosting|\{\s*\n\s*return rejectOperation)/g)];

@@ -107,10 +107,17 @@ const capitalEntries = require("./capitalEntries");
 const { FINANCIAL_TOTALS_EARLIEST_DATE, financialTotalsSql, netProfitFromParts, profitAndLossFromTotals } = require("./financialTotals");
 const {
   LEDGER_POSTING_FAILED,
+  postCapitalEntry,
+  postPurchaseBillRestated,
+  postPurchaseEntry,
   postSaleEntry,
   postSaleReturnEntry,
+  postWasteEntry,
+  reverseCapitalEntry,
+  reversePurchaseEntry,
   reverseSaleEntry,
   reverseSaleReturnEntry,
+  reverseWasteEntry,
 } = require("./ledgerDocumentPosting");
 const purchaseBillJoin = require("./purchaseBillJoin");
 const supplierDayPayment = require("./supplierDayPayment");
@@ -23459,6 +23466,20 @@ const createCapitalEntryHandler = async (req, res) => {
         payload: result.rows[0],
       });
     }
+    const capitalPosting = await postCapitalEntry(client, {
+      capitalEntry: result.rows[0],
+      context: {
+        companyId: result.rows[0].company_id ?? req.auth.companyId ?? null,
+        branchId: result.rows[0].branch_id ?? null,
+        operationalLocationId: result.rows[0].operational_location_id ?? null,
+        transactionDate: entryDate,
+        createdBy: req.auth.userId,
+        idempotencyKey: v3OperationKey(req) || null,
+        narration: `${read.definition.label}${result.rows[0].party_name ? ` - ${result.rows[0].party_name}` : ""}`,
+      },
+    });
+    if (capitalPosting.error) return rejectLedgerPosting(client, res, capitalPosting);
+
     await completeV3BusinessOperation(client, req, "capital_entry", result.rows[0].id, result.rows[0], 201);
     await client.query("COMMIT");
     return res.status(201).json(result.rows[0]);
@@ -23537,6 +23558,16 @@ const cancelCapitalEntryHandler = async (req, res) => {
         payload: updated.rows[0],
       });
     }
+    const capitalCancelPosting = await reverseCapitalEntry(client, {
+      capitalEntryId: entryId,
+      reason: `Entry cancelled: ${reason}`,
+      context: {
+        companyId: entry.company_id ?? req.auth.companyId ?? null,
+        createdBy: req.auth.userId,
+      },
+    });
+    if (capitalCancelPosting.error) return rejectLedgerPosting(client, res, capitalCancelPosting);
+
     await completeV3BusinessOperation(client, req, "capital_entry_cancel", entryId, updated.rows[0], 200);
     await client.query("COMMIT");
     return res.json(updated.rows[0]);
@@ -27296,6 +27327,21 @@ app.post("/purchase", async (req, res) => {
       [entry.productId, entry.quantity, `Purchase #${purchase.id}`, entry.actorId, entry.branchId]
     );
 
+    // The legacy route carries no operation id, so the journal's own duplicate guard
+    // (source_module, source_ref, source_event) is the only protection here.
+    const legacyPurchasePosting = await postPurchaseEntry(client, {
+      purchase,
+      supplierId: supplier.id,
+      context: {
+        companyId: req.auth.companyId ?? null,
+        branchId: entry.branchId,
+        transactionDate: entry.purchaseDate,
+        createdBy: entry.actorId,
+        narration: `Purchase ${purchase.bill_number || purchase.id} from ${supplier.supplier_name}`,
+      },
+    });
+    if (legacyPurchasePosting.error) return rejectLedgerPosting(client, res, legacyPurchasePosting);
+
     await client.query("COMMIT");
     return res.status(201).json({
       success: true,
@@ -28065,6 +28111,40 @@ const createPurchaseBillHandler = async (req, res) => {
       },
       ...serverTimePayload(),
     };
+    // Posted from the row as it now stands, never from the figures the request sent: on a join the
+    // bill is rewritten rather than inserted, so only the row read back carries the real money.
+    const purchaseLedgerContext = {
+      companyId: context?.company_id ?? purchase.company_id ?? req.auth.companyId ?? null,
+      // From the row, which was itself written at the resolved destination: `goodsReceivedAt.test.js`
+      // pins the count of `receivedAt` references, because every stock write must come from it and
+      // nothing else should borrow the name.
+      branchId: purchase.branch_id ?? null,
+      operationalLocationId: purchase.operational_location_id ?? null,
+      transactionDate: toDateKey(purchase.purchase_date) || baseEntry.purchaseDate,
+      createdBy: baseEntry.actorId,
+      idempotencyKey: operationId || null,
+      narration: `Purchase ${purchase.bill_number || purchase.id} from ${purchase.supplier_name || "supplier"}`,
+    };
+    if (joinBill) {
+      // The bill already stood in the books at its old total. It is reversed and posted again at
+      // the new one, under an event of its own, so neither figure is ever rewritten in place.
+      const joinReversal = await reversePurchaseEntry(client, {
+        purchaseId: purchase.id,
+        reason: `Bill ${purchase.bill_number || purchase.id} joined with today's entry`,
+        context: purchaseLedgerContext,
+      });
+      if (joinReversal.error) return rejectLedgerPosting(client, res, joinReversal);
+      const joinPosting = await postPurchaseEntry(client, {
+        purchase,
+        event: `JOIN:${joinReversal.reversedEntryId || operationId || purchase.id}`,
+        context: purchaseLedgerContext,
+      });
+      if (joinPosting.error) return rejectLedgerPosting(client, res, joinPosting);
+    } else {
+      const purchasePosting = await postPurchaseEntry(client, { purchase, context: purchaseLedgerContext });
+      if (purchasePosting.error) return rejectLedgerPosting(client, res, purchasePosting);
+    }
+
     await completeV3BusinessOperation(client, req, "purchase", purchase.id, responsePayload, 201);
     await client.query("COMMIT");
     return res.status(201).json(responsePayload);
@@ -28438,6 +28518,22 @@ const updatePurchaseHandler = async (req, res) => {
       `,
       [purchaseId, JSON.stringify(oldSnapshot), JSON.stringify(newSnapshot), reason, manager.id]
     );
+
+    const editPosting = await postPurchaseBillRestated(client, {
+      purchase: newSnapshot.purchase,
+      supplierId: newSnapshot.purchase.supplier_id ?? oldPurchase.supplier_id ?? null,
+      reason: `Purchase ${newSnapshot.purchase.bill_number || purchaseId} edited: ${reason}`,
+      context: {
+        companyId: context?.company_id ?? oldPurchase.company_id ?? req.auth.companyId ?? null,
+        branchId: newSnapshot.purchase.branch_id ?? entry.branchId ?? null,
+        operationalLocationId: newSnapshot.purchase.operational_location_id ?? oldPurchase.operational_location_id ?? null,
+        transactionDate: toDateKey(newSnapshot.purchase.purchase_date) || entry.purchaseDate,
+        createdBy: manager.id,
+        idempotencyKey: v3OperationKey(req) || null,
+        narration: `Purchase ${newSnapshot.purchase.bill_number || purchaseId} edited: ${reason}`,
+      },
+    });
+    if (editPosting.error) return rejectLedgerPosting(client, res, editPosting);
 
     const responsePayload = { success: true, purchase: newSnapshot.purchase };
     await completeV3BusinessOperation(client, req, "purchase", purchaseId, responsePayload);
@@ -29245,6 +29341,32 @@ const completePurchaseBillHandler = async (req, res) => {
         message: `${dayJoin.absorbedCount + 1} bills joined into bill #${dayJoin.targetBill.id}`,
       };
     };
+    /*
+     * The bill as it now stands goes into the books, and whatever stood there before comes off.
+     *
+     * It is posted from `payload`, not from `purchaseId`: `joinTheDay` may have absorbed this bill
+     * into the day's older one, in which case this row is cancelled and the bill of record is a
+     * different id. Posting against the id we came in with would put the money on a cancelled bill.
+     */
+    const postCompletedBill = async (payload) => {
+      const bill = payload.purchase || payload;
+      const posting = await postPurchaseBillRestated(client, {
+        purchase: bill,
+        supplierId: bill.supplier_id ?? oldPurchase.supplier_id ?? null,
+        absorbedIds: payload.joined_bill_ids || [],
+        reason: `Bill received for purchase ${bill.bill_number || bill.id}`,
+        context: {
+          companyId: context?.company_id ?? bill.company_id ?? oldPurchase.company_id ?? req.auth.companyId ?? null,
+          branchId: bill.branch_id ?? oldPurchase.branch_id ?? null,
+          operationalLocationId: bill.operational_location_id ?? oldPurchase.operational_location_id ?? null,
+          transactionDate: toDateKey(bill.purchase_date) || toDateKey(oldPurchase.purchase_date),
+          createdBy: manager.id,
+          idempotencyKey: v3OperationKey(req) || null,
+          narration: `Bill received for purchase ${bill.bill_number || bill.id}`,
+        },
+      });
+      return posting;
+    };
     if (completionLines) {
       const completion = await rewritePurchaseBillLines(client, { req, purchaseId, oldPurchase, manager, context, lines: completionLines, mode: "complete" });
       if (completion.error) {
@@ -29252,6 +29374,8 @@ const completePurchaseBillHandler = async (req, res) => {
         return res.status(completion.error.status).json(completion.error.body);
       }
       const linesPayload = await joinTheDay({ success: true, purchase: completion.purchase, items: completion.items, lots: completion.lots, charges: completion.charges });
+      const linesPosting = await postCompletedBill(linesPayload);
+      if (linesPosting.error) return rejectLedgerPosting(client, res, linesPosting);
       await completeV3BusinessOperation(client, req, "purchase", purchaseId, linesPayload);
       await client.query("COMMIT");
       return res.json(linesPayload);
@@ -29421,6 +29545,8 @@ const completePurchaseBillHandler = async (req, res) => {
       [purchaseId, JSON.stringify(oldSnapshot), JSON.stringify(newSnapshot), cleanText(req.body.reason) || "Pending purchase bill completed", manager.id]
     );
     const responsePayload = await joinTheDay({ success: true, purchase: purchaseResult.rows[0], charges: completedCharges });
+    const completionPosting = await postCompletedBill(responsePayload);
+    if (completionPosting.error) return rejectLedgerPosting(client, res, completionPosting);
     await completeV3BusinessOperation(client, req, "purchase", purchaseId, responsePayload);
     await client.query("COMMIT");
     return res.json(responsePayload);
@@ -29505,6 +29631,26 @@ const editPurchaseBillLinesHandler = async (req, res) => {
       await client.query("ROLLBACK");
       return res.status(edit.error.status).json(edit.error.body);
     }
+    // A pending arrival carries no money, so it has nothing in the books to restate; a completed
+    // bill's lines have just been repriced, so its entry is reversed and posted again.
+    if (loaded.purchase.purchase_bill_status !== "BILL_PENDING") {
+      const linesEditPosting = await postPurchaseBillRestated(client, {
+        purchase: edit.purchase,
+        supplierId: edit.purchase.supplier_id ?? loaded.purchase.supplier_id ?? null,
+        reason: `Purchase ${edit.purchase.bill_number || purchaseId} lines edited`,
+        context: {
+          companyId: req.v3OperationalContext?.company_id ?? loaded.purchase.company_id ?? req.auth.companyId ?? null,
+          branchId: edit.purchase.branch_id ?? loaded.purchase.branch_id ?? null,
+          operationalLocationId: edit.purchase.operational_location_id ?? loaded.purchase.operational_location_id ?? null,
+          transactionDate: toDateKey(edit.purchase.purchase_date) || toDateKey(loaded.purchase.purchase_date),
+          createdBy: manager.id,
+          idempotencyKey: v3OperationKey(req) || null,
+          narration: `Purchase ${edit.purchase.bill_number || purchaseId} lines edited`,
+        },
+      });
+      if (linesEditPosting.error) return rejectLedgerPosting(client, res, linesEditPosting);
+    }
+
     const responsePayload = { success: true, purchase: edit.purchase, items: edit.items, lots: edit.lots, charges: edit.charges, removed: edit.removed };
     await completeV3BusinessOperation(client, req, "purchase", purchaseId, responsePayload);
     await client.query("COMMIT");
@@ -29737,6 +29883,16 @@ const cancelPurchaseHandler = async (req, res) => {
       `,
       [purchaseId, JSON.stringify(oldSnapshot), JSON.stringify(newSnapshot), reason, manager.id]
     );
+    const cancelPosting = await reversePurchaseEntry(client, {
+      purchaseId: purchaseId,
+      reason: `Purchase ${purchase.bill_number || purchaseId} cancelled: ${reason}`,
+      context: {
+        companyId: context?.company_id ?? purchase.company_id ?? req.auth.companyId ?? null,
+        createdBy: manager.id,
+      },
+    });
+    if (cancelPosting.error) return rejectLedgerPosting(client, res, cancelPosting);
+
     const responsePayload = { success: true, purchase: updatedPurchase.rows[0] };
     await completeV3BusinessOperation(client, req, "purchase", purchaseId, responsePayload);
     await client.query("COMMIT");
@@ -30136,6 +30292,25 @@ const joinDayBillsHandler = async (req, res) => {
       left_out: leftOut,
       ...serverTimePayload(),
     };
+    // Every bill absorbed comes off the books and the surviving bill goes back on at its new total,
+    // so a day that was two bills and is now one is counted once.
+    const joinPosting = await postPurchaseBillRestated(client, {
+      purchase,
+      supplierId,
+      absorbedIds,
+      reason: reason || `Bills joined into bill ${targetBill.id}`,
+      context: {
+        companyId: context?.company_id ?? purchase.company_id ?? req.auth.companyId ?? null,
+        branchId: purchase.branch_id ?? branchId,
+        operationalLocationId: purchase.operational_location_id ?? context?.operational_location_id ?? null,
+        transactionDate: toDateKey(purchase.purchase_date) || purchaseDate,
+        createdBy: req.auth.userId,
+        idempotencyKey: v3OperationKey(req) || null,
+        narration: reason || `Bills joined into bill ${targetBill.id}`,
+      },
+    });
+    if (joinPosting.error) return rejectLedgerPosting(client, res, joinPosting);
+
     await completeV3BusinessOperation(client, req, "purchase", targetBill.id, responsePayload);
     await client.query("COMMIT");
     return res.json(responsePayload);
@@ -32132,6 +32307,20 @@ const createWasteEntryHandler = async (req, res) => {
         payload: result.rows[0],
       });
     }
+    const wastePosting = await postWasteEntry(client, {
+      wasteEntry: result.rows[0],
+      context: {
+        companyId: result.rows[0].company_id ?? context?.company_id ?? req.auth.companyId ?? null,
+        branchId: result.rows[0].branch_id ?? branchId,
+        operationalLocationId: result.rows[0].operational_location_id ?? context?.operational_location_id ?? null,
+        transactionDate: toDateKey(result.rows[0].waste_date),
+        createdBy: createdBy,
+        idempotencyKey: v3OperationKey(req) || null,
+        narration: `Waste ${wasteType}`,
+      },
+    });
+    if (wastePosting.error) return rejectLedgerPosting(client, res, wastePosting);
+
     await completeV3BusinessOperation(
       client,
       req,
@@ -32316,6 +32505,16 @@ const cancelWasteEntryHandler = async (req, res) => {
         payload: updated.rows[0],
       });
     }
+    const wasteCancelPosting = await reverseWasteEntry(client, {
+      wasteEntryId: wasteId,
+      reason: `Waste entry cancelled: ${reason}`,
+      context: {
+        companyId: entry.company_id ?? req.auth.companyId ?? null,
+        createdBy: req.auth.userId,
+      },
+    });
+    if (wasteCancelPosting.error) return rejectLedgerPosting(client, res, wasteCancelPosting);
+
     await completeV3BusinessOperation(client, req, "waste_entry_cancel", wasteId, updated.rows[0], 200);
     await client.query("COMMIT");
     return res.json(updated.rows[0]);

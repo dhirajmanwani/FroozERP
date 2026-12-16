@@ -18,7 +18,14 @@
  */
 
 const { POSTING_CODES, postJournalEntry, reverseJournalEntry } = require("./ledgerPosting");
-const { saleEntryLines, saleReturnEntryLines } = require("./ledgerPostingMap");
+const {
+  capitalEntryLines,
+  purchaseEntryLines,
+  saleEntryLines,
+  saleReturnEntryLines,
+  supplierPaymentEntryLines,
+  wasteEntryLines,
+} = require("./ledgerPostingMap");
 
 const POSTING_DISABLED = Object.freeze({ posted: false, skipped: true, reason: "POSTING_DISABLED" });
 
@@ -152,6 +159,12 @@ const SOURCE_MODULES = Object.freeze({
   SALE: "sales",
   SALE_RETURN: "sale_returns",
   CUSTOMER_RECEIPT: "customer_payments",
+  PURCHASE: "purchases",
+  SUPPLIER_PAYMENT: "supplier_payments",
+  WASTE: "waste_entries",
+  CAPITAL: "capital_entries",
+  EXPENSE: "expenses",
+  CONTRA: "contra_entries",
 });
 
 /** A bill. `sale` is the row as the handler holds it, with its payment rows alongside. */
@@ -226,15 +239,201 @@ const reverseSaleReturnEntry = (client, { returnId, event = null, reason, contex
     transactionDate: context.transactionDate ?? null,
   });
 
+/**
+ * A purchase bill. `purchase` is the row as the handler holds it after its totals are final --
+ * which on the join and completion paths is only after a later UPDATE, so the caller must post
+ * from the row it read back, never from the figures it sent.
+ */
+const postPurchaseEntry = (client, { purchase, supplierId = null, event = "CREATE", context = {} } = {}) =>
+  postDocumentEntry(client, {
+    companyId: context.companyId ?? null,
+    branchId: context.branchId ?? null,
+    operationalLocationId: context.operationalLocationId ?? null,
+    voucherType: "PURCHASE",
+    transactionDate: context.transactionDate,
+    sourceModule: SOURCE_MODULES.PURCHASE,
+    sourceRef: purchase?.id,
+    sourceEvent: event,
+    idempotencyKey: context.idempotencyKey ?? null,
+    narration: context.narration ?? null,
+    createdBy: context.createdBy ?? null,
+    buildLines: () =>
+      purchaseEntryLines({
+        netPayable: purchase?.net_payable,
+        paidAmount: purchase?.paid_amount,
+        supplierId: supplierId ?? purchase?.supplier_id ?? null,
+        paymentMode: purchase?.payment_mode ?? context.paymentMode ?? null,
+      }),
+  });
+
+/** A purchase bill cancelled, absorbed into another bill, or being edited. */
+const reversePurchaseEntry = (client, { purchaseId, event = null, reason, context = {} } = {}) =>
+  reverseDocumentEntry(client, {
+    companyId: context.companyId ?? null,
+    sourceModule: SOURCE_MODULES.PURCHASE,
+    sourceRef: purchaseId,
+    sourceEvent: event,
+    reason,
+    createdBy: context.createdBy ?? null,
+    transactionDate: context.transactionDate ?? null,
+  });
+
+/** Waste. */
+const postWasteEntry = (client, { wasteEntry, event = "CREATE", context = {} } = {}) =>
+  postDocumentEntry(client, {
+    companyId: context.companyId ?? null,
+    branchId: context.branchId ?? null,
+    operationalLocationId: context.operationalLocationId ?? null,
+    voucherType: "WASTE",
+    transactionDate: context.transactionDate,
+    sourceModule: SOURCE_MODULES.WASTE,
+    sourceRef: wasteEntry?.id,
+    sourceEvent: event,
+    idempotencyKey: context.idempotencyKey ?? null,
+    narration: context.narration ?? null,
+    createdBy: context.createdBy ?? null,
+    buildLines: () => wasteEntryLines({ costAmount: wasteEntry?.cost_amount }),
+  });
+
+/** Waste cancelled: the stock came back, so the entry comes back off the books. */
+const reverseWasteEntry = (client, { wasteEntryId, event = null, reason, context = {} } = {}) =>
+  reverseDocumentEntry(client, {
+    companyId: context.companyId ?? null,
+    sourceModule: SOURCE_MODULES.WASTE,
+    sourceRef: wasteEntryId,
+    sourceEvent: event,
+    reason,
+    createdBy: context.createdBy ?? null,
+    transactionDate: context.transactionDate ?? null,
+  });
+
+/** Capital introduced, drawings, a loan or a deposit. */
+const postCapitalEntry = (client, { capitalEntry, event = "CREATE", context = {} } = {}) =>
+  postDocumentEntry(client, {
+    companyId: context.companyId ?? null,
+    branchId: context.branchId ?? null,
+    operationalLocationId: context.operationalLocationId ?? null,
+    voucherType: "CAPITAL",
+    transactionDate: context.transactionDate,
+    sourceModule: SOURCE_MODULES.CAPITAL,
+    sourceRef: capitalEntry?.id,
+    sourceEvent: event,
+    idempotencyKey: context.idempotencyKey ?? null,
+    narration: context.narration ?? null,
+    createdBy: context.createdBy ?? null,
+    buildLines: () =>
+      capitalEntryLines({
+        entryType: capitalEntry?.entry_type,
+        amount: capitalEntry?.amount,
+        interestAmount: capitalEntry?.interest_amount,
+        paymentMode: capitalEntry?.payment_mode,
+      }),
+  });
+
+/** One of those cancelled. */
+const reverseCapitalEntry = (client, { capitalEntryId, event = null, reason, context = {} } = {}) =>
+  reverseDocumentEntry(client, {
+    companyId: context.companyId ?? null,
+    sourceModule: SOURCE_MODULES.CAPITAL,
+    sourceRef: capitalEntryId,
+    sourceEvent: event,
+    reason,
+    createdBy: context.createdBy ?? null,
+    transactionDate: context.transactionDate ?? null,
+  });
+
+/** A payment to a supplier, with any rebate it earned. */
+const postSupplierPaymentEntry = (client, { payment, supplierId = null, event = "CREATE", context = {} } = {}) =>
+  postDocumentEntry(client, {
+    companyId: context.companyId ?? null,
+    branchId: context.branchId ?? null,
+    operationalLocationId: context.operationalLocationId ?? null,
+    voucherType: "SUPPLIER_PAYMENT",
+    transactionDate: context.transactionDate,
+    sourceModule: SOURCE_MODULES.SUPPLIER_PAYMENT,
+    sourceRef: payment?.id,
+    sourceEvent: event,
+    idempotencyKey: context.idempotencyKey ?? null,
+    narration: context.narration ?? null,
+    createdBy: context.createdBy ?? null,
+    buildLines: () =>
+      supplierPaymentEntryLines({
+        amount: payment?.payment_amount,
+        rebateAmount: payment?.rebate_amount,
+        paymentMode: payment?.payment_mode,
+        supplierId: supplierId ?? payment?.supplier_id ?? null,
+      }),
+  });
+
+/** A supplier payment cancelled or edited. */
+const reverseSupplierPaymentEntry = (client, { paymentId, event = null, reason, context = {} } = {}) =>
+  reverseDocumentEntry(client, {
+    companyId: context.companyId ?? null,
+    sourceModule: SOURCE_MODULES.SUPPLIER_PAYMENT,
+    sourceRef: paymentId,
+    sourceEvent: event,
+    reason,
+    createdBy: context.createdBy ?? null,
+    transactionDate: context.transactionDate ?? null,
+  });
+
+/**
+ * A purchase bill whose money has just changed: completed, edited, or joined with another bill.
+ *
+ * Every one of those paths is the same shape. Whatever the bill (and any bill absorbed into it)
+ * already stood for in the books is reversed, and the bill as it now stands is posted under an
+ * event of its own. A bill that had never posted -- an arrival, or anything written before the
+ * ledger was switched on -- simply posts for the first time.
+ *
+ * `absorbedIds` are bills this one has swallowed. Their rows are cancelled, so their entries must
+ * come off the books or the day would be counted twice.
+ */
+const postPurchaseBillRestated = async (client, {
+  purchase,
+  supplierId = null,
+  absorbedIds = [],
+  reason,
+  context = {},
+} = {}) => {
+  for (const absorbedId of absorbedIds) {
+    if (!absorbedId || String(absorbedId) === String(purchase?.id)) continue;
+    const absorbed = await reversePurchaseEntry(client, {
+      purchaseId: absorbedId,
+      reason: `Bill ${absorbedId} joined into bill ${purchase?.id}: ${reason}`,
+      context,
+    });
+    if (absorbed.error) return absorbed;
+  }
+  const reversal = await reversePurchaseEntry(client, { purchaseId: purchase?.id, reason, context });
+  if (reversal.error) return reversal;
+  return postPurchaseEntry(client, {
+    purchase,
+    supplierId,
+    // Deterministic, so a replayed request finds the entry it already wrote instead of a second
+    // one: the id of the entry this restatement replaced.
+    event: reversal.posted ? `RESTATE:${reversal.reversedEntryId}` : "CREATE",
+    context,
+  });
+};
+
 module.exports = {
   LEDGER_POSTING_FAILED,
   POSTING_CODES,
   SOURCE_MODULES,
   isPostingEnabled,
+  postCapitalEntry,
   postDocumentEntry,
+  postPurchaseBillRestated,
+  postPurchaseEntry,
   postSaleEntry,
   postSaleReturnEntry,
+  postSupplierPaymentEntry,
+  postWasteEntry,
+  reverseCapitalEntry,
   reverseDocumentEntry,
+  reversePurchaseEntry,
   reverseSaleEntry,
   reverseSaleReturnEntry,
+  reverseSupplierPaymentEntry,
+  reverseWasteEntry,
 };
