@@ -108,15 +108,25 @@ const { FINANCIAL_TOTALS_EARLIEST_DATE, financialTotalsSql, netProfitFromParts, 
 const {
   LEDGER_POSTING_FAILED,
   postCapitalEntry,
+  postContraEntry,
+  postCustomerReceiptEntry,
+  postExpenseEntry,
   postPurchaseBillRestated,
   postPurchaseEntry,
   postSaleEntry,
   postSaleReturnEntry,
+  postSupplierPaymentEntry,
   postWasteEntry,
+  restateCustomerReceiptEntry,
+  restateExpenseEntry,
+  restateSupplierPaymentEntry,
   reverseCapitalEntry,
+  reverseCustomerReceiptEntry,
+  reverseExpenseEntry,
   reversePurchaseEntry,
   reverseSaleEntry,
   reverseSaleReturnEntry,
+  reverseSupplierPaymentEntry,
   reverseWasteEntry,
 } = require("./ledgerDocumentPosting");
 const purchaseBillJoin = require("./purchaseBillJoin");
@@ -7408,6 +7418,33 @@ const rejectLedgerPosting = async (client, res, posting) => {
     message: `Yeh save nahi hua kyunki iska hisaab kitaab me nahi chadh saka: ${posting.error}`,
     detail: posting.error,
   });
+};
+
+/**
+ * A set-off cancelled: both halves come off the books.
+ *
+ * A set-off is one supplier payment against one customer receipt. `recordCustomerSetOff` is not
+ * wired to the ledger yet, so today these find nothing to reverse and say so; once it is, this
+ * already takes both sides off. Returns a refusal, or null when all is well.
+ */
+const reverseSetOffPairEntries = async (client, { pair, reason, companyId = null, actorId = null }) => {
+  for (const row of pair?.supplier || []) {
+    const reversed = await reverseSupplierPaymentEntry(client, {
+      paymentId: row.id,
+      reason: `Set-off cancelled: ${reason}`,
+      context: { companyId: companyId ?? null, createdBy: actorId },
+    });
+    if (reversed.error) return reversed;
+  }
+  for (const row of pair?.customer || []) {
+    const reversed = await reverseCustomerReceiptEntry(client, {
+      receiptId: row.id,
+      reason: `Set-off cancelled: ${reason}`,
+      context: { companyId: companyId ?? null, createdBy: actorId },
+    });
+    if (reversed.error) return reversed;
+  }
+  return null;
 };
 
 const rejectSaleChange = async (client, res, approval) => {
@@ -20430,6 +20467,37 @@ const isBlankField = (value) => value === undefined || value === null || String(
  *
  * @returns {Promise<{status: number, body: object}>}
  */
+/**
+ * Posts a bill payment inside the worker's own transaction, and turns a refusal into the shape the
+ * two bill branches already return. Shared so the typed-rebate branch and the automatic one cannot
+ * drift apart: they are the same money.
+ */
+const postBillPaymentOrRefuse = async (client, { payment, supplierId, companyId, branchId, bill }) => {
+  const posting = await postSupplierPaymentEntry(client, {
+    payment,
+    supplierId,
+    context: {
+      companyId: parsePositiveInteger(companyId) || null,
+      branchId: payment.branch_id ?? branchId ?? null,
+      transactionDate: toDateKey(payment.payment_date),
+      createdBy: payment.created_by ?? null,
+      narration: `Paid against bill ${bill?.bill_number || bill?.id || ""}`.trim(),
+    },
+  });
+  if (posting.error) {
+    await client.query("ROLLBACK");
+    return {
+      status: 500,
+      body: {
+        code: posting.code || LEDGER_POSTING_FAILED,
+        message: `Yeh save nahi hua kyunki iska hisaab kitaab me nahi chadh saka: ${posting.error}`,
+        detail: posting.error,
+      },
+    };
+  }
+  return null;
+};
+
 const recordSupplierPayment = async ({
   supplierId,
   companyId,
@@ -20445,21 +20513,49 @@ const recordSupplierPayment = async ({
   manualRebate = null,
 }) => {
   if (!purchaseId) {
-    const result = await pool.query(
-      `
-      INSERT INTO supplier_payments (
-        supplier_id, payment_date, payment_amount, rebate_amount, payment_mode,
-        reference_number, remarks, branch_id, created_by
-      )
-      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
-      RETURNING *
-      `,
-      [
-        supplierId, paymentDate || toDateKey(new Date()), paymentAmount, rebateAmount, paymentMode,
-        referenceNumber, remarks, branchId, actorId,
-      ]
-    );
-    return { status: 201, body: result.rows[0] };
+    // A payment not tied to a bill was written with no transaction around it at all. It has one
+    // now, because its journal entry has to commit with it.
+    const looseClient = await pool.connect();
+    try {
+      await looseClient.query("BEGIN");
+      const settledDate = paymentDate || toDateKey(new Date());
+      const result = await looseClient.query(
+        `
+        INSERT INTO supplier_payments (
+          supplier_id, payment_date, payment_amount, rebate_amount, payment_mode,
+          reference_number, remarks, branch_id, created_by
+        )
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+        RETURNING *
+        `,
+        [
+          supplierId, settledDate, paymentAmount, rebateAmount, paymentMode,
+          referenceNumber, remarks, branchId, actorId,
+        ]
+      );
+      const posting = await postSupplierPaymentEntry(looseClient, {
+        payment: result.rows[0],
+        supplierId,
+        context: {
+          companyId: parsePositiveInteger(companyId) || null,
+          branchId: result.rows[0].branch_id ?? branchId ?? null,
+          transactionDate: toDateKey(result.rows[0].payment_date) || settledDate,
+          createdBy: actorId,
+          narration: "Paid to supplier",
+        },
+      });
+      if (posting.error) {
+        await looseClient.query("ROLLBACK");
+        return { status: 500, body: { code: posting.code || LEDGER_POSTING_FAILED, message: `Yeh save nahi hua kyunki iska hisaab kitaab me nahi chadh saka: ${posting.error}`, detail: posting.error } };
+      }
+      await looseClient.query("COMMIT");
+      return { status: 201, body: result.rows[0] };
+    } catch (error) {
+      await looseClient.query("ROLLBACK").catch(() => {});
+      throw error;
+    } finally {
+      looseClient.release();
+    }
   }
 
   const scopedCompanyId = parsePositiveInteger(companyId);
@@ -20564,6 +20660,10 @@ const recordSupplierPayment = async ({
           bill.id, manualDecision.days, manualDecision.percent, purchaseRebate.MANUAL_REBATE_RULE_NAME,
         ]
       );
+      const manualPostingRefusal = await postBillPaymentOrRefuse(client, {
+        payment: manualResult.rows[0], supplierId, companyId, branchId, bill,
+      });
+      if (manualPostingRefusal) return manualPostingRefusal;
       await client.query("COMMIT");
       return {
         status: 201,
@@ -20621,6 +20721,10 @@ const recordSupplierPayment = async ({
         earned ? decision.formula || null : null,
       ]
     );
+    const postingRefusal = await postBillPaymentOrRefuse(client, {
+      payment: result.rows[0], supplierId, companyId, branchId, bill,
+    });
+    if (postingRefusal) return postingRefusal;
     await client.query("COMMIT");
     return {
       status: 201,
@@ -20792,6 +20896,10 @@ const recordSupplierDayPayment = async ({
         ]
       );
       payments.push({ ...result.rows[0], bill_number: line.bill.bill_number || null });
+      const linePostingRefusal = await postBillPaymentOrRefuse(client, {
+        payment: result.rows[0], supplierId, companyId, branchId, bill: line.bill,
+      });
+      if (linePostingRefusal) return linePostingRefusal;
     }
     await client.query("COMMIT");
     return {
@@ -22079,23 +22187,49 @@ app.post("/accounts/payments", async (req, res) => {
       if (amount <= 0) {
         return res.status(400).json({ message: "Customer payment amount must be greater than zero" });
       }
-      const result = await pool.query(
-        `
-        INSERT INTO customer_payments (
-          customer_id, payment_date, payment_amount, payment_mode, reference_number,
-          remarks, branch_id, created_by
-        )
-        VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
-        RETURNING *
-        `,
-        [
-          sourceId, req.body.payment_date || toDateKey(new Date()), amount, paymentMode,
-          nullableText(req.body.reference_number), nullableText(req.body.remarks),
-          // The money came in at the signed-in counter's branch; a body branch_id is not trusted.
-          req.auth.branchId, req.auth.userId,
-        ]
-      );
-      return res.status(201).json(result.rows[0]);
+      // This branch owns a transaction of its own, which it did not before: the receipt and its
+      // journal entry commit together or neither does. The supplier branches below delegate to
+      // workers that own theirs.
+      const receiptClient = await pool.connect();
+      try {
+        await receiptClient.query("BEGIN");
+        const receiptDate = req.body.payment_date || toDateKey(new Date());
+        const result = await receiptClient.query(
+          `
+          INSERT INTO customer_payments (
+            customer_id, payment_date, payment_amount, payment_mode, reference_number,
+            remarks, branch_id, created_by
+          )
+          VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+          RETURNING *
+          `,
+          [
+            sourceId, receiptDate, amount, paymentMode,
+            nullableText(req.body.reference_number), nullableText(req.body.remarks),
+            // The money came in at the signed-in counter's branch; a body branch_id is not trusted.
+            req.auth.branchId, req.auth.userId,
+          ]
+        );
+        const receiptPosting = await postCustomerReceiptEntry(receiptClient, {
+          receipt: result.rows[0],
+          customerId: sourceId,
+          context: {
+            companyId: req.auth.companyId ?? null,
+            branchId: result.rows[0].branch_id ?? req.auth.branchId ?? null,
+            transactionDate: toDateKey(result.rows[0].payment_date) || receiptDate,
+            createdBy: req.auth.userId,
+            narration: "Received from customer",
+          },
+        });
+        if (receiptPosting.error) return rejectLedgerPosting(receiptClient, res, receiptPosting);
+        await receiptClient.query("COMMIT");
+        return res.status(201).json(result.rows[0]);
+      } catch (error) {
+        await receiptClient.query("ROLLBACK").catch(() => {});
+        throw error;
+      } finally {
+        receiptClient.release();
+      }
     }
     if (["PAY_SUPPLIER", "SUPPLIER_REBATE"].includes(action) && source === "SUPPLIER") {
       // Against one bill (30 Nov 2026): the server decides the rebate from the bill, and a rebate
@@ -22232,6 +22366,19 @@ app.put("/accounts/payments/:paymentKey", async (req, res) => {
         `,
         [paymentId, JSON.stringify(oldPayment), JSON.stringify(result.rows[0]), reason, editedBy]
       );
+      const receiptEditPosting = await restateCustomerReceiptEntry(client, {
+        receipt: result.rows[0],
+        customerId: accountId,
+        reason: `Receipt edited: ${reason}`,
+        context: {
+          companyId: req.auth.companyId ?? null,
+          branchId: result.rows[0].branch_id ?? null,
+          transactionDate: toDateKey(result.rows[0].payment_date),
+          createdBy: editedBy,
+          narration: `Receipt edited: ${reason}`,
+        },
+      });
+      if (receiptEditPosting.error) return rejectLedgerPosting(client, res, receiptEditPosting);
       await client.query("COMMIT");
       return res.json(result.rows[0]);
     }
@@ -22276,6 +22423,21 @@ app.put("/accounts/payments/:paymentKey", async (req, res) => {
           `,
           [paymentId, JSON.stringify(oldPayment), JSON.stringify(billPaymentResult.rows[0]), reason, editedBy]
         );
+        // Only the mode and the note may change on a bill payment, but the mode decides which
+        // account the money left from, so the entry is still restated.
+        const billPaymentPosting = await restateSupplierPaymentEntry(client, {
+          payment: billPaymentResult.rows[0],
+          supplierId: billPaymentResult.rows[0].supplier_id,
+          reason: `Supplier payment edited: ${reason}`,
+          context: {
+            companyId: req.auth.companyId ?? null,
+            branchId: billPaymentResult.rows[0].branch_id ?? null,
+            transactionDate: toDateKey(billPaymentResult.rows[0].payment_date),
+            createdBy: editedBy,
+            narration: `Supplier payment edited: ${reason}`,
+          },
+        });
+        if (billPaymentPosting.error) return rejectLedgerPosting(client, res, billPaymentPosting);
         await client.query("COMMIT");
         return res.json(billPaymentResult.rows[0]);
       }
@@ -22304,6 +22466,19 @@ app.put("/accounts/payments/:paymentKey", async (req, res) => {
         `,
         [paymentId, JSON.stringify(oldPayment), JSON.stringify(result.rows[0]), reason, editedBy]
       );
+      const supplierEditPosting = await restateSupplierPaymentEntry(client, {
+        payment: result.rows[0],
+        supplierId: accountId,
+        reason: `Supplier payment edited: ${reason}`,
+        context: {
+          companyId: req.auth.companyId ?? null,
+          branchId: result.rows[0].branch_id ?? null,
+          transactionDate: toDateKey(result.rows[0].payment_date),
+          createdBy: editedBy,
+          narration: `Supplier payment edited: ${reason}`,
+        },
+      });
+      if (supplierEditPosting.error) return rejectLedgerPosting(client, res, supplierEditPosting);
       await client.query("COMMIT");
       return res.json(result.rows[0]);
     }
@@ -22360,6 +22535,8 @@ app.post("/accounts/payments/:paymentKey/cancel", async (req, res) => {
           return res.status(403).json(SET_OFF_CANCEL_REFUSAL);
         }
         const pair = await cancelSetOffPair(client, { setOffRef: oldPayment.set_off_ref, cancelledBy, reason });
+        const pairReversal = await reverseSetOffPairEntries(client, { pair, reason, companyId: req.auth.companyId, actorId: cancelledBy });
+        if (pairReversal) return rejectLedgerPosting(client, res, pairReversal);
         await client.query("COMMIT");
         return res.json({ success: true, payment: pair.customer[0] || null, set_off_cancelled: pair });
       }
@@ -22379,6 +22556,12 @@ app.post("/accounts/payments/:paymentKey/cancel", async (req, res) => {
         `,
         [paymentId, JSON.stringify(oldPayment), JSON.stringify(result.rows[0]), reason, cancelledBy]
       );
+      const receiptCancelPosting = await reverseCustomerReceiptEntry(client, {
+        receiptId: paymentId,
+        reason: `Receipt cancelled: ${reason}`,
+        context: { companyId: req.auth.companyId ?? null, createdBy: cancelledBy },
+      });
+      if (receiptCancelPosting.error) return rejectLedgerPosting(client, res, receiptCancelPosting);
       await client.query("COMMIT");
       return res.json({ success: true, payment: result.rows[0] });
     }
@@ -22399,12 +22582,22 @@ app.post("/accounts/payments/:paymentKey/cancel", async (req, res) => {
           return res.status(403).json(SET_OFF_CANCEL_REFUSAL);
         }
         const pair = await cancelSetOffPair(client, { setOffRef: oldPayment.set_off_ref, cancelledBy, reason });
+        const pairReversal = await reverseSetOffPairEntries(client, { pair, reason, companyId: req.auth.companyId, actorId: cancelledBy });
+        if (pairReversal) return rejectLedgerPosting(client, res, pairReversal);
         await client.query("COMMIT");
         return res.json({ success: true, payment: pair.supplier[0] || null, set_off_cancelled: pair });
       }
       if (oldPayment.payment_group_id) {
         // One payment over several bills (3 Dec 2026): cancelling any row cancels all of it.
         const group = await cancelSupplierPaymentGroup(client, { groupId: oldPayment.payment_group_id, cancelledBy, reason });
+        for (const row of group) {
+          const reversed = await reverseSupplierPaymentEntry(client, {
+            paymentId: row.id,
+            reason: `Supplier payment cancelled: ${reason}`,
+            context: { companyId: req.auth.companyId ?? null, createdBy: cancelledBy },
+          });
+          if (reversed.error) return rejectLedgerPosting(client, res, reversed);
+        }
         await client.query("COMMIT");
         return res.json({
           success: true,
@@ -22429,6 +22622,12 @@ app.post("/accounts/payments/:paymentKey/cancel", async (req, res) => {
         `,
         [paymentId, JSON.stringify(oldPayment), JSON.stringify(result.rows[0]), reason, cancelledBy]
       );
+      const supplierCancelPosting = await reverseSupplierPaymentEntry(client, {
+        paymentId: paymentId,
+        reason: `Supplier payment cancelled: ${reason}`,
+        context: { companyId: req.auth.companyId ?? null, createdBy: cancelledBy },
+      });
+      if (supplierCancelPosting.error) return rejectLedgerPosting(client, res, supplierCancelPosting);
       await client.query("COMMIT");
       return res.json({ success: true, payment: result.rows[0] });
     }
@@ -22825,7 +23024,12 @@ app.get("/customer-summary", async (req, res) => {
   }
 });
 
+/*
+ * A receipt from a customer, which also had no transaction around it. Taking money and recording
+ * that it was taken is one act, and the books have to agree with it, so the route owns one now.
+ */
 app.post("/customer-payments", async (req, res) => {
+  const client = await pool.connect();
   try {
     const customerId = parsePositiveInteger(req.body.customer_id);
     const paymentAmount = parsePositiveNumber(req.body.payment_amount);
@@ -22834,16 +23038,17 @@ app.post("/customer-payments", async (req, res) => {
     if (!customerId || !paymentAmount || !["CASH", "UPI", "CARD", "BANK_TRANSFER"].includes(paymentMode)) {
       return res.status(400).json({ message: "Enter valid customer payment details" });
     }
-    const manager = await getPermissionUser(req.auth.userId, "customer_payments", ["Owner", "Admin"]);
+    const manager = await getPermissionUser(req.auth.userId, "customer_payments", ["Owner", "Admin"], client);
     if (!manager) {
       return res.status(403).json({
         code: "CUSTOMER_PAYMENT_PERMISSION_REQUIRED",
         message: "You do not have permission to receive customer payments.",
       });
     }
-    const customerResult = await pool.query("SELECT id FROM customers WHERE id = $1 AND active = TRUE", [customerId]);
+    const customerResult = await client.query("SELECT id FROM customers WHERE id = $1 AND active = TRUE", [customerId]);
     if (customerResult.rows.length === 0) return res.status(400).json({ message: "Select an active customer" });
-    const result = await pool.query(
+    await client.query("BEGIN");
+    const result = await client.query(
       `
       INSERT INTO customer_payments (
         customer_id, payment_date, payment_amount, payment_mode, reference_number,
@@ -22857,10 +23062,26 @@ app.post("/customer-payments", async (req, res) => {
         nullableText(req.body.remarks), req.auth.branchId, req.auth.userId,
       ]
     );
+    const receiptPosting = await postCustomerReceiptEntry(client, {
+      receipt: result.rows[0],
+      customerId,
+      context: {
+        companyId: req.auth.companyId ?? null,
+        branchId: result.rows[0].branch_id ?? req.auth.branchId ?? null,
+        transactionDate: toDateKey(result.rows[0].payment_date) || paymentDate,
+        createdBy: req.auth.userId,
+        narration: "Received from customer",
+      },
+    });
+    if (receiptPosting.error) return rejectLedgerPosting(client, res, receiptPosting);
+    await client.query("COMMIT");
     return res.status(201).json(result.rows[0]);
   } catch (error) {
+    await client.query("ROLLBACK").catch(() => {});
     console.error(error);
     return res.status(500).json({ message: "Error Saving Customer Payment" });
+  } finally {
+    client.release();
   }
 });
 
@@ -23347,7 +23568,13 @@ app.get("/contra-entries", async (req, res) => {
   }
 });
 
+/*
+ * Like `POST /expenses`, this was a single `pool.query` with nothing around it. Money moving between
+ * the drawer and the bank has to reach the books with the row that records it, so the route owns a
+ * transaction now.
+ */
 app.post("/contra-entries", async (req, res) => {
+  const client = await pool.connect();
   try {
     const contraType = String(req.body.contra_type || "").trim().toUpperCase();
     const amount = parsePositiveNumber(req.body.amount);
@@ -23361,7 +23588,7 @@ app.post("/contra-entries", async (req, res) => {
     // in hand and the bank account, which is neither a customer nor a supplier settlement, and
     // reusing `supplier_payments` or `reports` would grant treasury movement to anyone holding a key
     // whose name says nothing about it.
-    const manager = await getPermissionUser(req.auth.userId, "contra_entries", ["Owner", "Admin"]);
+    const manager = await getPermissionUser(req.auth.userId, "contra_entries", ["Owner", "Admin"], client);
     if (!manager) {
       return res.status(403).json({
         code: "CONTRA_ENTRY_PERMISSION_REQUIRED",
@@ -23369,7 +23596,8 @@ app.post("/contra-entries", async (req, res) => {
       });
     }
     const contraDate = isDateInput(req.body.contra_date) ? req.body.contra_date : toDateKey(new Date());
-    const result = await pool.query(
+    await client.query("BEGIN");
+    const result = await client.query(
       `
       INSERT INTO contra_entries (
         contra_date, contra_type, amount, cash_account, bank_account,
@@ -23390,10 +23618,25 @@ app.post("/contra-entries", async (req, res) => {
         req.auth.userId,
       ]
     );
+    const contraPosting = await postContraEntry(client, {
+      contraEntry: result.rows[0],
+      context: {
+        companyId: req.auth.companyId ?? null,
+        branchId: result.rows[0].branch_id ?? req.auth.branchId ?? null,
+        transactionDate: contraDate,
+        createdBy: req.auth.userId,
+        narration: contraType === "CASH_TO_BANK" ? "Cash deposited in bank" : "Cash withdrawn from bank",
+      },
+    });
+    if (contraPosting.error) return rejectLedgerPosting(client, res, contraPosting);
+    await client.query("COMMIT");
     return res.json(result.rows[0]);
   } catch (error) {
+    await client.query("ROLLBACK").catch(() => {});
     console.error(error);
     return res.status(500).json({ message: "Error Saving Contra Entry" });
+  } finally {
+    client.release();
   }
 });
 
@@ -25506,7 +25749,14 @@ app.get("/expenses", async (req, res) => {
   }
 });
 
+/*
+ * Recording an expense used to be a single `pool.query` with no transaction around it. That was
+ * survivable while nothing else had to happen with it; it is not survivable once the expense also
+ * has to reach the books, because the row and its journal entry must commit together or neither.
+ * So the route now owns a transaction, exactly as every other money route does.
+ */
 app.post("/expenses", async (req, res) => {
+  const client = await pool.connect();
   try {
     const amount = parsePositiveNumber(req.body.amount);
     const category = cleanText(req.body.category);
@@ -25519,14 +25769,15 @@ app.post("/expenses", async (req, res) => {
     // spend the shop's money" is exactly the sort of key reuse that is invisible in the role table.
     // The startup migration copies each role's `reports` value into `expenses`, so the population is
     // unchanged today and separable from now on.
-    const manager = await getPermissionUser(req.auth.userId, "expenses", ["Owner", "Admin"]);
+    const manager = await getPermissionUser(req.auth.userId, "expenses", ["Owner", "Admin"], client);
     if (!manager) {
       return res.status(403).json({
         code: "EXPENSE_PERMISSION_REQUIRED",
         message: "You do not have permission to record expenses.",
       });
     }
-    const result = await pool.query(
+    await client.query("BEGIN");
+    const result = await client.query(
       `
       INSERT INTO expenses (
         expense_date, category, amount, payment_mode, reference_number,
@@ -25546,10 +25797,25 @@ app.post("/expenses", async (req, res) => {
         req.auth.userId,
       ]
     );
+    const expensePosting = await postExpenseEntry(client, {
+      expense: result.rows[0],
+      context: {
+        companyId: req.auth.companyId ?? null,
+        branchId: result.rows[0].branch_id ?? req.auth.branchId ?? null,
+        transactionDate: toDateKey(result.rows[0].expense_date),
+        createdBy: req.auth.userId,
+        narration: `${category}${result.rows[0].paid_to ? ` - ${result.rows[0].paid_to}` : ""}`,
+      },
+    });
+    if (expensePosting.error) return rejectLedgerPosting(client, res, expensePosting);
+    await client.query("COMMIT");
     return res.status(201).json(result.rows[0]);
   } catch (error) {
+    await client.query("ROLLBACK").catch(() => {});
     console.error(error);
     return res.status(500).json({ message: "Error Saving Expense" });
+  } finally {
+    client.release();
   }
 });
 
@@ -25614,6 +25880,18 @@ app.put("/expenses/:id", async (req, res) => {
       `,
       [expenseId, JSON.stringify(oldExpense), JSON.stringify(result.rows[0]), reason, editorId]
     );
+    const expenseEditPosting = await restateExpenseEntry(client, {
+      expense: result.rows[0],
+      reason: `Expense edited: ${reason}`,
+      context: {
+        companyId: req.auth.companyId ?? null,
+        branchId: result.rows[0].branch_id ?? null,
+        transactionDate: toDateKey(result.rows[0].expense_date),
+        createdBy: editorId,
+        narration: `${category}${result.rows[0].paid_to ? ` - ${result.rows[0].paid_to}` : ""}`,
+      },
+    });
+    if (expenseEditPosting.error) return rejectLedgerPosting(client, res, expenseEditPosting);
     await client.query("COMMIT");
     return res.json(result.rows[0]);
   } catch (error) {
@@ -25677,6 +25955,12 @@ app.post("/expenses/:id/cancel", async (req, res) => {
       `,
       [expenseId, JSON.stringify(oldExpense), JSON.stringify(result.rows[0]), reason, cancelledBy]
     );
+    const expenseCancelPosting = await reverseExpenseEntry(client, {
+      expenseId: expenseId,
+      reason: `Expense cancelled: ${reason}`,
+      context: { companyId: req.auth.companyId ?? null, createdBy: cancelledBy },
+    });
+    if (expenseCancelPosting.error) return rejectLedgerPosting(client, res, expenseCancelPosting);
     await client.query("COMMIT");
     return res.json({ success: true, expense: result.rows[0] });
   } catch (error) {
@@ -25874,6 +26158,19 @@ app.put("/supplier-payments/:id", async (req, res) => {
       `,
       [paymentId, JSON.stringify(oldPayment), JSON.stringify(result.rows[0]), reason, editedBy]
     );
+    const paymentEditPosting = await restateSupplierPaymentEntry(client, {
+      payment: result.rows[0],
+      supplierId: result.rows[0].supplier_id,
+      reason: `Supplier payment edited: ${reason}`,
+      context: {
+        companyId: req.auth.companyId ?? null,
+        branchId: result.rows[0].branch_id ?? null,
+        transactionDate: toDateKey(result.rows[0].payment_date),
+        createdBy: editedBy,
+        narration: `Supplier payment edited: ${reason}`,
+      },
+    });
+    if (paymentEditPosting.error) return rejectLedgerPosting(client, res, paymentEditPosting);
     await client.query("COMMIT");
     return res.json(result.rows[0]);
   } catch (error) {
@@ -25917,12 +26214,40 @@ app.post("/supplier-payments/:id/cancel", async (req, res) => {
         return res.status(403).json(SET_OFF_CANCEL_REFUSAL);
       }
       const pair = await cancelSetOffPair(client, { setOffRef: oldPayment.set_off_ref, cancelledBy, reason });
+      // A set-off is one supplier payment against one customer receipt. Neither side's entry is
+      // posted yet (the set-off is recorded by `recordCustomerSetOff`, which is not wired to the
+      // ledger), so these reverse nothing today and will reverse both sides once it is.
+      for (const row of pair.supplier || []) {
+        const reversed = await reverseSupplierPaymentEntry(client, {
+          paymentId: row.id,
+          reason: `Set-off cancelled: ${reason}`,
+          context: { companyId: req.auth.companyId ?? null, createdBy: cancelledBy },
+        });
+        if (reversed.error) return rejectLedgerPosting(client, res, reversed);
+      }
+      for (const row of pair.customer || []) {
+        const reversed = await reverseCustomerReceiptEntry(client, {
+          receiptId: row.id,
+          reason: `Set-off cancelled: ${reason}`,
+          context: { companyId: req.auth.companyId ?? null, createdBy: cancelledBy },
+        });
+        if (reversed.error) return rejectLedgerPosting(client, res, reversed);
+      }
       await client.query("COMMIT");
       return res.json({ success: true, payment: pair.supplier[0] || null, set_off_cancelled: pair });
     }
     if (oldPayment.payment_group_id) {
       // One payment over several bills (3 Dec 2026): cancelling any row cancels all of it.
       const group = await cancelSupplierPaymentGroup(client, { groupId: oldPayment.payment_group_id, cancelledBy, reason });
+      // Every row of the group is its own document in the books, so every one comes off.
+      for (const row of group) {
+        const reversed = await reverseSupplierPaymentEntry(client, {
+          paymentId: row.id,
+          reason: `Supplier payment cancelled: ${reason}`,
+          context: { companyId: req.auth.companyId ?? null, createdBy: cancelledBy },
+        });
+        if (reversed.error) return rejectLedgerPosting(client, res, reversed);
+      }
       await client.query("COMMIT");
       return res.json({
         success: true,
@@ -25947,6 +26272,12 @@ app.post("/supplier-payments/:id/cancel", async (req, res) => {
       `,
       [paymentId, JSON.stringify(oldPayment), JSON.stringify(result.rows[0]), reason, cancelledBy]
     );
+    const paymentCancelPosting = await reverseSupplierPaymentEntry(client, {
+      paymentId: paymentId,
+      reason: `Supplier payment cancelled: ${reason}`,
+      context: { companyId: req.auth.companyId ?? null, createdBy: cancelledBy },
+    });
+    if (paymentCancelPosting.error) return rejectLedgerPosting(client, res, paymentCancelPosting);
     await client.query("COMMIT");
     return res.json({ success: true, payment: result.rows[0] });
   } catch (error) {

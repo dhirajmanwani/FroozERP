@@ -20,6 +20,9 @@
 const { POSTING_CODES, postJournalEntry, reverseJournalEntry } = require("./ledgerPosting");
 const {
   capitalEntryLines,
+  contraEntryLines,
+  customerReceiptEntryLines,
+  expenseEntryLines,
   purchaseEntryLines,
   saleEntryLines,
   saleReturnEntryLines,
@@ -416,21 +419,172 @@ const postPurchaseBillRestated = async (client, {
   });
 };
 
+/** An expense. */
+const postExpenseEntry = (client, { expense, event = "CREATE", context = {} } = {}) =>
+  postDocumentEntry(client, {
+    companyId: context.companyId ?? null,
+    branchId: context.branchId ?? null,
+    operationalLocationId: context.operationalLocationId ?? null,
+    voucherType: "EXPENSE",
+    transactionDate: context.transactionDate,
+    sourceModule: SOURCE_MODULES.EXPENSE,
+    sourceRef: expense?.id,
+    sourceEvent: event,
+    idempotencyKey: context.idempotencyKey ?? null,
+    narration: context.narration ?? null,
+    createdBy: context.createdBy ?? null,
+    buildLines: () =>
+      expenseEntryLines({
+        amount: expense?.amount,
+        category: expense?.category,
+        paymentMode: expense?.payment_mode,
+      }),
+  });
+
+/** An expense edited or cancelled: what it stood for comes off, and the new version goes on. */
+const restateExpenseEntry = async (client, { expense, reason, context = {} } = {}) => {
+  const reversal = await reverseDocumentEntry(client, {
+    companyId: context.companyId ?? null,
+    sourceModule: SOURCE_MODULES.EXPENSE,
+    sourceRef: expense?.id,
+    sourceEvent: null,
+    reason,
+    createdBy: context.createdBy ?? null,
+    transactionDate: context.transactionDate ?? null,
+  });
+  if (reversal.error) return reversal;
+  return postExpenseEntry(client, {
+    expense,
+    event: reversal.posted ? `RESTATE:${reversal.reversedEntryId}` : "CREATE",
+    context,
+  });
+};
+
+const reverseExpenseEntry = (client, { expenseId, reason, context = {} } = {}) =>
+  reverseDocumentEntry(client, {
+    companyId: context.companyId ?? null,
+    sourceModule: SOURCE_MODULES.EXPENSE,
+    sourceRef: expenseId,
+    sourceEvent: null,
+    reason,
+    createdBy: context.createdBy ?? null,
+    transactionDate: context.transactionDate ?? null,
+  });
+
+/** Cash moved to the bank or back. */
+const postContraEntry = (client, { contraEntry, event = "CREATE", context = {} } = {}) =>
+  postDocumentEntry(client, {
+    companyId: context.companyId ?? null,
+    branchId: context.branchId ?? null,
+    operationalLocationId: context.operationalLocationId ?? null,
+    voucherType: "CONTRA",
+    transactionDate: context.transactionDate,
+    sourceModule: SOURCE_MODULES.CONTRA,
+    sourceRef: contraEntry?.id,
+    sourceEvent: event,
+    idempotencyKey: context.idempotencyKey ?? null,
+    narration: context.narration ?? null,
+    createdBy: context.createdBy ?? null,
+    buildLines: () =>
+      contraEntryLines({ contraType: contraEntry?.contra_type, amount: contraEntry?.amount }),
+  });
+
+/** A receipt from a customer. */
+const postCustomerReceiptEntry = (client, { receipt, customerId = null, event = "CREATE", context = {} } = {}) =>
+  postDocumentEntry(client, {
+    companyId: context.companyId ?? null,
+    branchId: context.branchId ?? null,
+    operationalLocationId: context.operationalLocationId ?? null,
+    voucherType: "RECEIPT",
+    transactionDate: context.transactionDate,
+    sourceModule: SOURCE_MODULES.CUSTOMER_RECEIPT,
+    sourceRef: receipt?.id,
+    sourceEvent: event,
+    idempotencyKey: context.idempotencyKey ?? null,
+    narration: context.narration ?? null,
+    createdBy: context.createdBy ?? null,
+    buildLines: () =>
+      customerReceiptEntryLines({
+        amount: receipt?.payment_amount,
+        paymentMode: receipt?.payment_mode,
+        customerId: customerId ?? receipt?.customer_id ?? null,
+      }),
+  });
+
+/** A receipt edited: reversed and posted again at its new figures. */
+const restateCustomerReceiptEntry = async (client, { receipt, customerId = null, reason, context = {} } = {}) => {
+  const reversal = await reverseDocumentEntry(client, {
+    companyId: context.companyId ?? null,
+    sourceModule: SOURCE_MODULES.CUSTOMER_RECEIPT,
+    sourceRef: receipt?.id,
+    sourceEvent: null,
+    reason,
+    createdBy: context.createdBy ?? null,
+    transactionDate: context.transactionDate ?? null,
+  });
+  if (reversal.error) return reversal;
+  return postCustomerReceiptEntry(client, {
+    receipt,
+    customerId,
+    event: reversal.posted ? `RESTATE:${reversal.reversedEntryId}` : "CREATE",
+    context,
+  });
+};
+
+const reverseCustomerReceiptEntry = (client, { receiptId, reason, context = {} } = {}) =>
+  reverseDocumentEntry(client, {
+    companyId: context.companyId ?? null,
+    sourceModule: SOURCE_MODULES.CUSTOMER_RECEIPT,
+    sourceRef: receiptId,
+    sourceEvent: null,
+    reason,
+    createdBy: context.createdBy ?? null,
+    transactionDate: context.transactionDate ?? null,
+  });
+
+/** A supplier payment edited: reversed and posted again. */
+const restateSupplierPaymentEntry = async (client, { payment, supplierId = null, reason, context = {} } = {}) => {
+  const reversal = await reverseDocumentEntry(client, {
+    companyId: context.companyId ?? null,
+    sourceModule: SOURCE_MODULES.SUPPLIER_PAYMENT,
+    sourceRef: payment?.id,
+    sourceEvent: null,
+    reason,
+    createdBy: context.createdBy ?? null,
+    transactionDate: context.transactionDate ?? null,
+  });
+  if (reversal.error) return reversal;
+  return postSupplierPaymentEntry(client, {
+    payment,
+    supplierId,
+    event: reversal.posted ? `RESTATE:${reversal.reversedEntryId}` : "CREATE",
+    context,
+  });
+};
+
 module.exports = {
   LEDGER_POSTING_FAILED,
   POSTING_CODES,
   SOURCE_MODULES,
   isPostingEnabled,
   postCapitalEntry,
+  postContraEntry,
+  postCustomerReceiptEntry,
   postDocumentEntry,
+  postExpenseEntry,
   postPurchaseBillRestated,
   postPurchaseEntry,
   postSaleEntry,
   postSaleReturnEntry,
   postSupplierPaymentEntry,
   postWasteEntry,
+  restateCustomerReceiptEntry,
+  restateExpenseEntry,
+  restateSupplierPaymentEntry,
   reverseCapitalEntry,
+  reverseCustomerReceiptEntry,
   reverseDocumentEntry,
+  reverseExpenseEntry,
   reversePurchaseEntry,
   reverseSaleEntry,
   reverseSaleReturnEntry,

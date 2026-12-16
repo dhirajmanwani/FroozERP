@@ -344,7 +344,10 @@ test("an expense saved with active:false is stored active and is counted where r
   // The form's "Active" box, unticked, stored `active = false, status = 'ACTIVE'`: the register said
   // Active, the money was paid, and every report (`active IS DISTINCT FROM FALSE`) left it out, with
   // no way to edit it back. Only a cancellation, with its reason, takes an expense out now.
-  const { loadServerApp, probe, setQueryResponder, clearQueryResponder } = require("./routeAuthCoverage");
+  const {
+    loadServerApp, probe, setQueryResponder, clearQueryResponder,
+    setConnectionResponder, clearConnectionResponder,
+  } = require("./routeAuthCoverage");
   const { issueDeviceSession } = require("./deviceSession");
   const { PGlite } = require("@electric-sql/pglite");
   const app = loadServerApp();
@@ -357,7 +360,7 @@ test("an expense saved with active:false is stored active and is counted where r
       active BOOLEAN DEFAULT TRUE, status VARCHAR(20) DEFAULT 'ACTIVE'
     );
   `);
-  setQueryResponder(async (text, values) => {
+  const respond = async (text, values) => {
     const sql = String(typeof text === "object" && text ? text.text : text).replace(/\s+/g, " ").trim();
     if (/FROM authorized_devices d/i.test(sql)) {
       return { rows: [{
@@ -371,7 +374,11 @@ test("an expense saved with active:false is stored active and is counted where r
     if (/FROM users u JOIN roles r/.test(sql)) return { rows: [{ id: 7, full_name: "Rig", username: "rig", branch_id: 1, role_name: "Owner", permissions: {} }] };
     if (/INSERT INTO expenses/.test(sql)) return db.query(sql, values || []);
     return { rows: [] };
-  });
+  };
+  setQueryResponder(respond);
+  // The route opens a transaction now, and the default adapter answers `connect` with a result
+  // row set, which has no `release`. Hand it a real client so the handler can run to the end.
+  setConnectionResponder(() => ({ query: respond, release: () => {} }));
   try {
     const token = issueDeviceSession({
       userId: 7, deviceId: "FZDEV-EXP", companyId: 1, branchId: 1, role: "Owner",
@@ -387,6 +394,7 @@ test("an expense saved with active:false is stored active and is counted where r
     assert.equal(Number(counted.rows[0].total), 2000, "the P&L filter counts it");
   } finally {
     clearQueryResponder();
+    clearConnectionResponder();
     await db.close();
   }
 });
