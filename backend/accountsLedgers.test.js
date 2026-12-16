@@ -94,8 +94,8 @@ const SCHEMA = `
     id INTEGER PRIMARY KEY, invoice_no TEXT, customer_id INTEGER, customer_name TEXT, customer_mobile TEXT,
     sale_date DATE, due_date DATE, total_amount NUMERIC(14,2), total_cost NUMERIC(14,2), profit NUMERIC(14,2),
     sale_status TEXT DEFAULT 'COMPLETED', payment_mode TEXT, branch_id INTEGER, gross_amount NUMERIC(14,2),
-    item_discount_amount NUMERIC(14,2), invoice_discount_amount NUMERIC(14,2), cancelled_at TIMESTAMP,
-    cancellation_reason TEXT, created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+    item_discount_amount NUMERIC(14,2), invoice_discount_amount NUMERIC(14,2), other_charges_amount NUMERIC(14,2) DEFAULT 0,
+    cancelled_at TIMESTAMP, cancellation_reason TEXT, created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
   );
   CREATE TABLE sale_items (
     id INTEGER PRIMARY KEY, sale_id INTEGER, product_id INTEGER, quantity NUMERIC(14,3), selling_rate NUMERIC(14,2),

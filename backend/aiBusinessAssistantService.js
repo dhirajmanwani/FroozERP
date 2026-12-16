@@ -1048,6 +1048,7 @@ const getWasteSummary = async (pool, branchId, range) => {
     LEFT JOIN products p ON p.id = w.product_id
     WHERE w.waste_date BETWEEN $1 AND $2
       AND w.branch_id = $3
+      AND COALESCE(w.waste_status, 'ACTIVE') <> 'CANCELLED'
     GROUP BY p.product_name
     ORDER BY cost_amount DESC NULLS LAST, waste_quantity DESC
     LIMIT 20
@@ -1423,6 +1424,7 @@ const getWastePredictions = async (pool, branchId) => {
     LEFT JOIN products p ON p.id = w.product_id
     WHERE w.waste_date >= CURRENT_DATE - INTERVAL '21 days'
       AND w.branch_id = $1
+      AND COALESCE(w.waste_status, 'ACTIVE') <> 'CANCELLED'
     GROUP BY p.id, p.product_name
     ORDER BY waste_cost DESC NULLS LAST
     LIMIT 30
@@ -1526,13 +1528,15 @@ const getAutonomousProductMetrics = async (pool, branchId) => {
       FROM waste_entries
       WHERE waste_date >= CURRENT_DATE - INTERVAL '30 days'
         AND branch_id = $1
+        AND COALESCE(waste_status, 'ACTIVE') <> 'CANCELLED'
       GROUP BY product_id
     ),
     pending AS (
       SELECT pi.product_id, SUM(pi.quantity) AS pending_qty
       FROM purchase_items pi
       JOIN purchases pu ON pu.id = pi.purchase_id
-      WHERE COALESCE(pu.purchase_status, '') IN ('BILL_PENDING', 'PENDING')
+      WHERE COALESCE(pu.purchase_bill_status, 'BILL_COMPLETED') = 'BILL_PENDING'
+        AND COALESCE(pu.purchase_status, 'ACTIVE') <> 'CANCELLED'
         AND pu.branch_id = $1
       GROUP BY pi.product_id
     )

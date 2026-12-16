@@ -185,6 +185,12 @@ const migrationFiles = [
   // quantity made the shop's stock permanently wrong. Declared in `initializeDatabase()`, which
   // never runs on a hosted deployment. Additive, ACTIVE for every existing row.
   "backend/migrations/cloud/036_waste_entry_cancel.sql",
+  // 037 (16 Dec 2026) adds the branch+date indexes every money report needs. `sales` and
+  // `purchases` had no index on a date column or on the branch at all, so each P&L, balance sheet,
+  // cash book and day-to-day report scanned the whole table. Indexes only: no table, no column, no
+  // data and no figure changes. Must run after 009, which is where these tables get their
+  // operational-location columns, though the indexes themselves use branch_id alone.
+  "backend/migrations/cloud/037_financial_report_indexes.sql",
 ];
 
 module.exports = { migrationFiles, deliberatelyNotRun };

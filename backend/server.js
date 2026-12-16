@@ -103,6 +103,7 @@ const discountRules = require("./discounts");
 const purchaseRebate = require("./purchaseRebate");
 const salesMandiTaxRules = require("./salesMandiTax");
 const rebateFormula = require("./rebateFormula");
+const { FINANCIAL_TOTALS_EARLIEST_DATE, financialTotalsSql, netProfitFromParts, profitAndLossFromTotals } = require("./financialTotals");
 const purchaseBillJoin = require("./purchaseBillJoin");
 const supplierDayPayment = require("./supplierDayPayment");
 const purchaseSearch = require("./purchaseSearch");
@@ -4537,6 +4538,29 @@ const initializeDatabase = async () => {
     CREATE INDEX IF NOT EXISTS purchases_supplier_id_idx
       ON purchases (supplier_id);
 
+    -- Every money report asks one question: this branch, these dates. The sales and purchases
+    -- tables had no index on a date column or on the branch at all, so each one scanned the table.
+    CREATE INDEX IF NOT EXISTS sales_branch_date_idx
+      ON sales (branch_id, sale_date, id);
+
+    CREATE INDEX IF NOT EXISTS purchases_branch_date_idx
+      ON purchases (branch_id, purchase_date, id);
+
+    CREATE INDEX IF NOT EXISTS expenses_branch_date_idx
+      ON expenses (branch_id, expense_date, id);
+
+    CREATE INDEX IF NOT EXISTS sale_returns_branch_date_idx
+      ON sale_returns (branch_id, return_date, id);
+
+    CREATE INDEX IF NOT EXISTS waste_entries_branch_date_idx
+      ON waste_entries (branch_id, waste_date, id);
+
+    CREATE INDEX IF NOT EXISTS supplier_payments_branch_date_idx
+      ON supplier_payments (branch_id, payment_date, id);
+
+    CREATE INDEX IF NOT EXISTS customer_payments_branch_date_idx
+      ON customer_payments (branch_id, payment_date, id);
+
     CREATE INDEX IF NOT EXISTS purchase_audit_purchase_idx
       ON purchase_audit_trail (purchase_id, edited_at DESC, id DESC);
 
@@ -5051,8 +5075,8 @@ const getCustomerSummaryRows = async ({ active, search, customerId, dateTo, bran
     WITH sale_summary AS (
       SELECT
         matched.customer_id,
-        SUM(CASE WHEN s.sale_status <> 'CANCELLED' THEN s.total_amount ELSE 0 END) AS total_sales,
-        SUM(CASE WHEN s.sale_status <> 'CANCELLED' THEN COALESCE(pay.total_paid, 0) ELSE 0 END) AS sale_paid,
+        SUM(CASE WHEN COALESCE(s.sale_status, 'COMPLETED') <> 'CANCELLED' THEN s.total_amount ELSE 0 END) AS total_sales,
+        SUM(CASE WHEN COALESCE(s.sale_status, 'COMPLETED') <> 'CANCELLED' THEN COALESCE(pay.total_paid, 0) ELSE 0 END) AS sale_paid,
         SUM(CASE WHEN s.sale_status = 'CANCELLED' THEN s.total_amount ELSE 0 END) AS total_cancelled
       FROM sales s
       ${SALE_CUSTOMER_MATCH_LATERAL_SQL}
@@ -5078,7 +5102,7 @@ const getCustomerSummaryRows = async ({ active, search, customerId, dateTo, bran
       ${SALE_CUSTOMER_MATCH_LATERAL_SQL}
       WHERE ${scope.predicate("s.")}
         AND sr.refund_type IN ${saleReturnRules.CUSTOMER_CREDIT_REFUND_TYPES_SQL}
-        AND s.sale_status <> 'CANCELLED'
+        AND COALESCE(s.sale_status, 'COMPLETED') <> 'CANCELLED'
         ${returnDateFilter}
       GROUP BY matched.customer_id
     ),
@@ -5142,52 +5166,11 @@ const buildCustomerSummaryPayload = (rows) => {
  * Cash and bank come from `getCashBookReport`, which is scoped to the same branch arm by arm.
  */
 /**
- * Profit from the period's totals, one rule for the P&L statement and the balance sheet (and so
- * All Shops, which sums balance-sheet snapshots).
- *
- * `purchase_cost` is `sales.total_cost` net of returned cost, and that is already the **landed**
- * cost: every lot's `effective_cost_per_unit` is the purchase's net payable over its quantity
- * (`buildPurchaseFinancials`: rate x qty + mandi tax + freight + labour + other - the bill's rebate),
- * and a sale is costed at it. The P&L used to add the period's mandi tax, freight, labour and other
- * charges and take off the bill rebates a second time -- for the whole purchase, not just the part
- * sold -- so Net Profit fell short of the Dashboard's by exactly those charges (UI-1). They are
- * reported as `includedInPurchaseCost`, for reading, and never added.
- *
- * A rebate taken when paying the supplier (`supplier_payments.rebate_amount`) is in no lot's cost,
- * so it still reduces the cost of goods sold.
- *
- * Waste (`waste_entries.cost_amount`, what the thrown-away fruit cost to buy) is a loss: the stock is
- * gone from the inventory figure, so profit must fall by the same amount or the balance sheet hides
- * it in the owner's capital (owner, 5 Dec 2026: "waste ... profit me nhi judh rha").
+ * Profit from the period's totals now lives in `backend/financialTotals.js`, with the one net-profit
+ * formula and the one totals SQL, because four copies of "profit" had drifted apart: the per-bill
+ * figure, the dashboard trend, the day-to-day report and this statement. `profitAndLossFromTotals`
+ * and `financialTotalsSql` are imported at the top of this file.
  */
-const profitAndLossFromTotals = (row = {}) => {
-  const figure = (key) => Number(row[key] || 0);
-  const salesRevenue = figure("sales_revenue");
-  const purchaseCost = figure("purchase_cost");
-  const supplierRebateReceived = figure("supplier_rebate_received");
-  const costOfGoodsSold = purchaseCost - supplierRebateReceived;
-  const grossProfit = salesRevenue - costOfGoodsSold;
-  const expenses = figure("expenses");
-  const wasteLoss = figure("waste_cost");
-  return {
-    salesRevenue,
-    purchaseCost,
-    supplierRebateReceived,
-    costOfGoodsSold,
-    grossProfit,
-    expenses,
-    wasteLoss,
-    netProfit: grossProfit - expenses - wasteLoss,
-    includedInPurchaseCost: {
-      mandiTax: figure("mandi_tax"),
-      freightCharges: figure("freight_charges"),
-      labourCharges: figure("labour_charges"),
-      otherPurchaseCharges: figure("other_purchase_charges"),
-      purchaseBillRebate: figure("purchase_bill_rebate"),
-    },
-  };
-};
-
 const getBalanceSheetSnapshot = async ({ dateTo = toDateKey(new Date()), branchId } = {}) => {
   if (!parsePositiveInteger(branchId)) {
     throw new Error("getBalanceSheetSnapshot requires a branchId");
@@ -5209,25 +5192,7 @@ const getBalanceSheetSnapshot = async ({ dateTo = toDateKey(new Date()), branchI
       `,
       [asAtDate, branchId]
     ),
-    pool.query(
-      `
-      SELECT
-        -- Net of returns, each on its return date, as the P&L statement takes them.
-        COALESCE((SELECT SUM(total_amount) FROM sales WHERE branch_id = $2 AND sale_status <> 'CANCELLED' AND sale_date <= $1), 0)
-          - COALESCE((SELECT SUM(total_return_amount) FROM sale_returns WHERE branch_id = $2 AND return_date <= $1), 0) AS sales_revenue,
-        COALESCE((SELECT SUM(total_cost) FROM sales WHERE branch_id = $2 AND sale_status <> 'CANCELLED' AND sale_date <= $1), 0)
-          - COALESCE((SELECT SUM(total_cost_amount) FROM sale_returns WHERE branch_id = $2 AND return_date <= $1), 0) AS purchase_cost,
-        COALESCE((SELECT SUM(mandi_tax_amount) FROM purchases WHERE branch_id = $2 AND COALESCE(purchase_status, 'ACTIVE') <> 'CANCELLED' AND purchase_date <= $1), 0) AS mandi_tax,
-        COALESCE((SELECT SUM(freight_charges) FROM purchases WHERE branch_id = $2 AND COALESCE(purchase_status, 'ACTIVE') <> 'CANCELLED' AND purchase_date <= $1), 0) AS freight_charges,
-        COALESCE((SELECT SUM(labour_charges) FROM purchases WHERE branch_id = $2 AND COALESCE(purchase_status, 'ACTIVE') <> 'CANCELLED' AND purchase_date <= $1), 0) AS labour_charges,
-        COALESCE((SELECT SUM(other_charges) FROM purchases WHERE branch_id = $2 AND COALESCE(purchase_status, 'ACTIVE') <> 'CANCELLED' AND purchase_date <= $1), 0) AS other_purchase_charges,
-        COALESCE((SELECT SUM(amount) FROM expenses WHERE branch_id = $2 AND active IS DISTINCT FROM FALSE AND COALESCE(status, 'ACTIVE') <> 'CANCELLED' AND expense_date <= $1), 0) AS expenses,
-        COALESCE((SELECT SUM(rebate_amount) FROM purchases WHERE branch_id = $2 AND COALESCE(purchase_status, 'ACTIVE') <> 'CANCELLED' AND purchase_date <= $1), 0) AS purchase_bill_rebate,
-        COALESCE((SELECT SUM(rebate_amount) FROM supplier_payments WHERE branch_id = $2 AND cancelled = FALSE AND payment_date <= $1), 0) AS supplier_rebate_received,
-        COALESCE((SELECT SUM(cost_amount) FROM waste_entries WHERE branch_id = $2 AND waste_date <= $1 AND COALESCE(waste_status, 'ACTIVE') <> 'CANCELLED'), 0) AS waste_cost
-      `,
-      [asAtDate, branchId]
-    ),
+    pool.query(financialTotalsSql(), [FINANCIAL_TOTALS_EARLIEST_DATE, asAtDate, branchId]),
     getSupplierSummaryRows({ dateTo: asAtDate, branchId }),
     getCustomerSummaryRows({ dateTo: asAtDate, branchId }),
   ]);
@@ -5256,6 +5221,10 @@ const getBalanceSheetSnapshot = async ({ dateTo = toDateKey(new Date()), branchI
     totalLiabilities: roundCurrency(supplierPayable + netProfit + ownerCapital),
     profitLoss: {
       salesRevenue: roundCurrency(figures.salesRevenue),
+      // Below gross profit, so the shop's gross margin is margin on the fruit alone and matches the
+      // figure POS and the dashboard show (backend/financialTotals.js).
+      otherIncome: roundCurrency(figures.otherIncome),
+      supplierRebateReceived: roundCurrency(figures.supplierRebateReceived),
       purchaseCost: roundCurrency(purchaseCost),
       costOfGoodsSold: roundCurrency(costOfGoodsSold),
       grossProfit: roundCurrency(grossProfit),
@@ -5355,7 +5324,7 @@ const getCashBookReport = async ({
       LEFT JOIN customers c ON c.id = s.customer_id
       LEFT JOIN sale_item_summary sis ON sis.sale_id = s.id
       WHERE s.branch_id = $2
-        AND s.sale_status <> 'CANCELLED'
+        AND COALESCE(s.sale_status, 'COMPLETED') <> 'CANCELLED'
         AND s.sale_date <= $1
         AND sp.payment_mode IS DISTINCT FROM 'CREDIT'
       UNION ALL
@@ -5897,7 +5866,7 @@ const getDashboardSalesTrend = async (dateFrom, dateTo, branchId) => {
       SELECT sale_date::date AS day, SUM(total_amount) AS sales
       FROM sales
       WHERE branch_id = $3
-        AND sale_status <> 'CANCELLED'
+        AND COALESCE(sale_status, 'COMPLETED') <> 'CANCELLED'
         AND sale_date BETWEEN $1 AND $2
       GROUP BY sale_date
     )
@@ -5918,21 +5887,46 @@ const getDashboardProfitTrend = async (dateFrom, dateTo, branchId) => {
       SELECT generate_series($1::date, $2::date, INTERVAL '1 day')::date AS day
     ),
     profit_by_day AS (
-      SELECT sale_date::date AS day, SUM(profit) AS gross_profit
+      SELECT sale_date::date AS day, SUM(profit) AS gross_profit,
+        SUM(COALESCE(other_charges_amount, 0)) AS other_income
       FROM sales
       WHERE branch_id = $3
-        AND sale_status <> 'CANCELLED'
+        AND COALESCE(sale_status, 'COMPLETED') <> 'CANCELLED'
         AND sale_date BETWEEN $1 AND $2
       GROUP BY sale_date
+    ),
+    -- A return takes back the margin its sale made, on the return's own date. The trend used to
+    -- ignore returns entirely, so a refunded day still showed the profit it had given back.
+    returns_by_day AS (
+      SELECT return_date::date AS day, SUM(total_return_amount - total_cost_amount) AS return_margin
+      FROM sale_returns
+      WHERE branch_id = $3 AND return_date BETWEEN $1 AND $2
+      GROUP BY return_date
+    ),
+    rebates_by_day AS (
+      SELECT payment_date::date AS day, SUM(rebate_amount) AS rebate
+      FROM supplier_payments
+      WHERE branch_id = $3 AND cancelled = FALSE AND payment_date BETWEEN $1 AND $2
+      GROUP BY payment_date
     )
-    SELECT TO_CHAR(days.day, 'YYYY-MM-DD') AS date, COALESCE(profit_by_day.gross_profit, 0) AS "grossProfit"
+    SELECT TO_CHAR(days.day, 'YYYY-MM-DD') AS date,
+      COALESCE(profit_by_day.gross_profit, 0) - COALESCE(returns_by_day.return_margin, 0) AS "grossProfit",
+      COALESCE(profit_by_day.other_income, 0) AS "otherIncome",
+      COALESCE(rebates_by_day.rebate, 0) AS "supplierRebateReceived"
     FROM days
     LEFT JOIN profit_by_day ON profit_by_day.day = days.day
+    LEFT JOIN returns_by_day ON returns_by_day.day = days.day
+    LEFT JOIN rebates_by_day ON rebates_by_day.day = days.day
     ORDER BY days.day
     `,
     [dateFrom, dateTo, branchId]
   );
-  return result.rows.map((row) => ({ date: row.date, grossProfit: Number(row.grossProfit || 0) }));
+  return result.rows.map((row) => ({
+    date: row.date,
+    grossProfit: Number(row.grossProfit || 0),
+    otherIncome: Number(row.otherIncome || 0),
+    supplierRebateReceived: Number(row.supplierRebateReceived || 0),
+  }));
 };
 
 /** What the fruit thrown away cost, day by day (taken off the net-profit trend, 5 Dec 2026). */
@@ -5985,7 +5979,7 @@ const getDashboardPurchaseSalesComparison = async (dateFrom, dateTo, branchId) =
       SELECT sale_date::date AS day, SUM(total_amount) AS sales
       FROM sales
       WHERE branch_id = $3
-        AND sale_status <> 'CANCELLED'
+        AND COALESCE(sale_status, 'COMPLETED') <> 'CANCELLED'
         AND sale_date BETWEEN $1 AND $2
       GROUP BY sale_date
     ),
@@ -6029,7 +6023,7 @@ const getDashboardTopSellingProducts = async (dateFrom, dateTo, branchId) => {
     JOIN sales s ON s.id = si.sale_id
     JOIN products p ON p.id = si.product_id
     WHERE s.branch_id = $3
-      AND s.sale_status <> 'CANCELLED'
+      AND COALESCE(s.sale_status, 'COMPLETED') <> 'CANCELLED'
       AND s.sale_date BETWEEN $1 AND $2
     GROUP BY p.id, p.product_name, p.unit
     ORDER BY quantity_sold DESC, revenue DESC, p.product_name
@@ -6151,10 +6145,17 @@ const getDashboardAnalyticsPayload = async (query = {}, branchId) => {
   const netProfitDays = new Map();
   const netProfitDay = (date) => {
     const key = String(date || "").slice(0, 10);
-    if (!netProfitDays.has(key)) netProfitDays.set(key, { date: key, grossProfit: 0, expenses: 0, waste: 0 });
+    if (!netProfitDays.has(key)) {
+      netProfitDays.set(key, { date: key, grossProfit: 0, otherIncome: 0, supplierRebateReceived: 0, expenses: 0, waste: 0 });
+    }
     return netProfitDays.get(key);
   };
-  profitTrend.forEach((row) => { netProfitDay(row.date).grossProfit += Number(row.grossProfit || 0); });
+  profitTrend.forEach((row) => {
+    const day = netProfitDay(row.date);
+    day.grossProfit += Number(row.grossProfit || 0);
+    day.otherIncome += Number(row.otherIncome || 0);
+    day.supplierRebateReceived += Number(row.supplierRebateReceived || 0);
+  });
   expenseTrend.forEach((row) => { netProfitDay(row.date).expenses += Number(row.expenses || 0); });
   (Array.isArray(wasteTrend) ? wasteTrend : []).forEach((row) => { netProfitDay(row.date).waste += Number(row.waste || 0); });
   const netProfitTrend = [...netProfitDays.values()]
@@ -6163,9 +6164,12 @@ const getDashboardAnalyticsPayload = async (query = {}, branchId) => {
     .map((row) => ({
       date: row.date,
       grossProfit: roundCurrency(row.grossProfit),
+      otherIncome: roundCurrency(row.otherIncome),
+      supplierRebateReceived: roundCurrency(row.supplierRebateReceived),
       expenses: roundCurrency(row.expenses),
       waste: roundCurrency(row.waste),
-      netProfit: roundCurrency(row.grossProfit - row.expenses - row.waste),
+      // The one net-profit rule, shared with the P&L and the day-to-day report.
+      netProfit: roundCurrency(netProfitFromParts(row)),
     }));
   return {
     dateFrom: range.dateFrom,
@@ -20935,7 +20939,7 @@ const loadCustomerAccountLedger = async ({ customerId, companyId }) => {
         GROUP BY sale_id
       ) pay ON pay.sale_id = s.id
       WHERE matched.customer_id = $1
-        AND s.sale_status <> 'CANCELLED'
+        AND COALESCE(s.sale_status, 'COMPLETED') <> 'CANCELLED'
         AND s.branch_id IN (SELECT id FROM branches WHERE company_id = $2)
       UNION ALL
       SELECT cp.payment_date AS date,
@@ -20968,7 +20972,7 @@ const loadCustomerAccountLedger = async ({ customerId, companyId }) => {
       ${SALE_CUSTOMER_MATCH_LATERAL_SQL}
       WHERE matched.customer_id = $1
         AND sr.refund_type IN ${saleReturnRules.CUSTOMER_CREDIT_REFUND_TYPES_SQL}
-        AND s.sale_status <> 'CANCELLED'
+        AND COALESCE(s.sale_status, 'COMPLETED') <> 'CANCELLED'
         AND s.branch_id IN (SELECT id FROM branches WHERE company_id = $2)
     ) entries
     ORDER BY date, created_at
@@ -22643,7 +22647,7 @@ app.get("/customer-ledger", async (req, res) => {
         ${SALE_CUSTOMER_MATCH_LATERAL_SQL}
         WHERE matched.customer_id = ANY($1::INT[])
           AND s.branch_id IN (SELECT id FROM branches WHERE company_id = $2)
-          AND s.sale_status <> 'CANCELLED'
+          AND COALESCE(s.sale_status, 'COMPLETED') <> 'CANCELLED'
           AND sr.refund_type IN ${saleReturnRules.CUSTOMER_CREDIT_REFUND_TYPES_SQL}
         ORDER BY sr.return_date, sr.created_at, sr.id
         `,
@@ -23240,7 +23244,7 @@ app.get("/reports/day-book", async (req, res) => {
           COALESCE(s.invoice_no, 'POS sale') AS narration
         FROM sales s
         JOIN sale_payments sp ON sp.sale_id = s.id AND sp.payment_mode IS DISTINCT FROM 'CREDIT'
-        WHERE s.branch_id = $3 AND s.sale_status <> 'CANCELLED' AND s.sale_date BETWEEN $1 AND $2
+        WHERE s.branch_id = $3 AND COALESCE(s.sale_status, 'COMPLETED') <> 'CANCELLED' AND s.sale_date BETWEEN $1 AND $2
         UNION ALL
         -- What was not paid at the counter went on the customer's account. A credit bill has no
         -- payment line at all, so this is taken from the bill, not from a 'CREDIT' payment line
@@ -23259,7 +23263,7 @@ app.get("/reports/day-book", async (req, res) => {
           FROM sale_payments sp
           WHERE sp.sale_id = s.id AND sp.payment_mode IS DISTINCT FROM 'CREDIT'
         ) paid ON TRUE
-        WHERE s.branch_id = $3 AND s.sale_status <> 'CANCELLED' AND s.sale_date BETWEEN $1 AND $2
+        WHERE s.branch_id = $3 AND COALESCE(s.sale_status, 'COMPLETED') <> 'CANCELLED' AND s.sale_date BETWEEN $1 AND $2
           AND s.total_amount - COALESCE(paid.amount, 0) > 0.005
         UNION ALL
         SELECT p.purchase_date AS date, 'Purchase' AS transaction_type,
@@ -23644,7 +23648,7 @@ app.get("/reports/summary", async (req, res) => {
             SELECT SUM(sp.amount)
             FROM sale_payments sp
             JOIN sales sx ON sx.id = sp.sale_id
-            WHERE sx.sale_status <> 'CANCELLED' AND sx.branch_id = $3
+            WHERE COALESCE(sx.sale_status, 'COMPLETED') <> 'CANCELLED' AND sx.branch_id = $3
               AND sx.sale_date = s.sale_date
               AND sp.payment_mode = 'CASH'
           ), 0) AS cash_sales,
@@ -23652,7 +23656,7 @@ app.get("/reports/summary", async (req, res) => {
             SELECT SUM(sp.amount)
             FROM sale_payments sp
             JOIN sales sx ON sx.id = sp.sale_id
-            WHERE sx.sale_status <> 'CANCELLED' AND sx.branch_id = $3
+            WHERE COALESCE(sx.sale_status, 'COMPLETED') <> 'CANCELLED' AND sx.branch_id = $3
               AND sx.sale_date = s.sale_date
               AND sp.payment_mode = 'UPI'
           ), 0) AS upi_sales,
@@ -23660,12 +23664,12 @@ app.get("/reports/summary", async (req, res) => {
             SELECT SUM(sp.amount)
             FROM sale_payments sp
             JOIN sales sx ON sx.id = sp.sale_id
-            WHERE sx.sale_status <> 'CANCELLED' AND sx.branch_id = $3
+            WHERE COALESCE(sx.sale_status, 'COMPLETED') <> 'CANCELLED' AND sx.branch_id = $3
               AND sx.sale_date = s.sale_date
               AND sp.payment_mode IN ('CARD', 'BANK_TRANSFER')
           ), 0) AS bank_card_sales
         FROM sales s
-        WHERE s.sale_status <> 'CANCELLED' AND s.branch_id = $3
+        WHERE COALESCE(s.sale_status, 'COMPLETED') <> 'CANCELLED' AND s.branch_id = $3
           AND s.sale_date BETWEEN $1 AND $2
         GROUP BY s.sale_date
         ORDER BY sale_date DESC
@@ -23764,7 +23768,7 @@ app.get("/reports/summary", async (req, res) => {
         FROM sales s
         JOIN sale_items si ON si.sale_id = s.id
         JOIN products p ON p.id = si.product_id
-        WHERE s.sale_status <> 'CANCELLED' AND s.branch_id = $3
+        WHERE COALESCE(s.sale_status, 'COMPLETED') <> 'CANCELLED' AND s.branch_id = $3
           AND COALESCE(s.profit_status, 'FINAL') = 'PROVISIONAL'
           AND s.sale_date BETWEEN $1 AND $2
         GROUP BY s.id
@@ -24052,7 +24056,7 @@ app.get("/reports/summary", async (req, res) => {
           LEFT JOIN sale_items si ON si.sale_id = s.id
           LEFT JOIN products pr ON pr.id = si.product_id
           WHERE s.sale_date BETWEEN $1 AND $2 AND s.branch_id = $3
-            AND s.sale_status <> 'CANCELLED'
+            AND COALESCE(s.sale_status, 'COMPLETED') <> 'CANCELLED'
           GROUP BY s.id, c.id, c.customer_name, pay.total_paid
           UNION ALL
           SELECT cp.payment_date AS date, 'Customer Payment' AS transaction_type,
@@ -24139,16 +24143,28 @@ app.get("/reports/summary", async (req, res) => {
           SELECT generate_series($1::date, $2::date, INTERVAL '1 day')::date AS day
         ),
         sales_by_day AS (
-          SELECT sale_date::date AS day, SUM(total_amount) AS sales, SUM(profit) AS profit, COUNT(*) AS transactions
+          SELECT sale_date::date AS day, SUM(total_amount) AS sales, SUM(profit) AS profit,
+            SUM(COALESCE(other_charges_amount, 0)) AS other_income, COUNT(*) AS transactions
           FROM sales
-          WHERE sale_status <> 'CANCELLED' AND sale_date BETWEEN $1 AND $2 AND branch_id = $3
+          WHERE COALESCE(sale_status, 'COMPLETED') <> 'CANCELLED' AND sale_date BETWEEN $1 AND $2 AND branch_id = $3
           GROUP BY sale_date
         ),
         purchases_by_day AS (
+          -- Completed bills only, as the cash book, the purchase report, the supplier summary and the
+          -- supplier ledger all do. Counting pending bills here put two different "purchases per day"
+          -- figures in one payload.
           SELECT purchase_date::date AS day, SUM(COALESCE(NULLIF(net_payable, 0), total_amount, 0)) AS purchases
           FROM purchases
-          WHERE COALESCE(purchase_status, 'ACTIVE') <> 'CANCELLED' AND purchase_date BETWEEN $1 AND $2 AND branch_id = $3
+          WHERE COALESCE(purchase_status, 'ACTIVE') <> 'CANCELLED'
+            AND COALESCE(purchase_bill_status, 'BILL_COMPLETED') = 'BILL_COMPLETED'
+            AND purchase_date BETWEEN $1 AND $2 AND branch_id = $3
           GROUP BY purchase_date
+        ),
+        supplier_rebates_by_day AS (
+          SELECT payment_date::date AS day, SUM(rebate_amount) AS rebate
+          FROM supplier_payments
+          WHERE cancelled = FALSE AND payment_date BETWEEN $1 AND $2 AND branch_id = $3
+          GROUP BY payment_date
         ),
         expenses_by_day AS (
           SELECT expense_date::date AS day, SUM(amount) AS expenses
@@ -24163,7 +24179,7 @@ app.get("/reports/summary", async (req, res) => {
             SUM(CASE WHEN sp.payment_mode IN ('CARD', 'BANK_TRANSFER') THEN sp.amount ELSE 0 END) AS bank_card_sales
           FROM sale_payments sp
           JOIN sales s ON s.id = sp.sale_id
-          WHERE s.sale_status <> 'CANCELLED' AND s.sale_date BETWEEN $1 AND $2 AND s.branch_id = $3
+          WHERE COALESCE(s.sale_status, 'COMPLETED') <> 'CANCELLED' AND s.sale_date BETWEEN $1 AND $2 AND s.branch_id = $3
           GROUP BY s.sale_date
         ),
         customer_receipts_by_day AS (
@@ -24223,12 +24239,19 @@ app.get("/reports/summary", async (req, res) => {
           COALESCE(returns_by_day.returns, 0) AS returns,
           COALESCE(returns_by_day.return_margin, 0) AS return_margin,
           COALESCE(waste_by_day.waste, 0) AS waste,
-          -- A return takes back the margin the sale made: its refund less the cost of the stock that
-          -- came back. Netted on the return's own date, like every other figure in this row.
-          COALESCE(sales_by_day.profit, 0) - COALESCE(returns_by_day.return_margin, 0) - COALESCE(expenses_by_day.expenses, 0) - COALESCE(waste_by_day.waste, 0) AS net_profit
+          COALESCE(sales_by_day.other_income, 0) AS other_income,
+          COALESCE(supplier_rebates_by_day.rebate, 0) AS supplier_rebate,
+          COALESCE(sales_by_day.profit, 0) - COALESCE(returns_by_day.return_margin, 0) AS gross_profit,
+          -- The one net-profit rule (backend/financialTotals.js): gross profit on the fruit, net of a
+          -- return's margin on the return's own date, plus the day's crate/delivery charges and any
+          -- rebate taken when paying a supplier, less the day's expenses and waste at cost.
+          COALESCE(sales_by_day.profit, 0) - COALESCE(returns_by_day.return_margin, 0)
+            + COALESCE(sales_by_day.other_income, 0) + COALESCE(supplier_rebates_by_day.rebate, 0)
+            - COALESCE(expenses_by_day.expenses, 0) - COALESCE(waste_by_day.waste, 0) AS net_profit
         FROM days
         LEFT JOIN sales_by_day ON sales_by_day.day = days.day
         LEFT JOIN purchases_by_day ON purchases_by_day.day = days.day
+        LEFT JOIN supplier_rebates_by_day ON supplier_rebates_by_day.day = days.day
         LEFT JOIN expenses_by_day ON expenses_by_day.day = days.day
         LEFT JOIN sales_payments_by_day ON sales_payments_by_day.day = days.day
         LEFT JOIN customer_receipts_by_day ON customer_receipts_by_day.day = days.day
@@ -24255,7 +24278,7 @@ app.get("/reports/summary", async (req, res) => {
         JOIN products p ON p.id = si.product_id
         LEFT JOIN sale_batch_allocations sba ON sba.sale_item_id = si.id
         LEFT JOIN inventory_batches ib ON ib.id = sba.inventory_batch_id
-        WHERE s.sale_status <> 'CANCELLED' AND s.branch_id = $3
+        WHERE COALESCE(s.sale_status, 'COMPLETED') <> 'CANCELLED' AND s.branch_id = $3
           AND s.sale_date BETWEEN $1 AND $2
         GROUP BY p.product_name, p.unit, ib.lot_name, ib.lot_size
         ORDER BY quantity_sold DESC, revenue DESC
@@ -24273,7 +24296,7 @@ app.get("/reports/summary", async (req, res) => {
           SUM(s.profit) AS total_profit
         FROM sales s
         LEFT JOIN customers c ON c.id = s.customer_id
-        WHERE s.sale_status <> 'CANCELLED' AND s.branch_id = $3
+        WHERE COALESCE(s.sale_status, 'COMPLETED') <> 'CANCELLED' AND s.branch_id = $3
           AND s.sale_date BETWEEN $1 AND $2
         GROUP BY COALESCE(c.customer_name, NULLIF(s.customer_name, ''), 'Walk-in Customer'), COALESCE(c.mobile_number, s.customer_mobile, ''), COALESCE(s.customer_id, c.id)
         ORDER BY total_sales DESC, invoice_count DESC
@@ -24506,28 +24529,8 @@ app.get("/reports/summary", async (req, res) => {
         [dateFrom, dateTo, req.auth.branchId]
       ),
       pool.query(
-        `
-        SELECT
-          -- Every figure is this branch's, as expense_categories below always was. Sales and their
-          -- cost are net of returns, each return on its own return_date: the refund comes off
-          -- revenue and the cost of the stock that came back comes off the cost of goods sold.
-          COALESCE((SELECT SUM(total_amount) FROM sales WHERE sale_status <> 'CANCELLED' AND sale_date BETWEEN $1 AND $2 AND branch_id = $3), 0)
-            - COALESCE((SELECT SUM(total_return_amount) FROM sale_returns WHERE return_date BETWEEN $1 AND $2 AND branch_id = $3), 0) AS sales_revenue,
-          COALESCE((SELECT SUM(total_cost) FROM sales WHERE sale_status <> 'CANCELLED' AND sale_date BETWEEN $1 AND $2 AND branch_id = $3), 0)
-            - COALESCE((SELECT SUM(total_cost_amount) FROM sale_returns WHERE return_date BETWEEN $1 AND $2 AND branch_id = $3), 0) AS purchase_cost,
-          COALESCE((SELECT SUM(total_return_amount) FROM sale_returns WHERE return_date BETWEEN $1 AND $2 AND branch_id = $3), 0) AS sales_returns,
-          COALESCE((SELECT SUM(total_cost_amount) FROM sale_returns WHERE return_date BETWEEN $1 AND $2 AND branch_id = $3), 0) AS sales_return_cost,
-          COALESCE((SELECT SUM(mandi_tax_amount) FROM purchases WHERE purchase_date BETWEEN $1 AND $2 AND COALESCE(purchase_status, 'ACTIVE') <> 'CANCELLED' AND branch_id = $3), 0) AS mandi_tax,
-          COALESCE((SELECT SUM(freight_charges) FROM purchases WHERE purchase_date BETWEEN $1 AND $2 AND COALESCE(purchase_status, 'ACTIVE') <> 'CANCELLED' AND branch_id = $3), 0) AS freight_charges,
-          COALESCE((SELECT SUM(labour_charges) FROM purchases WHERE purchase_date BETWEEN $1 AND $2 AND COALESCE(purchase_status, 'ACTIVE') <> 'CANCELLED' AND branch_id = $3), 0) AS labour_charges,
-          COALESCE((SELECT SUM(other_charges) FROM purchases WHERE purchase_date BETWEEN $1 AND $2 AND COALESCE(purchase_status, 'ACTIVE') <> 'CANCELLED' AND branch_id = $3), 0) AS other_purchase_charges,
-          COALESCE((SELECT SUM(amount) FROM expenses WHERE active IS DISTINCT FROM FALSE AND COALESCE(status, 'ACTIVE') <> 'CANCELLED' AND expense_date BETWEEN $1 AND $2 AND branch_id = $3), 0) AS expenses,
-          -- The bill rebate is inside the landed purchase_cost (see profitAndLossFromTotals); only a
-          -- rebate taken when paying the supplier reduces the cost of goods sold.
-          COALESCE((SELECT SUM(rebate_amount) FROM purchases WHERE purchase_date BETWEEN $1 AND $2 AND COALESCE(purchase_status, 'ACTIVE') <> 'CANCELLED' AND branch_id = $3), 0) AS purchase_bill_rebate,
-          COALESCE((SELECT SUM(rebate_amount) FROM supplier_payments WHERE cancelled = FALSE AND payment_date BETWEEN $1 AND $2 AND branch_id = $3), 0) AS supplier_rebate_received,
-          -- What the fruit thrown away cost to buy: a loss, taken off net profit (profitAndLossFromTotals).
-          COALESCE((SELECT SUM(cost_amount) FROM waste_entries WHERE waste_date BETWEEN $1 AND $2 AND branch_id = $3 AND COALESCE(waste_status, 'ACTIVE') <> 'CANCELLED'), 0) AS waste_cost,
+        // The shared totals (backend/financialTotals.js) plus this report's own expense breakdown.
+        `${financialTotalsSql()},
           COALESCE((
             SELECT JSON_AGG(JSON_BUILD_OBJECT('category', category, 'amount', total_amount) ORDER BY category)
             FROM (
@@ -24538,8 +24541,7 @@ app.get("/reports/summary", async (req, res) => {
                 AND expense_date BETWEEN $1 AND $2
               GROUP BY category
             ) expense_categories
-          ), '[]'::json) AS expense_categories
-        `,
+          ), '[]'::json) AS expense_categories`,
         [dateFrom, dateTo, req.auth.branchId]
       ),
       pool.query(
@@ -24554,7 +24556,7 @@ app.get("/reports/summary", async (req, res) => {
           SELECT s.sale_date AS transaction_date, 'Sales' AS source, sp.payment_mode, sp.amount
           FROM sale_payments sp
           JOIN sales s ON s.id = sp.sale_id
-          WHERE s.sale_status <> 'CANCELLED' AND s.sale_date BETWEEN $1 AND $2 AND s.branch_id = $3
+          WHERE COALESCE(s.sale_status, 'COMPLETED') <> 'CANCELLED' AND s.sale_date BETWEEN $1 AND $2 AND s.branch_id = $3
             AND sp.payment_mode IS DISTINCT FROM 'CREDIT'
           UNION ALL
           -- A set-off is not money taken in or paid out in any mode, so it is not in this summary.
@@ -24586,7 +24588,7 @@ app.get("/reports/summary", async (req, res) => {
           SELECT si.product_id, SUM(si.quantity) AS qty
           FROM sale_items si
           JOIN sales s ON s.id = si.sale_id
-          WHERE s.sale_status <> 'CANCELLED' AND s.branch_id = $3 AND s.sale_date BETWEEN $1 AND $2
+          WHERE COALESCE(s.sale_status, 'COMPLETED') <> 'CANCELLED' AND s.branch_id = $3 AND s.sale_date BETWEEN $1 AND $2
           GROUP BY si.product_id
         ),
         returned AS (
@@ -24697,9 +24699,14 @@ app.get("/reports/summary", async (req, res) => {
         totalLiabilities: balanceSheetSnapshot.totalLiabilities,
       },
       profitLoss: {
-        salesRevenue: roundCurrency(Number(profitLoss.sales_revenue || 0)),
-        // Landed: already holds the sold goods' share of mandi tax, freight, labour, other charges
-        // and the bill rebate. COGS = purchaseCost - supplierRebateReceived, nothing else.
+        // Net merchandise sales: the bills less their crate/labour/delivery charges and less the
+        // period's refunds. The charges are other income below gross profit, so gross margin here is
+        // margin on the fruit and equals what POS and the dashboard show (backend/financialTotals.js).
+        salesRevenue: roundCurrency(figures.salesRevenue),
+        grossSales: roundCurrency(figures.grossSales),
+        otherIncome: roundCurrency(figures.otherIncome),
+        // Landed lot cost of what was sold, net of what came back. Already holds the sold goods'
+        // share of mandi tax, freight, labour, other charges and the bill rebate.
         purchaseCost: roundCurrency(purchaseCost),
         // The period's purchase charges, for reading only: they are inside purchaseCost for the
         // part sold and are NOT part of COGS a second time. Kept under the old names so a screen
@@ -24710,16 +24717,19 @@ app.get("/reports/summary", async (req, res) => {
         otherPurchaseCharges: roundCurrency(includedInPurchaseCost.otherPurchaseCharges),
         purchaseBillRebate: roundCurrency(includedInPurchaseCost.purchaseBillRebate),
         purchaseChargesIncludedInCost: true,
-        // Rebates taken when paying suppliers: in no lot's cost, so they reduce COGS.
+        // Rebates taken when paying suppliers: in no lot's cost, and they arrive whenever the bill
+        // is paid -- against goods that may still be on the shelf -- so they are income below gross
+        // profit rather than a reduction of the cost of what was sold.
         supplierRebateReceived: roundCurrency(supplierRebateReceived),
+        supplierRebateInOtherIncome: true,
         costOfGoodsSold: roundCurrency(costOfGoodsSold),
         expenses: roundCurrency(Number(profitLoss.expenses || 0)),
         expenseCategories: Array.isArray(profitLoss.expense_categories) ? profitLoss.expense_categories : [],
         // Waste at cost, taken off net profit with the expenses.
         wasteLoss: roundCurrency(figures.wasteLoss),
         // Already taken off salesRevenue and purchaseCost above; reported so the netting is visible.
-        salesReturns: roundCurrency(Number(profitLoss.sales_returns || 0)),
-        salesReturnCost: roundCurrency(Number(profitLoss.sales_return_cost || 0)),
+        salesReturns: roundCurrency(figures.salesReturns),
+        salesReturnCost: roundCurrency(figures.salesReturnCost),
         cashSales: roundCurrency(paymentModeSummaryResult.rows.filter((row) => row.source === "Sales" && row.payment_mode === "CASH").reduce((sum, row) => sum + Number(row.total_amount || 0), 0)),
         upiSales: roundCurrency(paymentModeSummaryResult.rows.filter((row) => row.source === "Sales" && row.payment_mode === "UPI").reduce((sum, row) => sum + Number(row.total_amount || 0), 0)),
         bankCardSales: roundCurrency(paymentModeSummaryResult.rows.filter((row) => row.source === "Sales" && ["CARD", "BANK_TRANSFER"].includes(row.payment_mode)).reduce((sum, row) => sum + Number(row.total_amount || 0), 0)),

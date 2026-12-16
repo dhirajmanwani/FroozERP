@@ -35,6 +35,22 @@ export const profitLossCostOfGoods = (profitLoss = {}) => {
   const supplierRebateReceived = figure(pl.supplierRebateReceived);
   const charges = CHARGE_LINES.map(([label, key]) => ({ label, value: figure(pl[key]) }));
   const rebateLine = { label: "Less Supplier Rebate Received", value: -supplierRebateReceived };
+  // A rebate taken when paying a supplier arrives whenever the bill is paid, against goods that may
+  // still be on the shelf, so it is not a cost of what was sold. When the server says it has put the
+  // rebate in other income below gross profit, the cost block is the landed cost alone and the
+  // rebate is not subtracted here a second time (backend/financialTotals.js).
+  if (pl.supplierRebateInOtherIncome === true) {
+    const includedLines = CHARGE_LINES.map(([label, key]) => ({ label, value: figure(pl[key]) }));
+    if (present(pl.purchaseBillRebate)) {
+      includedLines.push({ label: "Less Bill Rebate", value: -figure(pl.purchaseBillRebate) });
+    }
+    const cogs = present(pl.costOfGoodsSold) ? figure(pl.costOfGoodsSold) : purchaseCost;
+    return {
+      costLines: [{ label: "Purchase Cost (landed)", value: purchaseCost }],
+      includedLines,
+      cogs: round2(cogs),
+    };
+  }
   if (pl.purchaseChargesIncludedInCost === true) {
     const includedLines = [...charges];
     if (present(pl.purchaseBillRebate)) {
@@ -58,6 +74,26 @@ export const profitLossCostOfGoods = (profitLoss = {}) => {
 };
 
 export const INCLUDED_IN_COST_HEADING = "Included in purchase cost (for information)";
+
+/**
+ * The income the shop kept that is not margin on the fruit, shown below gross profit.
+ *
+ * Two things live here: the crate, labour and delivery charged on bills (`other_charges_amount`,
+ * which `sales.profit` has always excluded on purpose) and any rebate taken when paying a supplier.
+ * Both feed net profit; neither moves gross margin. Returns `{ lines, total }`, `lines` empty when
+ * the period has neither, so the section can be left out rather than shown as two zeros.
+ */
+export const profitLossOtherIncome = (profitLoss = {}) => {
+  const pl = profitLoss || {};
+  const candidates = [
+    { label: "Crate, Labour and Delivery Charged", value: figure(pl.otherIncome) },
+    ...(pl.supplierRebateInOtherIncome === true
+      ? [{ label: "Supplier Rebate Received", value: figure(pl.supplierRebateReceived) }]
+      : []),
+  ];
+  const lines = candidates.filter((line) => Math.abs(line.value) > 0);
+  return { lines, total: round2(lines.reduce((sum, line) => sum + line.value, 0)) };
+};
 
 /**
  * The Supplier Ledger's balance brought forward (UI-10).

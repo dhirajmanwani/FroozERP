@@ -178,7 +178,7 @@ import {
 } from "./local/notificationCenter";
 import { sameIdentityRecord, buildCanonicalAliasLoginClaim, reconcileCanonicalIdentity } from "./local/canonicalIdentity";
 import { buildLocalDashboardSnapshot, localSalesWindow } from "./local/dashboardSnapshot";
-import { INCLUDED_IN_COST_HEADING, balanceSheetAsAtInput, ledgerStatementBounds, ledgerWithRunningBalance, profitLossCostOfGoods, supplierLedgerOpening } from "./local/financialStatements";
+import { INCLUDED_IN_COST_HEADING, balanceSheetAsAtInput, ledgerStatementBounds, ledgerWithRunningBalance, profitLossCostOfGoods, profitLossOtherIncome, supplierLedgerOpening } from "./local/financialStatements";
 import { DASHBOARD_FILL, NULL_DASHBOARD_METRICS, fillUncomputedMetrics, shouldFetchCloudDashboardMetrics, unknownMetricNote } from "./local/dashboardCloudFill";
 import { NET_PROFIT_NEEDS_EXPENSES, mergeServerExpenses, todayProfitTile } from "./local/profitAfterExpenses";
 import { installStickyTableHeads } from "./local/stickyTableHeads";
@@ -21861,7 +21861,6 @@ function ReportsModule({ accounts = [], loadPackingStock = null, canCancelSales,
       title: "Profit & Loss",
       rows: [
         { section: "Income", particular: "Sales Revenue", amount: Number(data.profitLoss?.salesRevenue || 0), emphasis: true },
-        { section: "Income", particular: "Other Income", amount: 0 },
         ...(() => {
           // Charges inside the landed cost are listed for information, not as cost rows (UI-1).
           const costOfGoods = profitLossCostOfGoods(data.profitLoss);
@@ -21872,6 +21871,9 @@ function ReportsModule({ accounts = [], loadPackingStock = null, canCancelSales,
           ];
         })(),
         { section: "Result", particular: "Gross Profit", amount: Number(data.profitLoss?.grossProfit || 0), emphasis: true },
+        // Money kept that is not margin on the fruit: bill charges and supplier rebates. Below gross
+        // profit, so gross margin stays the figure POS shows (local/financialStatements.js).
+        ...profitLossOtherIncome(data.profitLoss).lines.map((line) => ({ section: "Other Income", particular: line.label, amount: line.value })),
         ...(Array.isArray(data.profitLoss?.expenseCategories) ? data.profitLoss.expenseCategories : []).map((row) => ({ section: "Expenses", particular: row.category, amount: -Number(row.amount || 0) })),
         // Fruit thrown away, at what it cost: a loss taken off net profit (5 Dec 2026).
         ...(Number(data.profitLoss?.wasteLoss || 0) ? [{ section: "Expenses", particular: "Waste (stock thrown away)", amount: -Number(data.profitLoss.wasteLoss) }] : []),
@@ -21880,6 +21882,7 @@ function ReportsModule({ accounts = [], loadPackingStock = null, canCancelSales,
       summary: () => [
         ["Sales Revenue", money(data.profitLoss?.salesRevenue), true],
         ["Gross Profit", money(data.profitLoss?.grossProfit)],
+        ...(profitLossOtherIncome(data.profitLoss).lines.length > 0 ? [["Other Income", money(profitLossOtherIncome(data.profitLoss).total)]] : []),
         ["Total Expenses", money(data.profitLoss?.expenses)],
         ["Waste", money(data.profitLoss?.wasteLoss)],
         [Number(data.profitLoss?.netProfit || 0) < 0 ? "Net Loss" : "Net Profit", money(Math.abs(Number(data.profitLoss?.netProfit || 0)))],
@@ -21966,8 +21969,12 @@ function ReportsModule({ accounts = [], loadPackingStock = null, canCancelSales,
     const pl = data.profitLoss || {};
     const amount = (field) => Number(pl[field] || 0);
     const salesRevenue = amount("salesRevenue");
-    const otherIncome = amount("otherIncome");
-    const totalIncome = salesRevenue + otherIncome;
+    const grossSales = amount("grossSales");
+    const salesReturns = amount("salesReturns");
+    // Bill charges and supplier rebates: money kept, but not margin on the fruit, so they sit below
+    // gross profit and gross margin stays the figure POS and the dashboard show.
+    const otherIncomeBlock = profitLossOtherIncome(pl);
+    const otherIncome = otherIncomeBlock.total;
     const purchaseCost = amount("purchaseCost");
     const mandiTax = amount("mandiTax");
     const freightCharges = amount("freightCharges");
@@ -21977,11 +21984,11 @@ function ReportsModule({ accounts = [], loadPackingStock = null, canCancelSales,
     // Landed purchase cost already holds the charges; they are listed apart when the server says so (UI-1).
     const costOfGoods = profitLossCostOfGoods(pl);
     const cogs = costOfGoods.cogs;
-    const grossProfit = Number(pl.grossProfit ?? (totalIncome - cogs));
+    const grossProfit = Number(pl.grossProfit ?? (salesRevenue - cogs));
     const totalExpenses = amount("expenses");
     // Fruit thrown away, at cost: taken off net profit after the expenses (5 Dec 2026).
     const wasteLoss = amount("wasteLoss");
-    const netProfit = Number(pl.netProfit ?? (grossProfit - totalExpenses - wasteLoss));
+    const netProfit = Number(pl.netProfit ?? (grossProfit + otherIncome - totalExpenses - wasteLoss));
     const expenseCategories = Array.isArray(pl.expenseCategories) ? pl.expenseCategories : [];
     const knownExpenseLabels = [
       ["Rent", ["rent"]],
@@ -22009,7 +22016,7 @@ function ReportsModule({ accounts = [], loadPackingStock = null, canCancelSales,
     if (otherExpenses > 0) {
       expenseRows.push({ category: "Other Expenses", amount: otherExpenses });
     }
-    const hasTransactions = [salesRevenue, otherIncome, purchaseCost, mandiTax, freightCharges, labourCharges, otherPurchaseCharges, supplierRebateReceived, totalExpenses, wasteLoss].some((value) => Math.abs(Number(value || 0)) > 0);
+    const hasTransactions = [salesRevenue, grossSales, otherIncome, purchaseCost, mandiTax, freightCharges, labourCharges, otherPurchaseCharges, supplierRebateReceived, totalExpenses, wasteLoss].some((value) => Math.abs(Number(value || 0)) > 0);
     const periodFrom = data.dateFrom || customRange.date_from || MISSING_VALUE;
     const periodTo = data.dateTo || customRange.date_to || MISSING_VALUE;
     return (
@@ -22022,9 +22029,10 @@ function ReportsModule({ accounts = [], loadPackingStock = null, canCancelSales,
         {!hasTransactions && <div className="pl-empty-note" data-report-note="">No transactions found for selected period.</div>}
         <section className="pl-section">
           <h3>INCOME</h3>
-          {profitLossLine("Sales Revenue", salesRevenue, { indent: true })}
-          {profitLossLine("Other Income", otherIncome, { indent: true })}
-          {profitLossLine("TOTAL INCOME", totalIncome, { total: true })}
+          {grossSales > 0 && profitLossLine("Bills Made", grossSales, { indent: true, info: true })}
+          {salesReturns > 0 && profitLossLine("Less Sale Returns", -salesReturns, { indent: true, info: true })}
+          {otherIncome !== 0 && grossSales > 0 && profitLossLine("Less Crate / Delivery Charged (shown below)", -amount("otherIncome"), { indent: true, info: true })}
+          {profitLossLine("SALES REVENUE", salesRevenue, { total: true })}
         </section>
         <section className="pl-section">
           <h3>LESS: COST OF GOODS SOLD</h3>
@@ -22040,6 +22048,13 @@ function ReportsModule({ accounts = [], loadPackingStock = null, canCancelSales,
         <section className="pl-section pl-result-section">
           {profitLossLine("GROSS PROFIT", grossProfit, { highlight: true, positive: grossProfit >= 0 })}
         </section>
+        {otherIncomeBlock.lines.length > 0 && (
+          <section className="pl-section">
+            <h3>ADD: OTHER INCOME</h3>
+            {otherIncomeBlock.lines.map((line) => profitLossLine(line.label, line.value, { indent: true }))}
+            {profitLossLine("TOTAL OTHER INCOME", otherIncome, { total: true })}
+          </section>
+        )}
         <section className="pl-section">
           <h3>LESS: EXPENSES</h3>
           {expenseRows.length > 0 ? expenseRows.map((row) => profitLossLine(row.category, row.amount, { indent: true })) : <div className="pl-empty-note" data-report-note="">No expenses recorded for this period.</div>}

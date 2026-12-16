@@ -596,13 +596,15 @@ const reportStatements = async () => {
 
 test("P&L: one branch, sales and cost net of returns", async () => {
   const statements = await reportStatements();
-  const pl = statements.find((sql) => /AS sales_revenue/.test(sql) && /AS supplier_rebate_received/.test(sql));
+  const pl = statements.find((sql) => /AS gross_sales/.test(sql) && /AS supplier_rebate_received/.test(sql));
   assert.ok(pl, "the P&L statement ran");
   const subqueries = pl.split("(SELECT SUM(").slice(1).map((segment) => segment.slice(0, segment.indexOf("), 0)")));
   assert.ok(subqueries.length >= 12, `found ${subqueries.length}`);
   for (const subquery of subqueries) assert.match(subquery, /branch_id = \$3/, subquery);
-  assert.match(pl, /- COALESCE\(\(SELECT SUM\(total_return_amount\) FROM sale_returns WHERE return_date BETWEEN \$1 AND \$2 AND branch_id = \$3\), 0\) AS sales_revenue/);
-  assert.match(pl, /- COALESCE\(\(SELECT SUM\(total_cost_amount\) FROM sale_returns WHERE return_date BETWEEN \$1 AND \$2 AND branch_id = \$3\), 0\) AS purchase_cost/);
+  // The refund and the cost of what came back are their own totals; profitAndLossFromTotals nets
+  // them off sales revenue and the cost of goods sold (backend/financialTotals.js).
+  assert.match(pl, /FROM sale_returns[\s\S]*?AS sales_returns/);
+  assert.match(pl, /FROM sale_returns[\s\S]*?AS sales_return_cost/);
 });
 
 /**
@@ -612,9 +614,10 @@ test("P&L: one branch, sales and cost net of returns", async () => {
  * charges again (and for the whole purchase, not the part sold) gave -830.49.
  */
 const UI1_TOTALS = {
-  sales_revenue: "2380.00", purchase_cost: "1534.50", mandi_tax: "217.00", freight_charges: "200.00",
+  gross_sales: "2380.00", other_charges_income: "0", sales_returns: "0", sales_return_cost: "0",
+  sale_cost: "1534.50", mandi_tax: "217.00", freight_charges: "200.00",
   labour_charges: "100.00", other_purchase_charges: "0", purchase_bill_rebate: "341.01",
-  supplier_rebate_received: "0", expenses: "1500.00",
+  supplier_rebate_received: "0", expenses: "1500.00", waste_cost: "0",
 };
 
 test("profit: purchase charges are inside the landed sale cost and are never added a second time", () => {
@@ -626,8 +629,20 @@ test("profit: purchase charges are inside the landed sale cost and are never add
   assert.deepEqual(figures.includedInPurchaseCost, {
     mandiTax: 217, freightCharges: 200, labourCharges: 100, otherPurchaseCharges: 0, purchaseBillRebate: 341.01,
   });
-  // A rebate taken when paying the supplier is in no lot's cost: it still reduces COGS.
-  assert.equal(profitAndLossFromTotals({ ...UI1_TOTALS, supplier_rebate_received: "50" }).costOfGoodsSold, 1484.5);
+  // A rebate taken when paying the supplier is in no lot's cost, and it arrives against goods that
+  // may still be on the shelf, so it is income below gross profit rather than less cost. Net profit
+  // is the same either way -- 50 more than -654.50 -- which is why the move restates nothing.
+  const withRebate = profitAndLossFromTotals({ ...UI1_TOTALS, supplier_rebate_received: "50" });
+  assert.equal(withRebate.costOfGoodsSold, 1534.5, "the cost of what was sold does not move");
+  assert.equal(withRebate.grossProfit, 845.5);
+  assert.equal(Math.round(withRebate.netProfit * 100) / 100, -604.5);
+  // A crate charge is money kept but not margin on the fruit: out of sales revenue, into other
+  // income, so gross profit still equals the figure POS and the dashboard show.
+  const withCharges = profitAndLossFromTotals({ ...UI1_TOTALS, other_charges_income: "80" });
+  assert.equal(withCharges.salesRevenue, 2300);
+  assert.equal(withCharges.grossProfit, 765.5);
+  assert.equal(withCharges.otherIncome, 80);
+  assert.equal(Math.round(withCharges.netProfit * 100) / 100, -654.5, "net profit is unchanged by where it is shown");
 });
 
 test("profit: the P&L statement and the balance sheet (which All Shops sums) report that net profit", async () => {
@@ -662,10 +677,12 @@ test("profit: the P&L statement and the balance sheet (which All Shops sums) rep
 
 test("balance sheet: sales and their cost are net of returns, as the P&L takes them", async () => {
   const statements = await reportStatements();
-  const sheet = statements.find((sql) => /AS purchase_bill_rebate/.test(sql) && /sale_date <= \$1/.test(sql));
+  // One SQL serves both now: the balance sheet runs it from 1900-01-01 to the as-at date, so the
+  // statement and the sheet cannot drift apart the way two hand-kept copies did.
+  const sheet = statements.find((sql) => /AS purchase_bill_rebate/.test(sql) && !/expense_categories/.test(sql));
   assert.ok(sheet, "the balance-sheet totals ran");
-  assert.match(sheet, /- COALESCE\(\(SELECT SUM\(total_return_amount\) FROM sale_returns WHERE branch_id = \$2 AND return_date <= \$1\), 0\) AS sales_revenue/);
-  assert.match(sheet, /- COALESCE\(\(SELECT SUM\(total_cost_amount\) FROM sale_returns WHERE branch_id = \$2 AND return_date <= \$1\), 0\) AS purchase_cost/);
+  assert.match(sheet, /FROM sale_returns[\s\S]*?AS sales_returns/);
+  assert.match(sheet, /FROM sale_returns[\s\S]*?AS sales_return_cost/);
 });
 
 test("daily summary: cash and UPI net of refunds, net profit net of the return margin", async () => {
@@ -675,6 +692,8 @@ test("daily summary: cash and UPI net of refunds, net profit net of the return m
   assert.match(daily, /sales_payments_by_day\.cash_sales, 0\) - COALESCE\(returns_by_day\.cash_refunds, 0\) AS cash_sales/);
   assert.match(daily, /sales_payments_by_day\.upi_sales, 0\) - COALESCE\(returns_by_day\.upi_refunds, 0\) AS upi_sales/);
   assert.match(daily, /COALESCE\(sales_by_day\.profit, 0\) - COALESCE\(returns_by_day\.return_margin, 0\)/);
+  // The day's crate charges and any supplier rebate, the two terms this row used to be missing.
+  assert.match(daily, /\+ COALESCE\(sales_by_day\.other_income, 0\) \+ COALESCE\(supplier_rebates_by_day\.rebate, 0\)/);
 });
 
 test("ledger report: only a credit note or future adjustment credits the customer", async () => {

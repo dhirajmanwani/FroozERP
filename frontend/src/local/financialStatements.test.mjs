@@ -8,6 +8,7 @@ import {
   balanceSheetAsAtInput,
   ledgerWithRunningBalance,
   profitLossCostOfGoods,
+  profitLossOtherIncome,
   supplierLedgerOpening,
 } from "./financialStatements.js";
 import { resolveReportDateRange } from "./reportRefresh.js";
@@ -56,14 +57,51 @@ test("P&L: a server that does not say the charges are included keeps them as cos
   assert.equal(sum(result.costLines), 100);
 });
 
+test("P&L: a supplier rebate shown as other income leaves the cost of what was sold alone", () => {
+  const pl = {
+    purchaseCost: 1200,
+    costOfGoodsSold: 1200,
+    mandiTax: 30,
+    purchaseBillRebate: 15,
+    purchaseChargesIncludedInCost: true,
+    supplierRebateReceived: 40,
+    supplierRebateInOtherIncome: true,
+    otherIncome: 150,
+  };
+  const cost = profitLossCostOfGoods(pl);
+  assert.equal(cost.cogs, 1200, "the rebate is not taken off the cost a second time");
+  assert.deepEqual(cost.costLines.map((line) => line.label), ["Purchase Cost (landed)"]);
+  assert.equal(sum(cost.costLines), cost.cogs);
+  assert.deepEqual(cost.includedLines.map((line) => line.label), ["Mandi Tax", "Freight", "Labour", "Other Purchase Charges", "Less Bill Rebate"]);
+
+  const other = profitLossOtherIncome(pl);
+  assert.deepEqual(other.lines.map((line) => [line.label, line.value]), [
+    ["Crate, Labour and Delivery Charged", 150],
+    ["Supplier Rebate Received", 40],
+  ]);
+  assert.equal(other.total, 190);
+});
+
+test("P&L: a period with no charges and no rebate shows no other-income section at all", () => {
+  assert.deepEqual(profitLossOtherIncome({ otherIncome: 0, supplierRebateReceived: 0, supplierRebateInOtherIncome: true }).lines, []);
+  assert.equal(profitLossOtherIncome({}).total, 0);
+  // A server still holding the rebate inside the cost does not list it as income as well.
+  assert.deepEqual(profitLossOtherIncome({ supplierRebateReceived: 40 }).lines, []);
+});
+
 test("P&L screen and export rows both read profitLossCostOfGoods", () => {
   const statement = appSource.slice(appSource.indexOf("const renderProfitLossStatement = () => {"), appSource.indexOf("const renderFilters = () =>"));
   assert.match(statement, /profitLossCostOfGoods\(pl\)/);
   assert.match(statement, /costOfGoods\.includedLines/);
+  // Other income sits below GROSS PROFIT, so gross margin is margin on the fruit.
+  assert.ok(statement.indexOf("GROSS PROFIT") < statement.indexOf("ADD: OTHER INCOME"), "other income comes after gross profit");
+  assert.match(statement, /profitLossOtherIncome\(pl\)/);
   assert.doesNotMatch(statement, /profitLossLine\("Mandi Tax"/, "charges are no longer drawn as cost rows");
   const tableRows = appSource.slice(appSource.indexOf("    profitLoss: {\n      title: \"Profit & Loss\""), appSource.indexOf("    balanceSheet: {\n      title: \"Balance Sheet\""));
   assert.match(tableRows, /profitLossCostOfGoods\(data\.profitLoss\)/);
   assert.match(tableRows, /INCLUDED_IN_COST_HEADING/);
+  assert.match(tableRows, /profitLossOtherIncome\(data\.profitLoss\)/);
+  assert.doesNotMatch(tableRows, /particular: "Other Income", amount: 0/, "the hardcoded zero is gone");
   assert.equal(typeof INCLUDED_IN_COST_HEADING, "string");
 });
 
