@@ -80,11 +80,16 @@ test("the server's waste trend reaches the desktop net profit chart", () => {
 
 test("the server takes waste off net profit in P&L, balance sheet and the dashboard chart", () => {
   const server = readFileSync(new URL("../../../backend/server.js", import.meta.url), "utf8");
-  assert.match(server, /const wasteLoss = figure\("waste_cost"\);/);
-  assert.match(server, /netProfit: grossProfit - expenses - wasteLoss/);
-  // Both the P&L report and the balance sheet read waste at cost from waste_entries.
-  const wasteSums = server.match(/SUM\(cost_amount\) FROM waste_entries WHERE[\s\S]*?, 0\) AS waste_cost/g) || [];
-  assert.ok(wasteSums.length >= 2, `expected waste_cost in P&L and balance sheet SQL, found ${wasteSums.length}`);
+  // The one profit rule moved to backend/financialTotals.js, which the P&L statement, the balance
+  // sheet, the dashboard trend and the day-to-day report all reach (16 Dec 2026).
+  const totals = readFileSync(new URL("../../../backend/financialTotals.js", import.meta.url), "utf8");
+  assert.match(totals, /const wasteLoss = figure\("waste_cost"\);/);
+  assert.match(totals, /- Number\(wasteLoss \|\| 0\)/);
+  assert.match(totals, /netProfit: netProfitFromParts\(/);
+  // One shared SQL answers both statements now, so waste at cost is read in exactly one place.
+  const wasteSums = totals.match(/SUM\(cost_amount\) FROM waste_entries[\s\S]*?, 0\) AS waste_cost/g) || [];
+  assert.equal(wasteSums.length, 1, `expected one shared waste total, found ${wasteSums.length}`);
+  assert.equal(server.split("financialTotalsSql()").length - 1, 2, "the P&L statement and the balance sheet both run it");
   // And both exclude a cancelled entry (migration 036). A waste entry can now be cancelled, which
   // puts its stock back on the lot -- so a total that still counted it would leave the stock
   // restored and the money lost, which is worse than having no cancel at all.
@@ -92,6 +97,9 @@ test("the server takes waste off net profit in P&L, balance sheet and the dashbo
     assert.match(sum, /COALESCE\(waste_status, 'ACTIVE'\) <> 'CANCELLED'/, `this waste total would still count a cancelled entry: ${sum}`);
   }
   assert.match(server, /wasteTrend/);
+  const trendWaste = server.match(/SUM\(cost_amount\) AS waste[\s\S]{0,200}?FROM waste_entries[\s\S]*?GROUP BY/) || [];
+  assert.ok(trendWaste.length, "the dashboard's own waste trend still reads waste_entries");
+  assert.match(String(trendWaste[0]), /COALESCE\(waste_status, 'ACTIVE'\) <> 'CANCELLED'/);
 });
 
 test("the server's expenses and purchases are merged into the desktop's own analytics", () => {
