@@ -105,6 +105,13 @@ const salesMandiTaxRules = require("./salesMandiTax");
 const rebateFormula = require("./rebateFormula");
 const capitalEntries = require("./capitalEntries");
 const { FINANCIAL_TOTALS_EARLIEST_DATE, financialTotalsSql, netProfitFromParts, profitAndLossFromTotals } = require("./financialTotals");
+const {
+  LEDGER_POSTING_FAILED,
+  postSaleEntry,
+  postSaleReturnEntry,
+  reverseSaleEntry,
+  reverseSaleReturnEntry,
+} = require("./ledgerDocumentPosting");
 const purchaseBillJoin = require("./purchaseBillJoin");
 const supplierDayPayment = require("./supplierDayPayment");
 const purchaseSearch = require("./purchaseSearch");
@@ -7377,6 +7384,25 @@ const COMBO_BILL_EDIT_REFUSAL = Object.freeze({
 });
 
 /** The browser path's refusal: roll back and answer 403 with the binding's code and reason. */
+/*
+ * A document whose journal entry could not be written is not saved.
+ *
+ * This looks severe, and it is deliberate. The entry is written inside the document's own
+ * transaction so that the two cannot disagree; letting the document through on its own would put
+ * a bill in the shop's history that the books have never heard of, and nobody would find out
+ * until a statement was read. While `accounting_settings.posting_enabled` is off -- which is how
+ * it ships -- this can never fire, because nothing is posted at all.
+ */
+const rejectLedgerPosting = async (client, res, posting) => {
+  await client.query("ROLLBACK");
+  return res.status(500).json({
+    success: false,
+    code: posting.code || LEDGER_POSTING_FAILED,
+    message: `Yeh save nahi hua kyunki iska hisaab kitaab me nahi chadh saka: ${posting.error}`,
+    detail: posting.error,
+  });
+};
+
 const rejectSaleChange = async (client, res, approval) => {
   await client.query("ROLLBACK");
   return res.status(403).json({ code: approval.code, detail: approval.detail, message: approval.message });
@@ -13697,6 +13723,32 @@ const processPosSaleFoundationOperation = async (client, operation, context) => 
     context
   );
 
+  // Inside the push transaction and its per-operation savepoint, so a refusal here undoes this
+  // bill alone and the rest of the batch is unaffected.
+  const syncSalePosting = await postSaleEntry(client, {
+    sale: {
+      ...sale,
+      total_amount: salePayload.totalAmount,
+      other_charges_amount: salePayload.otherChargesAmount,
+      total_cost: salePayload.totalCost,
+      payment_mode: salePayload.paymentMode,
+      customer_id: salePayload.customerId ?? null,
+    },
+    payments: salePayload.payments || [],
+    context: {
+      companyId: context.companyId ?? null,
+      branchId: context.branchId ?? null,
+      operationalLocationId: context.operationalLocationId ?? null,
+      transactionDate: transactionDate,
+      createdBy: context.user.id,
+      idempotencyKey: operation.operation_id || null,
+      narration: `Offline invoice ${offlineInvoiceRef} synced as ${invoiceNo}`,
+    },
+  });
+  if (syncSalePosting.error) {
+    return rejectOperation(operation, syncSalePosting.code || LEDGER_POSTING_FAILED, syncSalePosting.error);
+  }
+
   const result = await client.query(
     `
     INSERT INTO sync_pos_sale_staging (
@@ -14026,6 +14078,32 @@ const processPosSaleEditOperation = async (client, operation, context) => {
       `Offline invoice ${updatedSale.invoice_no} edited during sync: ${reason}`
     );
   }
+  const syncEditReversal = await reverseSaleEntry(client, {
+    saleId: currentSale.id,
+    reason: `Invoice ${updatedSale.invoice_no} edited during sync: ${reason}`,
+    context: { companyId: context.companyId ?? null, createdBy: editor.id },
+  });
+  if (syncEditReversal.error) {
+    return rejectOperation(operation, syncEditReversal.code || LEDGER_POSTING_FAILED, syncEditReversal.error);
+  }
+  const syncEditPosting = await postSaleEntry(client, {
+    sale: updatedSale,
+    payments: salePayload.payments || [],
+    event: `EDIT:${updatedSale.entity_version || version}`,
+    context: {
+      companyId: context.companyId ?? null,
+      branchId: updatedSale.branch_id,
+      operationalLocationId: updatedSale.operational_location_id || null,
+      transactionDate: requestedSaleDate || updatedSale.sale_date,
+      createdBy: editor.id,
+      idempotencyKey: operation.operation_id || null,
+      narration: `Offline invoice ${updatedSale.invoice_no} edited during sync: ${reason}`,
+    },
+  });
+  if (syncEditPosting.error) {
+    return rejectOperation(operation, syncEditPosting.code || LEDGER_POSTING_FAILED, syncEditPosting.error);
+  }
+
   const change = await logSyncChange(client, {
     branchId: context.branchId,
     operationalLocationId: context.operationalLocationId,
@@ -14105,6 +14183,14 @@ const processPosSaleCancelOperation = async (client, operation, context) => {
     canceller.id,
     `Offline invoice ${cancelledSale.invoice_no} cancelled during sync: ${cancelReason}`
   );
+  const syncCancelReversal = await reverseSaleEntry(client, {
+    saleId: currentSale.id,
+    reason: `Offline invoice ${cancelledSale.invoice_no} cancelled during sync: ${cancelReason}`,
+    context: { companyId: context.companyId ?? null, createdBy: canceller.id },
+  });
+  if (syncCancelReversal.error) {
+    return rejectOperation(operation, syncCancelReversal.code || LEDGER_POSTING_FAILED, syncCancelReversal.error);
+  }
   const change = await logSyncChange(client, {
     branchId: context.branchId,
     operationalLocationId: context.operationalLocationId,
@@ -30750,6 +30836,21 @@ const createSaleHandler = async (req, res) => {
       `Invoice ${invoiceNo}`
     );
 
+    const salePosting = await postSaleEntry(client, {
+      sale: { ...sale, total_amount: totalAmount, other_charges_amount: otherChargesAmount, total_cost: totalCost, payment_mode: paymentMode, customer_id: customerId },
+      payments: parsedPayments,
+      context: {
+        companyId: context?.company_id ?? req.auth.companyId,
+        branchId: parsedBranchId,
+        operationalLocationId: context?.operational_location_id ?? null,
+        transactionDate: transactionDate,
+        createdBy: parsedCreatedBy,
+        idempotencyKey: v3OperationKey(req) || null,
+        narration: `Invoice ${invoiceNo}`,
+      },
+    });
+    if (salePosting.error) return rejectLedgerPosting(client, res, salePosting);
+
     const responsePayload = {
       success: true,
       message: "Invoice Saved",
@@ -31598,6 +31699,22 @@ const createSaleReturnHandler = async (req, res) => {
       `,
       [roundCurrency(totalReturnAmount), roundCurrency(totalCostAmount), saleReturn.id]
     );
+    // Posted only now: the header was inserted with zero totals and is only correct here, and an
+    // entry built from the zeros would have been a voucher saying a return of nothing happened.
+    const returnPosting = await postSaleReturnEntry(client, {
+      saleReturn: updateResult.rows[0],
+      customerId: sale.customer_id ?? null,
+      context: {
+        companyId: sale.company_id ?? context?.company_id ?? req.auth.companyId ?? null,
+        branchId: sale.branch_id,
+        operationalLocationId: sale.operational_location_id ?? context?.operational_location_id ?? null,
+        transactionDate: returnDate.date,
+        createdBy: createdBy,
+        idempotencyKey: v3OperationKey(req) || null,
+        narration: `Sale return ${returnNo} on invoice ${sale.invoice_no || sale.id}`,
+      },
+    });
+    if (returnPosting.error) return rejectLedgerPosting(client, res, returnPosting);
     if (context) {
       await logSyncChange(client, {
         branchId: context.branch_id,
@@ -31809,6 +31926,16 @@ const cancelSaleReturnHandler = async (req, res) => {
       `,
       [returnId, req.auth.userId, reason]
     );
+
+    const returnCancelReversal = await reverseSaleReturnEntry(client, {
+      returnId: returnId,
+      reason: `Sale return ${saleReturn.return_no || `RET-${returnId}`} cancelled: ${reason}`,
+      context: {
+        companyId: saleReturn.company_id ?? req.auth.companyId ?? null,
+        createdBy: req.auth.userId,
+      },
+    });
+    if (returnCancelReversal.error) return rejectLedgerPosting(client, res, returnCancelReversal);
 
     if (context) {
       await logSyncChange(client, {
@@ -32268,6 +32395,7 @@ const updateSaleHandler = async (req, res) => {
     const replay = await beginV3BusinessOperation(client, req, "pos_sale");
     if (replay) return sendV3Replay(client, res, replay);
     const context = req.v3OperationalContext;
+    const editCompanyId = context?.company_id ?? req.auth.companyId ?? null;
     // The bill must be this shop's -- company and branch, as a sale return requires -- not this
     // counter's. Requiring the operational location too refused, as "Invoice not found", every bill
     // made on another counter of the same branch, though it was picked from this branch's list.
@@ -32579,6 +32707,35 @@ const updateSaleHandler = async (req, res) => {
       );
     }
 
+    // An edited bill is not an edited entry. The entry the bill posted is reversed and the bill as
+    // it now stands is posted afresh, under its own event, so the books carry both versions and
+    // neither figure is ever rewritten in place.
+    const editReversal = await reverseSaleEntry(client, {
+      saleId: saleId,
+      reason: `Invoice ${updatedSale.invoice_no} edited: ${reason}`,
+      context: {
+        companyId: editCompanyId,
+        createdBy: editor.id,
+        transactionDate: requestedSaleDate || updatedSale.sale_date,
+      },
+    });
+    if (editReversal.error) return rejectLedgerPosting(client, res, editReversal);
+    const editPosting = await postSaleEntry(client, {
+      sale: updatedSale,
+      payments: salePayload.payments || [],
+      event: `EDIT:${updatedSale.entity_version || 1}`,
+      context: {
+        companyId: editCompanyId,
+        branchId: updatedSale.branch_id,
+        operationalLocationId: updatedSale.operational_location_id || null,
+        transactionDate: requestedSaleDate || updatedSale.sale_date,
+        createdBy: editor.id,
+        idempotencyKey: v3OperationKey(req) || null,
+        narration: `Invoice ${updatedSale.invoice_no} edited: ${reason}`,
+      },
+    });
+    if (editPosting.error) return rejectLedgerPosting(client, res, editPosting);
+
     const responsePayload = { success: true, message: "Invoice Updated", sale: updatedSale };
     if (context) {
       // Published to the bill's branch and counter, whose devices hold it -- not the editor's.
@@ -32690,6 +32847,18 @@ const cancelSaleHandler = async (req, res) => {
       canceller.id,
       `Invoice ${cancelledSale.invoice_no} cancelled: ${reason}`
     );
+    // A cancelled bill's entry is reversed, never deleted: the day book still shows that the bill
+    // existed and that it was taken back, which is the only honest account of a cancellation.
+    const cancelReversal = await reverseSaleEntry(client, {
+      saleId: saleId,
+      reason: `Invoice ${cancelledSale.invoice_no} cancelled: ${reason}`,
+      context: {
+        companyId: context?.company_id ?? currentSale.company_id ?? req.auth.companyId ?? null,
+        createdBy: canceller.id,
+      },
+    });
+    if (cancelReversal.error) return rejectLedgerPosting(client, res, cancelReversal);
+
     const responsePayload = { success: true, message: "Invoice Cancelled", sale: cancelledSale };
     if (context) {
       // Published to the bill's branch and counter, whose devices hold it -- not the canceller's.

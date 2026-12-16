@@ -1,0 +1,446 @@
+"use strict";
+
+/**
+ * The posting map and the one door it goes through.
+ *
+ * Two things are proved here. First, that each document becomes the right debits and credits, to
+ * the paisa, including the cases that made the old figures disagree: a MIXED bill, a part-paid
+ * bill, POS other charges, a provisional cost, a credit-note return. Second, that the switch
+ * behaves: while `accounting_settings.posting_enabled` is off -- which is how it ships -- nothing
+ * is written at all, and a cloud that has not had migration 040 applied is "off", not broken.
+ *
+ * The posting-map tests need no database on purpose: a reviewer can read the expected accounts of
+ * every document in one file without a Postgres in the way.
+ */
+
+const test = require("node:test");
+const assert = require("node:assert/strict");
+const { readFileSync } = require("node:fs");
+const path = require("node:path");
+
+const {
+  customerReceiptEntryLines,
+  paymentAccountFor,
+  refundAccountFor,
+  saleEntryLines,
+  saleReturnEntryLines,
+} = require("./ledgerPostingMap");
+const {
+  LEDGER_POSTING_FAILED,
+  isPostingEnabled,
+  postDocumentEntry,
+  postSaleEntry,
+  reverseSaleEntry,
+} = require("./ledgerDocumentPosting");
+
+const MIGRATION_SQL = readFileSync(
+  path.join(__dirname, "migrations", "cloud", "040_accounting_foundation.sql"),
+  "utf8"
+);
+const SUPPORTING_SCHEMA = `
+  CREATE TABLE companies (id SERIAL PRIMARY KEY, name VARCHAR(120));
+  CREATE TABLE branches (id SERIAL PRIMARY KEY, company_id INTEGER, name VARCHAR(120));
+  CREATE TABLE users (id SERIAL PRIMARY KEY, username VARCHAR(120));
+  INSERT INTO companies (id, name) VALUES (1, 'THE PEP');
+  INSERT INTO branches (id, company_id, name) VALUES (1, 1, 'Main shop');
+  INSERT INTO users (id, username) VALUES (1, 'owner');
+`;
+
+const COMPANY = 1;
+const DAY = "2026-12-16";
+
+/** Debits and credits of a built entry, as `{ ACCOUNT: paise }`, with the sign of its side. */
+const byAccount = (lines) => {
+  const totals = {};
+  for (const line of lines) {
+    const amount = (line.debit_paise || 0) - (line.credit_paise || 0);
+    totals[line.account] = (totals[line.account] || 0) + amount;
+  }
+  return totals;
+};
+
+const assertBalanced = (lines) => {
+  const debits = lines.reduce((sum, line) => sum + (line.debit_paise || 0), 0);
+  const credits = lines.reduce((sum, line) => sum + (line.credit_paise || 0), 0);
+  assert.equal(debits, credits, `debits ${debits} against credits ${credits}`);
+  for (const line of lines) {
+    assert.ok(
+      (line.debit_paise > 0) !== (line.credit_paise > 0),
+      `${line.account} carries both sides or neither`
+    );
+  }
+};
+
+const withLedger = async (run) => {
+  const { PGlite } = require("@electric-sql/pglite");
+  const db = new PGlite();
+  try {
+    await db.exec(SUPPORTING_SCHEMA);
+    await db.exec(MIGRATION_SQL);
+    return await run(db);
+  } finally {
+    await db.close();
+  }
+};
+
+const inTransaction = async (db, run) => {
+  await db.exec("BEGIN");
+  try {
+    const result = await run();
+    await db.exec("COMMIT");
+    return result;
+  } catch (error) {
+    await db.exec("ROLLBACK").catch(() => {});
+    throw error;
+  }
+};
+
+const enablePosting = (db) =>
+  db.query("UPDATE accounting_settings SET posting_enabled = TRUE WHERE company_id = $1", [COMPANY]);
+
+test("the payment mode decides the account, and an unknown mode decides nothing", () => {
+  assert.equal(paymentAccountFor("CASH"), "CASH_IN_HAND");
+  assert.equal(paymentAccountFor("upi"), "UPI_CLEARING");
+  assert.equal(paymentAccountFor("CARD"), "CARD_CLEARING");
+  assert.equal(paymentAccountFor("BANK_TRANSFER"), "BANK");
+  assert.equal(paymentAccountFor("CREDIT"), "CUSTOMER_RECEIVABLE");
+  assert.equal(paymentAccountFor("BITCOIN"), null);
+  assert.equal(refundAccountFor("CASH_REFUND"), "CASH_IN_HAND");
+  assert.equal(refundAccountFor("CREDIT_NOTE"), "CUSTOMER_RECEIVABLE");
+  assert.equal(refundAccountFor(""), null);
+});
+
+test("a cash bill: cash in, sales out, stock given up", () => {
+  const { lines, error } = saleEntryLines({
+    totalAmount: "500.00",
+    totalCost: "320.00",
+    payments: [{ mode: "CASH", amount: "500.00" }],
+  });
+  assert.equal(error, undefined);
+  assertBalanced(lines);
+  assert.deepEqual(byAccount(lines), {
+    CASH_IN_HAND: 50000,
+    SALES: -50000,
+    COST_OF_GOODS_SOLD: 32000,
+    INVENTORY: -32000,
+  });
+});
+
+test("a MIXED bill splits by mode, and other charges are Other Income, not sales", () => {
+  const { lines } = saleEntryLines({
+    totalAmount: "1150.00",
+    otherChargesAmount: "150.00",
+    totalCost: "600.00",
+    payments: [
+      { mode: "CASH", amount: "500.00" },
+      { mode: "UPI", amount: "650.00" },
+    ],
+  });
+  assertBalanced(lines);
+  assert.deepEqual(byAccount(lines), {
+    CASH_IN_HAND: 50000,
+    UPI_CLEARING: 65000,
+    SALES: -100000,
+    OTHER_OPERATING_INCOME: -15000,
+    COST_OF_GOODS_SOLD: 60000,
+    INVENTORY: -60000,
+  });
+});
+
+test("a credit bill and a part-paid bill both put the rest on the customer", () => {
+  const credit = saleEntryLines({ totalAmount: "800.00", totalCost: "500.00", payments: [], customerId: 42 });
+  assertBalanced(credit.lines);
+  assert.deepEqual(byAccount(credit.lines), {
+    CUSTOMER_RECEIVABLE: 80000,
+    SALES: -80000,
+    COST_OF_GOODS_SOLD: 50000,
+    INVENTORY: -50000,
+  });
+  const receivable = credit.lines.find((line) => line.account === "CUSTOMER_RECEIVABLE");
+  assert.equal(receivable.party_type, "CUSTOMER");
+  assert.equal(receivable.party_id, 42, "the receivable names whose it is");
+
+  const part = saleEntryLines({
+    totalAmount: "800.00",
+    totalCost: "500.00",
+    payments: [{ mode: "CASH", amount: "300.00" }],
+    customerId: 42,
+  });
+  assertBalanced(part.lines);
+  assert.deepEqual(byAccount(part.lines), {
+    CASH_IN_HAND: 30000,
+    CUSTOMER_RECEIVABLE: 50000,
+    SALES: -80000,
+    COST_OF_GOODS_SOLD: 50000,
+    INVENTORY: -50000,
+  });
+});
+
+test("a bill whose cost is still provisional posts its money and not a cost of nothing", () => {
+  const { lines } = saleEntryLines({
+    totalAmount: "500.00",
+    totalCost: 0,
+    payments: [{ mode: "CASH", amount: "500.00" }],
+  });
+  assertBalanced(lines);
+  assert.deepEqual(byAccount(lines), { CASH_IN_HAND: 50000, SALES: -50000 });
+});
+
+test("a bill the ledger cannot place is refused, and says what it could not place", () => {
+  assert.match(
+    saleEntryLines({ totalAmount: "500.00", payments: [{ mode: "BITCOIN", amount: "500.00" }] }).error,
+    /BITCOIN/
+  );
+  assert.match(
+    saleEntryLines({ totalAmount: "500.00", payments: [{ mode: "CASH", amount: "900.00" }] }).error,
+    /paid more than it is worth/
+  );
+  assert.match(
+    saleEntryLines({ totalAmount: "100.00", otherChargesAmount: "150.00" }).error,
+    /other charges are more than the bill/
+  );
+  assert.match(saleEntryLines({ totalAmount: "abc" }).error, /no total/);
+  assert.deepEqual(saleEntryLines({ totalAmount: 0 }).lines, [], "a bill of nothing posts nothing");
+});
+
+test("a bill's paise never drift: revenue is the remainder of the bill's own total", () => {
+  // 0.1 + 0.2 arithmetic on each leg is what puts a ledger a paisa out. Other charges are taken
+  // off the bill's total, never added up separately.
+  const { lines } = saleEntryLines({
+    totalAmount: "100.30",
+    otherChargesAmount: "0.10",
+    payments: [{ mode: "CASH", amount: "100.30" }],
+  });
+  assertBalanced(lines);
+  assert.deepEqual(byAccount(lines), { CASH_IN_HAND: 10030, SALES: -10020, OTHER_OPERATING_INCOME: -10 });
+});
+
+test("a cash return pays money out and takes the stock back", () => {
+  const { lines } = saleReturnEntryLines({
+    totalReturnAmount: "400.00",
+    totalCostAmount: "250.00",
+    refundType: "CASH_REFUND",
+  });
+  assertBalanced(lines);
+  assert.deepEqual(byAccount(lines), {
+    SALES_RETURNS: 40000,
+    CASH_IN_HAND: -40000,
+    INVENTORY: 25000,
+    COST_OF_GOODS_SOLD: -25000,
+  });
+});
+
+test("a credit note moves no money: it reduces what the customer owes", () => {
+  const { lines } = saleReturnEntryLines({
+    totalReturnAmount: "400.00",
+    totalCostAmount: "250.00",
+    refundType: "CREDIT_NOTE",
+    customerId: 42,
+  });
+  assertBalanced(lines);
+  assert.deepEqual(byAccount(lines), {
+    SALES_RETURNS: 40000,
+    CUSTOMER_RECEIVABLE: -40000,
+    INVENTORY: 25000,
+    COST_OF_GOODS_SOLD: -25000,
+  });
+  assert.match(saleReturnEntryLines({ totalReturnAmount: "10", refundType: "VOUCHER" }).error, /VOUCHER/);
+  assert.deepEqual(saleReturnEntryLines({ totalReturnAmount: 0, refundType: "CASH_REFUND" }).lines, []);
+});
+
+test("a receipt is money in against the receivable, never against itself", () => {
+  const { lines } = customerReceiptEntryLines({ amount: "250.50", paymentMode: "UPI", customerId: 42 });
+  assertBalanced(lines);
+  assert.deepEqual(byAccount(lines), { UPI_CLEARING: 25050, CUSTOMER_RECEIVABLE: -25050 });
+  assert.match(customerReceiptEntryLines({ amount: "100", paymentMode: "CREDIT" }).error, /cannot place/);
+  assert.match(customerReceiptEntryLines({ amount: 0, paymentMode: "CASH" }).error, /no amount/);
+});
+
+test("with the switch off, nothing is written at all", async () => {
+  await withLedger(async (db) => {
+    const result = await inTransaction(db, () =>
+      postSaleEntry(db, {
+        sale: { id: 1, total_amount: "500.00", total_cost: "300.00", payment_mode: "CASH" },
+        payments: [{ mode: "CASH", amount: "500.00" }],
+        context: { companyId: COMPANY, branchId: 1, transactionDate: DAY, createdBy: 1 },
+      })
+    );
+    assert.equal(result.skipped, true);
+    assert.equal(result.reason, "POSTING_DISABLED");
+    assert.equal((await db.query("SELECT COUNT(*)::int AS n FROM journal_entries")).rows[0].n, 0);
+    assert.equal(await isPostingEnabled(db, COMPANY), false);
+  });
+});
+
+test("with the switch off, a bill the ledger could not place is still saved", async () => {
+  await withLedger(async (db) => {
+    // The posting map is never even asked while the switch is off: a shop that is not using the
+    // ledger yet must not have a bill refused by an accounting rule.
+    const result = await inTransaction(db, () =>
+      postSaleEntry(db, {
+        sale: { id: 2, total_amount: "500.00", payment_mode: "BITCOIN" },
+        payments: [{ mode: "BITCOIN", amount: "500.00" }],
+        context: { companyId: COMPANY, branchId: 1, transactionDate: DAY, createdBy: 1 },
+      })
+    );
+    assert.equal(result.skipped, true);
+    assert.equal(result.error, undefined);
+  });
+});
+
+test("a cloud without migration 040 reads as off, not as broken", async () => {
+  const { PGlite } = require("@electric-sql/pglite");
+  const db = new PGlite();
+  try {
+    assert.equal(await isPostingEnabled(db, COMPANY), false, "a missing table is 'off'");
+    await db.exec("CREATE TABLE accounting_settings (company_id INTEGER UNIQUE)");
+    assert.equal(await isPostingEnabled(db, COMPANY), false, "a table without the column is 'off' too");
+  } finally {
+    await db.close();
+  }
+});
+
+test("with the switch on, a bill posts, and the same bill again posts once", async () => {
+  await withLedger(async (db) => {
+    await enablePosting(db);
+    const sale = { id: 7, total_amount: "500.00", other_charges_amount: "0", total_cost: "300.00", payment_mode: "CASH", customer_id: null };
+    const context = { companyId: COMPANY, branchId: 1, transactionDate: DAY, createdBy: 1, idempotencyKey: "op-1" };
+    const first = await inTransaction(db, () =>
+      postSaleEntry(db, { sale, payments: [{ mode: "CASH", amount: "500.00" }], context })
+    );
+    assert.equal(first.posted, true);
+    assert.equal(first.entry.voucher_type, "SALES");
+    assert.equal(first.entry.source_module, "sales");
+    assert.equal(first.entry.source_ref, "7");
+
+    const again = await inTransaction(db, () =>
+      postSaleEntry(db, { sale, payments: [{ mode: "CASH", amount: "500.00" }], context })
+    );
+    assert.equal(again.replayed, true, "a retried push is answered, not posted twice");
+    assert.equal((await db.query("SELECT COUNT(*)::int AS n FROM journal_entries")).rows[0].n, 1);
+  });
+});
+
+test("with the switch on, a bill the ledger cannot place refuses the bill", async () => {
+  await withLedger(async (db) => {
+    await enablePosting(db);
+    const result = await inTransaction(db, () =>
+      postSaleEntry(db, {
+        sale: { id: 8, total_amount: "500.00", payment_mode: "BITCOIN" },
+        payments: [{ mode: "BITCOIN", amount: "500.00" }],
+        context: { companyId: COMPANY, branchId: 1, transactionDate: DAY, createdBy: 1 },
+      })
+    );
+    assert.equal(result.posted, false);
+    assert.equal(result.code, LEDGER_POSTING_FAILED);
+    assert.match(result.error, /BITCOIN/);
+    assert.equal(
+      (await db.query("SELECT COUNT(*)::int AS n FROM journal_entries")).rows[0].n,
+      0,
+      "nothing half-written"
+    );
+  });
+});
+
+test("an edit reverses what the bill last posted, however many times it is edited", async () => {
+  await withLedger(async (db) => {
+    await enablePosting(db);
+    const context = { companyId: COMPANY, branchId: 1, transactionDate: DAY, createdBy: 1 };
+    await inTransaction(db, () =>
+      postSaleEntry(db, {
+        sale: { id: 11, total_amount: "500.00", total_cost: "300.00", payment_mode: "CASH" },
+        payments: [{ mode: "CASH", amount: "500.00" }],
+        context,
+      })
+    );
+
+    for (const version of [2, 3]) {
+      const reversal = await inTransaction(db, () =>
+        reverseSaleEntry(db, { saleId: 11, reason: `edited to version ${version}`, context })
+      );
+      assert.equal(reversal.posted, true, `edit ${version} found a live entry to reverse`);
+      const posted = await inTransaction(db, () =>
+        postSaleEntry(db, {
+          sale: { id: 11, total_amount: `${500 + version}.00`, total_cost: "300.00", payment_mode: "CASH" },
+          payments: [{ mode: "CASH", amount: `${500 + version}.00` }],
+          event: `EDIT:${version}`,
+          context,
+        })
+      );
+      assert.equal(posted.posted, true);
+    }
+
+    // One live entry, and the books net to the latest version of the bill.
+    const live = await db.query(
+      "SELECT source_event FROM journal_entries WHERE status = 'POSTED' AND reversal_of_entry_id IS NULL"
+    );
+    assert.deepEqual(live.rows.map((row) => row.source_event), ["EDIT:3"], "only the latest version stands");
+    const cash = await db.query(
+      `SELECT SUM(l.debit_paise - l.credit_paise)::bigint AS net
+       FROM journal_entry_lines l JOIN ledger_accounts a ON a.id = l.ledger_account_id
+       WHERE a.system_key = 'CASH_IN_HAND'`
+    );
+    assert.equal(String(cash.rows[0].net), "50300", "cash is the latest bill, not the sum of every version");
+  });
+});
+
+test("a cancellation reverses the entry and leaves it in the books", async () => {
+  await withLedger(async (db) => {
+    await enablePosting(db);
+    const context = { companyId: COMPANY, branchId: 1, transactionDate: DAY, createdBy: 1 };
+    await inTransaction(db, () =>
+      postSaleEntry(db, {
+        sale: { id: 12, total_amount: "500.00", total_cost: "300.00", payment_mode: "CASH" },
+        payments: [{ mode: "CASH", amount: "500.00" }],
+        context,
+      })
+    );
+    const cancelled = await inTransaction(db, () =>
+      reverseSaleEntry(db, { saleId: 12, reason: "Invoice cancelled", context })
+    );
+    assert.equal(cancelled.posted, true);
+    const entries = await db.query("SELECT source_event, status FROM journal_entries ORDER BY id");
+    assert.deepEqual(entries.rows, [
+      { source_event: "CREATE", status: "REVERSED" },
+      { source_event: "REVERSE:CREATE", status: "POSTED" },
+    ]);
+    const net = await db.query(
+      "SELECT SUM(debit_paise - credit_paise)::bigint AS net FROM journal_entry_lines"
+    );
+    assert.equal(String(net.rows[0].net), "0", "a cancelled bill leaves nothing behind in the books");
+
+    const twice = await inTransaction(db, () =>
+      reverseSaleEntry(db, { saleId: 12, reason: "Invoice cancelled", context })
+    );
+    assert.equal(twice.skipped, true, "cancelling again reverses nothing a second time");
+  });
+});
+
+test("a bill written before the ledger was switched on has nothing to reverse, and says so", async () => {
+  await withLedger(async (db) => {
+    await enablePosting(db);
+    const result = await inTransaction(db, () =>
+      reverseSaleEntry(db, {
+        saleId: 999,
+        reason: "Invoice cancelled",
+        context: { companyId: COMPANY, createdBy: 1 },
+      })
+    );
+    assert.equal(result.skipped, true);
+    assert.equal(result.reason, "NEVER_POSTED");
+    assert.equal(result.error, undefined, "an older bill's cancellation is not a failure");
+  });
+});
+
+test("every call site in server.js refuses the document when its posting fails", () => {
+  const server = readFileSync(path.join(__dirname, "server.js"), "utf8");
+  const postings = [...server.matchAll(/\b(postSaleEntry|postSaleReturnEntry|reverseSaleEntry|reverseSaleReturnEntry)\(/g)];
+  assert.ok(postings.length >= 8, `expected the sale paths to be wired, found ${postings.length}`);
+  // Each call's result is checked, and a failure either rolls the request back or refuses the sync
+  // operation. A posting whose error is dropped is a document the books do not know about.
+  const checks = [...server.matchAll(/if \((\w+)\.error\) (?:return rejectLedgerPosting|\{\s*\n\s*return rejectOperation)/g)];
+  assert.ok(
+    checks.length >= postings.length,
+    `every posting call must be checked: ${postings.length} calls, ${checks.length} checks`
+  );
+});

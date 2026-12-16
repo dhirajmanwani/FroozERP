@@ -1,0 +1,240 @@
+"use strict";
+
+/*
+ * The one door between a document write path and the ledger.
+ *
+ * Every call site in `server.js` goes through `postDocumentEntry`, for three reasons:
+ *
+ * - **One switch.** `accounting_settings.posting_enabled` is read here and nowhere else. While it
+ *   is off -- which is how it ships -- nothing is written and every write path behaves exactly as
+ *   it did before, so the engine can be built and reviewed before it touches a single bill.
+ * - **One failure rule.** When posting IS on and an entry cannot be built or written, the document
+ *   fails with it. That is the whole point of posting inside the document's transaction: a bill
+ *   that saved while its journal entry did not is a set of books that disagrees with the shop, and
+ *   nobody would find out until a statement was read months later. An error here must never be
+ *   swallowed into a silent success.
+ * - **One place to read.** A reviewer can see every account a document touches by reading
+ *   `ledgerPostingMap.js`, and every rule about when it touches them by reading this file.
+ */
+
+const { POSTING_CODES, postJournalEntry, reverseJournalEntry } = require("./ledgerPosting");
+const { saleEntryLines, saleReturnEntryLines } = require("./ledgerPostingMap");
+
+const POSTING_DISABLED = Object.freeze({ posted: false, skipped: true, reason: "POSTING_DISABLED" });
+
+/** What a failed posting is called when it reaches a route's response. */
+const LEDGER_POSTING_FAILED = "LEDGER_POSTING_FAILED";
+
+/**
+ * Is the ledger on for this company?
+ *
+ * A cloud that has not had migration 040 applied yet has no `accounting_settings` table at all,
+ * and a device's local database never will. Both answer "off" rather than throwing: the switch
+ * being unreachable is not the same as a document failing, and an ERP whose billing stops because
+ * an accounting table is missing is worse than one whose ledger waits.
+ */
+const isPostingEnabled = async (client, companyId = null) => {
+  // Asked of the catalogue first, never by trying the table and catching the error. A failed query
+  // inside the document's transaction aborts that transaction, so every statement after it fails
+  // too: the probe would not read "off", it would take the bill down with it.
+  const available = await client.query(
+    `SELECT 1
+     FROM information_schema.columns
+     WHERE table_schema = 'public'
+       AND table_name = 'accounting_settings'
+       AND column_name = 'posting_enabled'
+     LIMIT 1`
+  );
+  if (available.rows.length === 0) return false;
+
+  const result = await client.query(
+    `SELECT posting_enabled FROM accounting_settings
+     WHERE company_id IS NOT DISTINCT FROM $1`,
+    [companyId ?? null]
+  );
+  if (result.rows.length === 0) return false;
+  return result.rows[0].posting_enabled === true;
+};
+
+/**
+ * Post one document's entry, inside the caller's transaction.
+ *
+ * `buildLines` is called only once the switch is known to be on, so a posting map that refuses a
+ * document it cannot place cannot refuse a bill on a shop that is not using the ledger yet.
+ */
+const postDocumentEntry = async (client, {
+  companyId = null,
+  buildLines,
+  ...entry
+} = {}) => {
+  const enabled = await isPostingEnabled(client, companyId);
+  if (!enabled) return POSTING_DISABLED;
+
+  const built = typeof buildLines === "function" ? buildLines() : { lines: entry.lines };
+  if (built?.error) {
+    return { posted: false, error: built.error, code: LEDGER_POSTING_FAILED };
+  }
+  // A document that genuinely has no money in it (a zero bill, a return of nothing) posts nothing
+  // and is not an error: an entry of nothing is not an entry.
+  if (!built?.lines || built.lines.length === 0) {
+    return { posted: false, skipped: true, reason: "NOTHING_TO_POST" };
+  }
+
+  const result = await postJournalEntry(client, { ...entry, companyId, lines: built.lines });
+  if (result.error) {
+    return { posted: false, error: result.error, code: result.code || LEDGER_POSTING_FAILED };
+  }
+  return { posted: true, replayed: result.replayed === true, entry: result.entry, lines: result.lines };
+};
+
+/**
+ * Reverse what a document posted, because the document has been cancelled or is being edited.
+ *
+ * A document that never posted (the switch was off when it was written, or it was written before
+ * the ledger existed) has nothing to reverse, and that is not a failure: the whole point of the
+ * `posting_enabled` switch is that the books start somewhere, and a shop's older bills are
+ * accounted for by the opening journal, not by being reversed one at a time.
+ */
+const reverseDocumentEntry = async (client, {
+  companyId = null,
+  sourceModule,
+  sourceRef,
+  sourceEvent = "CREATE",
+  reason,
+  createdBy = null,
+  transactionDate = null,
+} = {}) => {
+  const enabled = await isPostingEnabled(client, companyId);
+  if (!enabled) return POSTING_DISABLED;
+
+  // `sourceEvent: null` means "whatever this document last posted", which is what a cancellation
+  // and an edit both need: a bill edited twice has a CREATE entry already reversed and an EDIT
+  // entry standing, and reversing the CREATE again would leave the EDIT counted for ever.
+  const existing = sourceEvent
+    ? await client.query(
+        `SELECT id, status FROM journal_entries
+         WHERE source_module = $1 AND source_ref = $2 AND source_event = $3`,
+        [sourceModule, String(sourceRef), sourceEvent]
+      )
+    : await client.query(
+        `SELECT id, status FROM journal_entries
+         WHERE source_module = $1 AND source_ref = $2
+           AND status = 'POSTED' AND reversal_of_entry_id IS NULL
+         ORDER BY id DESC
+         LIMIT 1`,
+        [sourceModule, String(sourceRef)]
+      );
+  const entry = existing.rows[0];
+  if (!entry) return { posted: false, skipped: true, reason: "NEVER_POSTED" };
+  if (String(entry.status || "").toUpperCase() === "REVERSED") {
+    return { posted: false, skipped: true, reason: "ALREADY_REVERSED" };
+  }
+
+  const result = await reverseJournalEntry(client, {
+    entryId: entry.id,
+    reason,
+    createdBy,
+    transactionDate,
+  });
+  if (result.error) {
+    return { posted: false, error: result.error, code: result.code || LEDGER_POSTING_FAILED };
+  }
+  return { posted: true, entry: result.entry, reversedEntryId: result.reversedEntryId };
+};
+
+/*
+ * The document conventions, in one place: which module name, which voucher type and which event a
+ * document posts under. They are part of the duplicate guard -- `UNIQUE (source_module, source_ref,
+ * source_event)` -- so they must be spelled the same way by every call site, for ever. A bill
+ * posted as "sales/171" today and "sale/171" after a refactor is a bill posted twice.
+ */
+const SOURCE_MODULES = Object.freeze({
+  SALE: "sales",
+  SALE_RETURN: "sale_returns",
+  CUSTOMER_RECEIPT: "customer_payments",
+});
+
+/** A bill. `sale` is the row as the handler holds it, with its payment rows alongside. */
+const postSaleEntry = (client, { sale, payments = [], event = "CREATE", context = {} } = {}) =>
+  postDocumentEntry(client, {
+    companyId: context.companyId ?? null,
+    branchId: context.branchId ?? null,
+    operationalLocationId: context.operationalLocationId ?? null,
+    voucherType: "SALES",
+    transactionDate: context.transactionDate,
+    sourceModule: SOURCE_MODULES.SALE,
+    sourceRef: sale?.id,
+    sourceEvent: event,
+    idempotencyKey: context.idempotencyKey ?? null,
+    narration: context.narration ?? null,
+    createdBy: context.createdBy ?? null,
+    buildLines: () =>
+      saleEntryLines({
+        totalAmount: sale?.total_amount,
+        otherChargesAmount: sale?.other_charges_amount,
+        totalCost: sale?.total_cost,
+        payments,
+        paymentMode: sale?.payment_mode,
+        customerId: sale?.customer_id ?? null,
+      }),
+  });
+
+/** A bill cancelled, or the old version of a bill being edited. */
+const reverseSaleEntry = (client, { saleId, event = null, reason, context = {} } = {}) =>
+  reverseDocumentEntry(client, {
+    companyId: context.companyId ?? null,
+    sourceModule: SOURCE_MODULES.SALE,
+    sourceRef: saleId,
+    sourceEvent: event,
+    reason,
+    createdBy: context.createdBy ?? null,
+    transactionDate: context.transactionDate ?? null,
+  });
+
+/** A sale return. */
+const postSaleReturnEntry = (client, { saleReturn, customerId = null, event = "CREATE", context = {} } = {}) =>
+  postDocumentEntry(client, {
+    companyId: context.companyId ?? null,
+    branchId: context.branchId ?? null,
+    operationalLocationId: context.operationalLocationId ?? null,
+    voucherType: "SALE_RETURN",
+    transactionDate: context.transactionDate,
+    sourceModule: SOURCE_MODULES.SALE_RETURN,
+    sourceRef: saleReturn?.id,
+    sourceEvent: event,
+    idempotencyKey: context.idempotencyKey ?? null,
+    narration: context.narration ?? null,
+    createdBy: context.createdBy ?? null,
+    buildLines: () =>
+      saleReturnEntryLines({
+        totalReturnAmount: saleReturn?.total_return_amount,
+        totalCostAmount: saleReturn?.total_cost_amount,
+        refundType: saleReturn?.refund_type,
+        customerId,
+      }),
+  });
+
+/** A sale return cancelled. */
+const reverseSaleReturnEntry = (client, { returnId, event = null, reason, context = {} } = {}) =>
+  reverseDocumentEntry(client, {
+    companyId: context.companyId ?? null,
+    sourceModule: SOURCE_MODULES.SALE_RETURN,
+    sourceRef: returnId,
+    sourceEvent: event,
+    reason,
+    createdBy: context.createdBy ?? null,
+    transactionDate: context.transactionDate ?? null,
+  });
+
+module.exports = {
+  LEDGER_POSTING_FAILED,
+  POSTING_CODES,
+  SOURCE_MODULES,
+  isPostingEnabled,
+  postDocumentEntry,
+  postSaleEntry,
+  postSaleReturnEntry,
+  reverseDocumentEntry,
+  reverseSaleEntry,
+  reverseSaleReturnEntry,
+};
