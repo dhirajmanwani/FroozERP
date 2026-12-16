@@ -201,6 +201,12 @@ const migrationFiles = [
   // a remainder rather than a figure. A new table only; nothing in any report changes until an
   // entry exists. Must run after 006, which creates branches and users.
   "backend/migrations/cloud/039_capital_entries.sql",
+  // 040 (16 Dec 2026) builds the accounting foundation: the chart of accounts, journal entries and
+  // lines in integer paise, accounting periods, settings and the financial audit log, plus the
+  // deferred trigger that refuses an unbalanced entry at COMMIT. Nothing posts into it yet --
+  // accounting_settings.posting_enabled is FALSE and no write path calls the posting engine, so no
+  // figure on any screen changes. Must run after 006, which creates companies, branches and users.
+  "backend/migrations/cloud/040_accounting_foundation.sql",
 ];
 
 module.exports = { migrationFiles, deliberatelyNotRun };

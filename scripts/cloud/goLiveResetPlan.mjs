@@ -105,6 +105,11 @@ export const KEEP = Object.freeze({
   // live in customer_orders.deliveries and are cleared with the orders)
   delivery_settings: "delivery settings per branch",
 
+  // Accounting engine: the chart of accounts and its settings are configuration, not entries
+  ledger_account_groups: "chart of accounts groups (assets, liabilities, equity, income, costs)",
+  ledger_accounts: "chart of accounts; system accounts are seeded by the migration and must survive a reset",
+  accounting_settings: "accounting settings per company (posting on/off, costing method, books start date)",
+
   // Replay guards: what stops a stale counter pushing a test bill back
   sync_processed_operations: "replay guard by operation id: a resent operation is answered 'already processed' instead of being applied again",
   sync_pos_sale_staging: "second replay guard for POS bills, by invoice global id / offline ref (both unique per bill, never reused); read only by that duplicate check, by no report",
@@ -150,6 +155,10 @@ export const CLEAR = Object.freeze({
   supplier_payment_audit: "supplier payment edit history",
   contra_entries: "cash/bank contra entries",
   capital_entries: "owner capital, drawings, loans and deposits",
+  journal_entries: "ledger vouchers posted from test transactions",
+  journal_entry_lines: "ledger voucher lines (debit/credit in paise)",
+  accounting_periods: "accounting months; recreated on the first posting of a month",
+  financial_audit_log: "who changed what in the books, for test entries",
   payment_allocations: "v3 payment allocations",
   expenses: "expenses",
   expense_audit_trail: "expense edit history",
