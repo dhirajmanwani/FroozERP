@@ -321,9 +321,23 @@ test("every statement route is wired to the module and refuses to answer with a 
   }
   // Each one answers 500 on failure rather than an empty statement, and each is behind the reports
   // permission: a trial balance is the whole shop's money in one screen.
+  //
+  // Eight, not seven: `GET /accounting/settings` lives in the same stretch of the file, beside the
+  // statements it describes, and is held to the same two rules. The state of the books is not a
+  // secret from a manager who may read reports, and a status that could not be read must say so
+  // rather than answer "off" -- which would read as "the shop is not using the books".
   const block = server.slice(server.indexOf('app.get("/reports/trial-balance"'), server.indexOf('app.get("/reports/cash-book"'));
-  assert.equal((block.match(/denyWithoutReportsPermission/g) || []).length, 7, "every one is permission-gated");
-  assert.equal((block.match(/return res\.status\(500\)/g) || []).length, 7, "every one fails loudly");
+  assert.equal((block.match(/denyWithoutReportsPermission/g) || []).length, 8, "every one is permission-gated");
+  // Nine loud failures against eight reports-gated routes: `POST /accounting/posting` is in the
+  // same stretch too, and fails as loudly, but it is Owner-gated rather than reports-gated --
+  // reading the state of the books and changing it are not the same permission.
+  assert.equal((block.match(/return res\.status\(500\)/g) || []).length, 9, "every one fails loudly");
+  const switchHandler = server.slice(
+    server.indexOf("const setPostingEnabledHandler"),
+    server.indexOf('app.post("/accounting/posting"')
+  );
+  assert.match(switchHandler, /getOwnerUser/, "the switch itself is Owner-only");
+  assert.match(switchHandler, /OWNER_ONLY/, "and says so by code, not only by status");
 });
 
 test("the screen's account picker is the same chart the server posts to", () => {

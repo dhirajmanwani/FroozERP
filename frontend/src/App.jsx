@@ -299,6 +299,15 @@ import {
   trialBalanceCheck,
   trialBalanceRows,
 } from "./local/ledgerStatementViews";
+import {
+  BOOKS_STATE,
+  booksHeadline,
+  booksState,
+  nextSteps,
+  replayLines,
+  switchAction,
+  switchConsequences,
+} from "./local/accountingBooksView";
 import { approvedDeviceCredentialMessage, normalizeDeviceBootstrapStatus } from "./local/freshDeviceOnboarding";
 import { NAME_TITLES, getUserDisplayName, getUserGreetingName, getUserInitial, getUserRoleLabel, joinPersonName, splitPersonName } from "./local/userPresentation";
 import { FROST_GREETING_PROMPT, resolveFrostGreeting } from "./local/frostGreeting";
@@ -28271,6 +28280,9 @@ function SettingsModule({
     // Owner or Admin only, as the cloud route is: everybody else's screens read these settings.
     "settings/delivery": <DeliverySettingsSection canEdit={canManage && ["OWNER", "ADMIN"].includes(String(user?.role || user?.role_name || "").toUpperCase())} onReload={onReloadDeliverySettings} onSave={onSaveDeliverySettings} settingsState={deliverySettingsState} />,
     "settings/supplier-rebate": <RebateSettings canManage={canManage} onReload={onReload} rules={rules.rebateRules} user={user} />,
+    // Owner only in the registry, because only the Owner may change it -- and the card checks too,
+    // because the registry decides what is shown and the server decides what is allowed.
+    "settings/double-entry-books": <AccountingBooksSettings user={user} />,
     "settings/sale-rate-suggestions": <SaleRateSettingsSection canManage={canManage} onReload={onReload} saleRateSettings={settingsData.saleRateSettings} user={user} />,
     "settings/permission-matrix": <PermissionSettings canManage={canManage} key={JSON.stringify(settingsData.roles || [])} notice={permissionNotice} onClearNotice={clearPermissionNotice} onNotice={showPermissionNotice} onReload={onReload} roles={settingsData.roles} user={user} />,
     "settings/users": <UserManagementSection canManage={canManage} key={JSON.stringify(settingsData.users || [])} notice={userNotice} onClearNotice={clearUserNotice} onNotice={showUserNotice} onReload={onReload} roles={settingsData.roles} user={user} users={settingsData.users || []} />,
@@ -29060,6 +29072,141 @@ function WhatsAppSettingsSection({ canManage, onReload, user, whatsappSettings }
         <button className="secondary-button" disabled={!canManage || !whatsappSettings?.access_token_configured} onClick={testConnection}>Test Connection</button>
       </div>
       {message && <div className="startup-status-panel"><p>{message}</p></div>}
+    </ModuleCard>
+  );
+}
+
+/**
+ * The double-entry books, and the one switch that decides whether the shop's documents reach them.
+ *
+ * Everything else in this track can be ignored by not opening a report. This cannot: the moment the
+ * switch is on, every bill, purchase and payment writes its journal entry inside the same save, and
+ * a posting that fails refuses the document it belongs to. So the card's job is to make sure
+ * nobody turns it on while believing something untrue -- above all that the books already cover
+ * the year, when a journal that starts today cannot state last month.
+ *
+ * The reading of it is in `local/accountingBooksView.js`, with its own tests: whether a failed
+ * load, a switched-off ledger, a half-filled one and a complete one are four different answers is
+ * exactly the kind of thing that has to be pinned rather than looked at once.
+ */
+function AccountingBooksSettings({ user }) {
+  const [settings, setSettings] = useState(null);
+  const [loadError, setLoadError] = useState("");
+  const [loading, setLoading] = useState(true);
+  const [reason, setReason] = useState("");
+  const booksSave = useSettingsSave();
+  const isOwner = String(user?.role || user?.role_name || "").toUpperCase() === "OWNER";
+
+  const load = useCallback(() => {
+    setLoading(true);
+    return axios.get(`${API_URL}/accounting/settings`)
+      .then((response) => {
+        setSettings(response.data || null);
+        setLoadError("");
+      })
+      .catch((error) => {
+        // A failed read must not leave the previous answer on screen looking current, and must
+        // never read as "the books are off".
+        setSettings(null);
+        setLoadError(error?.response?.data?.message || "The books' status could not be read.");
+      })
+      .finally(() => setLoading(false));
+  }, []);
+  useEffect(() => { load(); }, [load]);
+
+  const state = booksState({ settings, error: loadError, loading });
+  const action = switchAction({ state, isOwner, reason });
+  const turningOn = state === BOOKS_STATE.OFF;
+  const replays = replayLines(settings?.replays || []);
+
+  const flip = () => booksSave.run(async () => {
+    const response = await axios.post(`${API_URL}/accounting/posting`, { enabled: turningOn, reason });
+    setReason("");
+    await load();
+    return successNotice(response.data?.postingEnabled
+      ? "The books are on. From now on every document writes its entry with it."
+      : "The books are off. Nothing new is posted, and every entry already posted is untouched.");
+  }, "The books could not be switched. Nothing was changed; try again.");
+
+  return (
+    <ModuleCard
+      eyebrow="Accounting Settings"
+      title="Double-Entry Books"
+      onChange={booksSave.clearNotice}
+      subtitle="Whether every bill, purchase and payment also writes its entry in the books."
+    >
+      {loadError
+        ? <div className="error-banner" role="alert">{loadError}</div>
+        : <p className="settings-note">{booksHeadline(state, settings || {})}</p>}
+
+      {settings && (
+        <div className="form-grid settings-add-grid">
+          <Field label="Books">
+            <input disabled readOnly value={settings.postingEnabled ? "On" : "Off"} />
+          </Field>
+          <Field label="Entries in the books">
+            <input disabled readOnly value={String(settings.entryCount ?? 0)} />
+          </Field>
+          <Field label="Books cover from">
+            <input disabled readOnly value={settings.firstEntryDate || "nothing posted yet"} />
+          </Field>
+          <Field label="Bills still outside the books">
+            <input disabled readOnly value={String(settings.billsNotInLedger ?? 0)} />
+          </Field>
+        </div>
+      )}
+
+      <div className="settings-note">
+        <strong>{turningOn ? "What switching them on does" : "What switching them off does"}</strong>
+        <ul>
+          {switchConsequences(turningOn).map((line) => <li key={line}>{line}</li>)}
+        </ul>
+      </div>
+
+      {nextSteps(state).length > 0 && (
+        <div className="settings-note">
+          <strong>What to do next</strong>
+          <ol>
+            {nextSteps(state).map((line) => <li key={line}>{line}</li>)}
+          </ol>
+        </div>
+      )}
+
+      {replays.length > 0 && (
+        <div className="settings-note">
+          <strong>Old documents brought in</strong>
+          <ul>
+            {replays.map((replay) => (
+              <li key={replay.id}>
+                {replay.summary} ({replay.range})
+                {replay.notReplayed.length > 0 && <> Not brought in: {replay.notReplayed.join(", ")}.</>}
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
+
+      <Field label="Why (kept with the change, so it can be read back later)">
+        <input
+          disabled={!isOwner}
+          onChange={(event) => setReason(event.target.value)}
+          placeholder={turningOn ? "e.g. Old bills brought in and the figures agree" : "e.g. A figure disagrees, stopping until it is looked at"}
+          value={reason}
+        />
+      </Field>
+      <div className="button-row">
+        <button
+          className={turningOn ? "primary-button" : "danger-text-button"}
+          disabled={action.disabled || booksSave.saving}
+          onClick={flip}
+          type="button"
+        >
+          {booksSave.saving ? "Saving…" : action.label}
+        </button>
+        <button className="secondary-button" disabled={loading} onClick={load} type="button">Refresh</button>
+      </div>
+      {action.note && <small className="settings-note">{action.note}</small>}
+      <SaveNotice notice={booksSave.notice} />
     </ModuleCard>
   );
 }

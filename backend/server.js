@@ -23835,6 +23835,158 @@ app.get("/reports/ledger-cash-flow", async (req, res) => {
  * where they differ before anybody is asked to trust the new ones. A difference is printed as a
  * difference. Nothing here reconciles one side to the other.
  */
+/**
+ * The posting switch, and everything the owner needs in front of him before he touches it.
+ *
+ * Read by anyone who may read reports, because the state of the books is not a secret from a
+ * manager. Changed by the Owner alone, below.
+ */
+const readAccountingSettingsHandler = async (req, res) => {
+  try {
+    if (await denyWithoutReportsPermission(req, res)) return;
+    const companyId = req.auth.companyId || null;
+    const branchId = req.auth.branchId || null;
+    const [settings, coverage, batches, unposted] = await Promise.all([
+      pool.query(
+        `SELECT posting_enabled, books_start_date, posting_enabled_at, posting_enabled_by,
+                costing_method, gst_enabled
+         FROM accounting_settings
+         WHERE company_id IS NOT DISTINCT FROM $1`,
+        [companyId]
+      ),
+      ledgerCoverage({ branchId, companyId }),
+      pool.query(
+        `SELECT id, status, from_date, to_date, document_counts, unexplained, started_at, finished_at
+         FROM ledger_backfill_batches
+         WHERE company_id IS NOT DISTINCT FROM $1
+         ORDER BY id DESC
+         LIMIT 5`,
+        [companyId]
+      ),
+      // Documents written while the switch was off: the figure that says how much of the shop's
+      // own history the journal is still missing. A replay is what closes it.
+      pool.query(
+        `SELECT COUNT(*)::INTEGER AS count
+         FROM sales s
+         WHERE COALESCE(s.sale_status, 'ACTIVE') <> 'CANCELLED'
+           AND ($1::INTEGER IS NULL OR s.company_id IS NULL OR s.company_id = $1)
+           AND NOT EXISTS (
+             SELECT 1 FROM journal_entries je
+             WHERE je.source_module = 'sales' AND je.source_ref = s.id::TEXT
+           )`,
+        [companyId]
+      ),
+    ]);
+    const row = settings.rows[0] || {};
+    return res.json({
+      ...coverage,
+      postingEnabled: row.posting_enabled === true,
+      booksStartDate: row.books_start_date ? toDateKey(new Date(row.books_start_date)) : null,
+      postingEnabledAt: row.posting_enabled_at || null,
+      postingEnabledBy: row.posting_enabled_by || null,
+      costingMethod: row.costing_method || null,
+      gstEnabled: row.gst_enabled === true,
+      settingsRowExists: settings.rows.length > 0,
+      billsNotInLedger: Number(unposted.rows[0]?.count || 0),
+      replays: batches.rows.map((batch) => ({
+        id: batch.id,
+        status: batch.status,
+        fromDate: batch.from_date ? toDateKey(new Date(batch.from_date)) : null,
+        toDate: batch.to_date ? toDateKey(new Date(batch.to_date)) : null,
+        documentCounts: batch.document_counts || null,
+        unexplained: batch.unexplained || null,
+        startedAt: batch.started_at,
+        finishedAt: batch.finished_at,
+      })),
+    });
+  } catch (error) {
+    console.error("Failed to read the accounting settings:", error);
+    return res.status(500).json({ message: "The accounting settings could not be read" });
+  }
+};
+app.get("/accounting/settings", readAccountingSettingsHandler);
+
+/**
+ * Turn posting on, or off again.
+ *
+ * Owner only, and never silently: every change writes a `financial_audit_log` row with who, when
+ * and why, because "when did the books start" is the first question anybody reading them asks.
+ *
+ * Switching it ON does not post anything by itself -- it decides what happens to the NEXT document
+ * the shop writes. History is a replay (`scripts/accounting/replay-ledger.mjs`), and the two are
+ * deliberately separate steps so that the owner can read the comparison before he commits to it.
+ *
+ * Switching it OFF is allowed and is the rollback: the product then behaves exactly as it did
+ * before the engine existed, because nothing outside the "Double-Entry Books (new)" reports reads
+ * the journal. Entries already posted are left exactly where they are -- a posted entry is never
+ * deleted, and a gap in the journal is the honest record of a period when posting was off.
+ */
+const setPostingEnabledHandler = async (req, res) => {
+  try {
+    const owner = await getOwnerUser(req.auth.userId);
+    if (!owner) {
+      return res.status(403).json({ code: "OWNER_ONLY", message: "Only the Owner can switch the books on or off" });
+    }
+    const enabled = req.body?.enabled === true || req.body?.enabled === "true";
+    const reason = String(req.body?.reason || "").trim();
+    if (!reason) {
+      return res.status(400).json({ message: "Say why the books are being switched on or off, so the change can be read later" });
+    }
+    const companyId = req.auth.companyId || null;
+    const booksStartDate = isDateInput(req.body?.books_start_date) ? req.body.books_start_date : null;
+
+    const client = await pool.connect();
+    try {
+      await client.query("BEGIN");
+      const current = await client.query(
+        "SELECT posting_enabled FROM accounting_settings WHERE company_id IS NOT DISTINCT FROM $1",
+        [companyId]
+      );
+      const was = current.rows[0]?.posting_enabled === true;
+      const saved = await client.query(
+        `INSERT INTO accounting_settings (company_id, posting_enabled, books_start_date, posting_enabled_at, posting_enabled_by)
+         VALUES ($1, $2, $3, CASE WHEN $2 THEN CURRENT_TIMESTAMP ELSE NULL END, CASE WHEN $2 THEN $4::INTEGER ELSE NULL END)
+         ON CONFLICT (company_id) DO UPDATE SET
+           posting_enabled = EXCLUDED.posting_enabled,
+           books_start_date = COALESCE(EXCLUDED.books_start_date, accounting_settings.books_start_date),
+           posting_enabled_at = CASE WHEN EXCLUDED.posting_enabled THEN COALESCE(accounting_settings.posting_enabled_at, CURRENT_TIMESTAMP) ELSE NULL END,
+           posting_enabled_by = CASE WHEN EXCLUDED.posting_enabled THEN COALESCE(accounting_settings.posting_enabled_by, EXCLUDED.posting_enabled_by) ELSE NULL END,
+           updated_at = CURRENT_TIMESTAMP
+         RETURNING posting_enabled, books_start_date, posting_enabled_at`,
+        [companyId, enabled, booksStartDate, owner.id]
+      );
+      await client.query(
+        `INSERT INTO financial_audit_log (action, company_id, actor_id, reason, detail)
+         VALUES ($1, $2, $3, $4, $5::jsonb)`,
+        [
+          enabled ? "POSTING_ENABLED" : "POSTING_DISABLED",
+          companyId,
+          owner.id,
+          reason,
+          JSON.stringify({ was, now: enabled, booksStartDate }),
+        ]
+      );
+      await client.query("COMMIT");
+      const row = saved.rows[0] || {};
+      return res.json({
+        postingEnabled: row.posting_enabled === true,
+        booksStartDate: row.books_start_date ? toDateKey(new Date(row.books_start_date)) : null,
+        postingEnabledAt: row.posting_enabled_at || null,
+        changed: was !== enabled,
+      });
+    } catch (error) {
+      await client.query("ROLLBACK").catch(() => {});
+      throw error;
+    } finally {
+      client.release();
+    }
+  } catch (error) {
+    console.error("Failed to switch posting:", error);
+    return res.status(500).json({ message: "The books could not be switched. Nothing was changed." });
+  }
+};
+app.post("/accounting/posting", setPostingEnabledHandler);
+
 app.get("/reports/ledger-comparison", async (req, res) => {
   try {
     if (await denyWithoutReportsPermission(req, res)) return;
@@ -34486,6 +34638,12 @@ module.exports = {
   // take on trust.
   createWasteEntryHandler,
   cancelWasteEntryHandler,
+  // Exported so `accountingPostingSwitch.test.js` can run the switch against PGlite. It is the one
+  // control in the product that decides whether the shop's documents reach the books at all, so
+  // every claim about it -- Owner only, a reason required, an audit row every time, nothing posted
+  // by the switch itself -- is checked by running it, not by reading it.
+  readAccountingSettingsHandler,
+  setPostingEnabledHandler,
   // Exported so `mandiTaxExempt.test.js` can pin the "no mandi tax on this one" tick without a
   // route: which tick a repricing works with, how a sale request's tick is read, and that the tick
   // only ever takes tax off a bill.
