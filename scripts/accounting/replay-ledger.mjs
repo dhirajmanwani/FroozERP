@@ -59,6 +59,9 @@ import { createRequire } from "node:module";
 const require = createRequire(import.meta.url);
 const { Client } = require("../../backend/node_modules/pg");
 const {
+  BRANCH_LOOKUP_SQL,
+  COMPANY_LOOKUP_SQL,
+  EARLIEST_DOCUMENT_SQL,
   finishBackfillBatch,
   removeBackfillBatch,
   replayLedger,
@@ -157,7 +160,7 @@ async function main() {
       );
     }
 
-    const companies = await client.query("SELECT id, name FROM companies ORDER BY id");
+    const companies = await client.query(COMPANY_LOOKUP_SQL);
     let companyId = requestedCompany ? Number(requestedCompany) : null;
     if (!companyId) {
       if (companies.rows.length !== 1) {
@@ -188,13 +191,7 @@ async function main() {
 
     // The day the books begin. The opening position has no date of its own, so it is posted the
     // day before the shop's first document rather than inside a month it has nothing to do with.
-    const earliest = await client.query(
-      `SELECT LEAST(
-         COALESCE((SELECT MIN(sale_date) FROM sales), CURRENT_DATE),
-         COALESCE((SELECT MIN(purchase_date) FROM purchases), CURRENT_DATE),
-         COALESCE((SELECT MIN(purchase_date) FROM inventory_batches), CURRENT_DATE)
-       ) AS first_document`
-    );
+    const earliest = await client.query(EARLIEST_DOCUMENT_SQL);
     const firstDocument = earliest.rows[0].first_document
       ? new Date(earliest.rows[0].first_document).toISOString().slice(0, 10)
       : null;
@@ -262,10 +259,7 @@ async function main() {
     // The comparison the owner actually reads: each month's ledger figure beside the figure the
     // existing reports have always shown. Per branch, because the operational profit query is
     // branch-scoped and a company-wide ledger figure would not be the same question.
-    const branches = await client.query(
-      "SELECT id, name FROM branches WHERE company_id = $1 ORDER BY id",
-      [companyId]
-    );
+    const branches = await client.query(BRANCH_LOOKUP_SQL, [companyId]);
     for (const branch of branches.rows) {
       const months = monthsBetween(fromDate || booksStartDate, toDay);
       console.log(`\nLedger vs reports, month by month - ${branch.name}`);

@@ -53,11 +53,11 @@ const MIGRATION_SQL = ["040_accounting_foundation.sql", "042_ledger_backfill.sql
   .map((name) => readFileSync(path.join(__dirname, "migrations", "cloud", name), "utf8"))
   .join("\n");
 const SUPPORTING_SCHEMA = `
-  CREATE TABLE companies (id SERIAL PRIMARY KEY, name VARCHAR(120));
-  CREATE TABLE branches (id SERIAL PRIMARY KEY, company_id INTEGER, name VARCHAR(120));
+  CREATE TABLE companies (id SERIAL PRIMARY KEY, company_name VARCHAR(180));
+  CREATE TABLE branches (id SERIAL PRIMARY KEY, company_id INTEGER, branch_name VARCHAR(120));
   CREATE TABLE users (id SERIAL PRIMARY KEY, username VARCHAR(120));
-  INSERT INTO companies (id, name) VALUES (1, 'THE PEP');
-  INSERT INTO branches (id, company_id, name) VALUES (1, 1, 'Main shop');
+  INSERT INTO companies (id, company_name) VALUES (1, 'THE PEP');
+  INSERT INTO branches (id, company_id, branch_name) VALUES (1, 1, 'Main shop');
   INSERT INTO users (id, username) VALUES (1, 'owner');
 `;
 
