@@ -284,6 +284,21 @@ import { XLSX_MIME, buildReportWorkbook, renderXlsx, reportWorkbookHasContent, r
 import { createPurchaseSubmissionTracker } from "./local/purchaseSubmission";
 import { STOCK_FLOW_STATUS, formatStockFlowQuantity, resolveStockFlow } from "./local/stockFlow";
 import { buildReportRefreshParams, describeReportRefreshFailures, filterRowsForReportRange, formatIndianReportDate, normalizeReportDate, reportLoadParams, resolveReportDateRange } from "./local/reportRefresh";
+import {
+  LEDGER_ACCOUNT_CHOICES,
+  LEDGER_REPORT_ENDPOINTS,
+  accountLedgerRows,
+  coverageNote,
+  isLedgerReport,
+  ledgerBalanceSheetRows,
+  ledgerCashFlowRows,
+  ledgerComparisonRows,
+  ledgerComparisonVerdict,
+  ledgerPayloadState,
+  ledgerProfitAndLossRows,
+  trialBalanceCheck,
+  trialBalanceRows,
+} from "./local/ledgerStatementViews";
 import { approvedDeviceCredentialMessage, normalizeDeviceBootstrapStatus } from "./local/freshDeviceOnboarding";
 import { NAME_TITLES, getUserDisplayName, getUserGreetingName, getUserInitial, getUserRoleLabel, joinPersonName, splitPersonName } from "./local/userPresentation";
 import { FROST_GREETING_PROMPT, resolveFrostGreeting } from "./local/frostGreeting";
@@ -20451,6 +20466,44 @@ function ReportsModule({ accounts = [], loadPackingStock = null, canCancelSales,
   const lastSuccessfulFilters = useRef({ range: openingRange, customRange: { ...openingCustomRange }, search: "", salesFilters: { ...salesFilters }, purchaseFilters: { ...purchaseFilters }, accountReportFilters: { ...accountReportFilters }, cashBookFilters: { ...cashBookFilters }, inventoryLotReportFilter: "ACTIVE" });
   // The range is named even for custom dates: a reload that names no range keeps the last one.
   const currentReportParams = () => range === "custom" ? { range: "custom", ...customRange } : { range };
+  /*
+   * The ledger-sourced statements (Phase 5 of docs/accounting-engine-plan.md).
+   *
+   * Loaded on their own, only when one of them is open, because they read the journal rather than
+   * the operational tables and nothing else on this screen needs them. Each keeps its own error:
+   * a failed load must show as a failure, never as an empty statement, which would read as "the
+   * shop did no business" (local/ledgerStatementViews.js).
+   */
+  const [ledgerReports, setLedgerReports] = useState({});
+  const [ledgerReportErrors, setLedgerReportErrors] = useState({});
+  const [ledgerAccountKey, setLedgerAccountKey] = useState("CASH_IN_HAND");
+  const ledgerReportRequest = (reportId) => (isLedgerReport(reportId) ? LEDGER_REPORT_ENDPOINTS[reportId] : null);
+  useEffect(() => {
+    const request = ledgerReportRequest(selectedReport);
+    if (!request) return undefined;
+    let cancelled = false;
+    const params = request.asAt
+      ? { as_at: appliedQuery.dateTo }
+      : { date_from: appliedQuery.dateFrom, date_to: appliedQuery.dateTo };
+    if (request.needsAccount) params.account = ledgerAccountKey;
+    setLedgerReportErrors((current) => ({ ...current, [selectedReport]: "" }));
+    axios.get(`${API_URL}${request.path}`, { params })
+      .then((response) => {
+        if (cancelled) return;
+        setLedgerReports((current) => ({ ...current, [selectedReport]: response.data }));
+      })
+      .catch((error) => {
+        if (cancelled) return;
+        // The payload is cleared as well as the error set: a stale statement left on screen under
+        // a new date range would be read as this range's figures.
+        setLedgerReports((current) => ({ ...current, [selectedReport]: null }));
+        setLedgerReportErrors((current) => ({
+          ...current,
+          [selectedReport]: getErrorMessage(error, "This could not be loaded from the ledger"),
+        }));
+      });
+    return () => { cancelled = true; };
+  }, [selectedReport, appliedQuery.dateFrom, appliedQuery.dateTo, ledgerAccountKey]);
   const currentCashBookParams = (overrides = {}) => {
     const nextFilters = { ...cashBookFilters, ...(overrides.filters || {}) };
     const bookAccount = nextFilters.bookAccount || "ALL";
@@ -22010,6 +22063,163 @@ function ReportsModule({ accounts = [], loadPackingStock = null, canCancelSales,
       headers: ["Date", "Particulars / Account", "Narration", "Receipt Cash", "Receipt Bank/UPI/Card", "Payment Cash", "Payment Bank/UPI/Card", "Cash Balance", "Bank Balance", "Total Balance", "Reference / Bill No"],
       render: (row, index) => <tr className="report-row-clickable" onClick={() => setCashBookDetail(row)} tabIndex={0} onKeyDown={activateOnEnter(() => setCashBookDetail(row))} key={`${row.date}-${row.reference_no}-${index}`}><td className="date-cell">{formatDisplayDate(row.date)}</td><td className="primary-cell">{row.account_name || row.party_name}</td><td className="purchase-items-cell"><span title={row.narration}>{row.narration || MISSING_VALUE}</span></td><td className="amount-cell">{money(row.receipt_cash)}</td><td className="amount-cell">{money(row.receipt_bank)}</td><td className="amount-cell">{money(row.payment_cash)}</td><td className="amount-cell">{money(row.payment_bank)}</td><td className="amount-cell">{money(row.cash_balance)}</td><td className="amount-cell">{money(row.bank_balance)}</td><ProfitCell className="amount-cell" format={money} value={row.total_balance} /><td>{row.reference_no || MISSING_VALUE}</td></tr>,
     },
+    /*
+     * The ledger-sourced statements. Each one draws its own state first: a failed load, a ledger
+     * that is switched off and a ledger with nothing in it are three different things, and none of
+     * them is an empty statement (local/ledgerStatementViews.js).
+     */
+    ledgerComparison: {
+      title: "Ledger vs Reports",
+      rows: ledgerComparisonRows(ledgerReports.ledgerComparison).filter(matchesSearch),
+      summary: () => {
+        const verdict = ledgerComparisonVerdict(ledgerReports.ledgerComparison);
+        if (!verdict) return [];
+        return [[verdict.agrees ? "All figures match" : "Figures not matching", verdict.agrees ? "Yes" : String(verdict.count), true]];
+      },
+      headers: ["Section", "Figure", "From the ledger", "From your reports", "Difference"],
+      render: (row, index) => <tr className={row.agrees ? "" : "date-total-row"} key={`${row.key}-${index}`}>
+        <td>{row.section}</td>
+        <td className="primary-cell">{row.label}{row.note ? <span className="form-note"> {row.note}</span> : null}</td>
+        <td className="amount-cell">{row.ledger === null ? MISSING_VALUE : money(row.ledger)}</td>
+        <td className="amount-cell">{row.operational === null ? MISSING_VALUE : money(row.operational)}</td>
+        <td className={`amount-cell ${row.agrees ? "stock-ok" : "stock-low"}`}>{row.difference === null ? MISSING_VALUE : money(row.difference)}</td>
+      </tr>,
+    },
+    trialBalance: {
+      title: "Trial Balance",
+      rows: trialBalanceRows(ledgerReports.trialBalance).filter(matchesSearch),
+      summary: () => {
+        const check = trialBalanceCheck(ledgerReports.trialBalance);
+        if (!check) return [];
+        return [
+          ["Total Debit", money(check.totalDebit), true],
+          ["Total Credit", money(check.totalCredit), true],
+          ["Difference", money(check.difference)],
+          ["Debits = Credits", check.balanced ? "Yes" : "NO", true],
+        ];
+      },
+      headers: ["Group", "Code", "Account", "Debit", "Credit", "Balance"],
+      render: (row, index) => <tr className={row.kind === "subtotal" ? "report-subtotal-row" : ""} key={`${row.group}-${row.label}-${index}`}>
+        <td>{row.group}</td>
+        <td>{row.code || ""}</td>
+        <td className="primary-cell">{row.label}</td>
+        <td className="amount-cell">{money(row.debit)}</td>
+        <td className="amount-cell">{money(row.credit)}</td>
+        <td className="amount-cell">{row.balance === null ? "" : money(row.balance)}</td>
+      </tr>,
+    },
+    ledgerProfitLoss: {
+      title: "Profit & Loss (from ledger)",
+      rows: ledgerProfitAndLossRows(ledgerReports.ledgerProfitLoss).filter(matchesSearch),
+      summary: () => {
+        const pl = ledgerReports.ledgerProfitLoss;
+        if (!pl) return [];
+        return [
+          ["Income", money(pl.income), true],
+          ["Gross Profit", money(pl.grossProfit), true],
+          ["Expenses", money(pl.operatingExpenses)],
+          ["Stock Losses", money(pl.inventoryLosses)],
+          [Number(pl.netProfit || 0) < 0 ? "Net Loss" : "Net Profit", money(Math.abs(Number(pl.netProfit || 0))), true],
+        ];
+      },
+      headers: ["Section", "Account", "Amount"],
+      render: (row, index) => <tr className={row.emphasis ? "date-total-row" : ""} key={`${row.section}-${row.label}-${index}`}>
+        <td>{row.section}</td>
+        <td className="primary-cell">{row.label}</td>
+        <td className={`amount-cell ${row.amount < 0 ? "stock-low" : "profit-cell"}`}>{money(Math.abs(row.amount))}{row.amount < 0 ? " Dr" : ""}</td>
+      </tr>,
+    },
+    ledgerBalanceSheet: {
+      title: "Balance Sheet (from ledger)",
+      rows: ledgerBalanceSheetRows(ledgerReports.ledgerBalanceSheet).filter(matchesSearch),
+      summary: () => {
+        const sheet = ledgerReports.ledgerBalanceSheet;
+        if (!sheet) return [];
+        return [
+          ["Total Assets", money(sheet.totalAssets), true],
+          ["Total owed + owner's share", money(sheet.totalLiabilitiesAndEquity), true],
+          ["Profit so far", money(sheet.profitToDate)],
+          ["Difference", money(sheet.difference)],
+          ["Both sides agree", sheet.balanced === true ? "Yes" : "NO", true],
+        ];
+      },
+      headers: ["Owed / Owner's share", "Amount", "Assets", "Amount"],
+      render: (row, index) => <tr className={row.kind === "total" ? "date-total-row" : row.kind === "check" ? "report-subtotal-row" : ""} key={`${row.claim}-${index}`}>
+        <td className={`primary-cell ${row.kind === "check" && row.balanced === false ? "stock-low" : ""}`}>{row.claim}</td>
+        <td className="amount-cell">{row.claimAmount === null ? MISSING_VALUE : money(row.claimAmount)}</td>
+        <td className="primary-cell">{row.asset}</td>
+        <td className="amount-cell">{!row.asset ? "" : row.assetAmount === null ? MISSING_VALUE : money(row.assetAmount)}</td>
+      </tr>,
+    },
+    ledgerCashFlow: {
+      title: "Cash Flow (from ledger)",
+      rows: ledgerCashFlowRows(ledgerReports.ledgerCashFlow).filter(matchesSearch),
+      summary: () => {
+        const flow = ledgerReports.ledgerCashFlow;
+        if (!flow) return [];
+        return [
+          ["Opening", money(flow.opening), true],
+          ["Money In", money(flow.moneyIn)],
+          ["Money Out", money(flow.moneyOut)],
+          ["Closing", money(flow.closing), true],
+        ];
+      },
+      headers: ["What the money moved against", "Group", "Amount"],
+      render: (row, index) => <tr className={row.emphasis ? "date-total-row" : row.warning ? "report-subtotal-row" : ""} key={`${row.label}-${index}`}>
+        <td className={`primary-cell ${row.warning ? "stock-low" : ""}`}>{row.label}</td>
+        <td>{row.group || ""}</td>
+        <td className={`amount-cell ${row.amount < 0 ? "stock-low" : "profit-cell"}`}>{money(Math.abs(row.amount))}{row.amount < 0 ? " out" : ""}</td>
+      </tr>,
+    },
+    accountLedger: {
+      title: "Account Ledger",
+      rows: accountLedgerRows(ledgerReports.accountLedger).filter(matchesSearch),
+      summary: () => {
+        const ledger = ledgerReports.accountLedger;
+        if (!ledger) return [];
+        return [
+          ["Opening", money(ledger.opening), true],
+          ["Entries", String(ledger.entryCount ?? 0)],
+          ["Closing", money(ledger.closing), true],
+        ];
+      },
+      headers: ["Date", "Voucher", "Document", "Narration", "Debit", "Credit", "Balance"],
+      render: (row, index) => <tr className={row.isReversal ? "muted-row" : ""} key={`${row.voucher}-${index}`}>
+        <td className="date-cell">{formatDisplayDate(row.date)}</td>
+        <td>{row.voucher || MISSING_VALUE}</td>
+        <td className="primary-cell">{row.source || MISSING_VALUE}{row.isReversal ? " (correction)" : ""}</td>
+        <td className="purchase-items-cell"><span title={row.narration}>{row.narration || MISSING_VALUE}</span></td>
+        <td className="amount-cell">{money(row.debit)}</td>
+        <td className="amount-cell">{money(row.credit)}</td>
+        <td className="amount-cell">{money(row.balance)}</td>
+      </tr>,
+    },
+    stockReconciliation: {
+      title: "Stock Check (ledger vs shelf)",
+      rows: (Array.isArray(ledgerReports.stockReconciliation?.differences) ? ledgerReports.stockReconciliation.differences : []).filter(matchesSearch),
+      summary: () => {
+        const check = ledgerReports.stockReconciliation;
+        if (!check) return [];
+        return [
+          ["Stock on the shelf", money(check.shelfValue), true],
+          ["Stock in the ledger", money(check.ledgerValue), true],
+          ["Bill not received yet", money(check.unbilledStockValue)],
+          ["Unexplained difference", money(check.unexplainedDifference), true],
+          ["Everything explained", check.balanced === true ? "Yes" : "NO", true],
+        ];
+      },
+      headers: ["Fruit", "Lot", "Qty", "Cost/unit", "On the shelf", "In the ledger", "Difference", "Why"],
+      render: (row, index) => <tr key={`${row.inventoryBatchId}-${index}`}>
+        <td className="primary-cell">{row.productName || MISSING_VALUE}</td>
+        <td>{row.lotName || MISSING_VALUE}</td>
+        <td className="amount-cell">{formatOptionalQuantity(row.remainingQty)}</td>
+        <td className="amount-cell">{money(row.costPerUnit)}</td>
+        <td className="amount-cell">{money(row.shelfValue)}</td>
+        <td className="amount-cell">{money(row.ledgerValue)}</td>
+        <td className="amount-cell stock-low">{money(row.difference)}</td>
+        <td>{row.reason || MISSING_VALUE}</td>
+      </tr>,
+    },
     expenseReport: {
       title: "Expense Report",
       rows: filterRows(data.expenseReport),
@@ -22028,6 +22238,10 @@ function ReportsModule({ accounts = [], loadPackingStock = null, canCancelSales,
     { id: "waste", title: "Waste Management", icon: "alert", description: "What was thrown away and what it cost, by day, month or product.", reports: ["wasteReport"] },
     { id: "inventory", title: "Inventory Reports", icon: "layers", description: "Stock on hand, lots, value, corrections and their history.", reports: ["stockInventory"] },
     { id: "financial", title: "Financial Reports", icon: "wallet", description: "Profit and loss, balance sheet, cash book and expense reports.", reports: ["profitLoss", "balanceSheet", "cashBook", "expenseReport"] },
+    // Shown beside the reports above, not instead of them, until the two agree on real data. The
+    // description says what they are, because an owner opening "Trial Balance" by accident should
+    // not think his existing reports have been replaced.
+    { id: "ledgerBooks", title: "Double-Entry Books (new)", icon: "wallet", description: "The same money read out of the accounting ledger, shown beside the reports you already use so the two can be compared.", reports: ["ledgerComparison", "trialBalance", "ledgerProfitLoss", "ledgerBalanceSheet", "ledgerCashFlow", "accountLedger", "stockReconciliation"] },
   ];
   const currentCategory = reportCategoryOf(categories, selectedReport);
   // The report's own filters that are on: "More filters" says how many and stays open while any is,
@@ -22038,6 +22252,9 @@ function ReportsModule({ accounts = [], loadPackingStock = null, canCancelSales,
   const openReport = (reportId) => { setSearch(""); setShowMoreFilters(false); setSelectedReport(reportId); };
   const currentReport = reports[selectedReport];
   const reportAvailability = resolveReportAvailability(selectedReport, data, { selfContained: [...Object.values(ORDER_REPORT), ...Object.values(DELIVERY_REPORT)] });
+  // The ledger statements answer for themselves: loading, switched off, empty, failed, or ready.
+  const ledgerState = ledgerPayloadState(ledgerReports[selectedReport], ledgerReportErrors[selectedReport] || null);
+  const ledgerCoverage = isLedgerReport(selectedReport) ? coverageNote(ledgerReports[selectedReport]) : null;
   const profitLossLine = (label, value, options = {}) => {
     const numericValue = Number(value || 0);
     const amountClass = numericValue < 0 ? "pl-negative" : options.positive ? "pl-positive" : "";
@@ -22192,7 +22409,7 @@ function ReportsModule({ accounts = [], loadPackingStock = null, canCancelSales,
   ) : (
     <>
       <div className="report-quickbar">
-        {selectedReport === "balanceSheet" ? (
+        {selectedReport === "balanceSheet" || LEDGER_REPORT_ENDPOINTS[selectedReport]?.asAt ? (
           // The balance sheet is as at one day, so it asks for that day only, and the input always
           // shows the day in force (a preset range's last day) rather than looking empty (UI-9).
           <Field label="As at date">
@@ -22219,6 +22436,17 @@ function ReportsModule({ accounts = [], loadPackingStock = null, canCancelSales,
               </>
             )}
           </>
+        )}
+        {/* An account ledger needs to know which account. Drawn from the chart rather than from a
+            request, so the picker is usable before anything has loaded. */}
+        {selectedReport === "accountLedger" && (
+          <Field label="Account">
+            <select value={ledgerAccountKey} onChange={(event) => setLedgerAccountKey(event.target.value)}>
+              {LEDGER_ACCOUNT_CHOICES.map((account) => (
+                <option key={account.systemKey} value={account.systemKey}>{`${account.code} — ${account.name}`}</option>
+              ))}
+            </select>
+          </Field>
         )}
         {selectedReport === "wasteReport" && (
           <div aria-label="View by" className="report-date-chips report-view-chips" role="radiogroup">
@@ -22914,9 +23142,21 @@ function ReportsModule({ accounts = [], loadPackingStock = null, canCancelSales,
                   {reportFilterSummary.map((item) => <span key={item}>{item}</span>)}
                 </div>
               )}
+              {/* How much history the journal actually holds. A trial balance covering three days
+                  beside a year of reports is a shorter history, not a discrepancy. */}
+              {ledgerCoverage && ledgerState.state === "ready" ? (
+                <p className="form-note" data-report-note="">{ledgerCoverage}</p>
+              ) : null}
               {/* Offline, a report the server works out is said to be unavailable, in place of its
                   tiles and table; a failed local sales read is an error, not "no records". */}
-              {!reportAvailability.available ? (
+              {/* A ledger statement says its own state before anything else. A failed load drawn as
+                  an empty statement would read as "the shop did no business", which is a different
+                  and much worse claim (local/ledgerStatementViews.js). */}
+              {isLedgerReport(selectedReport) && ledgerState.state !== "ready" ? (
+                <div className={ledgerState.state === "error" ? "error-banner" : "warning-note"} role={ledgerState.state === "error" ? "alert" : "status"} data-report-note="">
+                  {ledgerState.message}
+                </div>
+              ) : !reportAvailability.available ? (
                 <div className={reportAvailability.tone === "error" ? "error-banner" : "warning-note"} role={reportAvailability.tone === "error" ? "alert" : "status"} data-report-note="">
                   {reportAvailability.message}
                 </div>
