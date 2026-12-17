@@ -320,3 +320,19 @@ test("every statement route is wired to the module and refuses to answer with a 
   assert.equal((block.match(/denyWithoutReportsPermission/g) || []).length, 7, "every one is permission-gated");
   assert.equal((block.match(/return res\.status\(500\)/g) || []).length, 7, "every one fails loudly");
 });
+
+test("the screen's account picker is the same chart the server posts to", () => {
+  // frontend/src/local/ledgerStatementViews.js copies the chart, because the picker has to be
+  // drawn before anything has loaded. Copied, so held to the original here: a chart change that
+  // does not reach the picker leaves an account nobody can open a ledger for.
+  const { LEDGER_ACCOUNTS } = require("./ledgerChart");
+  const view = readFileSync(path.join(__dirname, "..", "frontend", "src", "local", "ledgerStatementViews.js"), "utf8");
+  const block = view.slice(view.indexOf("LEDGER_ACCOUNT_CHOICES"), view.indexOf("]);", view.indexOf("LEDGER_ACCOUNT_CHOICES")));
+  const choices = [...block.matchAll(/\{ systemKey: "([A-Z_]+)", code: "(\d+)", name: "([^"]+)" \}/g)]
+    .map((match) => ({ system_key: match[1], code: match[2], name: match[3] }));
+  assert.deepEqual(
+    choices,
+    LEDGER_ACCOUNTS.map((account) => ({ system_key: account.system_key, code: account.code, name: account.name })),
+    "the picker must list every account the chart defines, in the same order, with the same names"
+  );
+});

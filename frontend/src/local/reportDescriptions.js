@@ -43,6 +43,15 @@ export const REPORT_DESCRIPTIONS = Object.freeze({
   balanceSheet: "What the business owns and owes on one date.",
   cashBook: "Cash and bank in and out, day by day.",
   expenseReport: "Every expense, by category, mode and status.",
+  // The ledger-sourced statements. Each line says it comes from the ledger, so nobody mistakes one
+  // of these for the report they have always used.
+  ledgerComparison: "Each figure from the ledger beside the one your reports show, with the gap.",
+  trialBalance: "Every account's debits and credits, and whether the two sides agree.",
+  ledgerProfitLoss: "Profit and loss worked out from the ledger, not from the bills.",
+  ledgerBalanceSheet: "What the shop owns and owes, from the ledger, with any difference shown.",
+  ledgerCashFlow: "What cash and bank money moved against, from the ledger.",
+  accountLedger: "One account's entries in order, with a running balance.",
+  stockReconciliation: "Does the ledger's stock value match the stock on the shelf, lot by lot.",
 });
 
 /** The line for a report id, or "" when there is none (the card then shows its title alone). */

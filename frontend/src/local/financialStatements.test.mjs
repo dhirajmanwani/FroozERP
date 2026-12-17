@@ -173,7 +173,10 @@ test("Balance Sheet: one date input that always shows the day in force", () => {
 
 test("Balance Sheet filter has a single As at date input and names the server's asAtDate", () => {
   const filters = appSource.slice(appSource.indexOf("const renderFilters = () =>"), appSource.indexOf("<Field label=\"Search\">"));
-  const sheet = filters.slice(filters.indexOf('selectedReport === "balanceSheet" ? ('), filters.indexOf('aria-label="Dates"'));
+  // The ledger statements that are also as-at (trial balance, ledger balance sheet, stock check)
+  // share this branch, so the condition names them too (local/ledgerStatementViews.js).
+  const sheet = filters.slice(filters.indexOf('selectedReport === "balanceSheet" ||'), filters.indexOf('aria-label="Dates"'));
+  assert.match(sheet, /LEDGER_REPORT_ENDPOINTS\[selectedReport\]\?\.asAt/, "an as-at ledger statement asks for one date too");
   assert.equal((sheet.match(/type="date"/g) || []).length, 1);
   assert.match(sheet, /balanceSheetAsAtInput\(/);
   assert.doesNotMatch(sheet, /<select/);
