@@ -15,7 +15,9 @@ a new Report Center group, "Double-Entry Books (new)", with all seven (merged as
 GitHub closed #120 as merged although its commit had not reached main). **Phase 6 part 1
 complete** (PR #122): the shop's existing documents replay into the ledger, with a dry run that
 posts everything, prints the comparison and throws it away. **Phase 6 part 2 complete**: the switch
-itself, in Settings > Double-Entry Books. Next: Phase 7.
+itself, in Settings > Double-Entry Books. Two defects the owner's first real dry run found are
+fixed: the command's own lookups named columns that do not exist (PR #124), and every date the
+replay read was moved back a day outside UTC (PR #125, below). Next: Phase 7.
 Date: 17 December 2026.
 Scope of this document: the whole-codebase audit required before anything is built, the gap
 list it produced, the design the engine should take, the phase order, and the migration and
@@ -644,6 +646,32 @@ The ledger must be able to state history, and history cannot be invented. The pl
   surprise.
 - **PR CI runs only Windows `cargo check` and the Android APK.** Every other gate number in this
   track is run locally by the lead and reported as ours.
+
+---
+
+## 8a. What the owner's first dry run found
+
+The replay was first run against the live database on 17 December 2026. Two defects came out of
+it that no test had caught, both worth recording because both are a class, not an incident.
+
+1. **A query nothing executes is a query that does not work.** `COMPANY_LOOKUP_SQL`,
+   `BRANCH_LOOKUP_SQL` and `EARLIEST_DOCUMENT_SQL` lived in the command script, where no test
+   reached them, and two named `companies.name` / `branches.name` — the real columns are
+   `company_name` and `branch_name`. The command died on its third line. The rigs had invented the
+   same wrong column, so they agreed with the bug. Fixed in PR #124: the three queries moved into
+   `backend/ledgerBackfill.js`, the rigs now build the real column list, and a test executes them.
+
+2. **A DATE column read in a non-UTC timezone is a day earlier than it looks.** `pg` returns a
+   DATE as a JS `Date` at **local** midnight; `dateKey` read UTC parts off it, so on the owner's
+   IST laptop every document dated the 1st of a month was replayed into the previous month. The
+   year total and the trial balance were both right — the error cancels within a year — so the
+   only place it showed was the month-by-month comparison: November +₹6,710.27 and December
+   −₹6,710.27, equal and opposite. Fixed in PR #125: every date in every replay SELECT is cast
+   with `::text`, so Postgres renders the day and no `Date` is ever constructed. A test executes
+   all eleven definitions and fails if any date arrives as a `Date`.
+
+   The general rule for this track: **never let a date cross the driver boundary as a `Date`.**
+   Cast it in SQL.
 
 ---
 

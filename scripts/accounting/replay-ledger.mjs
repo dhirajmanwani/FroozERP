@@ -192,8 +192,9 @@ async function main() {
     // The day the books begin. The opening position has no date of its own, so it is posted the
     // day before the shop's first document rather than inside a month it has nothing to do with.
     const earliest = await client.query(EARLIEST_DOCUMENT_SQL);
+    // Already text: the query casts it, so there is no Date to mis-read in a non-UTC timezone.
     const firstDocument = earliest.rows[0].first_document
-      ? new Date(earliest.rows[0].first_document).toISOString().slice(0, 10)
+      ? String(earliest.rows[0].first_document).slice(0, 10)
       : null;
     const booksStartDate =
       argumentValue("--books-start") ||
