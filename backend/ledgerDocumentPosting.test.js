@@ -47,10 +47,11 @@ const {
   reverseSaleEntry,
 } = require("./ledgerDocumentPosting");
 
-const MIGRATION_SQL = readFileSync(
-  path.join(__dirname, "migrations", "cloud", "040_accounting_foundation.sql"),
-  "utf8"
-);
+// 042 adds the column `postJournalEntry` writes for a replayed document, so the rig reads it too:
+// a schema this rig builds without it is not the schema the product runs.
+const MIGRATION_SQL = ["040_accounting_foundation.sql", "042_ledger_backfill.sql"]
+  .map((name) => readFileSync(path.join(__dirname, "migrations", "cloud", name), "utf8"))
+  .join("\n");
 const SUPPORTING_SCHEMA = `
   CREATE TABLE companies (id SERIAL PRIMARY KEY, name VARCHAR(120));
   CREATE TABLE branches (id SERIAL PRIMARY KEY, company_id INTEGER, name VARCHAR(120));

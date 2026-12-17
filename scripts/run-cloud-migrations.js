@@ -210,6 +210,10 @@ const migrationFiles = [
   // 041 adds one system account, Stock in Transit, so a shop-to-shop transfer has somewhere to
   // put the value between dispatch and receipt. 040 is applied, so it is not edited.
   "backend/migrations/cloud/041_stock_in_transit_account.sql",
+  // 042 is what lets the ledger state history: a record of each replay run of the documents the
+  // shop already has, a mark on every entry a run produced so an unsatisfactory run can be removed
+  // without touching anything else, and the date the books begin on.
+  "backend/migrations/cloud/042_ledger_backfill.sql",
 ];
 
 module.exports = { migrationFiles, deliberatelyNotRun };

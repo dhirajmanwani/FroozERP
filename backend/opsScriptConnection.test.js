@@ -54,6 +54,10 @@ const OPS_COMMANDS = [
  */
 const DATABASE_URL_ONLY_COMMANDS = [
   "cloud/go-live-reset.mjs",
+  // Writes journal entries, and with --remove deletes the ones a previous replay wrote. Same rule
+  // as the reset for the same reason: a command that writes must not be helped towards the wrong
+  // database by a fallback.
+  "accounting/replay-ledger.mjs",
 ];
 
 const read = (name) => fs.readFileSync(path.join(SCRIPTS_DIR, name), "utf8");
