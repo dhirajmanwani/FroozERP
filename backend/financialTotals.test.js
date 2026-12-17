@@ -206,8 +206,11 @@ test("net profit has one formula, and every caller reaches it", () => {
   assert.match(source, /COALESCE\(interest_by_day\.interest, 0\) AS "loanInterestPaid"/);
   // The trend's waste is carried under the name the formula reads, which it was not at first.
   assert.match(source, /wasteLoss \+= Number\(row\.waste \|\| 0\)/);
-  // And the totals SQL exists once, not twice.
-  assert.equal(source.split("financialTotalsSql()").length - 1, 2, "the P&L statement and the balance sheet");
+  // And the totals SQL exists in one module, reached by every caller: a floor, not an exact count,
+  // because another caller reaching the one definition is the rule working rather than breaking.
+  // The third is /reports/ledger-comparison (Phase 5), which puts the ledger's figure beside this.
+  const callers = source.split("financialTotalsSql()").length - 1;
+  assert.ok(callers >= 2, `the P&L statement and the balance sheet must both reach it, found ${callers}`);
   assert.doesNotMatch(source, /AS sales_revenue/, "the hand-kept copies of the totals SQL are gone");
 });
 

@@ -14,7 +14,9 @@
  *   be worse than not having the report.
  * - **The ledger side is a real as-at**, because every inventory posting carries the lot on its
  *   line, so a dated balance can be rebuilt from the journal whenever the switch has been on long
- *   enough for that to mean something. That is what `ledgerInventoryByLotSql` is for.
+ *   enough for that to mean something. That is what `ledgerInventoryByLotSql` is for. It counts
+ *   reversed entries too, deliberately: a correction marks the original REVERSED and posts an
+ *   opposite entry, so excluding the original would subtract the same stock twice.
  * - **A difference is explained where it can be**, not hidden. Stock that arrived on a bill the
  *   supplier has not priced yet is on the shelf and deliberately not in the ledger: a purchase
  *   posts when the bill is received, never on the arrival. That difference is named rather than
@@ -55,10 +57,9 @@ const ledgerInventoryByLotSql = `
     jel.inventory_batch_id,
     SUM(jel.debit_paise - jel.credit_paise)::BIGINT AS balance_paise
   FROM journal_entry_lines jel
-  JOIN journal_entries je ON je.id = jel.journal_entry_id
+  JOIN journal_entries je ON je.id = jel.entry_id
   JOIN ledger_accounts la ON la.id = jel.ledger_account_id
   WHERE la.system_key = 'INVENTORY'
-    AND je.status = 'POSTED'
     AND je.transaction_date <= $1::DATE
     AND ($2::INTEGER IS NULL OR je.branch_id = $2)
     AND ($3::INTEGER IS NULL OR je.company_id = $3)

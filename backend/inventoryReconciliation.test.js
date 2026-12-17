@@ -152,7 +152,10 @@ test("the lot side is live and the ledger side is dated, and the SQL says which 
 
   assert.match(ledgerInventoryByLotSql, /je\.transaction_date <= \$1/, "the ledger side is a real as-at");
   assert.match(ledgerInventoryByLotSql, /la\.system_key = 'INVENTORY'/);
-  assert.match(ledgerInventoryByLotSql, /je\.status = 'POSTED'/, "a reversed entry is not stock");
+  // Deliberately NOT filtered on status: a correction marks the original REVERSED and posts an
+  // opposite entry, so counting only 'POSTED' would take the stock off twice. Proved against a
+  // real database in ledgerStatements.test.js, where a regex like this one could not.
+  assert.doesNotMatch(ledgerInventoryByLotSql, /je\.status/, "both an entry and its reversal count");
   assert.match(ledgerInventoryByLotSql, /GROUP BY jel\.inventory_batch_id/);
 
   assert.match(unbilledStockSql, /BILL_PENDING/);

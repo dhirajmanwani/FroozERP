@@ -89,7 +89,12 @@ test("the server takes waste off net profit in P&L, balance sheet and the dashbo
   // One shared SQL answers both statements now, so waste at cost is read in exactly one place.
   const wasteSums = totals.match(/SUM\(cost_amount\) FROM waste_entries[\s\S]*?, 0\) AS waste_cost/g) || [];
   assert.equal(wasteSums.length, 1, `expected one shared waste total, found ${wasteSums.length}`);
-  assert.equal(server.split("financialTotalsSql()").length - 1, 2, "the P&L statement and the balance sheet both run it");
+  // At least the P&L statement and the balance sheet. A floor, not an exact count: the point is
+  // that every caller reaches the one definition, so another one is the rule working. The third
+  // is /reports/ledger-comparison, which puts the ledger's figure beside this one (Phase 5).
+  const sharedCallers = server.split("financialTotalsSql()").length - 1;
+  assert.ok(sharedCallers >= 2, `the P&L statement and the balance sheet must both run it, found ${sharedCallers}`);
+  assert.match(server, /app\.get\("\/reports\/ledger-comparison"/, "the ledger comparison reads the same definition");
   // And both exclude a cancelled entry (migration 036). A waste entry can now be cancelled, which
   // puts its stock back on the lot -- so a total that still counted it would leave the stock
   // restored and the money lost, which is worse than having no cancel at all.
