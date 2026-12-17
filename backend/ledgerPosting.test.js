@@ -42,6 +42,9 @@ const ACCOUNT_BY_KEY = new Map(LEDGER_ACCOUNTS.map((account) => [account.system_
 const CHART_MIGRATIONS = [
   "040_accounting_foundation.sql",
   "041_stock_in_transit_account.sql",
+  // 042 is not a chart migration, but it adds a column `postJournalEntry` writes
+  // (`backfill_batch_id`), so a rig that leaves it out tests a schema the product does not have.
+  "042_ledger_backfill.sql",
 ];
 const MIGRATION_SQL = CHART_MIGRATIONS
   .map((name) => readFileSync(path.join(__dirname, "migrations", "cloud", name), "utf8"))

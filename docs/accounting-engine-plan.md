@@ -11,7 +11,10 @@ out of and put back into use, packing material, and the inventory reconciliation
 complete** (PR #119): the statements read out of the ledger — trial balance, account ledger,
 ledger-sourced P&L, balance sheet and cash flow, and a comparison route that prints each ledger
 figure beside the one the shop already sees. **Phase 5 part 2 complete** (PR #120): the screens —
-a new Report Center group, "Double-Entry Books (new)", with all seven. Next: Phase 6.
+a new Report Center group, "Double-Entry Books (new)", with all seven (merged as PR #121 after
+GitHub closed #120 as merged although its commit had not reached main). **Phase 6 part 1
+complete**: the shop's existing documents replay into the ledger, with a dry run that posts
+everything, prints the comparison and throws it away. Next: Phase 6 part 2, the switch itself.
 Date: 17 December 2026.
 Scope of this document: the whole-codebase audit required before anything is built, the gap
 list it produced, the design the engine should take, the phase order, and the migration and
@@ -476,7 +479,48 @@ leaving the product shippable if the next phase never happens.
   - **Each route reports how much history the ledger actually has** (`postingEnabled`,
     `firstEntryDate`, `entryCount`), so a figure covering three days is never mistaken for a
     figure covering the year.
-- **Phase 6 — Backfill and cutover.** §6.
+- **Phase 6 — Backfill and cutover.** §6. Part 1 (the replay) is built; part 2 is the switch.
+  - `backend/ledgerBackfill.js` holds one definition per document type: the SELECT with the live
+    filter each operational report already applies, and the mapping to the same posting-map
+    builder the live path uses. A new document type is a new entry in that list, never a new
+    branch in the loop.
+  - **A replay posts each document as it stands now, as one CREATE entry.** It does not rebuild
+    the edit history: the operational tables keep only the current state of a document, every
+    existing report reads that current state, and the audit trail does not carry enough to rebuild
+    the money legs of a version that no longer exists. The ledger a replay produces therefore
+    agrees with today's reports, which is exactly what the owner is about to check it against.
+  - **It does not go through `ledgerDocumentPosting.js`.** That module's job is to read the switch
+    and refuse to post while it is off, which is right for a document being written and wrong for
+    history being replayed -- a replay is what you do *before* the switch goes on. The switch is
+    still read in exactly one place, and the replay is not it.
+  - **Opening balances: no owner capital, by the owner's own account of it.** He started from
+    nothing and his suppliers gave him goods on credit, so a customer's or supplier's opening
+    balance posts against `OPENING_BALANCE_SUSPENSE`, the same account an opening stock lot
+    credits. Whatever is left in that account afterwards is a real figure -- the part of the
+    opening position the books cannot yet explain -- and the ledger balance sheet shows it under
+    that name instead of plugging it.
+  - **What a replay cannot recover is counted and named, not guessed.** A shop-to-shop transfer
+    accumulates `received_quantity` rather than keeping each receipt's own delta, and its voucher
+    date was the wall clock at the moment of the write; a lot taken out of use, put back, or
+    topped up has its date only in an audit timestamp and its cost only in an audit JSON snapshot,
+    because a purchase edit may have repriced the lot since. `UNRECOVERABLE_DOCUMENTS` counts each
+    of them and says why. A one-shop company has none of the first kind, and a run reports a
+    number either way: "we found none" and "we ignored some" must never look the same.
+  - `scripts/accounting/replay-ledger.mjs` is **dry-run by default, and the dry run is a real run
+    that is rolled back** -- it posts everything, reads the statements back, prints the trial
+    balance and a month-by-month ledger-vs-reports comparison, then throws it away. It refuses
+    `--apply` if any document could not be placed or the trial balance does not balance, reads
+    `DATABASE_URL` only, needs `--confirm <database>` checked against `current_database()`, writes
+    no operational row of any kind, and does not turn the posting switch on.
+  - Cloud migration **042**: `ledger_backfill_batches`, `journal_entries.backfill_batch_id`, and
+    `accounting_settings.posting_enabled_at` / `posting_enabled_by`. Removing a batch is the only
+    deletion of a posted journal row this track permits: rows that batch created, nothing else,
+    refused outright once any of them has been corrected by a reversal, and the batch row itself
+    stays marked REMOVED so a shop can see that a replay was run and discarded.
+  - **A new column on `journal_entries` means every ledger test rig reads the new migration too.**
+    `ledgerPosting.test.js`, `ledgerStatements.test.js` and `ledgerDocumentPosting.test.js` build
+    their schema from the migration files; 15 of their tests failed the moment `postJournalEntry`
+    wrote a column their rigs had not been given. That failure is the rule working.
 - **Phase 7 — Advanced.** Clearing accounts and settlement, cash drawer sessions and counted
   cash, bank reconciliation, GST, fixed assets and depreciation, period closing, the
   correction/reversal workflow of spec §31.

@@ -3883,6 +3883,30 @@ const initializeDatabase = async () => {
       created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
       updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
     );
+    -- When the switch was turned on, and by whom (migration 042).
+    ALTER TABLE accounting_settings ADD COLUMN IF NOT EXISTS posting_enabled_at TIMESTAMP;
+    ALTER TABLE accounting_settings ADD COLUMN IF NOT EXISTS posting_enabled_by INTEGER REFERENCES users(id);
+
+    -- One row per replay of the documents the shop already had, so an unsatisfactory replay can be
+    -- identified and its entries removed without touching anything else (migration 042). The batch
+    -- row itself is kept even then, so a shop can always see that a replay happened.
+    CREATE TABLE IF NOT EXISTS ledger_backfill_batches (
+      id SERIAL PRIMARY KEY,
+      company_id INTEGER,
+      status VARCHAR(20) NOT NULL DEFAULT 'RUNNING' CHECK (status IN ('RUNNING', 'COMPLETED', 'FAILED', 'REMOVED')),
+      from_date DATE,
+      to_date DATE,
+      document_counts JSONB,
+      unexplained JSONB,
+      notes TEXT,
+      started_by INTEGER REFERENCES users(id),
+      started_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+      finished_at TIMESTAMP
+    );
+    ALTER TABLE journal_entries ADD COLUMN IF NOT EXISTS backfill_batch_id INTEGER REFERENCES ledger_backfill_batches(id);
+    CREATE INDEX IF NOT EXISTS journal_entries_backfill_batch_idx
+      ON journal_entries (backfill_batch_id)
+      WHERE backfill_batch_id IS NOT NULL;
 
     CREATE TABLE IF NOT EXISTS financial_audit_log (
       id SERIAL PRIMARY KEY,

@@ -387,6 +387,46 @@ const openingStockLines = ({ costAmount, inventoryBatchId = null, productId = nu
 };
 
 /**
+ * What a party was already owed, or already owing, before the ledger existed.
+ *
+ * A customer's or supplier's opening balance is not a document: nobody wrote a bill for it, and no
+ * date in the shop's data says when it arose. It is the position the shop started from, so the
+ * other side of it is `OPENING_BALANCE_SUSPENSE` -- the same account an opening stock lot credits.
+ *
+ * That is what makes the opening journal honest for this shop in particular. The owner started
+ * from nothing and his suppliers gave him goods on credit, so there is no owner capital to post:
+ * the opening position is supplier payables against opening stock, and the suspense account is
+ * where the two meet. Whatever is left in it afterwards is a real figure -- the part of the
+ * opening position the books cannot yet explain -- and the balance sheet shows it under that
+ * name. Nothing here invents a capital figure to make it disappear.
+ */
+const openingBalanceLines = ({ partyKind, amount, partyId = null } = {}) => {
+  const paise = toPaise(amount);
+  if (!Number.isInteger(paise) || paise < 0) {
+    return { error: "This opening balance is not an amount the ledger can post." };
+  }
+  if (paise === 0) return { lines: [] };
+  const kind = String(partyKind || "").toUpperCase();
+  if (kind !== "CUSTOMER" && kind !== "SUPPLIER") {
+    return { error: `An opening balance must belong to a customer or a supplier, not ${partyKind}.` };
+  }
+  const party = partyId ? { party_type: kind, party_id: partyId } : {};
+  return kind === "CUSTOMER"
+    ? {
+        lines: [
+          debit("CUSTOMER_RECEIVABLE", paise, party),
+          credit("OPENING_BALANCE_SUSPENSE", paise),
+        ],
+      }
+    : {
+        lines: [
+          debit("OPENING_BALANCE_SUSPENSE", paise),
+          credit("SUPPLIER_PAYABLE", paise, party),
+        ],
+      };
+};
+
+/**
  * Capital, drawings, loans and deposits -- the six documents `capitalEntries.js` defines.
  *
  * Only a loan repayment may carry interest, and only the interest is a cost: the principal is a
@@ -509,6 +549,7 @@ module.exports = {
   refundAccountFor,
   saleEntryLines,
   salePaymentLegs,
+  openingBalanceLines,
   openingStockLines,
   saleReturnEntryLines,
   stockAdjustmentLines,

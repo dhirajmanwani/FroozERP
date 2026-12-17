@@ -212,6 +212,10 @@ const postJournalEntry = async (client, {
   createdBy = null,
   lines = [],
   reversalOfEntryId = null,
+  // Set only by a replay of documents written before the ledger existed. A live posting leaves it
+  // null, so "which entries did a replay create" is always answerable, and only those rows are
+  // ever removed if a replay is thrown away.
+  backfillBatchId = null,
 } = {}) => {
   if (!voucherType || !sourceModule || !sourceRef) {
     return { error: "A journal entry must say what it is and which document it came from.", code: POSTING_CODES.INVALID_LINES };
@@ -258,20 +262,20 @@ const postJournalEntry = async (client, {
        voucher_no, voucher_type, transaction_date, posting_date, accounting_period_id,
        source_module, source_ref, source_event, status, reversal_of_entry_id,
        company_id, branch_id, operational_location_id, created_by, idempotency_key, narration,
-       total_debit_paise, total_credit_paise
+       total_debit_paise, total_credit_paise, backfill_batch_id
      )
      VALUES (
        $1 || '/' || LPAD((
          SELECT COUNT(*) + 1 FROM journal_entries WHERE accounting_period_id = $4
        )::TEXT, 5, '0'),
-       $2, $3, COALESCE($11::DATE, $3), $4, $5, $6, $7, 'POSTED', $8, $9, $10, $12, $13, $14, $15, $16, $16
+       $2, $3, COALESCE($11::DATE, $3), $4, $5, $6, $7, 'POSTED', $8, $9, $10, $12, $13, $14, $15, $16, $16, $17
      )
      RETURNING *`,
     [
       period.period.code, voucherType, transactionDate, period.periodId,
       sourceModule, String(sourceRef), sourceEvent, reversalOfEntryId,
       companyId, branchId, postingDate, operationalLocationId, createdBy, idempotencyKey, narration,
-      read.debitTotal,
+      read.debitTotal, backfillBatchId,
     ]
   );
   const entry = entryResult.rows[0];
