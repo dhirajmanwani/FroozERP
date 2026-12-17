@@ -483,6 +483,42 @@ const UNRECOVERABLE_DOCUMENTS = Object.freeze([
   },
 ]);
 
+/*
+ * The three lookups the replay command needs before it can start.
+ *
+ * They live here, beside the document definitions, for one reason: everything in this file is run
+ * against the real migrations by `ledgerBackfill.test.js`, and a query that lives in the command
+ * script is a query nothing executes until somebody runs it on a shop's database. The first
+ * version of this shipped with `SELECT id, name FROM companies` and `branches`, and the real
+ * columns are `company_name` and `branch_name` -- so the command died on its third line, on the
+ * owner's own machine, having proved nothing. Same lesson as the join in PR #118: a query is only
+ * tested by being executed.
+ */
+const COMPANY_LOOKUP_SQL = `
+  SELECT id, company_name AS name
+  FROM companies
+  ORDER BY id`;
+
+const BRANCH_LOOKUP_SQL = `
+  SELECT id, branch_name AS name
+  FROM branches
+  WHERE company_id IS NOT DISTINCT FROM $1
+  ORDER BY id`;
+
+/**
+ * The shop's first document, which is where the books begin unless the owner says otherwise.
+ *
+ * `LEAST` over three tables rather than one: a shop that entered its opening stock before it wrote
+ * a bill began earlier than its first bill, and the opening position has to be dated before
+ * everything it is the opening position for.
+ */
+const EARLIEST_DOCUMENT_SQL = `
+  SELECT LEAST(
+    COALESCE((SELECT MIN(sale_date) FROM sales), CURRENT_DATE),
+    COALESCE((SELECT MIN(purchase_date) FROM purchases), CURRENT_DATE),
+    COALESCE((SELECT MIN(purchase_date) FROM inventory_batches), CURRENT_DATE)
+  ) AS first_document`;
+
 /** Opens a batch. Every entry a run posts carries its id, so the run can be undone as a unit. */
 const startBackfillBatch = async (client, { companyId = null, fromDate = null, toDate = null, startedBy = null, notes = null } = {}) => {
   const result = await client.query(
@@ -679,6 +715,9 @@ const removeBackfillBatch = async (client, { batchId } = {}) => {
 
 module.exports = {
   BACKFILL_DOCUMENTS,
+  BRANCH_LOOKUP_SQL,
+  COMPANY_LOOKUP_SQL,
+  EARLIEST_DOCUMENT_SQL,
   UNRECOVERABLE_DOCUMENTS,
   countUnrecoverable,
   dateKey,

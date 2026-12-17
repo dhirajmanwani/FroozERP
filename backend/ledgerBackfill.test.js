@@ -24,6 +24,9 @@ const { PGlite } = require("@electric-sql/pglite");
 
 const {
   BACKFILL_DOCUMENTS,
+  BRANCH_LOOKUP_SQL,
+  COMPANY_LOOKUP_SQL,
+  EARLIEST_DOCUMENT_SQL,
   UNRECOVERABLE_DOCUMENTS,
   countUnrecoverable,
   dateKey,
@@ -45,8 +48,11 @@ const MIGRATION_SQL = LEDGER_MIGRATIONS
   .join("\n");
 
 const OPERATIONAL_SCHEMA = `
-  CREATE TABLE companies (id SERIAL PRIMARY KEY, name VARCHAR(120));
-  CREATE TABLE branches (id SERIAL PRIMARY KEY, company_id INTEGER, name VARCHAR(120));
+  -- The real column names, not invented ones. A rig that calls these "name" is a rig that cannot
+  -- catch the command script asking for a column the shop's database does not have, which is
+  -- exactly what it failed to catch the first time.
+  CREATE TABLE companies (id SERIAL PRIMARY KEY, company_name VARCHAR(180));
+  CREATE TABLE branches (id SERIAL PRIMARY KEY, company_id INTEGER, branch_name VARCHAR(120));
   CREATE TABLE users (id SERIAL PRIMARY KEY, username VARCHAR(120));
   CREATE TABLE products (id SERIAL PRIMARY KEY, product_name VARCHAR(160));
 
@@ -136,8 +142,8 @@ const OPERATIONAL_SCHEMA = `
     id SERIAL PRIMARY KEY, transfer_id INTEGER, event_type VARCHAR(30), created_at TIMESTAMP
   );
 
-  INSERT INTO companies (name) VALUES ('Rig');
-  INSERT INTO branches (company_id, name) VALUES (1, 'Main');
+  INSERT INTO companies (company_name) VALUES ('Rig');
+  INSERT INTO branches (company_id, branch_name) VALUES (1, 'Main');
   INSERT INTO users (username) VALUES ('rig');
   INSERT INTO products (product_name) VALUES ('Kinnow');
 `;
@@ -237,6 +243,24 @@ const seedHistory = async (db) => {
       VALUES (1, '2026-11-15', 2, 'SPOILAGE', 100, 'ACTIVE', 1, 1, 1);
   `);
 };
+
+test("the command's own lookups run against the real schema", async () => {
+  // These three used to live in `scripts/accounting/replay-ledger.mjs`, where nothing executed
+  // them, and two of them named a column that does not exist (`companies.name`,
+  // `branches.name` -- really `company_name` and `branch_name`). The command died on its third
+  // line on the owner's machine. They live in the module now so that this test runs them.
+  await withShop(async (db) => {
+    await seedHistory(db);
+    const companies = await db.query(COMPANY_LOOKUP_SQL);
+    assert.equal(companies.rows[0].name, "Rig", "the command prints the company by name");
+    const branches = await db.query(BRANCH_LOOKUP_SQL, [1]);
+    assert.equal(branches.rows[0].name, "Main");
+    const earliest = await db.query(EARLIEST_DOCUMENT_SQL);
+    // The opening lot is 1 Nov, earlier than the first bill on the 5th: the books begin at the
+    // earliest document of any kind, not at the first sale.
+    assert.equal(new Date(earliest.rows[0].first_document).toISOString().slice(0, 10), "2026-11-01");
+  });
+});
 
 test("every definition names a document type exactly once, and its event strings are fixed", () => {
   const keys = BACKFILL_DOCUMENTS.map((row) => row.key);

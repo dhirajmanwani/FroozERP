@@ -46,11 +46,11 @@ const MIGRATION_SQL = CHART_MIGRATIONS
   .join("\n");
 
 const SUPPORTING_SCHEMA = `
-  CREATE TABLE companies (id SERIAL PRIMARY KEY, name VARCHAR(120));
-  CREATE TABLE branches (id SERIAL PRIMARY KEY, company_id INTEGER, name VARCHAR(120));
+  CREATE TABLE companies (id SERIAL PRIMARY KEY, company_name VARCHAR(180));
+  CREATE TABLE branches (id SERIAL PRIMARY KEY, company_id INTEGER, branch_name VARCHAR(120));
   CREATE TABLE users (id SERIAL PRIMARY KEY, username VARCHAR(120));
-  INSERT INTO companies (name) VALUES ('Rig');
-  INSERT INTO branches (company_id, name) VALUES (1, 'Main');
+  INSERT INTO companies (company_name) VALUES ('Rig');
+  INSERT INTO branches (company_id, branch_name) VALUES (1, 'Main');
   INSERT INTO users (username) VALUES ('rig');
 `;
 
