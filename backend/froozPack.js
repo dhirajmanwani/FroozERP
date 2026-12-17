@@ -43,6 +43,7 @@
  */
 
 const { COMBOS_WITH_ITEMS_SQL, unavailableProductsOf } = require("./combos");
+const { postExpenseEntry } = require("./ledgerDocumentPosting");
 
 const PACKING_SIZE_NAMES = Object.freeze(["PETITE", "CLASSIC", "GRAND", "ROYAL"]);
 const PACKING_SIZE_LABELS = Object.freeze({ PETITE: "Petite", CLASSIC: "Classic", GRAND: "Grand", ROYAL: "Royal" });
@@ -1457,6 +1458,34 @@ const recordPackingPurchase = async (client, { companyId, branchId, actorId, bod
   );
   const expenseId = expense.rows[0].id;
   await client.query("UPDATE packing_purchases SET expense_id = $1 WHERE id = $2", [expenseId, purchaseId]);
+
+  // Packing material is expensed when it is bought, which is how this module has always written it
+  // (the `expenses` row above) and how the P&L already reads it. The ledger says the same thing,
+  // through the same door the Expenses screen uses, so the two can never post this twice and an
+  // edit made from Expenses finds the entry this one wrote. `packing_stock` carries a quantity and
+  // no value, so carrying boxes as an asset would be a figure the data cannot support -- and the
+  // chart's PACKING_INVENTORY stays unused until packing stock has a cost of its own.
+  const packingPosting = await postExpenseEntry(client, {
+    expense: {
+      id: expenseId,
+      category: PACKING_EXPENSE_CATEGORY,
+      amount: purchase.amount,
+      payment_mode: purchase.payment_mode,
+    },
+    context: {
+      companyId,
+      branchId,
+      transactionDate: purchase.purchase_date,
+      narration: `Frooz Pack purchase ${globalId}`,
+      createdBy: actorId,
+    },
+  });
+  if (packingPosting.error) {
+    return answer(500, {
+      code: packingPosting.code || "LEDGER_POSTING_FAILED",
+      message: `Yeh save nahi hua kyunki iska hisaab kitaab me nahi chadh saka: ${packingPosting.error}`,
+    });
+  }
 
   await publishPackingStock(client, { branchId, sizeIds }, deps);
   await publishPackingTypes(client, { companyId, typeIds: [...sizes.values()].map((size) => size.type_id), preferredBranchId: branchId }, deps);

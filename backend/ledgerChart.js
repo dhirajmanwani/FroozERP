@@ -47,6 +47,9 @@ const LEDGER_ACCOUNTS = [
   { code: "1125", system_key: "CARD_CLEARING", name: "Card Receivable (not yet settled)", group_code: "ASSETS" },
   { code: "1200", system_key: "CUSTOMER_RECEIVABLE", name: "Customer Receivables", group_code: "ASSETS" },
   { code: "1300", system_key: "INVENTORY", name: "Inventory (Stock in Hand)", group_code: "ASSETS" },
+  // Stock that has left one shop and not yet been taken in at the other. A transfer is not a
+  // sale, so the value cannot sit in neither place for the days a van or a hand-off takes.
+  { code: "1350", system_key: "STOCK_IN_TRANSIT", name: "Stock in Transit (between shops)", group_code: "ASSETS" },
   { code: "1400", system_key: "DEPOSITS_RECEIVABLE", name: "Security Deposits Paid", group_code: "ASSETS" },
   { code: "1500", system_key: "PACKING_INVENTORY", name: "Packing Material Stock", group_code: "ASSETS" },
 
