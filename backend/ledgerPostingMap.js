@@ -29,6 +29,10 @@ const PAYMENT_MODE_ACCOUNTS = Object.freeze({
   UPI: "UPI_CLEARING",
   CARD: "CARD_CLEARING",
   BANK_TRANSFER: "BANK",
+  // A cheque is bank money, which is how `BANK_PAYMENT_MODES` and the cash book already read it
+  // (server.js). It is a valid supplier-payment and packing-purchase mode, so without this row a
+  // cheque would fall through to the cash drawer and the bank would never see it.
+  CHEQUE: "BANK",
   CREDIT: "CUSTOMER_RECEIVABLE",
 });
 
@@ -289,6 +293,100 @@ const wasteEntryLines = ({ costAmount } = {}) => {
 };
 
 /**
+ * A shop-to-shop transfer, dispatch leg: stock leaves one shop and is not yet anybody's stock.
+ *
+ * A transfer is not a sale and earns nothing, so both legs are assets. Between the van leaving
+ * and somebody at the other shop taking the goods in -- which can be the next day -- the value
+ * sits in Stock in Transit. Without that account a dispatch would have to credit stock and debit
+ * nothing, and the business would appear to have lost the goods for a day.
+ *
+ * The cost per unit is the one frozen on the transfer item (`original_cost_rate`), so the receipt
+ * leg can use the identical figure and the two sides of one transfer cannot post different money.
+ *
+ * `movements` is one entry per lot moved: `{ costAmount, inventoryBatchId, productId }`.
+ */
+const stockTransferMovementLines = (movements, inTransitSide) => {
+  const rows = Array.isArray(movements) ? movements : [];
+  const lines = [];
+  let total = 0;
+  for (const movement of rows) {
+    const paise = toPaise(movement?.costAmount);
+    if (!Number.isInteger(paise) || paise < 0) {
+      return { error: "This transfer has a line with no cost the ledger can post." };
+    }
+    if (paise === 0) continue;
+    total += paise;
+    const lot = movement?.inventoryBatchId ? { inventory_batch_id: movement.inventoryBatchId } : {};
+    const product = movement?.productId ? { product_id: movement.productId } : {};
+    lines.push(
+      inTransitSide === "DEBIT"
+        ? credit("INVENTORY", paise, { ...lot, ...product })
+        : debit("INVENTORY", paise, { ...lot, ...product }),
+    );
+  }
+  if (total === 0) return { lines: [] };
+  // One voucher per dispatch or receipt, with a line per lot and the transit side as the single
+  // balancing leg. The lot dimension is on the stock side, where it means something: transit has
+  // no lot of its own until the goods land.
+  lines.unshift(
+    inTransitSide === "DEBIT"
+      ? debit("STOCK_IN_TRANSIT", total)
+      : credit("STOCK_IN_TRANSIT", total),
+  );
+  return { lines };
+};
+
+const stockTransferDispatchLines = ({ movements } = {}) => stockTransferMovementLines(movements, "DEBIT");
+
+/** The receipt leg: the goods arrive and become the receiving shop's stock. */
+const stockTransferReceiptLines = ({ movements } = {}) => stockTransferMovementLines(movements, "CREDIT");
+
+/**
+ * A physical count that disagrees with the books, and every other correction to a lot's quantity.
+ *
+ * A positive `costAmount` is stock found, a negative one is stock missing. Found stock is not
+ * income -- nobody bought it -- so the other side is Stock Adjustment, which the chart puts with
+ * wastage under inventory losses, where a shop can see what counting cost it over a year.
+ */
+const stockAdjustmentLines = ({ costAmount, inventoryBatchId = null, productId = null } = {}) => {
+  const paise = toPaise(costAmount);
+  if (!Number.isInteger(paise)) {
+    return { error: "This stock adjustment has no value the ledger can post." };
+  }
+  if (paise === 0) return { lines: [] };
+  const lot = inventoryBatchId ? { inventory_batch_id: inventoryBatchId } : {};
+  const product = productId ? { product_id: productId } : {};
+  const magnitude = Math.abs(paise);
+  return paise > 0
+    ? { lines: [debit("INVENTORY", magnitude, { ...lot, ...product }), credit("STOCK_ADJUSTMENT", magnitude)] }
+    : { lines: [debit("STOCK_ADJUSTMENT", magnitude), credit("INVENTORY", magnitude, { ...lot, ...product })] };
+};
+
+/**
+ * Stock the shop already had when the books began, and stock added to such a lot later.
+ *
+ * This is the one place the opening position is allowed to appear. It does not go to capital:
+ * the owner's own account of it is that he started from nothing and suppliers gave goods on
+ * credit, so an opening lot is stock against a position the books cannot yet explain, named for
+ * exactly that (`OPENING_BALANCE_SUSPENSE`). Phase 6 resolves it against supplier payables.
+ */
+const openingStockLines = ({ costAmount, inventoryBatchId = null, productId = null } = {}) => {
+  const paise = toPaise(costAmount);
+  if (!Number.isInteger(paise) || paise < 0) {
+    return { error: "This opening stock has no value the ledger can post." };
+  }
+  if (paise === 0) return { lines: [] };
+  const lot = inventoryBatchId ? { inventory_batch_id: inventoryBatchId } : {};
+  const product = productId ? { product_id: productId } : {};
+  return {
+    lines: [
+      debit("INVENTORY", paise, { ...lot, ...product }),
+      credit("OPENING_BALANCE_SUSPENSE", paise),
+    ],
+  };
+};
+
+/**
  * Capital, drawings, loans and deposits -- the six documents `capitalEntries.js` defines.
  *
  * Only a loan repayment may carry interest, and only the interest is a cost: the principal is a
@@ -411,7 +509,11 @@ module.exports = {
   refundAccountFor,
   saleEntryLines,
   salePaymentLegs,
+  openingStockLines,
   saleReturnEntryLines,
+  stockAdjustmentLines,
+  stockTransferDispatchLines,
+  stockTransferReceiptLines,
   supplierPaymentEntryLines,
   wasteEntryLines,
 };

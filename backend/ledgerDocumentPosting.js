@@ -23,9 +23,13 @@ const {
   contraEntryLines,
   customerReceiptEntryLines,
   expenseEntryLines,
+  openingStockLines,
   purchaseEntryLines,
   saleEntryLines,
   saleReturnEntryLines,
+  stockAdjustmentLines,
+  stockTransferDispatchLines,
+  stockTransferReceiptLines,
   supplierPaymentEntryLines,
   wasteEntryLines,
 } = require("./ledgerPostingMap");
@@ -168,7 +172,117 @@ const SOURCE_MODULES = Object.freeze({
   CAPITAL: "capital_entries",
   EXPENSE: "expenses",
   CONTRA: "contra_entries",
+  STOCK_TRANSFER: "inventory_transfers",
+  STOCK_ADJUSTMENT: "stock_adjustments",
+  // Every document that is the lot itself: opening stock, quantity added to an opening lot, and a
+  // lot taken out of or put back into use. One module name, one source ref -- the lot's id -- and
+  // the event says which of them happened.
+  INVENTORY_LOT: "inventory_batches",
 });
+
+/**
+ * Stock dispatched from one shop towards another.
+ *
+ * `movements` is what the stock effect actually did, one entry per lot: the route cannot work it
+ * out afterwards, so `applyTransferStockEffect` hands it back. `event` must be distinct per
+ * action, because a transfer can be received in several parts and each part is its own voucher --
+ * the transfer's event row id is what makes it distinct.
+ */
+const postStockTransferDispatch = (client, { transferId, movements = [], event, context = {} } = {}) =>
+  postDocumentEntry(client, {
+    companyId: context.companyId ?? null,
+    branchId: context.branchId ?? null,
+    operationalLocationId: context.operationalLocationId ?? null,
+    voucherType: "STOCK_TRANSFER",
+    transactionDate: context.transactionDate,
+    sourceModule: SOURCE_MODULES.STOCK_TRANSFER,
+    sourceRef: transferId,
+    sourceEvent: event,
+    idempotencyKey: context.idempotencyKey ?? null,
+    narration: context.narration ?? null,
+    createdBy: context.createdBy ?? null,
+    buildLines: () => stockTransferDispatchLines({ movements }),
+  });
+
+/** Stock taken in at the other shop, or sent back and taken in again at the first. */
+const postStockTransferReceipt = (client, { transferId, movements = [], event, context = {} } = {}) =>
+  postDocumentEntry(client, {
+    companyId: context.companyId ?? null,
+    branchId: context.branchId ?? null,
+    operationalLocationId: context.operationalLocationId ?? null,
+    voucherType: "STOCK_TRANSFER",
+    transactionDate: context.transactionDate,
+    sourceModule: SOURCE_MODULES.STOCK_TRANSFER,
+    sourceRef: transferId,
+    sourceEvent: event,
+    idempotencyKey: context.idempotencyKey ?? null,
+    narration: context.narration ?? null,
+    createdBy: context.createdBy ?? null,
+    buildLines: () => stockTransferReceiptLines({ movements }),
+  });
+
+/** A physical count written onto a lot. `costAmount` is signed: plus found, minus missing. */
+const postStockAdjustmentEntry = (client, { adjustmentId, costAmount, inventoryBatchId = null, productId = null, event = "CREATE", context = {} } = {}) =>
+  postDocumentEntry(client, {
+    companyId: context.companyId ?? null,
+    branchId: context.branchId ?? null,
+    operationalLocationId: context.operationalLocationId ?? null,
+    voucherType: "STOCK_ADJUSTMENT",
+    transactionDate: context.transactionDate,
+    sourceModule: SOURCE_MODULES.STOCK_ADJUSTMENT,
+    sourceRef: adjustmentId,
+    sourceEvent: event,
+    idempotencyKey: context.idempotencyKey ?? null,
+    narration: context.narration ?? null,
+    createdBy: context.createdBy ?? null,
+    buildLines: () => stockAdjustmentLines({ costAmount, inventoryBatchId, productId }),
+  });
+
+/**
+ * Stock the shop already had, entered as an opening lot, or added to one later.
+ *
+ * Only opening-stock lots reach this door: a lot a purchase bill owns is posted by the bill, and
+ * `addInventoryLotQuantityHandler` refuses a bill-owned lot outright.
+ */
+const postOpeningStockEntry = (client, { batchId, costAmount, productId = null, event = "CREATE", context = {} } = {}) =>
+  postDocumentEntry(client, {
+    companyId: context.companyId ?? null,
+    branchId: context.branchId ?? null,
+    operationalLocationId: context.operationalLocationId ?? null,
+    voucherType: "OPENING_STOCK",
+    transactionDate: context.transactionDate,
+    sourceModule: SOURCE_MODULES.INVENTORY_LOT,
+    sourceRef: batchId,
+    sourceEvent: event,
+    idempotencyKey: context.idempotencyKey ?? null,
+    narration: context.narration ?? null,
+    createdBy: context.createdBy ?? null,
+    buildLines: () => openingStockLines({ costAmount, inventoryBatchId: batchId, productId }),
+  });
+
+/**
+ * A lot taken out of use, or put back into it.
+ *
+ * Deactivating a lot leaves its `remaining_qty` where it was and writes an OUT movement for the
+ * whole balance, and every valuation query skips a cancelled lot -- so without an entry here the
+ * value of that stock would leave the books with nothing to show for it. `costAmount` is signed
+ * the same way as an adjustment: minus when the lot goes out of use, plus when it comes back.
+ */
+const postLotStatusEntry = (client, { batchId, costAmount, productId = null, event, context = {} } = {}) =>
+  postDocumentEntry(client, {
+    companyId: context.companyId ?? null,
+    branchId: context.branchId ?? null,
+    operationalLocationId: context.operationalLocationId ?? null,
+    voucherType: "STOCK_ADJUSTMENT",
+    transactionDate: context.transactionDate,
+    sourceModule: SOURCE_MODULES.INVENTORY_LOT,
+    sourceRef: batchId,
+    sourceEvent: event,
+    idempotencyKey: context.idempotencyKey ?? null,
+    narration: context.narration ?? null,
+    createdBy: context.createdBy ?? null,
+    buildLines: () => stockAdjustmentLines({ costAmount, inventoryBatchId: batchId, productId }),
+  });
 
 /** A bill. `sale` is the row as the handler holds it, with its payment rows alongside. */
 const postSaleEntry = (client, { sale, payments = [], event = "CREATE", context = {} } = {}) =>
@@ -572,10 +686,15 @@ module.exports = {
   postCustomerReceiptEntry,
   postDocumentEntry,
   postExpenseEntry,
+  postLotStatusEntry,
+  postOpeningStockEntry,
   postPurchaseBillRestated,
   postPurchaseEntry,
   postSaleEntry,
   postSaleReturnEntry,
+  postStockAdjustmentEntry,
+  postStockTransferDispatch,
+  postStockTransferReceipt,
   postSupplierPaymentEntry,
   postWasteEntry,
   restateCustomerReceiptEntry,

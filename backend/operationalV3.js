@@ -2,6 +2,11 @@
 
 const crypto = require("crypto");
 const { registerScopeManagementRoutes } = require("./scopeManagement");
+const {
+  postStockTransferDispatch,
+  postStockTransferReceipt,
+} = require("./ledgerDocumentPosting");
+const { indiaBusinessDateKey } = require("./saleReturns");
 
 const TRANSFER_TRANSITIONS = Object.freeze({
   DRAFT: Object.freeze({ submit: "APPROVAL_PENDING", cancel: "CANCELLED" }),
@@ -534,6 +539,26 @@ const allocateRequestedTransferItem = async (client, transfer, item, allocations
   return created;
 };
 
+/**
+ * What a quantity off this transfer item is worth, in rupees.
+ *
+ * `original_cost_rate` is the landed cost frozen when the crates were chosen, which is what the
+ * approver saw and what both legs of the transfer must use. Older rows may not have it, so the
+ * lot's own landed cost and then its goods-only rate stand behind it -- the same COALESCE order
+ * every valuation query in the backend uses. A genuinely free lot values at zero and posts
+ * nothing, which is correct: moving nothing's worth of stock is not an entry.
+ */
+const transferItemMovementValue = (item, quantity) => {
+  const qty = Number(quantity);
+  if (!Number.isFinite(qty) || qty <= 0) return 0;
+  const candidates = [item?.original_cost_rate, item?.effective_cost_per_unit, item?.purchase_rate];
+  for (const candidate of candidates) {
+    const rate = Number(candidate);
+    if (Number.isFinite(rate) && rate > 0) return Math.round(qty * rate * 100) / 100;
+  }
+  return 0;
+};
+
 const applyTransferStockEffect = async (client, transfer, action, body, context, idempotencyKey) => {
   // Cancelling gives back whatever approval held. A DRAFT has no reservations, so this is a no-op
   // there; from APPROVED_RESERVED it is what frees the crates for sale again.
@@ -545,9 +570,9 @@ const applyTransferStockEffect = async (client, transfer, action, body, context,
        WHERE ti.id = sr.transfer_item_id AND ti.transfer_id = $1 AND sr.status = 'ACTIVE'`,
       [transfer.id]
     );
-    return;
+    return [];
   }
-  if (!["approve", "dispatch", "receive", "partial_receive", "source_receive"].includes(action)) return;
+  if (!["approve", "dispatch", "receive", "partial_receive", "source_receive"].includes(action)) return [];
   const supplied = transferActionItems(body);
 
   // Approval is the step that turns "10 kg of apples" into named crates, so it runs before the
@@ -594,6 +619,11 @@ const applyTransferStockEffect = async (client, transfer, action, body, context,
       "Some of this request has no lot chosen yet, so it cannot move"
     );
   }
+
+  // What this action actually moved, one entry per lot, for the ledger. The route cannot work it
+  // out from the rows afterwards -- a partial receipt leaves running totals, not a delta -- so it
+  // is collected here and handed back.
+  const movements = [];
 
   for (const item of itemsResult.rows) {
     const requested = Number(item.requested_quantity);
@@ -678,6 +708,11 @@ const applyTransferStockEffect = async (client, transfer, action, body, context,
           transfer.source_operational_location_id,
         ]
       );
+      movements.push({
+        costAmount: transferItemMovementValue(item, quantity),
+        inventoryBatchId: item.source_lot_id,
+        productId: item.product_id,
+      });
       continue;
     }
 
@@ -748,6 +783,13 @@ const applyTransferStockEffect = async (client, transfer, action, body, context,
           transfer.destination_operational_location_id,
         ]
       );
+      movements.push({
+        // The same per-unit figure the dispatch used, so the two sides of one transfer cannot
+        // post different money and leave Stock in Transit holding a balance for ever.
+        costAmount: transferItemMovementValue(item, receivedNow),
+        inventoryBatchId: destinationLotId,
+        productId: item.product_id,
+      });
       if (action === "receive" && roundQuantity(receivedNow) !== remainingInTransit) {
         throw routeError(422, "FULL_RECEIPT_REQUIRED", "Use partial receipt when unresolved in-transit quantity remains");
       }
@@ -768,8 +810,14 @@ const applyTransferStockEffect = async (client, transfer, action, body, context,
          SET rejected_quantity = rejected_quantity + $2 WHERE id = $1`,
         [item.id, returnedNow]
       );
+      movements.push({
+        costAmount: transferItemMovementValue(item, returnedNow),
+        inventoryBatchId: item.source_lot_id,
+        productId: item.product_id,
+      });
     }
   }
+  return movements;
 };
 
 const registerOperationalV3Routes = ({
@@ -1517,7 +1565,7 @@ const registerOperationalV3Routes = ({
       if (!nextStatus) {
         throw routeError(409, "INVALID_TRANSFER_TRANSITION", `Cannot ${action} a transfer in ${transfer.status}`);
       }
-      await applyTransferStockEffect(client, transfer, action, req.body, context, key);
+      const movements = await applyTransferStockEffect(client, transfer, action, req.body, context, key);
       const updated = await client.query(
         `UPDATE inventory_transfers SET status = $2, state_version = state_version + 1,
            approved_by = CASE WHEN $3 = 'approve' THEN $4 ELSE approved_by END,
@@ -1526,11 +1574,12 @@ const registerOperationalV3Routes = ({
         [transfer.id, nextStatus, action, context.user_id, transfer.state_version]
       );
       if (!updated.rows?.[0]) throw routeError(409, "STALE_TRANSFER_STATE", "Transfer state changed; refresh before retrying");
-      await client.query(
+      const eventRow = await client.query(
         `INSERT INTO inventory_transfer_events
           (transfer_id, event_type, from_status, to_status, quantity_details, notes,
            user_id, device_id, idempotency_key)
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)`,
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)
+         RETURNING id`,
         [
           transfer.id,
           action.toUpperCase(),
@@ -1543,6 +1592,42 @@ const registerOperationalV3Routes = ({
           key,
         ]
       );
+
+      // The ledger, last, inside the same transaction: a transfer is not a sale, so the value
+      // moves between stock and Stock in Transit and nothing is earned. `receive` can happen in
+      // parts, so the event row's id is what keeps one receipt's voucher apart from the next.
+      if (Array.isArray(movements) && movements.length > 0) {
+        const dispatching = action === "dispatch";
+        const atSource = dispatching || action === "source_receive";
+        const postingContext = {
+          companyId: transfer.company_id,
+          branchId: atSource ? transfer.source_branch_id : transfer.destination_branch_id,
+          operationalLocationId: atSource
+            ? transfer.source_operational_location_id
+            : transfer.destination_operational_location_id,
+          transactionDate: indiaBusinessDateKey(),
+          idempotencyKey: key,
+          narration: `Transfer ${transfer.transfer_number} ${action}`,
+          createdBy: context.user_id,
+        };
+        const ledgerEvent = `${action.toUpperCase()}:${eventRow.rows?.[0]?.id ?? key}`;
+        const posting = dispatching
+          ? await postStockTransferDispatch(client, {
+              transferId: transfer.id,
+              movements,
+              event: ledgerEvent,
+              context: postingContext,
+            })
+          : await postStockTransferReceipt(client, {
+              transferId: transfer.id,
+              movements,
+              event: ledgerEvent,
+              context: postingContext,
+            });
+        if (posting.error) {
+          throw routeError(500, posting.code || "LEDGER_POSTING_FAILED", posting.error);
+        }
+      }
       return updated.rows[0];
     }, context, key);
     return res.json({ transfer: saved, scope: context, ...serverTimePayload() });

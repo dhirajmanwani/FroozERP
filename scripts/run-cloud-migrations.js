@@ -207,6 +207,9 @@ const migrationFiles = [
   // accounting_settings.posting_enabled is FALSE and no write path calls the posting engine, so no
   // figure on any screen changes. Must run after 006, which creates companies, branches and users.
   "backend/migrations/cloud/040_accounting_foundation.sql",
+  // 041 adds one system account, Stock in Transit, so a shop-to-shop transfer has somewhere to
+  // put the value between dispatch and receipt. 040 is applied, so it is not edited.
+  "backend/migrations/cloud/041_stock_in_transit_account.sql",
 ];
 
 module.exports = { migrationFiles, deliberatelyNotRun };

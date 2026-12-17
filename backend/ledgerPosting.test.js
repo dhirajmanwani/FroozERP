@@ -36,8 +36,16 @@ const { LEDGER_ACCOUNTS, LEDGER_ACCOUNT_GROUPS, SYSTEM_ACCOUNT_KEYS } = require(
 
 const ACCOUNT_BY_KEY = new Map(LEDGER_ACCOUNTS.map((account) => [account.system_key, account]));
 
-const MIGRATION_PATH = path.join(__dirname, "migrations", "cloud", "040_accounting_foundation.sql");
-const MIGRATION_SQL = readFileSync(MIGRATION_PATH, "utf8");
+// Every migration that defines part of the chart, in run order. A later migration may only add
+// to it: 040 is applied, so it is never edited, and an account added to backend/ledgerChart.js
+// has to arrive through one of these or the assertions below fail.
+const CHART_MIGRATIONS = [
+  "040_accounting_foundation.sql",
+  "041_stock_in_transit_account.sql",
+];
+const MIGRATION_SQL = CHART_MIGRATIONS
+  .map((name) => readFileSync(path.join(__dirname, "migrations", "cloud", name), "utf8"))
+  .join("\n");
 
 // The few operational tables migration 040 points at. Only the columns the foreign keys need.
 const SUPPORTING_SCHEMA = `

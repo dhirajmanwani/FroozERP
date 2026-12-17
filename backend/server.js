@@ -107,14 +107,18 @@ const capitalEntries = require("./capitalEntries");
 const { FINANCIAL_TOTALS_EARLIEST_DATE, financialTotalsSql, netProfitFromParts, profitAndLossFromTotals } = require("./financialTotals");
 const {
   LEDGER_POSTING_FAILED,
+  isPostingEnabled,
   postCapitalEntry,
   postContraEntry,
   postCustomerReceiptEntry,
   postExpenseEntry,
+  postLotStatusEntry,
+  postOpeningStockEntry,
   postPurchaseBillRestated,
   postPurchaseEntry,
   postSaleEntry,
   postSaleReturnEntry,
+  postStockAdjustmentEntry,
   postSupplierPaymentEntry,
   postWasteEntry,
   restateCustomerReceiptEntry,
@@ -129,6 +133,7 @@ const {
   reverseSupplierPaymentEntry,
   reverseWasteEntry,
 } = require("./ledgerDocumentPosting");
+const inventoryReconciliation = require("./inventoryReconciliation");
 const purchaseBillJoin = require("./purchaseBillJoin");
 const supplierDayPayment = require("./supplierDayPayment");
 const purchaseSearch = require("./purchaseSearch");
@@ -3944,6 +3949,7 @@ const initializeDatabase = async () => {
       ('1125', 'CARD_CLEARING', 'Card Receivable (not yet settled)', 'ASSETS', TRUE),
       ('1200', 'CUSTOMER_RECEIVABLE', 'Customer Receivables', 'ASSETS', TRUE),
       ('1300', 'INVENTORY', 'Inventory (Stock in Hand)', 'ASSETS', TRUE),
+      ('1350', 'STOCK_IN_TRANSIT', 'Stock in Transit (between shops)', 'ASSETS', TRUE),
       ('1400', 'DEPOSITS_RECEIVABLE', 'Security Deposits Paid', 'ASSETS', TRUE),
       ('1500', 'PACKING_INVENTORY', 'Packing Material Stock', 'ASSETS', TRUE),
       ('2100', 'SUPPLIER_PAYABLE', 'Supplier Payables', 'LIABILITIES', TRUE),
@@ -7410,6 +7416,21 @@ const COMBO_BILL_EDIT_REFUSAL = Object.freeze({
  * until a statement was read. While `accounting_settings.posting_enabled` is off -- which is how
  * it ships -- this can never fire, because nothing is posted at all.
  */
+/**
+ * What one unit of a lot cost, landed.
+ *
+ * The same COALESCE order every valuation query in this file uses: the landed cost first, the
+ * goods-only rate behind it for rows written before `effective_cost_per_unit` existed. Checked
+ * with `Number.isFinite` rather than `??`, because a genuinely free lot is legitimately zero and
+ * `??` would not fall through a zero anyway.
+ */
+const lotCostPerUnit = (lot) => {
+  const landed = Number(lot?.effective_cost_per_unit);
+  if (Number.isFinite(landed) && landed > 0) return landed;
+  const goods = Number(lot?.purchase_rate);
+  return Number.isFinite(goods) && goods > 0 ? goods : 0;
+};
+
 const rejectLedgerPosting = async (client, res, posting) => {
   await client.query("ROLLBACK");
   return res.status(500).json({
@@ -18592,6 +18613,7 @@ const createProductHandler = async (req, res) => {
         branchId: parsePositiveInteger(branch_id) || 1,
         operationalContext: req.v3OperationalContext,
       });
+      if (lotResult.ledgerPosting) return rejectLedgerPosting(client, res, lotResult.ledgerPosting);
       if (lotResult.error) {
         await client.query("ROLLBACK");
         return res.status(400).json({ success: false, message: lotResult.error });
@@ -19059,6 +19081,7 @@ const addOpeningStockLotsForProduct = async (req, res, productIdParam = "id") =>
         branchId: parsePositiveInteger(req.body.branch_id) || 1,
         operationalContext: req.v3OperationalContext,
       });
+      if (lotResult.ledgerPosting) return rejectLedgerPosting(client, res, lotResult.ledgerPosting);
       if (lotResult.error) {
         await client.query("ROLLBACK");
         return res.status(400).json({ message: lotResult.error });
@@ -19446,7 +19469,28 @@ const addInventoryLotQuantityHandler = async (req, res) => {
         context?.operational_location_id || lot.operational_location_id || null,
       ]
     );
-    await client.query("INSERT INTO product_audit_trail (product_id, action, old_value, new_value, reason, edited_by) VALUES ($1, 'INVENTORY_LOT_ADD_QTY', $2::jsonb, $3::jsonb, $4, $5)", [lot.product_id, JSON.stringify(lot), JSON.stringify(updateResult.rows[0]), reason, manager.id]);
+    const addAuditRow = await client.query("INSERT INTO product_audit_trail (product_id, action, old_value, new_value, reason, edited_by) VALUES ($1, 'INVENTORY_LOT_ADD_QTY', $2::jsonb, $3::jsonb, $4, $5) RETURNING id", [lot.product_id, JSON.stringify(lot), JSON.stringify(updateResult.rows[0]), reason, manager.id]);
+
+    // Only an opening-stock lot reaches here -- a bill-owned lot was refused above -- so more of
+    // it is more opening stock, against the same unexplained opening position. The audit row's id
+    // keeps each addition's voucher apart from the next one on the same lot.
+    const addedPosting = await postOpeningStockEntry(client, {
+      batchId: lotId,
+      costAmount: roundCurrency(quantity * lotCostPerUnit(lot)),
+      productId: lot.product_id,
+      event: `ADD:${addAuditRow.rows[0].id}`,
+      context: {
+        companyId: context?.company_id || lot.company_id || null,
+        branchId: context?.branch_id || lot.branch_id || null,
+        operationalLocationId: context?.operational_location_id || lot.operational_location_id || null,
+        transactionDate: saleReturnRules.indiaBusinessDateKey(),
+        idempotencyKey: v3OperationKey(req),
+        narration: reason,
+        createdBy: manager.id,
+      },
+    });
+    if (addedPosting.error) return rejectLedgerPosting(client, res, addedPosting);
+
     await completeV3BusinessOperation(
       client,
       req,
@@ -19551,7 +19595,7 @@ const adjustInventoryLotHandler = async (req, res) => {
         ]
       );
     }
-    await client.query(
+    const adjustmentRow = await client.query(
       `
       INSERT INTO stock_adjustments (
         product_id, inventory_batch_id, adjustment_date, adjustment_type,
@@ -19559,6 +19603,7 @@ const adjustInventoryLotHandler = async (req, res) => {
         reason, remarks, adjusted_by, company_id, branch_id, operational_location_id
       )
       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)
+      RETURNING id
       `,
       [
         lot.product_id,
@@ -19576,6 +19621,27 @@ const adjustInventoryLotHandler = async (req, res) => {
         context?.operational_location_id || lot.operational_location_id || null,
       ]
     );
+
+    // A count that disagrees with the books. Stock found is not income and stock missing is not
+    // waste: both sides go to Stock Adjustment, where a year of counting shows up as its own
+    // figure instead of hiding inside the fruit's margin.
+    const adjustmentPosting = await postStockAdjustmentEntry(client, {
+      adjustmentId: adjustmentRow.rows[0].id,
+      costAmount: roundCurrency(diff * lotCostPerUnit(lot)),
+      inventoryBatchId: lotId,
+      productId: lot.product_id,
+      context: {
+        companyId: context?.company_id || lot.company_id || null,
+        branchId: context?.branch_id || lot.branch_id || null,
+        operationalLocationId: context?.operational_location_id || lot.operational_location_id || null,
+        transactionDate: adjustmentDate,
+        idempotencyKey: v3OperationKey(req),
+        narration: `${adjustmentType}: ${reason}`,
+        createdBy: manager.id,
+      },
+    });
+    if (adjustmentPosting.error) return rejectLedgerPosting(client, res, adjustmentPosting);
+
     const newValue = { ...updateResult.rows[0], adjustment_type: adjustmentType, adjustment_qty: diff, physical_quantity: physicalQuantity, remarks };
     await client.query("INSERT INTO product_audit_trail (product_id, action, old_value, new_value, reason, edited_by) VALUES ($1, 'INVENTORY_LOT_ADJUST', $2::jsonb, $3::jsonb, $4, $5)", [lot.product_id, JSON.stringify(lot), JSON.stringify(newValue), reason, manager.id]);
     await completeV3BusinessOperation(
@@ -19655,7 +19721,28 @@ const deactivateInventoryLotHandler = async (req, res) => {
         ]
       );
     }
-    await client.query("INSERT INTO product_audit_trail (product_id, action, old_value, new_value, reason, edited_by) VALUES ($1, 'INVENTORY_LOT_DEACTIVATE', $2::jsonb, $3::jsonb, $4, $5)", [lot.product_id, JSON.stringify(lot), JSON.stringify(updateResult.rows[0]), reason, manager.id]);
+    const deactivateAuditRow = await client.query("INSERT INTO product_audit_trail (product_id, action, old_value, new_value, reason, edited_by) VALUES ($1, 'INVENTORY_LOT_DEACTIVATE', $2::jsonb, $3::jsonb, $4, $5) RETURNING id", [lot.product_id, JSON.stringify(lot), JSON.stringify(updateResult.rows[0]), reason, manager.id]);
+
+    // Deactivating leaves `remaining_qty` where it was and every valuation query skips a cancelled
+    // lot, so the value of that stock walks off the balance sheet. Taken out as a stock adjustment,
+    // which is what it is: stock the shop no longer counts as stock.
+    const deactivatePosting = await postLotStatusEntry(client, {
+      batchId: lotId,
+      costAmount: -roundCurrency(Number(lot.remaining_qty || 0) * lotCostPerUnit(lot)),
+      productId: lot.product_id,
+      event: `DEACTIVATE:${deactivateAuditRow.rows[0].id}`,
+      context: {
+        companyId: context?.company_id || lot.company_id || null,
+        branchId: context?.branch_id || lot.branch_id || null,
+        operationalLocationId: context?.operational_location_id || lot.operational_location_id || null,
+        transactionDate: saleReturnRules.indiaBusinessDateKey(),
+        idempotencyKey: v3OperationKey(req),
+        narration: reason,
+        createdBy: manager.id,
+      },
+    });
+    if (deactivatePosting.error) return rejectLedgerPosting(client, res, deactivatePosting);
+
     await completeV3BusinessOperation(
       client,
       req,
@@ -19730,10 +19817,33 @@ const reactivateInventoryLotHandler = async (req, res) => {
         ]
       );
     }
-    await client.query(
-      "INSERT INTO product_audit_trail (product_id, action, old_value, new_value, reason, edited_by) VALUES ($1, 'INVENTORY_LOT_REACTIVATE', $2::jsonb, $3::jsonb, $4, $5)",
+    const reactivateAuditRow = await client.query(
+      "INSERT INTO product_audit_trail (product_id, action, old_value, new_value, reason, edited_by) VALUES ($1, 'INVENTORY_LOT_REACTIVATE', $2::jsonb, $3::jsonb, $4, $5) RETURNING id",
       [lot.product_id, JSON.stringify(lot), JSON.stringify(updateResult.rows[0]), reason, manager.id]
     );
+
+    // The mirror of the deactivation: the stock is counted again, at what it cost. Only a lot that
+    // was actually cancelled brings value back -- reactivating an already-active lot moves nothing,
+    // and posts nothing, because the quantity it would post is the same one already on the books.
+    const reactivatePosting = await postLotStatusEntry(client, {
+      batchId: lotId,
+      costAmount: lot.batch_status === "CANCELLED"
+        ? roundCurrency(nextRemaining * lotCostPerUnit(lot))
+        : 0,
+      productId: lot.product_id,
+      event: `REACTIVATE:${reactivateAuditRow.rows[0].id}`,
+      context: {
+        companyId: context?.company_id || lot.company_id || null,
+        branchId: context?.branch_id || lot.branch_id || null,
+        operationalLocationId: context?.operational_location_id || lot.operational_location_id || null,
+        transactionDate: saleReturnRules.indiaBusinessDateKey(),
+        idempotencyKey: v3OperationKey(req),
+        narration: reason,
+        createdBy: manager.id,
+      },
+    });
+    if (reactivatePosting.error) return rejectLedgerPosting(client, res, reactivatePosting);
+
     await completeV3BusinessOperation(
       client,
       req,
@@ -23527,6 +23637,47 @@ app.get("/reports/balance-sheet", async (req, res) => {
   }
 });
 
+/**
+ * Does the ledger's stock agree with the stock on the shelf?
+ *
+ * As at today only, and the response says so: `inventory_batches` keeps running totals with no
+ * history, so there is no honest dated lot-side figure to compare against. A failed load is an
+ * error, never a zero -- a reconciliation that reads "0 difference" because a query broke is worse
+ * than no reconciliation at all.
+ */
+app.get("/reports/inventory-reconciliation", async (req, res) => {
+  try {
+    if (await denyWithoutReportsPermission(req, res)) return;
+    const asAt = saleReturnRules.indiaBusinessDateKey();
+    const branchId = req.auth.branchId || null;
+    const companyId = req.auth.companyId || null;
+    const posting = await isPostingEnabled(pool, companyId);
+    const [lots, ledgerByLot, unbilled] = await Promise.all([
+      pool.query(inventoryReconciliation.lotInventorySql, [branchId, companyId]),
+      posting
+        ? pool.query(inventoryReconciliation.ledgerInventoryByLotSql, [asAt, branchId, companyId])
+        : Promise.resolve({ rows: [] }),
+      pool.query(inventoryReconciliation.unbilledStockSql, [branchId, companyId]),
+    ]);
+    const comparison = inventoryReconciliation.compareInventory({
+      lots: lots.rows,
+      ledgerByLot: ledgerByLot.rows,
+      unbilledValue: unbilled.rows[0]?.unbilled_value || 0,
+    });
+    return res.json({
+      asAtDate: asAt,
+      // Said plainly, because a reconciliation of a ledger that is switched off is a list of
+      // differences the size of the whole shelf, and that is not a finding.
+      postingEnabled: posting,
+      asAtNote: "As at today. Lot quantities are live, so an older date cannot be reconstructed.",
+      ...comparison,
+    });
+  } catch (error) {
+    console.error(error);
+    return res.status(500).json({ message: "Error Loading Inventory Reconciliation" });
+  }
+});
+
 app.get("/reports/cash-book", async (req, res) => {
   try {
     if (await denyWithoutReportsPermission(req, res)) return;
@@ -27207,7 +27358,28 @@ const insertOpeningStockLot = async (client, { product, lot, actorId, branchId, 
       actorId || null,
     ]
   );
-  return { batch: batchResult.rows[0] };
+
+  // Opening stock is the one thing in the books that nobody bought: it was already on the shelf
+  // when the ledger began. It is stock against a position the books cannot yet explain, which is
+  // exactly what OPENING_BALANCE_SUSPENSE is named for -- never owner capital, because the owner's
+  // own account is that he started from nothing and suppliers gave the goods on credit.
+  const batch = batchResult.rows[0];
+  const openingPosting = await postOpeningStockEntry(client, {
+    batchId: batch.id,
+    costAmount: netPayable,
+    productId: product.id,
+    context: {
+      companyId: operationalContext?.company_id || null,
+      branchId: branchId || 1,
+      operationalLocationId: operationalContext?.operational_location_id || null,
+      transactionDate: openingDate,
+      narration: `Opening stock ${lotName}`,
+      createdBy: actorId || null,
+    },
+  });
+  if (openingPosting.error) return { ledgerPosting: openingPosting };
+
+  return { batch };
 };
 
 const getPurchasePartiesForArrival = async (client, entry) => {

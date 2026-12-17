@@ -3,8 +3,12 @@
 Status: **Phase 1 complete** (audit + plan, PR #110). **Phase 2a complete** (one definition of
 profit, PR #111). **Defects 2 and 3 complete** (sale-return cancel, PR #112; capital, drawings,
 loans and deposits, PR #113). **Phase 2b complete** (accounting foundation: the tables, the chart,
-the period model and the posting engine — nothing posts yet). Next: Phase 3.
-Date: 16 December 2026.
+the period model and the posting engine — nothing posts yet, PR #114). **Phase 3 complete**: every
+money document posts, behind the switch — sales and returns (PR #115), purchases, waste and capital
+(PR #116), expenses, contra and every payment (PR #117). **Phase 4 complete** (inventory
+accounting, PR #118): shop-to-shop transfers, physical-count adjustments, opening stock, lots taken
+out of and put back into use, packing material, and the inventory reconciliation. Next: Phase 5.
+Date: 17 December 2026.
 Scope of this document: the whole-codebase audit required before anything is built, the gap
 list it produced, the design the engine should take, the phase order, and the migration and
 rollback strategy. It is the source of truth for this track; update it in the same change as
@@ -409,7 +413,35 @@ leaving the product shippable if the next phase never happens.
   missing documents the ledger needs to exist at all: capital, drawings, loans, deposits.
 - **Phase 4 — Inventory accounting.** Reconcile the inventory control account against
   `inventory_batches` valuation; landed cost into the ledger; transfers as a location dimension,
-  not a sale.
+  not a sale. **Done, PR #118.** What it settled, because each of these was a choice:
+  - **A transfer is two vouchers, not one.** `journal_entry_lines` carries a lot, a product and a
+    party, but no branch or location: only `journal_entries` does. So "out of shop A, into shop B"
+    cannot be one entry's two sides. The dispatch posts at the source branch and the receipt at the
+    destination, and between them the value sits in a new system account, **STOCK_IN_TRANSIT**
+    (1350, cloud migration **041** — 040 is applied, so it is not edited). A receipt can come in
+    parts, so each one's voucher is keyed by the transfer event row's id.
+  - **Both legs use one cost**: `original_cost_rate`, the landed cost frozen when the crates were
+    chosen, with the lot's own landed cost and then its goods-only rate behind it. If the two legs
+    ever used different figures, Stock in Transit would hold a balance for ever.
+  - **Packing material is expensed when bought**, through the same door the Expenses screen uses.
+    `packing_stock` holds a quantity and no value, and `packing_sizes.unit_cost` is overwritten on
+    every purchase, so carrying boxes as an asset would be a figure the data cannot support. The
+    chart's PACKING_INVENTORY stays unused until packing stock has a cost of its own. Consumption,
+    adjustment and transfer of packing therefore post nothing: the cost is already in the P&L.
+  - **Opening stock goes to OPENING_BALANCE_SUSPENSE**, never to owner capital.
+  - **Deactivating a lot posts a stock adjustment.** It leaves `remaining_qty` where it was and
+    every valuation query skips a cancelled lot, so without an entry the value walked off the
+    balance sheet with nothing to show for it.
+  - **An arrival still posts nothing**, here as in Phase 3 — including the v3 goods-receipt route,
+    which creates a lot. That is a real and intended difference between the shelf and the ledger,
+    and the reconciliation names it rather than letting it read as an error.
+  - **The reconciliation is as at today and says so** (`GET /reports/inventory-reconciliation`,
+    `backend/inventoryReconciliation.js`). `inventory_batches` keeps running totals and no history,
+    so no older date has an honest lot-side figure. The ledger side *is* a real as-at, because
+    every inventory posting carries the lot on its line. The balance sheet's `created_at <= date`
+    against a live `remaining_qty` is not repeated here: repeating it in the report that is meant
+    to be the check on it would be worse than having no report. The screen for it comes with the
+    other ledger-sourced statements in Phase 5.
 - **Phase 5 — Statements from the ledger.** Trial balance, GL, and a ledger-sourced P&L,
   balance sheet and cash flow statement **shown beside** the existing reports, not replacing
   them, until they tie.

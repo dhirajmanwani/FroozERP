@@ -24,11 +24,15 @@ const {
   customerReceiptEntryLines,
   expenseAccountFor,
   expenseEntryLines,
+  openingStockLines,
   paymentAccountFor,
   purchaseEntryLines,
   refundAccountFor,
   saleEntryLines,
   saleReturnEntryLines,
+  stockAdjustmentLines,
+  stockTransferDispatchLines,
+  stockTransferReceiptLines,
   supplierPaymentEntryLines,
   wasteEntryLines,
 } = require("./ledgerPostingMap");
@@ -679,12 +683,87 @@ test("cash to bank and back is the same money in another place", () => {
   assert.deepEqual(contraEntryLines({ contraType: "CASH_TO_BANK", amount: 0 }).lines, []);
 });
 
+test("a cheque is bank money, not the cash drawer", () => {
+  // CHEQUE is a mode the supplier-payment and packing-purchase forms both offer, and the cash book
+  // has always counted it as bank. Without it in the map it fell through to the drawer, which is
+  // the one way a ledger can disagree with the cash the shop can actually count.
+  assert.equal(paymentAccountFor("CHEQUE"), "BANK");
+  const { lines } = supplierPaymentEntryLines({ amount: "4000.00", paymentMode: "CHEQUE" });
+  assertBalanced(lines);
+  assert.deepEqual(byAccount(lines), { SUPPLIER_PAYABLE: 400000, BANK: -400000 });
+});
+
+test("a transfer between shops moves value, earns nothing, and both legs use one cost", () => {
+  const movements = [
+    { costAmount: "1050.00", inventoryBatchId: 7, productId: 3 },
+    { costAmount: "450.50", inventoryBatchId: 9, productId: 4 },
+  ];
+  const dispatch = stockTransferDispatchLines({ movements });
+  assertBalanced(dispatch.lines);
+  assert.deepEqual(byAccount(dispatch.lines), { STOCK_IN_TRANSIT: 150050, INVENTORY: -150050 });
+  // The lot is on the stock side, where it means something; transit has no lot of its own.
+  const stockLines = dispatch.lines.filter((line) => line.account === "INVENTORY");
+  assert.deepEqual(stockLines.map((line) => line.inventory_batch_id), [7, 9]);
+  assert.equal(dispatch.lines.find((line) => line.account === "STOCK_IN_TRANSIT").inventory_batch_id, undefined);
+
+  const receipt = stockTransferReceiptLines({ movements });
+  assertBalanced(receipt.lines);
+  assert.deepEqual(byAccount(receipt.lines), { INVENTORY: 150050, STOCK_IN_TRANSIT: -150050 });
+
+  // Dispatch then receive leaves transit empty and the stock where it landed: that is the whole
+  // point of the account, and a transfer that left a balance behind would be a transfer that
+  // quietly lost or invented stock.
+  const together = [...dispatch.lines, ...receipt.lines];
+  assert.equal(byAccount(together).STOCK_IN_TRANSIT, 0);
+  assert.equal(byAccount(together).INVENTORY, 0);
+
+  // Nothing earned, nothing spent: a transfer is not a sale.
+  for (const line of together) {
+    assert.ok(["INVENTORY", "STOCK_IN_TRANSIT"].includes(line.account), `${line.account} does not belong on a transfer`);
+  }
+
+  assert.deepEqual(stockTransferDispatchLines({ movements: [] }).lines, []);
+  assert.deepEqual(stockTransferDispatchLines({ movements: [{ costAmount: 0, inventoryBatchId: 1 }] }).lines, []);
+  assert.match(stockTransferDispatchLines({ movements: [{ costAmount: -5 }] }).error, /no cost/);
+});
+
+test("stock found and stock missing both land in Stock Adjustment, not in income or waste", () => {
+  const found = stockAdjustmentLines({ costAmount: "120.00", inventoryBatchId: 4, productId: 2 });
+  assertBalanced(found.lines);
+  assert.deepEqual(byAccount(found.lines), { INVENTORY: 12000, STOCK_ADJUSTMENT: -12000 });
+
+  const missing = stockAdjustmentLines({ costAmount: "-120.00", inventoryBatchId: 4 });
+  assertBalanced(missing.lines);
+  assert.deepEqual(byAccount(missing.lines), { STOCK_ADJUSTMENT: 12000, INVENTORY: -12000 });
+  assert.equal(missing.lines.find((line) => line.account === "INVENTORY").inventory_batch_id, 4);
+
+  // Found stock is not income: nobody bought it, and showing it as income would flatter the day.
+  for (const line of [...found.lines, ...missing.lines]) {
+    assert.ok(["INVENTORY", "STOCK_ADJUSTMENT"].includes(line.account));
+  }
+  assert.deepEqual(stockAdjustmentLines({ costAmount: 0 }).lines, []);
+  assert.match(stockAdjustmentLines({ costAmount: "x" }).error, /no value/);
+});
+
+test("opening stock is stock against an unexplained position, never owner capital", () => {
+  // The owner's own account of how the shop began: "shuruat 0 se kri thi, logo ne credit pr maal
+  // diya tha". A backfill that invented a capital figure would be putting words in his mouth.
+  const { lines } = openingStockLines({ costAmount: "25000.00", inventoryBatchId: 11, productId: 5 });
+  assertBalanced(lines);
+  assert.deepEqual(byAccount(lines), { INVENTORY: 2500000, OPENING_BALANCE_SUSPENSE: -2500000 });
+  for (const line of lines) {
+    assert.notEqual(line.account, "OWNER_CAPITAL", "opening stock is not capital somebody put in");
+  }
+  assert.deepEqual(openingStockLines({ costAmount: 0 }).lines, []);
+  assert.match(openingStockLines({ costAmount: -1 }).error, /no value/);
+});
+
 test("every call site in server.js refuses the document when its posting fails", () => {
   const server = readFileSync(path.join(__dirname, "server.js"), "utf8");
   const postings = [...server.matchAll(
-    /\b(postSaleEntry|postSaleReturnEntry|postPurchaseEntry|postPurchaseBillRestated|postWasteEntry|postCapitalEntry|postExpenseEntry|postContraEntry|postCustomerReceiptEntry|postSupplierPaymentEntry|restateExpenseEntry|restateCustomerReceiptEntry|restateSupplierPaymentEntry|reverseExpenseEntry|reverseCustomerReceiptEntry|reverseSupplierPaymentEntry|reverseSaleEntry|reverseSaleReturnEntry|reversePurchaseEntry|reverseWasteEntry|reverseCapitalEntry)\(/g
+    /\b(postSaleEntry|postSaleReturnEntry|postPurchaseEntry|postPurchaseBillRestated|postWasteEntry|postCapitalEntry|postExpenseEntry|postContraEntry|postCustomerReceiptEntry|postSupplierPaymentEntry|postOpeningStockEntry|postStockAdjustmentEntry|postLotStatusEntry|restateExpenseEntry|restateCustomerReceiptEntry|restateSupplierPaymentEntry|reverseExpenseEntry|reverseCustomerReceiptEntry|reverseSupplierPaymentEntry|reverseSaleEntry|reverseSaleReturnEntry|reversePurchaseEntry|reverseWasteEntry|reverseCapitalEntry)\(/g
   )].filter((match) => match.index > server.indexOf("const rejectLedgerPosting"));
-  assert.ok(postings.length >= 30, `expected every money path to be wired, found ${postings.length}`);
+  assert.ok(postings.length >= 35, `expected every money path to be wired, found ${postings.length}`);
   // Each call's result is checked, and a failure either rolls the request back or refuses the sync
   // operation. A posting whose error is dropped is a document the books do not know about.
   const checks = [...server.matchAll(/if \((\w+)\.error\) (?:return rejectLedgerPosting|\{\s*\n\s*return rejectOperation)/g)];
