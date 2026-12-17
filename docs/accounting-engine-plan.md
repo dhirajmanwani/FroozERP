@@ -10,7 +10,8 @@ accounting, PR #118): shop-to-shop transfers, physical-count adjustments, openin
 out of and put back into use, packing material, and the inventory reconciliation. **Phase 5 part 1
 complete** (PR #119): the statements read out of the ledger — trial balance, account ledger,
 ledger-sourced P&L, balance sheet and cash flow, and a comparison route that prints each ledger
-figure beside the one the shop already sees. Next: Phase 5 part 2, the screens for them.
+figure beside the one the shop already sees. **Phase 5 part 2 complete** (PR #120): the screens —
+a new Report Center group, "Double-Entry Books (new)", with all seven. Next: Phase 6.
 Date: 17 December 2026.
 Scope of this document: the whole-codebase audit required before anything is built, the gap
 list it produced, the design the engine should take, the phase order, and the migration and
@@ -448,8 +449,15 @@ leaving the product shippable if the next phase never happens.
 - **Phase 5 — Statements from the ledger.** Trial balance, GL, and a ledger-sourced P&L,
   balance sheet and cash flow statement **shown beside** the existing reports, not replacing
   them, until they tie. **Part 1 done, PR #119** (`backend/ledgerStatements.js`, six routes).
-  Part 2 is the Report Center screens; until they exist this phase is not something the owner can
-  see, and it is not claimed as complete.
+  **Part 2 done, PR #120**: a Report Center group of its own, `Double-Entry Books (new)`, with
+  Ledger vs Reports, Trial Balance, both statements, Cash Flow, Account Ledger and Stock Check.
+  Row-building lives in `frontend/src/local/ledgerStatementViews.js`, not in App.jsx.
+  - **A failed load, a switched-off ledger and an empty ledger are three different banners**, and
+    none of them is an empty statement — an empty statement reads as "the shop did no business".
+  - **Each screen prints how much history the journal holds**, so a figure covering three days
+    beside a year of reports reads as a shorter history rather than a discrepancy.
+  - The account picker copies the chart (it has to be drawn before anything loads), and
+    `backend/ledgerStatements.test.js` holds the copy to `ledgerChart.js`.
   - **The ledger balance sheet shows an imbalance instead of plugging it.** The old one could not:
     owner's capital was *defined* as whatever made it balance. `difference` is a real figure here,
     and `balanced` is the check.

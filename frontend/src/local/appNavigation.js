@@ -238,6 +238,7 @@ const modules = [
       { id: "reports/waste", label: "Waste Management", eyebrow: "Report Center", keywords: ["daily waste", "waste cost", "spoilage"] },
       { id: "reports/inventory", label: "Inventory Reports", eyebrow: "Report Center", keywords: ["stock", "lots", "valuation", "adjustment", "audit"] },
       { id: "reports/financial", label: "Financial Reports", eyebrow: "Report Center", keywords: ["profit and loss", "balance sheet", "cash book", "expense report"] },
+      { id: "reports/ledgerBooks", label: "Double-Entry Books (new)", eyebrow: "Report Center", keywords: ["trial balance", "general ledger", "journal", "double entry", "stock check"] },
     ],
   },
   {
