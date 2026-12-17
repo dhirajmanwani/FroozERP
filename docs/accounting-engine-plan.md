@@ -13,8 +13,9 @@ ledger-sourced P&L, balance sheet and cash flow, and a comparison route that pri
 figure beside the one the shop already sees. **Phase 5 part 2 complete** (PR #120): the screens —
 a new Report Center group, "Double-Entry Books (new)", with all seven (merged as PR #121 after
 GitHub closed #120 as merged although its commit had not reached main). **Phase 6 part 1
-complete**: the shop's existing documents replay into the ledger, with a dry run that posts
-everything, prints the comparison and throws it away. Next: Phase 6 part 2, the switch itself.
+complete** (PR #122): the shop's existing documents replay into the ledger, with a dry run that
+posts everything, prints the comparison and throws it away. **Phase 6 part 2 complete**: the switch
+itself, in Settings > Double-Entry Books. Next: Phase 7.
 Date: 17 December 2026.
 Scope of this document: the whole-codebase audit required before anything is built, the gap
 list it produced, the design the engine should take, the phase order, and the migration and
@@ -517,6 +518,27 @@ leaving the product shippable if the next phase never happens.
     deletion of a posted journal row this track permits: rows that batch created, nothing else,
     refused outright once any of them has been corrected by a reversal, and the batch row itself
     stays marked REMOVED so a shop can see that a replay was run and discarded.
+  - **The switch, part 2.** `GET /accounting/settings` and `POST /accounting/posting`, and a
+    Settings card the Owner reads before touching it. No migration: 042 already added
+    `posting_enabled_at` / `posting_enabled_by`.
+    - **Owner alone may change it**, a reason is required, and every change writes a
+      `financial_audit_log` row with who, what it was and what it became. "When did the books
+      start" is the first question anybody reading them asks, and the answer has to be in the
+      shop's own records rather than in somebody's memory.
+    - **The card shows how many bills are still outside the books.** That is the figure that stops
+      the switch being mistaken for a backfill: turning it on decides what happens to the NEXT
+      document and brings no history in at all. `BOOKS_STATE.PARTIAL` -- on, but with history still
+      outside -- is a state of its own, with its own sentence, because it is the state in which a
+      statement is most likely to be misread.
+    - **Switching off is the rollback and is allowed.** Entries already posted stay exactly where
+      they are: a posted entry is never deleted, and the gap is the honest record of a period when
+      posting was off.
+    - **The switch is not offered on top of a status that could not be read.** A switch pressed
+      over an unknown state would write an audit row saying something that may not be true.
+    - `ledgerStatements.test.js` counted `denyWithoutReportsPermission` and `res.status(500)` in
+      that stretch of `server.js` at exactly 7 each. It is 8 and 9 now: the settings read is held
+      to both rules, and the switch is held to the loud failure but is Owner-gated rather than
+      reports-gated -- reading the state of the books and changing it are not one permission.
   - **A new column on `journal_entries` means every ledger test rig reads the new migration too.**
     `ledgerPosting.test.js`, `ledgerStatements.test.js` and `ledgerDocumentPosting.test.js` build
     their schema from the migration files; 15 of their tests failed the moment `postJournalEntry`
