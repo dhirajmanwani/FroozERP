@@ -333,12 +333,79 @@ const capitalEntryLines = ({ entryType, amount, interestAmount = 0, paymentMode 
   return { lines: lines.filter((line) => (line.debit_paise || 0) + (line.credit_paise || 0) > 0) };
 };
 
+/**
+ * Which expense account a category belongs in.
+ *
+ * The categories are the shop's own list (Rent, Staff Salary, and so on), free text in the column,
+ * so anything unrecognised lands in General Expenses rather than being refused: an expense the shop
+ * has recorded is real money out, and a ledger that will not accept it is worse than one that files
+ * it broadly. Packing material is expensed when it is bought, which is what the operational tables
+ * already do -- it is not carried as packing stock on the balance sheet.
+ */
+const EXPENSE_CATEGORY_ACCOUNTS = Object.freeze({
+  "RENT": "RENT_EXPENSE",
+  "STAFF SALARY": "SALARY_EXPENSE",
+  "SALARY": "SALARY_EXPENSE",
+  "TRANSPORT": "FREIGHT_EXPENSE",
+  "LOADING / HAMALI": "FREIGHT_EXPENSE",
+  "LOADING/HAMALI": "FREIGHT_EXPENSE",
+  "HAMALI": "FREIGHT_EXPENSE",
+  "PACKING MATERIAL": "PACKING_CONSUMED",
+});
+
+const expenseAccountFor = (category) =>
+  EXPENSE_CATEGORY_ACCOUNTS[String(category || "").trim().toUpperCase()] || "GENERAL_EXPENSES";
+
+/** An expense: the cost on one side, the money that paid it on the other. */
+const expenseEntryLines = ({ amount, category, paymentMode } = {}) => {
+  const paise = toPaise(amount);
+  if (!Number.isInteger(paise) || paise < 0) {
+    return { error: "This expense has no amount the ledger can post." };
+  }
+  if (paise === 0) return { lines: [] };
+  const account = paymentAccountFor(paymentMode) || "CASH_IN_HAND";
+  if (account === "CUSTOMER_RECEIVABLE") {
+    return { error: `This expense was paid in a way the ledger cannot place: ${paymentMode}.` };
+  }
+  return { lines: [debit(expenseAccountFor(category), paise), credit(account, paise)] };
+};
+
+/**
+ * Cash to bank, or bank to cash. No income, no cost: the same money in another place.
+ *
+ * The contra types are the shop's own: anything that moves money INTO the bank is a deposit, and
+ * anything that takes it out is a withdrawal.
+ */
+const CONTRA_DEPOSIT_TYPES = Object.freeze(["CASH_TO_BANK", "DEPOSIT", "BANK_DEPOSIT"]);
+
+const contraEntryLines = ({ contraType, amount } = {}) => {
+  const paise = toPaise(amount);
+  if (!Number.isInteger(paise) || paise < 0) {
+    return { error: "This entry has no amount the ledger can post." };
+  }
+  if (paise === 0) return { lines: [] };
+  const type = String(contraType || "").trim().toUpperCase();
+  const intoBank = CONTRA_DEPOSIT_TYPES.includes(type);
+  const outOfBank = ["BANK_TO_CASH", "WITHDRAWAL", "BANK_WITHDRAWAL"].includes(type);
+  if (!intoBank && !outOfBank) {
+    return { error: `The ledger does not know the entry type ${contraType || "(blank)"}.` };
+  }
+  return intoBank
+    ? { lines: [debit("BANK", paise), credit("CASH_IN_HAND", paise)] }
+    : { lines: [debit("CASH_IN_HAND", paise), credit("BANK", paise)] };
+};
+
 module.exports = {
   CAPITAL_ENTRY_POSTINGS,
+  CONTRA_DEPOSIT_TYPES,
+  EXPENSE_CATEGORY_ACCOUNTS,
   PAYMENT_MODE_ACCOUNTS,
   REFUND_TYPE_ACCOUNTS,
   capitalEntryLines,
+  contraEntryLines,
   customerReceiptEntryLines,
+  expenseAccountFor,
+  expenseEntryLines,
   paymentAccountFor,
   purchaseEntryLines,
   refundAccountFor,

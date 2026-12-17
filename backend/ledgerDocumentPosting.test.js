@@ -20,7 +20,10 @@ const path = require("node:path");
 
 const {
   capitalEntryLines,
+  contraEntryLines,
   customerReceiptEntryLines,
+  expenseAccountFor,
+  expenseEntryLines,
   paymentAccountFor,
   purchaseEntryLines,
   refundAccountFor,
@@ -639,12 +642,49 @@ test("a cancelled purchase comes off the books and its stock value with it", asy
   });
 });
 
+test("an expense lands in the account its category belongs to, and never nowhere", () => {
+  assert.equal(expenseAccountFor("Rent"), "RENT_EXPENSE");
+  assert.equal(expenseAccountFor("Staff Salary"), "SALARY_EXPENSE");
+  assert.equal(expenseAccountFor("Loading / Hamali"), "FREIGHT_EXPENSE");
+  assert.equal(expenseAccountFor("Packing Material"), "PACKING_CONSUMED");
+  assert.equal(
+    expenseAccountFor("Chai for the counter"),
+    "GENERAL_EXPENSES",
+    "a category nobody mapped is filed broadly, not refused: it is real money out"
+  );
+
+  const { lines } = expenseEntryLines({ amount: "300.00", category: "Rent", paymentMode: "CASH" });
+  assertBalanced(lines);
+  assert.deepEqual(byAccount(lines), { RENT_EXPENSE: 30000, CASH_IN_HAND: -30000 });
+  const upi = expenseEntryLines({ amount: "300.00", category: "Other", paymentMode: "UPI" });
+  assert.deepEqual(byAccount(upi.lines), { GENERAL_EXPENSES: 30000, UPI_CLEARING: -30000 });
+  assert.deepEqual(expenseEntryLines({ amount: 0, category: "Rent" }).lines, []);
+  assert.match(expenseEntryLines({ amount: "x", category: "Rent" }).error, /no amount/);
+});
+
+test("cash to bank and back is the same money in another place", () => {
+  const deposit = contraEntryLines({ contraType: "CASH_TO_BANK", amount: "5000.00" });
+  assertBalanced(deposit.lines);
+  assert.deepEqual(byAccount(deposit.lines), { BANK: 500000, CASH_IN_HAND: -500000 });
+  const withdrawal = contraEntryLines({ contraType: "BANK_TO_CASH", amount: "5000.00" });
+  assertBalanced(withdrawal.lines);
+  assert.deepEqual(byAccount(withdrawal.lines), { CASH_IN_HAND: 500000, BANK: -500000 });
+  // No income and no cost on either: the P&L must not move when money is only carried to the bank.
+  for (const lines of [deposit.lines, withdrawal.lines]) {
+    for (const line of lines) {
+      assert.ok(["BANK", "CASH_IN_HAND"].includes(line.account), `${line.account} does not belong here`);
+    }
+  }
+  assert.match(contraEntryLines({ contraType: "SOMETHING", amount: "10" }).error, /does not know/);
+  assert.deepEqual(contraEntryLines({ contraType: "CASH_TO_BANK", amount: 0 }).lines, []);
+});
+
 test("every call site in server.js refuses the document when its posting fails", () => {
   const server = readFileSync(path.join(__dirname, "server.js"), "utf8");
   const postings = [...server.matchAll(
-    /\b(postSaleEntry|postSaleReturnEntry|postPurchaseEntry|postPurchaseBillRestated|postWasteEntry|postCapitalEntry|reverseSaleEntry|reverseSaleReturnEntry|reversePurchaseEntry|reverseWasteEntry|reverseCapitalEntry)\(/g
+    /\b(postSaleEntry|postSaleReturnEntry|postPurchaseEntry|postPurchaseBillRestated|postWasteEntry|postCapitalEntry|postExpenseEntry|postContraEntry|postCustomerReceiptEntry|postSupplierPaymentEntry|restateExpenseEntry|restateCustomerReceiptEntry|restateSupplierPaymentEntry|reverseExpenseEntry|reverseCustomerReceiptEntry|reverseSupplierPaymentEntry|reverseSaleEntry|reverseSaleReturnEntry|reversePurchaseEntry|reverseWasteEntry|reverseCapitalEntry)\(/g
   )].filter((match) => match.index > server.indexOf("const rejectLedgerPosting"));
-  assert.ok(postings.length >= 16, `expected every money path to be wired, found ${postings.length}`);
+  assert.ok(postings.length >= 30, `expected every money path to be wired, found ${postings.length}`);
   // Each call's result is checked, and a failure either rolls the request back or refuses the sync
   // operation. A posting whose error is dropped is a document the books do not know about.
   const checks = [...server.matchAll(/if \((\w+)\.error\) (?:return rejectLedgerPosting|\{\s*\n\s*return rejectOperation)/g)];
