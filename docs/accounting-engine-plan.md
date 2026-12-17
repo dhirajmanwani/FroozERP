@@ -7,7 +7,10 @@ the period model and the posting engine — nothing posts yet, PR #114). **Phase
 money document posts, behind the switch — sales and returns (PR #115), purchases, waste and capital
 (PR #116), expenses, contra and every payment (PR #117). **Phase 4 complete** (inventory
 accounting, PR #118): shop-to-shop transfers, physical-count adjustments, opening stock, lots taken
-out of and put back into use, packing material, and the inventory reconciliation. Next: Phase 5.
+out of and put back into use, packing material, and the inventory reconciliation. **Phase 5 part 1
+complete** (PR #119): the statements read out of the ledger — trial balance, account ledger,
+ledger-sourced P&L, balance sheet and cash flow, and a comparison route that prints each ledger
+figure beside the one the shop already sees. Next: Phase 5 part 2, the screens for them.
 Date: 17 December 2026.
 Scope of this document: the whole-codebase audit required before anything is built, the gap
 list it produced, the design the engine should take, the phase order, and the migration and
@@ -444,7 +447,27 @@ leaving the product shippable if the next phase never happens.
     other ledger-sourced statements in Phase 5.
 - **Phase 5 — Statements from the ledger.** Trial balance, GL, and a ledger-sourced P&L,
   balance sheet and cash flow statement **shown beside** the existing reports, not replacing
-  them, until they tie.
+  them, until they tie. **Part 1 done, PR #119** (`backend/ledgerStatements.js`, six routes).
+  Part 2 is the Report Center screens; until they exist this phase is not something the owner can
+  see, and it is not claimed as complete.
+  - **The ledger balance sheet shows an imbalance instead of plugging it.** The old one could not:
+    owner's capital was *defined* as whatever made it balance. `difference` is a real figure here,
+    and `balanced` is the check.
+  - **`profitToDate` is its own line inside equity**, because nothing closes the year's income into
+    retained earnings yet — period closing is Phase 7.
+  - **Every entry counts, reversed ones included.** A correction marks the original `REVERSED`
+    *and* posts an opposite entry, so the pair already nets to nothing. Also filtering on
+    `status = 'POSTED'` takes the original out and leaves its reversal standing, subtracting the
+    same money twice. The first version of these queries did exactly that, and so did
+    `ledgerInventoryByLotSql` as merged in PR #118; both are fixed in #119. `status` is a label
+    for a person reading one entry, never a filter on a total.
+  - **Two column names were wrong and a string assertion could not tell.** `journal_entry_lines`
+    joins on `entry_id`, not `journal_entry_id`, and the voucher column is `voucher_no`, not
+    `voucher_number`. `backend/ledgerStatements.test.js` now runs every statement query against
+    the real migration in PGlite, which is the only kind of test that catches this.
+  - **Each route reports how much history the ledger actually has** (`postingEnabled`,
+    `firstEntryDate`, `entryCount`), so a figure covering three days is never mistaken for a
+    figure covering the year.
 - **Phase 6 — Backfill and cutover.** §6.
 - **Phase 7 — Advanced.** Clearing accounts and settlement, cash drawer sessions and counted
   cash, bank reconciliation, GST, fixed assets and depreciation, period closing, the

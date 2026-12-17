@@ -674,7 +674,10 @@ test("profit: the P&L statement and the balance sheet (which All Shops sums) rep
   // Neither formula may add a purchase charge to the cost of goods sold again.
   const source = require("node:fs").readFileSync(require("node:path").join(__dirname, "server.js"), "utf8");
   assert.doesNotMatch(source, /purchaseCost\s*\+\s*mandiTax|purchaseCost\s*\n\s*\+ Number\(profitLoss\.mandi_tax/);
-  assert.equal(source.split("profitAndLossFromTotals(").length - 1, 2, "used by the P&L statement and the balance sheet");
+  // A floor, not an exact count: every caller must reach the one shared definition, and
+  // /reports/ledger-comparison (Phase 5) is a third one that does.
+  const sharedProfitCallers = source.split("profitAndLossFromTotals(").length - 1;
+  assert.ok(sharedProfitCallers >= 2, `the P&L statement and the balance sheet must both use it, found ${sharedProfitCallers}`);
   assert.match(source, /netProfit: snapshot\.netProfit,/, "All Shops takes each shop's figure from the snapshot");
 });
 

@@ -134,6 +134,8 @@ const {
   reverseWasteEntry,
 } = require("./ledgerDocumentPosting");
 const inventoryReconciliation = require("./inventoryReconciliation");
+const ledgerChart = require("./ledgerChart");
+const ledgerStatements = require("./ledgerStatements");
 const purchaseBillJoin = require("./purchaseBillJoin");
 const supplierDayPayment = require("./supplierDayPayment");
 const purchaseSearch = require("./purchaseSearch");
@@ -23634,6 +23636,246 @@ app.get("/reports/balance-sheet", async (req, res) => {
   } catch (error) {
     console.error(error);
     return res.status(500).json({ message: "Error Loading Balance Sheet" });
+  }
+});
+
+/*
+ * The statements, read out of the ledger (Phase 5 of docs/accounting-engine-plan.md).
+ *
+ * These are shown BESIDE the existing reports, never instead of them. Until the posting switch has
+ * been on long enough for the journal to hold a whole period, a ledger-sourced figure is a figure
+ * about a shorter history, and the comparison route below says so in the response rather than
+ * letting a smaller number look like a discrepancy.
+ */
+
+/** Read the ledger's side of a range, once, for whichever statement asked. */
+const readLedgerTrialBalance = async ({ dateFrom = null, dateTo, branchId = null, companyId = null }) => {
+  const result = await pool.query(ledgerStatements.trialBalanceSql, [dateFrom, dateTo, branchId, companyId]);
+  return result.rows;
+};
+
+/** How much of a statement's history the ledger actually has, so a short answer is never a silent one. */
+const ledgerCoverage = async ({ branchId = null, companyId = null }) => {
+  const posting = await isPostingEnabled(pool, companyId);
+  const span = await pool.query(
+    `SELECT MIN(transaction_date) AS first_date, MAX(transaction_date) AS last_date, COUNT(*)::INTEGER AS entry_count
+     FROM journal_entries
+     WHERE status = 'POSTED'
+       AND ($1::INTEGER IS NULL OR branch_id = $1)
+       AND ($2::INTEGER IS NULL OR company_id = $2)`,
+    [branchId, companyId]
+  );
+  const row = span.rows[0] || {};
+  return {
+    postingEnabled: posting,
+    firstEntryDate: row.first_date ? toDateKey(new Date(row.first_date)) : null,
+    lastEntryDate: row.last_date ? toDateKey(new Date(row.last_date)) : null,
+    entryCount: Number(row.entry_count || 0),
+    note: posting
+      ? "Figures below come from the journal. Compare them with the existing reports before relying on them."
+      : "Posting is switched off, so the journal is empty or partial. These figures are not the shop's books yet.",
+  };
+};
+
+const resolveLedgerRange = (req) => {
+  const dateFrom = [req.query.date_from, req.query.from].find((value) => isDateInput(value));
+  const dateTo = [req.query.date_to, req.query.to].find((value) => isDateInput(value));
+  return {
+    dateFrom: dateFrom || saleReturnRules.indiaBusinessDateKey(),
+    dateTo: dateTo || saleReturnRules.indiaBusinessDateKey(),
+  };
+};
+
+app.get("/reports/trial-balance", async (req, res) => {
+  try {
+    if (await denyWithoutReportsPermission(req, res)) return;
+    const asAt = [req.query.as_at, req.query.date_to].find((value) => isDateInput(value))
+      || saleReturnRules.indiaBusinessDateKey();
+    const branchId = req.auth.branchId || null;
+    const companyId = req.auth.companyId || null;
+    const [coverage, rows] = await Promise.all([
+      ledgerCoverage({ branchId, companyId }),
+      readLedgerTrialBalance({ dateTo: asAt, branchId, companyId }),
+    ]);
+    return res.json({ asAtDate: asAt, ...coverage, ...ledgerStatements.buildTrialBalance(rows) });
+  } catch (error) {
+    console.error(error);
+    return res.status(500).json({ message: "Error Loading Trial Balance" });
+  }
+});
+
+app.get("/reports/general-ledger", async (req, res) => {
+  try {
+    if (await denyWithoutReportsPermission(req, res)) return;
+    const accountKey = cleanText(req.query.account || req.query.system_key).toUpperCase();
+    const account = ledgerChart.LEDGER_ACCOUNT_BY_KEY.get(accountKey);
+    if (!account) {
+      return res.status(400).json({
+        message: "Choose an account to see its ledger",
+        accounts: ledgerChart.LEDGER_ACCOUNTS.map((row) => ({ systemKey: row.system_key, code: row.code, name: row.name })),
+      });
+    }
+    const { dateFrom, dateTo } = resolveLedgerRange(req);
+    const branchId = req.auth.branchId || null;
+    const companyId = req.auth.companyId || null;
+    const [opening, rows] = await Promise.all([
+      pool.query(ledgerStatements.generalLedgerOpeningSql, [accountKey, dateFrom, branchId, companyId]),
+      pool.query(ledgerStatements.generalLedgerSql, [accountKey, dateFrom, dateTo, branchId, companyId]),
+    ]);
+    const normalSide = ledgerChart.normalSideFor(accountKey);
+    return res.json({
+      account: { systemKey: accountKey, code: account.code, name: account.name, groupCode: account.group_code, normalSide },
+      dateFrom,
+      dateTo,
+      ...ledgerStatements.buildGeneralLedger(rows.rows, {
+        openingPaise: Number(opening.rows[0]?.opening_paise || 0),
+        normalSide,
+      }),
+    });
+  } catch (error) {
+    console.error(error);
+    return res.status(500).json({ message: "Error Loading Account Ledger" });
+  }
+});
+
+app.get("/reports/ledger-profit-and-loss", async (req, res) => {
+  try {
+    if (await denyWithoutReportsPermission(req, res)) return;
+    const { dateFrom, dateTo } = resolveLedgerRange(req);
+    const branchId = req.auth.branchId || null;
+    const companyId = req.auth.companyId || null;
+    const [coverage, rows] = await Promise.all([
+      ledgerCoverage({ branchId, companyId }),
+      readLedgerTrialBalance({ dateFrom, dateTo, branchId, companyId }),
+    ]);
+    return res.json({ dateFrom, dateTo, ...coverage, ...ledgerStatements.buildProfitAndLoss(rows) });
+  } catch (error) {
+    console.error(error);
+    return res.status(500).json({ message: "Error Loading Ledger Profit and Loss" });
+  }
+});
+
+app.get("/reports/ledger-balance-sheet", async (req, res) => {
+  try {
+    if (await denyWithoutReportsPermission(req, res)) return;
+    const asAt = [req.query.as_at, req.query.date_to].find((value) => isDateInput(value))
+      || saleReturnRules.indiaBusinessDateKey();
+    const branchId = req.auth.branchId || null;
+    const companyId = req.auth.companyId || null;
+    const [coverage, rows] = await Promise.all([
+      ledgerCoverage({ branchId, companyId }),
+      readLedgerTrialBalance({ dateTo: asAt, branchId, companyId }),
+    ]);
+    return res.json({ asAtDate: asAt, ...coverage, ...ledgerStatements.buildBalanceSheet(rows) });
+  } catch (error) {
+    console.error(error);
+    return res.status(500).json({ message: "Error Loading Ledger Balance Sheet" });
+  }
+});
+
+app.get("/reports/ledger-cash-flow", async (req, res) => {
+  try {
+    if (await denyWithoutReportsPermission(req, res)) return;
+    const { dateFrom, dateTo } = resolveLedgerRange(req);
+    const branchId = req.auth.branchId || null;
+    const companyId = req.auth.companyId || null;
+    const cashKeys = ledgerStatements.CASH_ACCOUNT_KEYS;
+    const [coverage, movements, openingRows, closingRows] = await Promise.all([
+      ledgerCoverage({ branchId, companyId }),
+      pool.query(ledgerStatements.cashMovementSql, [cashKeys, dateFrom, dateTo, branchId, companyId]),
+      readLedgerTrialBalance({ dateTo: previousDateKey(dateFrom), branchId, companyId }),
+      readLedgerTrialBalance({ dateTo, branchId, companyId }),
+    ]);
+    const cashBalance = (rows) => rows
+      .filter((row) => cashKeys.includes(row.system_key))
+      .reduce((total, row) => total + Number(row.debit_paise || 0) - Number(row.credit_paise || 0), 0);
+    return res.json({
+      dateFrom,
+      dateTo,
+      ...coverage,
+      ...ledgerStatements.buildCashFlow(movements.rows, {
+        openingPaise: cashBalance(openingRows),
+        closingPaise: cashBalance(closingRows),
+      }),
+    });
+  } catch (error) {
+    console.error(error);
+    return res.status(500).json({ message: "Error Loading Ledger Cash Flow" });
+  }
+});
+
+/**
+ * The ledger's figures beside the ones the shop already sees.
+ *
+ * This is the whole purpose of Phase 5: run both for a while, on real data, and look at every row
+ * where they differ before anybody is asked to trust the new ones. A difference is printed as a
+ * difference. Nothing here reconciles one side to the other.
+ */
+app.get("/reports/ledger-comparison", async (req, res) => {
+  try {
+    if (await denyWithoutReportsPermission(req, res)) return;
+    const { dateFrom, dateTo } = resolveLedgerRange(req);
+    const branchId = req.auth.branchId;
+    const companyId = req.auth.companyId || null;
+    if (!parsePositiveInteger(branchId)) {
+      return res.status(400).json({ message: "This device has no shop set, so the two reports cannot be compared" });
+    }
+    const [coverage, ledgerRows, operationalTotals, snapshot] = await Promise.all([
+      ledgerCoverage({ branchId, companyId }),
+      readLedgerTrialBalance({ dateFrom, dateTo, branchId, companyId }),
+      pool.query(financialTotalsSql(), [dateFrom, dateTo, branchId]),
+      getBalanceSheetSnapshot({ dateTo, branchId }),
+    ]);
+    const ledgerProfitAndLoss = ledgerStatements.buildProfitAndLoss(ledgerRows);
+    const operational = profitAndLossFromTotals(operationalTotals.rows[0] || {});
+    const asAtRows = await readLedgerTrialBalance({ dateTo, branchId, companyId });
+    const ledgerBalanceSheet = ledgerStatements.buildBalanceSheet(asAtRows);
+    const asAtAccount = (systemKey) => {
+      const row = asAtRows.find((candidate) => candidate.system_key === systemKey);
+      if (!row) return 0;
+      const net = Number(row.debit_paise || 0) - Number(row.credit_paise || 0);
+      return Math.round(net) / 100;
+    };
+    return res.json({
+      dateFrom,
+      dateTo,
+      ...coverage,
+      profitAndLoss: ledgerStatements.compareWithOperational([
+        { key: "net_profit", label: "Net profit", ledger: ledgerProfitAndLoss.netProfit, operational: operational.netProfit },
+        { key: "gross_profit", label: "Gross profit", ledger: ledgerProfitAndLoss.grossProfit, operational: operational.grossProfit },
+        {
+          key: "cost_of_goods_sold",
+          label: "Cost of goods sold",
+          ledger: ledgerProfitAndLoss.directCostLines.find((line) => line.systemKey === "COST_OF_GOODS_SOLD")?.amount || 0,
+          operational: operational.costOfGoodsSold,
+        },
+        { key: "expenses", label: "Expenses", ledger: ledgerProfitAndLoss.operatingExpenses, operational: operational.expenses },
+        {
+          key: "waste",
+          label: "Waste at cost",
+          ledger: ledgerProfitAndLoss.inventoryLossLines.find((line) => line.systemKey === "WASTAGE")?.amount || 0,
+          operational: operational.wasteLoss,
+        },
+      ]),
+      balanceSheet: ledgerStatements.compareWithOperational([
+        { key: "cash_in_hand", label: "Cash in hand", ledger: asAtAccount("CASH_IN_HAND"), operational: snapshot.cash },
+        { key: "bank", label: "Bank", ledger: asAtAccount("BANK"), operational: snapshot.bank },
+        {
+          key: "inventory",
+          label: "Stock in hand",
+          ledger: asAtAccount("INVENTORY"),
+          operational: snapshot.inventory,
+          note: "Stock that arrived on a bill nobody has priced yet is deliberately not in the ledger",
+        },
+        { key: "customer_receivable", label: "Customers owe", ledger: asAtAccount("CUSTOMER_RECEIVABLE"), operational: snapshot.customerReceivable },
+        { key: "supplier_payable", label: "Owed to suppliers", ledger: -asAtAccount("SUPPLIER_PAYABLE"), operational: snapshot.supplierPayable },
+      ]),
+      ledgerBalanced: ledgerBalanceSheet.balanced,
+      ledgerBalanceSheetDifference: ledgerBalanceSheet.difference,
+    });
+  } catch (error) {
+    console.error(error);
+    return res.status(500).json({ message: "Error Comparing Ledger With Reports" });
   }
 });
 
