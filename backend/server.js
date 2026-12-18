@@ -109,6 +109,7 @@ const paymentSettlements = require("./paymentSettlements");
 const bankReconciliation = require("./bankReconciliation");
 const accountingPeriods = require("./accountingPeriods");
 const fixedAssets = require("./fixedAssets");
+const gstTax = require("./gstTax");
 const { FINANCIAL_TOTALS_EARLIEST_DATE, financialTotalsSql, netProfitFromParts, profitAndLossFromTotals } = require("./financialTotals");
 const {
   LEDGER_POSTING_FAILED,
@@ -2241,6 +2242,7 @@ const initializeDatabase = async () => {
     ALTER TABLE products ADD COLUMN IF NOT EXISTS origin_type VARCHAR(20) DEFAULT 'LOCAL';
     ALTER TABLE products ADD COLUMN IF NOT EXISTS category VARCHAR(80) DEFAULT 'Fruit';
     ALTER TABLE products ADD COLUMN IF NOT EXISTS active BOOLEAN DEFAULT TRUE;
+    ALTER TABLE products ADD COLUMN IF NOT EXISTS hsn_code VARCHAR(12);
     ALTER TABLE products ADD COLUMN IF NOT EXISTS remarks TEXT;
     ALTER TABLE products ADD COLUMN IF NOT EXISTS minimum_stock NUMERIC(14, 3) DEFAULT 0;
     ALTER TABLE products ADD COLUMN IF NOT EXISTS pos_section VARCHAR(20);
@@ -4022,6 +4024,29 @@ const initializeDatabase = async () => {
     ALTER TABLE accounting_periods ADD COLUMN IF NOT EXISTS reopened_at TIMESTAMP;
     ALTER TABLE accounting_periods ADD COLUMN IF NOT EXISTS reopen_reason TEXT;
     ALTER TABLE accounting_periods ADD COLUMN IF NOT EXISTS reopen_count INTEGER NOT NULL DEFAULT 0;
+
+    CREATE TABLE IF NOT EXISTS gst_rates (
+      id SERIAL PRIMARY KEY,
+      hsn_code VARCHAR(12) NOT NULL,
+      description VARCHAR(160),
+      rate_percent NUMERIC(6, 3) NOT NULL CHECK (rate_percent >= 0 AND rate_percent <= 100),
+      effective_from DATE NOT NULL,
+      effective_to DATE,
+      confirmed_by_professional BOOLEAN NOT NULL DEFAULT FALSE,
+      confirmation_note TEXT,
+      company_id INTEGER,
+      active BOOLEAN NOT NULL DEFAULT TRUE,
+      created_by INTEGER REFERENCES users(id),
+      created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+    );
+    CREATE UNIQUE INDEX IF NOT EXISTS gst_rates_hsn_from_idx
+      ON gst_rates ((COALESCE(company_id, 0)), hsn_code, effective_from);
+    CREATE INDEX IF NOT EXISTS gst_rates_active_idx ON gst_rates (active, hsn_code);
+
+    ALTER TABLE accounting_settings ADD COLUMN IF NOT EXISTS gst_reviewed_by_professional BOOLEAN NOT NULL DEFAULT FALSE;
+    ALTER TABLE accounting_settings ADD COLUMN IF NOT EXISTS gst_review_note TEXT;
+    ALTER TABLE accounting_settings ADD COLUMN IF NOT EXISTS gst_reviewed_at TIMESTAMP;
+    ALTER TABLE accounting_settings ADD COLUMN IF NOT EXISTS gst_prices_include_tax BOOLEAN NOT NULL DEFAULT TRUE;
 
     CREATE TABLE IF NOT EXISTS fixed_assets (
       id SERIAL PRIMARY KEY,
@@ -25497,6 +25522,178 @@ const cancelFixedAssetHandler = async (req, res) => {
 };
 app.post("/fixed-assets/:id/cancel", cancelFixedAssetHandler);
 app.post("/api/v3/fixed-assets/:id/cancel", rateLimitSyncRequest, v3WriteAdapter(cancelFixedAssetHandler));
+
+/*
+ * GST (Phase 7 part 5, 18 Dec 2026). Shipped switched OFF.
+ *
+ * `backend/gstTax.js` holds the arithmetic, and its header says what a CA has to confirm. The
+ * owner's specification says: "Validate applicable GST rules with a qualified Indian tax
+ * professional before production deployment." These routes enforce that literally -- GST cannot be
+ * switched on until the owner has recorded that a professional has seen the setup.
+ */
+const readGstHandler = async (req, res) => {
+  const client = await pool.connect();
+  try {
+    if (await denyWithoutReportsPermission(req, res)) return;
+    const reportRange = getReportDateRange(req.query);
+    const dateFrom = req.query.date_from || reportRange.dateFrom;
+    const dateTo = req.query.date_to || reportRange.dateTo;
+    const settings = await client.query(
+      `SELECT gst_enabled, gst_reviewed_by_professional, gst_review_note, gst_reviewed_at, gst_prices_include_tax
+       FROM accounting_settings WHERE company_id IS NOT DISTINCT FROM $1`,
+      [req.auth.companyId ?? null]
+    );
+    const [readiness, summary] = await Promise.all([
+      gstTax.gstReadiness(client, { companyId: req.auth.companyId ?? null, settings: settings.rows[0] || null }),
+      gstTax.gstSummary(client, {
+        dateFrom,
+        dateTo,
+        branchId: req.auth.branchId ?? null,
+        companyId: req.auth.companyId ?? null,
+      }),
+    ]);
+    return res.json({ ...readiness, summary, reviewedAt: settings.rows[0]?.gst_reviewed_at || null });
+  } catch (error) {
+    console.error(error);
+    // Never an empty answer: a screen that could not read the rates knows nothing about whether GST
+    // is ready, and a tidy "nothing to pay" would be the worst lie this engine could tell.
+    return res.status(500).json({ code: "GST_LOAD_FAILED", message: "Error Loading the GST Setup" });
+  } finally {
+    client.release();
+  }
+};
+app.get("/reports/gst", readGstHandler);
+
+/* Add or change a rate. Owner only: a wrong rate here becomes a wrong return. */
+const saveGstRateHandler = async (req, res) => {
+  const client = await pool.connect();
+  try {
+    const owner = await getOwnerUser(req.auth.userId, client);
+    if (!owner) {
+      return res.status(403).json({ code: "OWNER_ONLY", message: "Only the Owner can set a GST rate." });
+    }
+    await client.query("BEGIN");
+    const saved = await gstTax.saveRate(client, {
+      hsnCode: req.body?.hsn_code,
+      description: nullableText(req.body?.description),
+      ratePercent: req.body?.rate_percent,
+      effectiveFrom: isDateInput(req.body?.effective_from) ? req.body.effective_from : toDateKey(new Date()),
+      confirmed: req.body?.confirmed === true,
+      confirmationNote: nullableText(req.body?.confirmation_note),
+      companyId: req.auth.companyId ?? null,
+      userId: owner.id,
+    });
+    if (saved.error) {
+      await client.query("ROLLBACK");
+      return res.status(400).json(saved.error);
+    }
+    await client.query(
+      `INSERT INTO financial_audit_log (action, company_id, actor_id, reason, detail)
+       VALUES ('GST_RATE_SAVED', $1, $2, $3, $4::jsonb)`,
+      [req.auth.companyId ?? null, owner.id, nullableText(req.body?.confirmation_note), JSON.stringify(saved.rate)]
+    );
+    await client.query("COMMIT");
+    return res.json(saved);
+  } catch (error) {
+    await client.query("ROLLBACK");
+    console.error(error);
+    return res.status(500).json({ code: "GST_RATE_SAVE_FAILED", message: "Error Saving the GST Rate" });
+  } finally {
+    client.release();
+  }
+};
+app.post("/accounting/gst/rates", saveGstRateHandler);
+
+/* Retire a rate. It is never deleted: a return already filed was read off it. */
+const retireGstRateHandler = async (req, res) => {
+  const client = await pool.connect();
+  try {
+    const owner = await getOwnerUser(req.auth.userId, client);
+    if (!owner) {
+      return res.status(403).json({ code: "OWNER_ONLY", message: "Only the Owner can retire a GST rate." });
+    }
+    const retired = await gstTax.retireRate(client, { rateId: Number(req.params.rateId), companyId: req.auth.companyId ?? null });
+    if (retired.error) return res.status(404).json(retired.error);
+    return res.json(retired);
+  } catch (error) {
+    console.error(error);
+    return res.status(500).json({ code: "GST_RATE_RETIRE_FAILED", message: "Error Retiring the GST Rate" });
+  } finally {
+    client.release();
+  }
+};
+app.post("/accounting/gst/rates/:rateId/retire", retireGstRateHandler);
+
+/*
+ * Record that a tax professional has checked the setup, and switch GST on or off.
+ *
+ * The two are one route on purpose: the review is what the switch waits for, and a switch that
+ * could be flipped without it would make the review decorative.
+ */
+const setGstHandler = async (req, res) => {
+  const client = await pool.connect();
+  try {
+    const owner = await getOwnerUser(req.auth.userId, client);
+    if (!owner) {
+      return res.status(403).json({ code: "OWNER_ONLY", message: "Only the Owner can switch GST on or off." });
+    }
+    const reason = String(req.body?.reason || "").trim();
+    if (!reason) {
+      return res.status(400).json({ code: "GST_REASON_REQUIRED", message: "Say why GST is being switched, so the change can be read later." });
+    }
+    const companyId = req.auth.companyId ?? null;
+    await client.query("BEGIN");
+    const current = await client.query(
+      `SELECT gst_enabled, gst_reviewed_by_professional FROM accounting_settings WHERE company_id IS NOT DISTINCT FROM $1`,
+      [companyId]
+    );
+    const was = current.rows[0]?.gst_enabled === true;
+    const reviewed = req.body?.reviewed_by_professional === undefined
+      ? current.rows[0]?.gst_reviewed_by_professional === true
+      : req.body.reviewed_by_professional === true;
+    const enabled = req.body?.enabled === true || req.body?.enabled === "true";
+
+    // The specification's own rule, in code. Switching OFF is always allowed -- it is the rollback.
+    if (enabled && !reviewed) {
+      await client.query("ROLLBACK");
+      return res.status(409).json({
+        code: gstTax.GST_CODES.NOT_REVIEWED,
+        message: "GST cannot be switched on until a qualified tax professional has checked the rates and that is recorded here. Record the review first.",
+      });
+    }
+    const saved = await client.query(
+      `INSERT INTO accounting_settings (company_id, gst_enabled, gst_reviewed_by_professional, gst_review_note, gst_reviewed_at, gst_prices_include_tax)
+       VALUES ($1, $2, $3, $4, CASE WHEN $3 THEN CURRENT_TIMESTAMP ELSE NULL END, $5)
+       ON CONFLICT (company_id) DO UPDATE SET
+         gst_enabled = EXCLUDED.gst_enabled,
+         gst_reviewed_by_professional = EXCLUDED.gst_reviewed_by_professional,
+         gst_review_note = COALESCE(EXCLUDED.gst_review_note, accounting_settings.gst_review_note),
+         gst_reviewed_at = CASE WHEN EXCLUDED.gst_reviewed_by_professional
+           THEN COALESCE(accounting_settings.gst_reviewed_at, CURRENT_TIMESTAMP) ELSE NULL END,
+         gst_prices_include_tax = EXCLUDED.gst_prices_include_tax,
+         updated_at = CURRENT_TIMESTAMP
+       RETURNING gst_enabled, gst_reviewed_by_professional, gst_review_note, gst_reviewed_at, gst_prices_include_tax`,
+      [
+        companyId, enabled, reviewed, nullableText(req.body?.review_note),
+        req.body?.prices_include_tax === undefined ? true : req.body.prices_include_tax === true,
+      ]
+    );
+    await client.query(
+      `INSERT INTO financial_audit_log (action, company_id, actor_id, reason, detail)
+       VALUES ($1, $2, $3, $4, $5::jsonb)`,
+      [enabled ? "GST_ENABLED" : "GST_DISABLED", companyId, owner.id, reason, JSON.stringify({ was, now: enabled, reviewed })]
+    );
+    await client.query("COMMIT");
+    return res.json(saved.rows[0]);
+  } catch (error) {
+    await client.query("ROLLBACK");
+    console.error(error);
+    return res.status(500).json({ code: "GST_SWITCH_FAILED", message: "GST could not be switched. Nothing was changed." });
+  } finally {
+    client.release();
+  }
+};
+app.post("/accounting/gst", setGstHandler);
 
 app.get("/reports/balance-sheet/details/:lineKey", async (req, res) => {
   try {

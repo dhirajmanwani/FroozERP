@@ -49,7 +49,7 @@ const {
 
 // 042 adds the column `postJournalEntry` writes for a replayed document, so the rig reads it too:
 // a schema this rig builds without it is not the schema the product runs.
-const MIGRATION_SQL = ["040_accounting_foundation.sql", "042_ledger_backfill.sql", "043_cash_sessions.sql", "047_fixed_assets.sql"]
+const MIGRATION_SQL = ["040_accounting_foundation.sql", "042_ledger_backfill.sql", "043_cash_sessions.sql", "047_fixed_assets.sql", "048_gst.sql"]
   .map((name) => readFileSync(path.join(__dirname, "migrations", "cloud", name), "utf8"))
   .join("\n");
 const SUPPORTING_SCHEMA = `

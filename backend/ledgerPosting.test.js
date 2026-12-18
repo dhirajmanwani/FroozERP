@@ -48,6 +48,7 @@ const CHART_MIGRATIONS = [
   // 043 adds the two accounts a counted drawer can differ into, and the cash_sessions table.
   "043_cash_sessions.sql",
   "047_fixed_assets.sql",
+  "048_gst.sql",
 ];
 const MIGRATION_SQL = CHART_MIGRATIONS
   .map((name) => readFileSync(path.join(__dirname, "migrations", "cloud", name), "utf8"))

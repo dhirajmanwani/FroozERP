@@ -280,6 +280,7 @@ import { SETTLEMENT_MODE_LABELS, overPendingWarning, pendingTiles, settlementDra
 import { bankLineRows, reconciliationHeadline, reconciliationRows, reconciliationTiles, saveRefusal as bankSaveRefusal } from "./local/bankReconciliationView";
 import { closeBlockedReason as periodCloseBlockedReason, closeConsequence, correctionRequestRefusal, correctionRows, lockConsequence, periodRows, periodsHeadline, reopenRefusal } from "./local/periodCloseView";
 import { ASSET_PAYMENT_MODES, assetDraftRefusal, assetHeadline, assetRows, assetTiles, chargeRows, depreciationPreviewRows, disposalOutcome, disposalRefusal, monthlyShare } from "./local/fixedAssetView";
+import { GST_STATE, blockerList, gstHeadline, gstState, rateDraftRefusal, rateRows, summaryRows, summaryTiles, switchAvailability, switchConsequence } from "./local/gstView";
 import { MISSING_VALUE, PRODUCT_STATUS_FILTERS, PRODUCT_UNITS, filterProductMasterList, formatOptionalCount, formatOptionalMoney, formatOptionalQuantity, isActiveRecord, isLowStock, lotListEmptyMessage, lotPanelMatchesEdit, matchesProductCode, pickQuantity, pickRate, codeListPages, productCategoryLabel, productCode, productCodeListText, productCountSummary, productListEmptyMessage, unitDisplayName } from "./local/productMaster";
 import { DEFAULT_BRAND_IDENTITY, checkBrandLogo, createBrandIdentityStore, hasUnusableLogo, resolveBrandIdentity, shrinkBrandLogo } from "./local/brandIdentity";
 import { posTabFor, posTabsFor, posTileBadge, readPosTab, writePosTab } from "./local/posSections";
@@ -29850,6 +29851,9 @@ function SettingsModule({
     // Owner only in the registry, because only the Owner may change it -- and the card checks too,
     // because the registry decides what is shown and the server decides what is allowed.
     "settings/double-entry-books": <AccountingBooksSettings user={user} />,
+    // Beside the books, because it is the same switch one step further on: GST is off until a
+    // tax professional has been recorded as having checked the rates.
+    "settings/gst": <GstSettings user={user} />,
     "settings/sale-rate-suggestions": <SaleRateSettingsSection canManage={canManage} onReload={onReload} saleRateSettings={settingsData.saleRateSettings} user={user} />,
     "settings/permission-matrix": <PermissionSettings canManage={canManage} key={JSON.stringify(settingsData.roles || [])} notice={permissionNotice} onClearNotice={clearPermissionNotice} onNotice={showPermissionNotice} onReload={onReload} roles={settingsData.roles} user={user} />,
     "settings/users": <UserManagementSection canManage={canManage} key={JSON.stringify(settingsData.users || [])} notice={userNotice} onClearNotice={clearUserNotice} onNotice={showUserNotice} onReload={onReload} roles={settingsData.roles} user={user} users={settingsData.users || []} />,
@@ -30656,6 +30660,305 @@ function WhatsAppSettingsSection({ canManage, onReload, user, whatsappSettings }
  * load, a switched-off ledger, a half-filled one and a complete one are four different answers is
  * exactly the kind of thing that has to be pinned rather than looked at once.
  */
+/*
+ * GST (Phase 7 part 5, 18 Dec 2026). Shipped switched OFF.
+ *
+ * The owner's specification says: "Validate applicable GST rules with a qualified Indian tax
+ * professional before production deployment." This card holds that line rather than decorating it:
+ * the switch is not offered until the owner has recorded that a professional has checked the rates,
+ * and the server refuses it too.
+ *
+ * The thing most likely to go wrong here is not a bug. It is a rate. So the card says, in the
+ * shopkeeper's words, what has been assumed — that prices already include the tax — and that these
+ * figures are an indication for an accountant, never a filed return.
+ *
+ * Logic in local/gstView.js. Most fresh fruit is genuinely nil-rated, so ₹0.00 is very often the
+ * true answer, which is exactly why a failed read must never render as ₹0.00.
+ */
+function GstSettings({ user }) {
+  const [payload, setPayload] = useState(null);
+  const [loadState, setLoadState] = useState({ status: "idle", message: "" });
+  const [notice, showNotice, clearNotice] = useSaveNotice();
+  const [busy, setBusy] = useState(false);
+  const [reason, setReason] = useState("");
+  const [reviewNote, setReviewNote] = useState("");
+  const [draft, setDraft] = useState({ hsn_code: "", description: "", rate_percent: "", effective_from: toDateKey(new Date()), confirmed: false, confirmation_note: "" });
+  const [saving, runSave] = useSaveInFlight();
+
+  const load = async () => {
+    try {
+      setLoadState({ status: "loading", message: "" });
+      const response = await axios.get(`${API_URL}/reports/gst`, createOperationalReadConfig(user));
+      setPayload(response.data || null);
+      setLoadState({ status: "ready", message: "" });
+    } catch (error) {
+      // Cleared, not kept: a stale "nothing to pay" is the worst thing this screen could show.
+      setPayload(null);
+      setLoadState({ status: "failed", message: getErrorMessage(error, "The GST setup could not be read.") });
+    }
+  };
+
+  useEffect(() => {
+    load();
+    // Loaded once when the card opens; every change below reloads it itself.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  const state = gstState(payload, { status: loadState.status });
+  const headline = gstHeadline(payload, { status: loadState.status });
+  const availability = switchAvailability(payload, { status: loadState.status });
+  const blockers = blockerList(payload, { status: loadState.status });
+  const rates = rateRows(payload?.rates);
+  const tiles = summaryTiles(payload, { status: loadState.status });
+  const breakdown = summaryRows(payload);
+  const refusal = rateDraftRefusal(draft);
+  const consequence = switchConsequence(payload || {});
+  const isOwner = String(user?.role || user?.role_name || "").toUpperCase() === "OWNER";
+
+  const saveRate = () => runSave(async () => {
+    clearNotice();
+    if (refusal.message) {
+      showNotice(errorNotice(refusal.message, refusal.field));
+      focusField(refusal.field, { scroll: false });
+      return;
+    }
+    try {
+      await axios.post(`${API_URL}/accounting/gst/rates`, {
+        hsn_code: draft.hsn_code,
+        description: draft.description || null,
+        rate_percent: Number(draft.rate_percent),
+        effective_from: draft.effective_from,
+        confirmed: draft.confirmed === true,
+        confirmation_note: draft.confirmation_note || null,
+      }, createOperationalReadConfig(user));
+      setDraft({ hsn_code: "", description: "", rate_percent: "", effective_from: toDateKey(new Date()), confirmed: false, confirmation_note: "" });
+      await load();
+      showNotice(successNotice(`HSN ${draft.hsn_code} saved at ${Number(draft.rate_percent)}%.`));
+    } catch (error) {
+      showNotice(errorNotice(getErrorMessage(error, "The rate could not be saved. Nothing was changed.")));
+    }
+  });
+
+  const recordReview = async (reviewed) => {
+    const text = String(reviewNote || "").trim();
+    if (reviewed && !text) {
+      showNotice(errorNotice("Write down who checked it and when, so the record says more than 'somebody did'."));
+      return;
+    }
+    setBusy(true);
+    clearNotice();
+    try {
+      await axios.post(`${API_URL}/accounting/gst`, {
+        enabled: payload?.gstEnabled === true,
+        reviewed_by_professional: reviewed,
+        review_note: text || null,
+        reason: reviewed ? `Review recorded: ${text}` : "Review withdrawn",
+      }, createOperationalReadConfig(user));
+      setReviewNote("");
+      await load();
+      showNotice(successNotice(reviewed
+        ? "Recorded. GST can now be switched on."
+        : "The review has been withdrawn, so GST cannot be switched on."));
+    } catch (error) {
+      showNotice(errorNotice(getErrorMessage(error, "That could not be recorded. Nothing was changed.")));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const switchGst = async (enabled) => {
+    const text = String(reason || "").trim();
+    if (!text) {
+      showNotice(errorNotice("Say why GST is being switched, so the change can be read later."));
+      return;
+    }
+    setBusy(true);
+    clearNotice();
+    try {
+      await axios.post(`${API_URL}/accounting/gst`, { enabled, reason: text }, createOperationalReadConfig(user));
+      setReason("");
+      await load();
+      showNotice(successNotice(enabled
+        ? "GST is on. From now on every bill splits tax out of its total in the books."
+        : "GST is off. Nothing new is split, and everything already posted is untouched."));
+    } catch (error) {
+      showNotice(errorNotice(getErrorMessage(error, "GST could not be switched. Nothing was changed.")));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <ModuleCard
+      eyebrow="Accounting Settings"
+      title="GST"
+      actions={<button className="secondary-button" onClick={load} type="button"><Icon name="refresh" size={15} />Refresh</button>}
+      onChange={clearNotice}
+      subtitle="Whether each bill splits GST out of its total in the books, and at what rate. Off until a tax professional has checked it."
+    >
+      {state === GST_STATE.FAILED && (
+        <div className="error-banner" role="alert">
+          {loadState.message || "The GST setup could not be read."}{" "}
+          <button className="secondary-button" onClick={load} type="button">Try again</button>
+        </div>
+      )}
+      <p className={`return-note ${state === GST_STATE.FAILED ? "return-note-error" : state === GST_STATE.NOT_READY ? "return-note-warning" : ""}`}>{headline}</p>
+
+      {/* The specification's own rule, said where the owner will read it. */}
+      <div className="warning-note" role="status">
+        Have a qualified tax professional check the rates and the setup before switching this on.
+        Most fresh fruit and vegetables are nil-rated in India, so this shop may correctly have
+        nothing to pay — but that is for an accountant to say, not for this screen.
+      </div>
+
+      {blockers.length > 0 && (
+        <>
+          <p className="settings-note">In the way of switching GST on:</p>
+          <ul className="return-blockers">
+            {blockers.map((line) => <li key={line}>{line}</li>)}
+          </ul>
+          {Array.isArray(payload?.unsetProductNames) && payload.unsetProductNames.length > 0 && (
+            <small className="form-note">Without an HSN code: {payload.unsetProductNames.join(", ")}</small>
+          )}
+        </>
+      )}
+
+      <div className="purchase-summary-grid supplier-payment-preview">
+        {tiles.map((tile) => (
+          <SummaryMetric
+            featured={tile.key === "netPayable"}
+            key={tile.key}
+            label={tile.label}
+            value={tile.unknown ? tile.text : currency.format(tile.amount)}
+          />
+        ))}
+      </div>
+      {breakdown.length > 0 && (
+        <div className="table-wrap">
+          <table className="data-table">
+            <thead>
+              <tr>
+                <th>Kind</th>
+                <th className="amount-cell">Owed on sales</th>
+                <th className="amount-cell">Paid on purchases</th>
+                <th className="amount-cell">Difference</th>
+              </tr>
+            </thead>
+            <tbody>
+              {breakdown.map((row) => (
+                <tr key={row.kind}>
+                  <td>{row.kind}</td>
+                  <td className="amount-cell">{currency.format(row.output)}</td>
+                  <td className="amount-cell">{currency.format(row.input)}</td>
+                  <td className="amount-cell">{currency.format(row.net)}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
+
+      <div className="table-wrap">
+        <table className="data-table">
+          <thead>
+            <tr>
+              <th>HSN</th>
+              <th>What it covers</th>
+              <th className="amount-cell">Rate</th>
+              <th>From</th>
+              <th className="amount-cell">Products</th>
+              <th>Status</th>
+            </tr>
+          </thead>
+          <tbody>
+            {state === GST_STATE.FAILED ? (
+              <tr><td colSpan={6}>The rates could not be read.</td></tr>
+            ) : rates.length === 0 ? (
+              <tr><td colSpan={6}>No GST rate has been entered.</td></tr>
+            ) : rates.map((row) => (
+              <tr className={row.active ? undefined : "settlement-cancelled"} key={row.id}>
+                <td>{row.hsnCode}</td>
+                <td>{row.description || MISSING_VALUE}</td>
+                {/* "0%" and "Not set" are printed differently on purpose. */}
+                <td className="amount-cell">{row.rateLabel}</td>
+                <td>{row.effectiveFrom}</td>
+                <td className="amount-cell">{row.productCount}</td>
+                <td>
+                  <span className={row.confirmed ? undefined : "return-note-warning"}>{row.statusLabel}</span>
+                  {row.confirmationNote ? <small className="cell-note">{row.confirmationNote}</small> : null}
+                </td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+
+      {isOwner && (
+        <>
+          <div className="form-grid settings-add-grid">
+            <Field label={<RequiredLabel>HSN code</RequiredLabel>}>
+              <input id="gst-hsn" onChange={(event) => setDraft({ ...draft, hsn_code: event.target.value })} placeholder="0804" value={draft.hsn_code} />
+            </Field>
+            <Field label="What it covers">
+              <input onChange={(event) => setDraft({ ...draft, description: event.target.value })} placeholder="Fresh fruit" value={draft.description} />
+            </Field>
+            <Field label={<RequiredLabel>Rate (%)</RequiredLabel>}>
+              <input id="gst-rate" max="100" min="0" onChange={(event) => setDraft({ ...draft, rate_percent: event.target.value })} step="0.001" type="number" value={draft.rate_percent} />
+              <small className="form-note">Type 0 if it is nil-rated. A blank is not a zero.</small>
+            </Field>
+            <Field label="From">
+              <input id="gst-from" onChange={(event) => setDraft({ ...draft, effective_from: event.target.value })} type="date" value={draft.effective_from} />
+            </Field>
+            <Field label="A professional has confirmed this rate">
+              <select onChange={(event) => setDraft({ ...draft, confirmed: event.target.value === "yes" })} value={draft.confirmed ? "yes" : "no"}>
+                <option value="no">Not yet</option>
+                <option value="yes">Yes</option>
+              </select>
+            </Field>
+            <Field label="Who confirmed it">
+              <input onChange={(event) => setDraft({ ...draft, confirmation_note: event.target.value })} placeholder="CA name and date" value={draft.confirmation_note} />
+            </Field>
+          </div>
+          <div className="button-row">
+            <button className="secondary-button" disabled={saving} onClick={saveRate} type="button">{saving ? "Saving…" : "Save this rate"}</button>
+          </div>
+
+          <div className="form-grid settings-add-grid">
+            <Field label="A tax professional has checked this whole setup">
+              <input onChange={(event) => setReviewNote(event.target.value)} placeholder="CA name, what was checked, and when" value={reviewNote} />
+            </Field>
+          </div>
+          <div className="button-row">
+            {payload?.reviewedByProfessional === true ? (
+              <>
+                <small className="form-note">Recorded{payload.reviewNote ? `: ${payload.reviewNote}` : ""}.</small>
+                <button className="secondary-button" disabled={busy} onClick={() => recordReview(false)} type="button">Withdraw the review</button>
+              </>
+            ) : (
+              <button className="secondary-button" disabled={busy || state === GST_STATE.FAILED} onClick={() => recordReview(true)} type="button">Record the review</button>
+            )}
+          </div>
+
+          <ul className="return-blockers">
+            {consequence.map((line) => <li key={line}>{line}</li>)}
+          </ul>
+          <div className="form-grid settings-add-grid">
+            <Field label={<RequiredLabel>Why</RequiredLabel>}>
+              <input onChange={(event) => setReason(event.target.value)} placeholder="Why GST is being switched" value={reason} />
+            </Field>
+          </div>
+          <div className="button-row">
+            {availability.canSwitchOff && <button className="secondary-button" disabled={busy} onClick={() => switchGst(false)} type="button">Switch GST off</button>}
+            {availability.canSwitchOn && <button className="primary-button" disabled={busy} onClick={() => switchGst(true)} type="button">Switch GST on</button>}
+            {!availability.canSwitchOn && !availability.canSwitchOff && <small className="form-note">{availability.reason}</small>}
+          </div>
+        </>
+      )}
+      <SaveNotice notice={notice} />
+    </ModuleCard>
+  );
+}
+
 function AccountingBooksSettings({ user }) {
   const [settings, setSettings] = useState(null);
   const [loadError, setLoadError] = useState("");
