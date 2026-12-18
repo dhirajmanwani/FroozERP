@@ -5168,6 +5168,21 @@ tbody tr:has(> .empty-cell):hover {
   border-radius: 8px;
   background: #fff;
   box-shadow: none;
+  /* A bill is rasterised by html2canvas before it is printed, saved as a PDF or handed to
+     WhatsApp, and html2canvas does not implement `object-fit`: it stretches every image to fill
+     its box. On screen the mark sat in a 1.6:1 box and `contain` kept its true 1.91:1 shape, so
+     the squash showed only on the sent bill - the "pep" letters came out fat and the leaf moved.
+     So the invoice's box is sized by height alone and takes its width from the picture itself:
+     box and picture then have the same shape, and the stretch has nothing left to stretch. This
+     also covers an owner's own logo, which is not square and was squashed into the square box the
+     same way. Do not put an `aspect-ratio` back on this box. */
+  width: auto;
+  aspect-ratio: auto;
+}
+
+.brand-lockup-invoice .brand-monogram img {
+  width: auto;
+  height: 100%;
 }
 
 .brand-lockup-invoice .brand-copy strong {
