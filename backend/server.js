@@ -108,6 +108,7 @@ const cashSessions = require("./cashSessions");
 const paymentSettlements = require("./paymentSettlements");
 const bankReconciliation = require("./bankReconciliation");
 const accountingPeriods = require("./accountingPeriods");
+const fixedAssets = require("./fixedAssets");
 const { FINANCIAL_TOTALS_EARLIEST_DATE, financialTotalsSql, netProfitFromParts, profitAndLossFromTotals } = require("./financialTotals");
 const {
   LEDGER_POSTING_FAILED,
@@ -4021,6 +4022,54 @@ const initializeDatabase = async () => {
     ALTER TABLE accounting_periods ADD COLUMN IF NOT EXISTS reopened_at TIMESTAMP;
     ALTER TABLE accounting_periods ADD COLUMN IF NOT EXISTS reopen_reason TEXT;
     ALTER TABLE accounting_periods ADD COLUMN IF NOT EXISTS reopen_count INTEGER NOT NULL DEFAULT 0;
+
+    CREATE TABLE IF NOT EXISTS fixed_assets (
+      id SERIAL PRIMARY KEY,
+      asset_name VARCHAR(160) NOT NULL,
+      asset_category VARCHAR(60),
+      purchase_date DATE NOT NULL,
+      cost_amount NUMERIC(14, 2) NOT NULL CHECK (cost_amount > 0),
+      salvage_value NUMERIC(14, 2) NOT NULL DEFAULT 0 CHECK (salvage_value >= 0),
+      useful_life_months INTEGER NOT NULL CHECK (useful_life_months > 0),
+      depreciation_method VARCHAR(20) NOT NULL DEFAULT 'STRAIGHT_LINE'
+        CHECK (depreciation_method IN ('STRAIGHT_LINE')),
+      payment_mode VARCHAR(20),
+      supplier_name VARCHAR(160),
+      remarks TEXT,
+      company_id INTEGER,
+      branch_id INTEGER REFERENCES branches(id),
+      operational_location_id INTEGER,
+      asset_status VARCHAR(20) NOT NULL DEFAULT 'ACTIVE'
+        CHECK (asset_status IN ('ACTIVE', 'DISPOSED', 'CANCELLED')),
+      disposal_date DATE,
+      disposal_amount NUMERIC(14, 2),
+      disposal_note TEXT,
+      disposed_by INTEGER REFERENCES users(id),
+      cancelled_by INTEGER REFERENCES users(id),
+      cancelled_at TIMESTAMP,
+      cancellation_reason TEXT,
+      created_by INTEGER REFERENCES users(id),
+      created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+    );
+    CREATE INDEX IF NOT EXISTS fixed_assets_branch_status_idx
+      ON fixed_assets ((COALESCE(branch_id, 0)), asset_status, purchase_date);
+
+    CREATE TABLE IF NOT EXISTS depreciation_charges (
+      id SERIAL PRIMARY KEY,
+      asset_id INTEGER NOT NULL REFERENCES fixed_assets(id),
+      period_code VARCHAR(10) NOT NULL,
+      charge_date DATE NOT NULL,
+      charge_amount NUMERIC(14, 2) NOT NULL CHECK (charge_amount > 0),
+      journal_entry_id INTEGER REFERENCES journal_entries(id),
+      company_id INTEGER,
+      branch_id INTEGER REFERENCES branches(id),
+      created_by INTEGER REFERENCES users(id),
+      created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+    );
+    CREATE UNIQUE INDEX IF NOT EXISTS depreciation_charges_asset_period_idx
+      ON depreciation_charges (asset_id, period_code);
+    CREATE INDEX IF NOT EXISTS depreciation_charges_period_idx
+      ON depreciation_charges (period_code, id);
 
     CREATE TABLE IF NOT EXISTS journal_corrections (
       id SERIAL PRIMARY KEY,
@@ -25195,6 +25244,259 @@ const decideJournalCorrectionHandler = async (req, res) => {
   }
 };
 app.post("/accounting/corrections/:correctionId", decideJournalCorrectionHandler);
+
+/*
+ * Equipment and depreciation (Phase 7 part 4, 18 Dec 2026).
+ *
+ * `backend/fixedAssets.js` holds the arithmetic. A juicer is not stock and not an expense, so its
+ * cost goes onto the balance sheet and a share of it is written off each month.
+ *
+ * Owner and Admin on the existing `contra_entries` key -- this is the shop's own capital spending,
+ * the same class of decision as a bank movement.
+ */
+const readFixedAssetsHandler = async (req, res) => {
+  const client = await pool.connect();
+  try {
+    if (await denyWithoutReportsPermission(req, res)) return;
+    const periodCode = /^\d{4}-\d{2}$/.test(String(req.query?.period || "")) ? req.query.period : toDateKey(new Date()).slice(0, 7);
+    const assets = await fixedAssets.listAssets(client, {
+      companyId: req.auth.companyId ?? null,
+      branchId: req.auth.branchId ?? null,
+    });
+    const [preview, charges] = await Promise.all([
+      fixedAssets.previewDepreciation(client, { periodCode, companyId: req.auth.companyId ?? null, branchId: req.auth.branchId ?? null }),
+      fixedAssets.listCharges(client, { companyId: req.auth.companyId ?? null, limit: 60 }),
+    ]);
+    return res.json({ assets, totals: fixedAssets.assetTotals(assets), preview, charges });
+  } catch (error) {
+    console.error(error);
+    // Never an empty list on a failed read: "the shop owns no equipment" and "the equipment could
+    // not be read" are different answers, and only one of them is ever true here.
+    return res.status(500).json({ code: "FIXED_ASSETS_LOAD_FAILED", message: "Error Loading the Equipment" });
+  } finally {
+    client.release();
+  }
+};
+app.get("/fixed-assets", readFixedAssetsHandler);
+
+/* Buy a piece of equipment: the row, and the cost onto the balance sheet, in one transaction. */
+const createFixedAssetHandler = async (req, res) => {
+  const client = await pool.connect();
+  try {
+    const manager = await getPermissionUser(req.auth.userId, "contra_entries", ["Owner", "Admin"], client);
+    if (!manager) {
+      return res.status(403).json({
+        code: "FIXED_ASSET_PERMISSION_REQUIRED",
+        message: "You do not have permission to record the shop's equipment.",
+      });
+    }
+    await client.query("BEGIN");
+    const created = await fixedAssets.createAsset(client, {
+      assetName: req.body?.asset_name,
+      assetCategory: req.body?.asset_category,
+      purchaseDate: isDateInput(req.body?.purchase_date) ? req.body.purchase_date : toDateKey(new Date()),
+      costAmount: req.body?.cost_amount,
+      salvageValue: req.body?.salvage_value,
+      usefulLifeMonths: req.body?.useful_life_months,
+      paymentMode: req.body?.payment_mode,
+      supplierName: nullableText(req.body?.supplier_name),
+      remarks: nullableText(req.body?.remarks),
+      companyId: req.auth.companyId ?? null,
+      branchId: req.auth.branchId ?? null,
+      operationalLocationId: req.auth.operationalLocationId ?? null,
+      userId: req.auth.userId,
+    });
+    if (created.error) {
+      await client.query("ROLLBACK");
+      return res.status(400).json(created.error);
+    }
+    const posted = await ledgerDocumentPosting.postFixedAssetEntry(client, {
+      asset: created.asset,
+      context: {
+        companyId: req.auth.companyId ?? null,
+        branchId: created.asset.branch_id ?? null,
+        operationalLocationId: created.asset.operational_location_id ?? null,
+        transactionDate: created.asset.purchase_date,
+        createdBy: req.auth.userId,
+        narration: `Equipment bought: ${created.asset.asset_name}`,
+      },
+    });
+    if (posted.error) return rejectLedgerPosting(client, res, posted);
+    await client.query("COMMIT");
+    return res.json({ asset: created.asset, posted: posted.posted === true });
+  } catch (error) {
+    await client.query("ROLLBACK");
+    console.error(error);
+    return res.status(500).json({ code: "FIXED_ASSET_SAVE_FAILED", message: "Error Saving the Equipment" });
+  } finally {
+    client.release();
+  }
+};
+app.post("/fixed-assets", createFixedAssetHandler);
+app.post("/api/v3/fixed-assets", rateLimitSyncRequest, v3WriteAdapter(createFixedAssetHandler));
+
+/*
+ * Write off a month, across every asset that has something left to write off.
+ *
+ * Safe to press twice: a charge already made for that asset and month is reported as a replay, not
+ * written again, and the unique index is what makes that true rather than this loop.
+ */
+const runDepreciationHandler = async (req, res) => {
+  const client = await pool.connect();
+  try {
+    const manager = await getPermissionUser(req.auth.userId, "contra_entries", ["Owner", "Admin"], client);
+    if (!manager) {
+      return res.status(403).json({
+        code: "FIXED_ASSET_PERMISSION_REQUIRED",
+        message: "You do not have permission to write off the shop's equipment.",
+      });
+    }
+    const periodCode = /^\d{4}-\d{2}$/.test(String(req.body?.period || "")) ? req.body.period : toDateKey(new Date()).slice(0, 7);
+    await client.query("BEGIN");
+    const preview = await fixedAssets.previewDepreciation(client, {
+      periodCode,
+      companyId: req.auth.companyId ?? null,
+      branchId: req.auth.branchId ?? null,
+    });
+    // The last day of that month, which is the day a month's depreciation belongs to.
+    const [year, month] = periodCode.split("-").map(Number);
+    const chargeDate = `${periodCode}-${String(new Date(Date.UTC(year, month, 0)).getUTCDate()).padStart(2, "0")}`;
+    const charged = [];
+    const replayed = [];
+    for (const row of preview.rows.filter((entry) => !entry.skipped)) {
+      const charge = await fixedAssets.chargeDepreciation(client, {
+        assetId: row.assetId,
+        periodCode,
+        chargeDate,
+        companyId: req.auth.companyId ?? null,
+        branchId: req.auth.branchId ?? null,
+        userId: req.auth.userId,
+      });
+      if (charge.error) {
+        await client.query("ROLLBACK");
+        return res.status(409).json(charge.error);
+      }
+      if (charge.replayed) {
+        replayed.push(row.assetId);
+        continue;
+      }
+      const posted = await ledgerDocumentPosting.postDepreciationEntry(client, {
+        charge: charge.charge,
+        asset: charge.asset,
+        context: {
+          companyId: req.auth.companyId ?? null,
+          branchId: charge.charge.branch_id ?? null,
+          transactionDate: chargeDate,
+          createdBy: req.auth.userId,
+        },
+      });
+      if (posted.error) return rejectLedgerPosting(client, res, posted);
+      if (posted.entry?.id) await fixedAssets.linkChargeEntry(client, { chargeId: charge.charge.id, entryId: posted.entry.id });
+      charged.push({ assetId: row.assetId, amount: Number(charge.charge.charge_amount) });
+    }
+    await client.query("COMMIT");
+    return res.json({ periodCode, charged, replayed, chargeTotal: preview.chargeTotal, skipped: preview.skippedCount });
+  } catch (error) {
+    await client.query("ROLLBACK");
+    console.error(error);
+    return res.status(500).json({ code: "DEPRECIATION_RUN_FAILED", message: "Error Writing Off the Equipment" });
+  } finally {
+    client.release();
+  }
+};
+app.post("/fixed-assets/depreciation", runDepreciationHandler);
+app.post("/api/v3/fixed-assets/depreciation", rateLimitSyncRequest, v3WriteAdapter(runDepreciationHandler));
+
+/* Sell or scrap a piece of equipment. */
+const disposeFixedAssetHandler = async (req, res) => {
+  const client = await pool.connect();
+  try {
+    const manager = await getPermissionUser(req.auth.userId, "contra_entries", ["Owner", "Admin"], client);
+    if (!manager) {
+      return res.status(403).json({
+        code: "FIXED_ASSET_PERMISSION_REQUIRED",
+        message: "You do not have permission to take the shop's equipment off the books.",
+      });
+    }
+    await client.query("BEGIN");
+    const disposed = await fixedAssets.disposeAsset(client, {
+      assetId: Number(req.params.id),
+      disposalDate: isDateInput(req.body?.disposal_date) ? req.body.disposal_date : toDateKey(new Date()),
+      disposalAmount: req.body?.disposal_amount,
+      paymentMode: req.body?.payment_mode,
+      note: nullableText(req.body?.note),
+      companyId: req.auth.companyId ?? null,
+      userId: req.auth.userId,
+    });
+    if (disposed.error) {
+      await client.query("ROLLBACK");
+      return res.status(disposed.error.code === fixedAssets.ASSET_CODES.NOT_FOUND ? 404 : 409).json(disposed.error);
+    }
+    const posted = await ledgerDocumentPosting.postFixedAssetDisposalEntry(client, {
+      asset: disposed.asset,
+      accumulatedAmount: disposed.accumulatedAmount,
+      context: {
+        companyId: req.auth.companyId ?? null,
+        branchId: disposed.asset.branch_id ?? null,
+        transactionDate: disposed.asset.disposal_date,
+        createdBy: req.auth.userId,
+        narration: `Equipment sold or scrapped: ${disposed.asset.asset_name}`,
+      },
+    });
+    if (posted.error) return rejectLedgerPosting(client, res, posted);
+    await client.query("COMMIT");
+    return res.json({ asset: disposed.asset, bookValue: disposed.bookValue, result: disposed.result, posted: posted.posted === true });
+  } catch (error) {
+    await client.query("ROLLBACK");
+    console.error(error);
+    return res.status(500).json({ code: "FIXED_ASSET_DISPOSE_FAILED", message: "Error Taking the Equipment off the Books" });
+  } finally {
+    client.release();
+  }
+};
+app.post("/fixed-assets/:id/dispose", disposeFixedAssetHandler);
+app.post("/api/v3/fixed-assets/:id/dispose", rateLimitSyncRequest, v3WriteAdapter(disposeFixedAssetHandler));
+
+/* Cancel an entry that should never have been made. Refused once anything has been written off. */
+const cancelFixedAssetHandler = async (req, res) => {
+  const client = await pool.connect();
+  try {
+    const manager = await getPermissionUser(req.auth.userId, "contra_entries", ["Owner", "Admin"], client);
+    if (!manager) {
+      return res.status(403).json({
+        code: "FIXED_ASSET_PERMISSION_REQUIRED",
+        message: "You do not have permission to cancel an equipment entry.",
+      });
+    }
+    await client.query("BEGIN");
+    const cancelled = await fixedAssets.cancelAsset(client, {
+      assetId: Number(req.params.id),
+      reason: req.body?.reason,
+      companyId: req.auth.companyId ?? null,
+      userId: req.auth.userId,
+    });
+    if (cancelled.error) {
+      await client.query("ROLLBACK");
+      return res.status(cancelled.error.code === fixedAssets.ASSET_CODES.NOT_FOUND ? 404 : 409).json(cancelled.error);
+    }
+    const reversal = await ledgerDocumentPosting.reverseFixedAssetEntry(client, {
+      assetId: cancelled.asset.id,
+      reason: req.body?.reason,
+      context: { companyId: req.auth.companyId ?? null, createdBy: req.auth.userId },
+    });
+    if (reversal.error) return rejectLedgerPosting(client, res, reversal);
+    await client.query("COMMIT");
+    return res.json({ asset: cancelled.asset, reversed: reversal.posted === true });
+  } catch (error) {
+    await client.query("ROLLBACK");
+    console.error(error);
+    return res.status(500).json({ code: "FIXED_ASSET_CANCEL_FAILED", message: "Error Cancelling the Equipment Entry" });
+  } finally {
+    client.release();
+  }
+};
+app.post("/fixed-assets/:id/cancel", cancelFixedAssetHandler);
+app.post("/api/v3/fixed-assets/:id/cancel", rateLimitSyncRequest, v3WriteAdapter(cancelFixedAssetHandler));
 
 app.get("/reports/balance-sheet/details/:lineKey", async (req, res) => {
   try {

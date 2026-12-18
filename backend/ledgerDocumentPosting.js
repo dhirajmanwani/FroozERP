@@ -29,6 +29,9 @@ const {
   saleEntryLines,
   saleReturnEntryLines,
   settlementEntryLines,
+  fixedAssetPurchaseLines,
+  fixedAssetDisposalLines,
+  depreciationLines,
   stockAdjustmentLines,
   stockTransferDispatchLines,
   stockTransferReceiptLines,
@@ -178,6 +181,10 @@ const SOURCE_MODULES = Object.freeze({
   STOCK_ADJUSTMENT: "stock_adjustments",
   CASH_SESSION: "cash_sessions",
   SETTLEMENT: "payment_settlements",
+  FIXED_ASSET: "fixed_assets",
+  // One depreciation charge, keyed by its own row: a monthly run writes one per asset, and keying
+  // by the asset alone would make December's charge look like a replay of November's.
+  DEPRECIATION: "depreciation_charges",
   // Every document that is the lot itself: opening stock, quantity added to an opening lot, and a
   // lot taken out of or put back into use. One module name, one source ref -- the lot's id -- and
   // the event says which of them happened.
@@ -541,6 +548,79 @@ const reverseSettlementEntry = (client, { settlementId, event = null, reason, co
     transactionDate: context.transactionDate ?? null,
   });
 
+/* A piece of equipment bought: its cost onto the balance sheet, not into a month's expenses. */
+const postFixedAssetEntry = (client, { asset, event = "CREATE", context = {} } = {}) =>
+  postDocumentEntry(client, {
+    companyId: context.companyId ?? null,
+    branchId: context.branchId ?? null,
+    operationalLocationId: context.operationalLocationId ?? null,
+    voucherType: "FIXED_ASSET",
+    transactionDate: context.transactionDate,
+    sourceModule: SOURCE_MODULES.FIXED_ASSET,
+    sourceRef: asset?.id,
+    sourceEvent: event,
+    idempotencyKey: context.idempotencyKey ?? null,
+    narration: context.narration ?? null,
+    createdBy: context.createdBy ?? null,
+    buildLines: () =>
+      fixedAssetPurchaseLines({
+        costAmount: asset?.cost_amount,
+        paymentMode: asset?.payment_mode,
+      }),
+  });
+
+/* One month's share of one asset's cost. */
+const postDepreciationEntry = (client, { charge, asset = null, event = "CREATE", context = {} } = {}) =>
+  postDocumentEntry(client, {
+    companyId: context.companyId ?? null,
+    branchId: context.branchId ?? null,
+    operationalLocationId: context.operationalLocationId ?? null,
+    voucherType: "DEPRECIATION",
+    transactionDate: context.transactionDate,
+    sourceModule: SOURCE_MODULES.DEPRECIATION,
+    sourceRef: charge?.id,
+    sourceEvent: event,
+    idempotencyKey: context.idempotencyKey ?? null,
+    narration: context.narration ?? (asset?.asset_name ? `Depreciation: ${asset.asset_name}` : null),
+    createdBy: context.createdBy ?? null,
+    buildLines: () => depreciationLines({ amount: charge?.charge_amount }),
+  });
+
+/* Equipment sold or scrapped: cost off, written-off half off, and the difference named. */
+const postFixedAssetDisposalEntry = (client, { asset, accumulatedAmount, event = "DISPOSE", context = {} } = {}) =>
+  postDocumentEntry(client, {
+    companyId: context.companyId ?? null,
+    branchId: context.branchId ?? null,
+    operationalLocationId: context.operationalLocationId ?? null,
+    voucherType: "FIXED_ASSET_DISPOSAL",
+    transactionDate: context.transactionDate,
+    sourceModule: SOURCE_MODULES.FIXED_ASSET,
+    sourceRef: asset?.id,
+    sourceEvent: event,
+    idempotencyKey: context.idempotencyKey ?? null,
+    narration: context.narration ?? null,
+    createdBy: context.createdBy ?? null,
+    buildLines: () =>
+      fixedAssetDisposalLines({
+        costAmount: asset?.cost_amount,
+        accumulatedAmount,
+        proceedsAmount: asset?.disposal_amount,
+        paymentMode: asset?.disposal_payment_mode || "CASH",
+      }),
+  });
+
+/** A piece of equipment cancelled: it was never bought, so the cost comes back off. */
+const reverseFixedAssetEntry = (client, { assetId, event = null, reason, context = {} } = {}) =>
+  reverseDocumentEntry(client, {
+    companyId: context.companyId ?? null,
+    sourceModule: SOURCE_MODULES.FIXED_ASSET,
+    sourceRef: assetId,
+    sourceEvent: event,
+    reason,
+    createdBy: context.createdBy ?? null,
+    transactionDate: context.transactionDate ?? null,
+  });
+
 /** A payment to a supplier, with any rebate it earned. */
 const postSupplierPaymentEntry = (client, { payment, supplierId = null, event = "CREATE", context = {} } = {}) =>
   postDocumentEntry(client, {
@@ -792,6 +872,10 @@ module.exports = {
   reversePurchaseEntry,
   reverseSaleEntry,
   reverseSaleReturnEntry,
+  postDepreciationEntry,
+  postFixedAssetDisposalEntry,
+  postFixedAssetEntry,
+  reverseFixedAssetEntry,
   reverseSettlementEntry,
   reverseSupplierPaymentEntry,
   reverseWasteEntry,

@@ -164,6 +164,8 @@ export const CLEAR = Object.freeze({
   bank_reconciliations: "bank statement agreements: what the bank said against what the books said",
   bank_statement_marks: "which ledger lines have appeared on a bank statement",
   journal_corrections: "requests to correct a posted ledger entry, and what was decided",
+  fixed_assets: "the shop's own equipment: a juicer, a chiller, the fittings",
+  depreciation_charges: "what has been written off each piece of equipment, month by month",
   financial_audit_log: "who changed what in the books, for test entries",
   payment_allocations: "v3 payment allocations",
   expenses: "expenses",
