@@ -28,6 +28,7 @@ const {
   purchaseEntryLines,
   saleEntryLines,
   saleReturnEntryLines,
+  settlementEntryLines,
   stockAdjustmentLines,
   stockTransferDispatchLines,
   stockTransferReceiptLines,
@@ -176,6 +177,7 @@ const SOURCE_MODULES = Object.freeze({
   STOCK_TRANSFER: "inventory_transfers",
   STOCK_ADJUSTMENT: "stock_adjustments",
   CASH_SESSION: "cash_sessions",
+  SETTLEMENT: "payment_settlements",
   // Every document that is the lot itself: opening stock, quantity added to an opening lot, and a
   // lot taken out of or put back into use. One module name, one source ref -- the lot's id -- and
   // the event says which of them happened.
@@ -499,6 +501,46 @@ const reverseCashSessionEntry = (client, { sessionId, event = null, reason, cont
     transactionDate: context.transactionDate ?? null,
   });
 
+/**
+ * A gateway settlement: UPI or card money reaching the bank, less what the gateway kept.
+ *
+ * Posted through this one door like every other document, inside the settlement's own transaction:
+ * a settlement saved while its posting failed would leave the clearing account holding money the
+ * bank already has, which is the disagreement this whole track exists to make impossible.
+ */
+const postSettlementEntry = (client, { settlement, event = "CREATE", context = {} } = {}) =>
+  postDocumentEntry(client, {
+    companyId: context.companyId ?? null,
+    branchId: context.branchId ?? null,
+    operationalLocationId: context.operationalLocationId ?? null,
+    voucherType: "SETTLEMENT",
+    transactionDate: context.transactionDate,
+    sourceModule: SOURCE_MODULES.SETTLEMENT,
+    sourceRef: settlement?.id,
+    sourceEvent: event,
+    idempotencyKey: context.idempotencyKey ?? null,
+    narration: context.narration ?? null,
+    createdBy: context.createdBy ?? null,
+    buildLines: () =>
+      settlementEntryLines({
+        mode: settlement?.settlement_mode,
+        grossAmount: settlement?.gross_amount,
+        chargesAmount: settlement?.charges_amount,
+      }),
+  });
+
+/** One of those cancelled: the money goes back to "not yet settled". */
+const reverseSettlementEntry = (client, { settlementId, event = null, reason, context = {} } = {}) =>
+  reverseDocumentEntry(client, {
+    companyId: context.companyId ?? null,
+    sourceModule: SOURCE_MODULES.SETTLEMENT,
+    sourceRef: settlementId,
+    sourceEvent: event,
+    reason,
+    createdBy: context.createdBy ?? null,
+    transactionDate: context.transactionDate ?? null,
+  });
+
 /** A payment to a supplier, with any rebate it earned. */
 const postSupplierPaymentEntry = (client, { payment, supplierId = null, event = "CREATE", context = {} } = {}) =>
   postDocumentEntry(client, {
@@ -733,6 +775,7 @@ module.exports = {
   postPurchaseEntry,
   postSaleEntry,
   postSaleReturnEntry,
+  postSettlementEntry,
   postStockAdjustmentEntry,
   postStockTransferDispatch,
   postStockTransferReceipt,
@@ -749,6 +792,7 @@ module.exports = {
   reversePurchaseEntry,
   reverseSaleEntry,
   reverseSaleReturnEntry,
+  reverseSettlementEntry,
   reverseSupplierPaymentEntry,
   reverseWasteEntry,
 };
