@@ -69,3 +69,51 @@ test("a clean day reports nothing to answer for", () => {
   assert.equal(summary.unacknowledged.length, 0);
   assert.equal(summary.live, 2, "an edited bill still stands and is still counted");
 });
+
+// The guard that keeps `main()` from running on import was written with `new URL(...).pathname`,
+// which on Windows is `/F:/FroozERP/...`; `path.resolve` makes that `\F:\FroozERP\...`, a leading
+// separator `process.argv[1]` never carries. The comparison was false on every Windows run, so the
+// script printed NOTHING -- the one failure a diagnostic must never have. These two tests pin both
+// halves: run as a command it speaks, imported it is silent. Neither can pass on the pathname form.
+test("run as a command, the script says what it looked at", async () => {
+  const { execFileSync } = await import("node:child_process");
+  const script = new URL("../../../scripts/inspect-local-db.mjs", import.meta.url);
+  const { fileURLToPath } = await import("node:url");
+  let output = "";
+  try {
+    output = execFileSync(process.execPath, [fileURLToPath(script), "/definitely/not/here.sqlite3"], { encoding: "utf8" });
+  } catch (error) {
+    // It exits 1 on a missing file, which is correct; what matters is that it spoke.
+    output = `${error.stdout || ""}${error.stderr || ""}`;
+  }
+  assert.match(output, /Database: \/definitely\/not\/here\.sqlite3/);
+  assert.match(output, /RESULT: this file does not exist\./);
+});
+
+test("imported, the script opens nothing and prints nothing", async () => {
+  const { execFileSync } = await import("node:child_process");
+  const { fileURLToPath } = await import("node:url");
+  const script = fileURLToPath(new URL("../../../scripts/inspect-local-db.mjs", import.meta.url));
+  const output = execFileSync(
+    process.execPath,
+    ["--input-type=module", "-e", `await import(${JSON.stringify(script)});`],
+    { encoding: "utf8" },
+  );
+  assert.equal(output.trim(), "", "importing it must not print a database report");
+});
+
+// The two tests above cannot catch the Windows bug on Linux, where `new URL(...).pathname` is
+// already a usable path -- which is exactly why it shipped. This one holds the mechanism itself,
+// on every platform, and is the test that would have stopped it.
+test("the entry-point guard converts its own URL with fileURLToPath, never with .pathname", async () => {
+  const { readFileSync } = await import("node:fs");
+  const source = readFileSync(new URL("../../../scripts/inspect-local-db.mjs", import.meta.url), "utf8");
+  const guard = source.slice(source.indexOf("if (process.argv[1]"));
+  assert.match(guard, /fileURLToPath\(import\.meta\.url\)/);
+  assert.doesNotMatch(
+    guard,
+    /new URL\(import\.meta\.url\)\.pathname/,
+    "on Windows that pathname is /F:/... and resolves to \\F:\\..., so the guard is never true and the script prints nothing",
+  );
+  assert.match(source, /import \{ fileURLToPath \} from "node:url";/);
+});
