@@ -39,6 +39,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import process from "node:process";
+import { fileURLToPath } from "node:url";
 
 const APP_DIR_NAME = "com.srtcompany.froozerp";
 const DB_FILE = "froozerp-local.sqlite3";
@@ -274,7 +275,12 @@ const main = async () => {
 
 // Only when run as the command. The two pure helpers above are exported so a test can hold them
 // to their rules, and importing this file must not open a database or print anything.
-if (process.argv[1] && path.resolve(process.argv[1]) === path.resolve(new URL(import.meta.url).pathname)) {
+//
+// `fileURLToPath`, never `new URL(...).pathname`: on Windows that pathname is `/F:/FroozERP/...`,
+// which `path.resolve` turns into `\F:\FroozERP\...` -- a leading separator that `process.argv[1]`
+// never has. The comparison was then false on every Windows run and the script printed nothing at
+// all, which is the one way for a diagnostic to fail that tells you nothing.
+if (process.argv[1] && path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url))) {
   main().catch((error) => {
     console.error(`Could not inspect the database: ${error?.message || error}`);
     process.exit(1);
