@@ -6036,6 +6036,71 @@ fn drop_cached_sale_copy(tx: &rusqlite::Transaction, kept_id: &str, server_sale_
     Ok(())
 }
 
+/// Make a bill this counter already holds carry the cloud's own money figures.
+///
+/// The cloud does not store the totals a counter declares: `buildSalePayload` prices the bill
+/// again from the stored charge types and the shop's Mandi Tax configuration, and `sales` keeps
+/// THAT figure. Every report, every statement and the ledger read it. The counter, meanwhile,
+/// keeps the figure it printed, and until now nothing ever brought the two together: a bill pushed
+/// by one counter reached the next one carrying the pusher's declaration (the sync change payload
+/// spreads the device's payload, whose `net_total` won over the saved row's `total_amount`), so
+/// the Dashboard and Sales History could disagree on the same bills for ever with nothing saying
+/// so. Seen 2026-12-18: 23 bills, ₹18,663.77 against ₹18,646.01.
+///
+/// `GET /sales` carries the saved row, so a sign-in is where a bill already stored under its own
+/// id is brought back into step. A bill with an operation still on its way to the cloud is newer
+/// here than there -- an offline edit or cancel -- and is left alone, the same rule the insert
+/// below applies.
+fn align_held_sale_with_cloud(
+    tx: &rusqlite::Transaction,
+    cloud_sale_id: &str,
+    sale: &serde_json::Value,
+) -> Result<(), String> {
+    if cloud_sale_id.trim().is_empty() {
+        return Ok(());
+    }
+    // A list row that does not carry the bill total says nothing about it; nothing is rewritten
+    // from a missing figure, because that would zero a real bill.
+    let net_total = match sale
+        .get("total_amount")
+        .or_else(|| sale.get("net_total"))
+        .or_else(|| sale.get("amount"))
+        .and_then(json_number)
+    {
+        Some(value) => value,
+        None => return Ok(()),
+    };
+    let figure = |keys: [&str; 2]| {
+        keys.iter()
+            .find_map(|key| sale.get(*key).and_then(json_number))
+    };
+    tx.execute(
+        "UPDATE local_pos_invoices
+         SET gross_total = COALESCE(?2, gross_total),
+             item_discount_total = COALESCE(?3, item_discount_total),
+             bill_discount_total = COALESCE(?4, bill_discount_total),
+             tax_total = COALESCE(?5, tax_total),
+             net_total = ?6
+         WHERE server_sale_id = ?1
+           AND NOT EXISTS (
+             SELECT 1 FROM sync_outbox o
+             WHERE o.entity_type = 'pos_sale'
+               AND o.entity_id = local_pos_invoices.id
+               AND LOWER(COALESCE(o.status, 'pending')) <> 'synced'
+           )",
+        params![
+            cloud_sale_id,
+            figure(["gross_amount", "gross_total"]),
+            figure(["item_discount_amount", "item_discount_total"]),
+            figure(["invoice_discount_amount", "bill_discount_total"]),
+            figure(["tax_amount", "tax_total"]),
+            net_total,
+        ],
+    )
+    .map_err(to_error)?;
+    Ok(())
+}
+
 fn load_invoice_snapshot(conn: &Connection, invoice_id: &str) -> Result<serde_json::Value, String> {
     let invoice = conn
         .query_row(
@@ -7879,6 +7944,10 @@ fn cache_reference_snapshot_at(path: &Path, snapshot: &serde_json::Value) -> Res
                         .map(|found| found == 1)
                         .map_err(to_error)?;
                     if already_held {
+                        // Not just skipped: the bill here is brought back into step with the
+                        // cloud's own figures first, so a counter's declaration cannot keep this
+                        // device's Dashboard apart from every report for ever.
+                        align_held_sale_with_cloud(&tx, &cloud_sale_id, sale)?;
                         continue;
                     }
                 }
@@ -10358,6 +10427,33 @@ fn apply_pulled_pos_sale_with_tx(
     // that does not mention the bill number must not erase the one the counter printed.
     let bill_no = optional_text(payload, "bill_no");
 
+    // The cloud's own column names first, the pushing device's declarations only as a fallback.
+    //
+    // A `pos_sale` change for a bill a counter pushed is logged as the device's payload with the
+    // saved row spread over it, and the two name the same money differently: the row says
+    // `total_amount`, `gross_amount`, `item_discount_amount`, `invoice_discount_amount` and
+    // `tax_amount`, the device says `net_total`, `gross_total`, `item_discount_total`,
+    // `bill_discount_total` and `tax_total`. Reading the device's names first stored the figure
+    // the counter printed rather than the figure the cloud priced, saved and reports -- so this
+    // device's Dashboard disagreed with Sales History on the same bills, by however much the two
+    // pricings differed, with nothing saying so (seen 2026-12-18: 23 bills, ₹18,663.77 against
+    // ₹18,646.01). The cloud priced the bill and keeps it; its figure is the bill's figure here.
+    //
+    // Each one stays an Option: a change that does not carry a figure says nothing about it, and
+    // must leave the one this device already holds alone rather than write a zero over a real
+    // bill.
+    let money = |keys: [&str; 2]| {
+        keys.iter()
+            .find_map(|key| payload.get(*key).and_then(json_number))
+    };
+    let gross_total = money(["gross_amount", "gross_total"]);
+    let item_discount_total = money(["item_discount_amount", "item_discount_total"]);
+    let bill_discount_total = money(["invoice_discount_amount", "bill_discount_total"]);
+    let tax_total = money(["tax_amount", "tax_total"]);
+    let net_total = money(["total_amount", "net_total"]);
+
+
+
     if let Some(local_version) = existing_version {
         if incoming_version >= local_version {
             tx.execute(
@@ -10369,7 +10465,17 @@ fn apply_pulled_pos_sale_with_tx(
                      entity_version = ?5,
                      updated_at = COALESCE(?6, updated_at),
                      synced_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now'),
-                     bill_no = COALESCE(?7, bill_no)
+                     bill_no = COALESCE(?7, bill_no),
+                     -- The money moves with the change, so an edit made anywhere reaches this
+                     -- device's own figures and not only its status. It did not, and a bill
+                     -- edited in the cloud kept its old amount here for ever. A cancellation is
+                     -- left out (?8): this counter zeroes a cancelled bill's total itself, and a
+                     -- cancel change still carries the amount the bill had.
+                     gross_total = CASE WHEN ?8 THEN gross_total ELSE COALESCE(?9, gross_total) END,
+                     item_discount_total = CASE WHEN ?8 THEN item_discount_total ELSE COALESCE(?10, item_discount_total) END,
+                     bill_discount_total = CASE WHEN ?8 THEN bill_discount_total ELSE COALESCE(?11, bill_discount_total) END,
+                     tax_total = CASE WHEN ?8 THEN tax_total ELSE COALESCE(?12, tax_total) END,
+                     net_total = CASE WHEN ?8 THEN net_total ELSE COALESCE(?13, net_total) END
                  WHERE id = ?1",
                 params![
                     change.entity_id,
@@ -10379,6 +10485,12 @@ fn apply_pulled_pos_sale_with_tx(
                     incoming_version,
                     change.updated_at,
                     bill_no,
+                    cancelled,
+                    gross_total,
+                    item_discount_total,
+                    bill_discount_total,
+                    tax_total,
+                    net_total,
                 ],
             )
             .map_err(to_error)?;
@@ -10405,32 +10517,6 @@ fn apply_pulled_pos_sale_with_tx(
     let bill_datetime = optional_text(payload, "bill_datetime")
         .unwrap_or_else(|| format!("{}T00:00", bill_date));
     let payment_mode = optional_text(payload, "payment_mode").unwrap_or_else(|| "UNKNOWN".to_string());
-    let gross_total = payload
-        .get("gross_total")
-        .or_else(|| payload.get("gross_amount"))
-        .and_then(json_number)
-        .unwrap_or(0.0);
-    let item_discount_total = payload
-        .get("item_discount_total")
-        .or_else(|| payload.get("item_discount_amount"))
-        .and_then(json_number)
-        .unwrap_or(0.0);
-    let bill_discount_total = payload
-        .get("bill_discount_total")
-        .or_else(|| payload.get("invoice_discount_amount"))
-        .and_then(json_number)
-        .unwrap_or(0.0);
-    let tax_total = payload
-        .get("tax_total")
-        .or_else(|| payload.get("tax_amount"))
-        .and_then(json_number)
-        .unwrap_or(0.0);
-    let net_total = payload
-        .get("net_total")
-        .or_else(|| payload.get("total_amount"))
-        .and_then(json_number)
-        .unwrap_or(0.0);
-
     tx.execute(
         "INSERT INTO local_pos_invoices (
             id, offline_invoice_ref, branch_id, device_id, user_id, customer_id,
@@ -10456,11 +10542,14 @@ fn apply_pulled_pos_sale_with_tx(
             bill_date,
             bill_datetime,
             payment_mode,
-            gross_total,
-            item_discount_total,
-            bill_discount_total,
-            tax_total,
-            net_total,
+            // A bill arriving for the first time has no stored figure to keep, so a change that
+            // carries none stores a zero -- the only honest reading of "this bill had no such
+            // amount".
+            gross_total.unwrap_or(0.0),
+            item_discount_total.unwrap_or(0.0),
+            bill_discount_total.unwrap_or(0.0),
+            tax_total.unwrap_or(0.0),
+            net_total.unwrap_or(0.0),
             status,
             server_invoice_no,
             server_sale_id,
@@ -15945,6 +16034,211 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM local_pos_invoices", [], |row| row.get(0))
             .unwrap();
         assert_eq!(total, 2);
+        drop(conn);
+        let _ = fs::remove_file(&path);
+    }
+
+
+    /// The cloud priced the bill and keeps it; its figure is the bill's figure on this counter too.
+    ///
+    /// A pushed bill's `pos_sale` change used to arrive carrying BOTH figures -- the pushing
+    /// counter's `net_total` and the saved row's `total_amount` -- and the counter's was read
+    /// first. The Dashboard reads these rows, every report reads the cloud, and the two then
+    /// disagreed on the same bills with nothing saying so.
+    #[test]
+    fn a_pulled_bill_stores_the_clouds_total_not_the_pushing_counters() {
+        let path = std::env::temp_dir().join(format!(
+            "froozerp-sale-authority-{}-{}.sqlite3",
+            std::process::id(),
+            unique_local_id("test")
+        ));
+        let _ = fs::remove_file(&path);
+        initialize_at(&path).expect("initialize database");
+
+        let change = PulledChange {
+            change_id: serde_json::json!(910),
+            branch_id: Some(1),
+            entity_type: "pos_sale".to_string(),
+            entity_id: "invoice-authority-1".to_string(),
+            operation_type: "UPSERT".to_string(),
+            version: Some(1),
+            updated_at: Some("2026-12-18T10:00:00.000Z".to_string()),
+            payload: serde_json::json!({
+                "id": 492,
+                "offline_invoice_ref": "OFF-492",
+                "branch_id": 1,
+                "source_device_id": "device-b",
+                "sale_date": "2026-12-18",
+                "payment_mode": "CASH",
+                // What the counter printed.
+                "net_total": 450.75,
+                "gross_total": 460.00,
+                "tax_total": 0.00,
+                // What the cloud priced, saved, and reports.
+                "total_amount": 468.51,
+                "gross_amount": 460.00,
+                "tax_amount": 17.76,
+                "items": []
+            }),
+        };
+        {
+            let mut conn = Connection::open(&path).expect("open to apply");
+            let tx = conn.transaction().expect("start transaction");
+            apply_change_with_tx(&tx, &change).expect("apply the pulled sale");
+            tx.commit().expect("commit");
+        }
+
+        let conn = Connection::open(&path).expect("inspect");
+        let (net, tax): (f64, f64) = conn
+            .query_row(
+                "SELECT net_total, tax_total FROM local_pos_invoices WHERE id = 'invoice-authority-1'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .expect("read the stored bill");
+        assert_eq!(net, 468.51, "the bill is worth what the cloud saved, not what the counter printed");
+        assert_eq!(tax, 17.76);
+        drop(conn);
+        let _ = fs::remove_file(&path);
+    }
+
+    /// An edit reaches a bill's money here, and a change that says nothing about the money leaves
+    /// it alone rather than writing a zero over a real bill.
+    #[test]
+    fn a_pulled_edit_moves_the_money_and_a_silent_change_does_not() {
+        let path = std::env::temp_dir().join(format!(
+            "froozerp-sale-edit-money-{}-{}.sqlite3",
+            std::process::id(),
+            unique_local_id("test")
+        ));
+        let _ = fs::remove_file(&path);
+        initialize_at(&path).expect("initialize database");
+        {
+            let conn = Connection::open(&path).expect("open to seed");
+            conn.execute(
+                "INSERT INTO local_pos_invoices (id, offline_invoice_ref, branch_id, device_id, bill_date, bill_datetime, payment_mode, gross_total, net_total, status, sync_status, server_sale_id, entity_version)
+                 VALUES ('invoice-edit-money', 'OFF-700', '1', 'device-b', '2026-12-18', '2026-12-18T10:00', 'CASH', 500.00, 500.00, 'COMPLETED', 'synced', '700', 1)",
+                [],
+            )
+            .expect("seed the bill");
+        }
+
+        let edit = PulledChange {
+            change_id: serde_json::json!(911),
+            branch_id: Some(1),
+            entity_type: "pos_sale".to_string(),
+            entity_id: "invoice-edit-money".to_string(),
+            operation_type: "SALE_EDIT".to_string(),
+            version: Some(2),
+            updated_at: Some("2026-12-18T11:00:00.000Z".to_string()),
+            payload: serde_json::json!({
+                "id": 700,
+                "sale_date": "2026-12-18",
+                "gross_amount": 420.00,
+                "total_amount": 420.00,
+                "items": []
+            }),
+        };
+        let silent = PulledChange {
+            change_id: serde_json::json!(912),
+            branch_id: Some(1),
+            entity_type: "pos_sale".to_string(),
+            entity_id: "invoice-edit-money".to_string(),
+            operation_type: "UPSERT".to_string(),
+            version: Some(3),
+            updated_at: Some("2026-12-18T12:00:00.000Z".to_string()),
+            payload: serde_json::json!({ "id": 700, "invoice_no": "INV-700", "items": [] }),
+        };
+        for change in [&edit, &silent] {
+            let mut conn = Connection::open(&path).expect("open to apply");
+            let tx = conn.transaction().expect("start transaction");
+            apply_change_with_tx(&tx, change).expect("apply the change");
+            tx.commit().expect("commit");
+        }
+
+        let conn = Connection::open(&path).expect("inspect");
+        let (gross, net, invoice_no): (f64, f64, Option<String>) = conn
+            .query_row(
+                "SELECT gross_total, net_total, server_invoice_no FROM local_pos_invoices WHERE id = 'invoice-edit-money'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .expect("read the edited bill");
+        assert_eq!(net, 420.00, "the edit's money reached this device");
+        assert_eq!(gross, 420.00);
+        assert_eq!(invoice_no.as_deref(), Some("INV-700"), "the silent change still landed");
+        drop(conn);
+        let _ = fs::remove_file(&path);
+    }
+
+    /// A bill already stored under its own id is brought back into step at sign-in, which is the
+    /// only thing that can repair the bills stored before this was fixed. One with an operation
+    /// still on its way to the cloud is newer here than there and is left alone.
+    #[test]
+    fn the_signin_cache_corrects_a_held_bills_figures() {
+        let path = std::env::temp_dir().join(format!(
+            "froozerp-sale-align-{}-{}.sqlite3",
+            std::process::id(),
+            unique_local_id("test")
+        ));
+        let _ = fs::remove_file(&path);
+        initialize_at(&path).expect("initialize database");
+        {
+            let conn = Connection::open(&path).expect("open to seed");
+            conn.execute(
+                "INSERT INTO local_pos_invoices (id, offline_invoice_ref, branch_id, device_id, bill_date, bill_datetime, payment_mode, gross_total, net_total, status, sync_status, server_sale_id, entity_version)
+                 VALUES ('invoice-held-1', 'OFF-801', '1', 'device-b', '2026-12-18', '2026-12-18T10:00', 'CASH', 460.00, 450.75, 'COMPLETED', 'synced', '801', 1)",
+                [],
+            )
+            .expect("seed the held bill");
+            conn.execute(
+                "INSERT INTO local_pos_invoices (id, offline_invoice_ref, branch_id, device_id, bill_date, bill_datetime, payment_mode, gross_total, net_total, status, sync_status, server_sale_id, entity_version)
+                 VALUES ('invoice-held-2', 'OFF-802', '1', 'device-b', '2026-12-18', '2026-12-18T10:10', 'CASH', 200.00, 200.00, 'COMPLETED', 'pending', '802', 2)",
+                [],
+            )
+            .expect("seed the bill with work still to push");
+            conn.execute(
+                "INSERT INTO sync_outbox (operation_id, entity_type, entity_id, operation_type, payload, status)
+                 VALUES ('op-802-edit', 'pos_sale', 'invoice-held-2', 'SALE_EDIT', '{}', 'pending')",
+                [],
+            )
+            .expect("seed the pending operation");
+        }
+
+        cache_reference_snapshot_at(
+            &path,
+            &serde_json::json!({
+                "branch_context": { "branch_id": "1", "branch_name": "Main" },
+                "device_identity": { "device_id": "device-b", "device_name": "Counter B" },
+                "products": [],
+                "categories": [],
+                "inventory_lots": [],
+                "customers": [],
+                "sales_history": [
+                    { "id": 801, "sale_date": "2026-12-18", "payment_mode": "CASH", "gross_amount": 460.00, "tax_amount": 17.76, "amount": 468.51 },
+                    { "id": 802, "sale_date": "2026-12-18", "payment_mode": "CASH", "gross_amount": 200.00, "amount": 190.00 }
+                ],
+                "settings_bundle": {}
+            }),
+        )
+        .expect("cache the cloud's list");
+
+        let conn = Connection::open(&path).expect("inspect");
+        let rows: Vec<(String, f64, f64)> = conn
+            .prepare("SELECT id, net_total, tax_total FROM local_pos_invoices ORDER BY id")
+            .unwrap()
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+            .unwrap()
+            .map(|row| row.unwrap())
+            .collect();
+        assert_eq!(
+            rows,
+            vec![
+                ("invoice-held-1".to_string(), 468.51, 17.76),
+                ("invoice-held-2".to_string(), 200.00, 0.0),
+            ],
+            "the held bill takes the cloud's figures; the one with an unpushed edit is left alone, and neither becomes a second row",
+        );
         drop(conn);
         let _ = fs::remove_file(&path);
     }

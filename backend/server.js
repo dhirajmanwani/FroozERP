@@ -13173,6 +13173,36 @@ const rateLimitSyncRequest = (req, res, next) => {
  * a loud error during development is cheaper than a quiet misattribution discovered in a report
  * months later.
  */
+/**
+ * The money keys a counter declares when it pushes a bill, which the cloud does NOT store.
+ *
+ * `buildSalePayload` prices a pushed bill again -- charges from the stored charge types, Mandi Tax
+ * from the shop's own configuration -- and `sales` keeps that figure. Every report, every
+ * statement and the ledger read it. The device's declaration is kept too, in
+ * `sync_pos_sale_staging.payload`, which is where it belongs.
+ *
+ * A `pos_sale` change used to be logged as the device's payload with the saved row spread over it,
+ * and the two name the same money differently (`net_total` against `total_amount`,
+ * `gross_total` against `gross_amount`, and so on), so the device's names survived and the next
+ * counter stored the figure the pusher printed instead of the figure the cloud priced. Its
+ * Dashboard then disagreed with Sales History on the same bills, for ever, with nothing saying so
+ * (seen 2026-12-18: 23 bills, 18,663.77 against 18,646.01). A change published by the cloud
+ * carries the cloud's figures only.
+ */
+const DEVICE_DECLARED_SALE_TOTAL_KEYS = Object.freeze([
+  "net_total",
+  "gross_total",
+  "item_discount_total",
+  "bill_discount_total",
+  "tax_total",
+]);
+
+const withoutDeviceDeclaredTotals = (payload = {}) => {
+  const kept = { ...(payload || {}) };
+  for (const key of DEVICE_DECLARED_SALE_TOTAL_KEYS) delete kept[key];
+  return kept;
+};
+
 const logSyncChange = async (client, {
   branchId,
   operationalLocationId = null,
@@ -14080,7 +14110,7 @@ const processPosSaleFoundationOperation = async (client, operation, context) => 
     entityId: invoiceGlobalId,
     operationType: "UPSERT",
     version: sale.entity_version || row.entity_version || 1,
-    payload: { ...payload, ...sale, invoice_no: invoiceNo, offline_invoice_ref: offlineInvoiceRef },
+    payload: { ...withoutDeviceDeclaredTotals(payload), ...sale, invoice_no: invoiceNo, offline_invoice_ref: offlineInvoiceRef },
   });
   return {
     operation_id: operation.operation_id,
@@ -14412,7 +14442,7 @@ const processPosSaleEditOperation = async (client, operation, context) => {
     entityId: invoiceGlobalId || operation.entity_id,
     operationType: "SALE_EDIT",
     version: updatedSale.entity_version || version,
-    payload: { ...(payload.sale || payload), ...updatedSale, offline_invoice_ref: offlineInvoiceRef },
+    payload: { ...withoutDeviceDeclaredTotals(payload.sale || payload), ...updatedSale, offline_invoice_ref: offlineInvoiceRef },
   });
   return {
     operation_id: operation.operation_id,
@@ -14499,7 +14529,7 @@ const processPosSaleCancelOperation = async (client, operation, context) => {
     entityId: invoiceGlobalId || operation.entity_id,
     operationType: "SALE_CANCEL",
     version: cancelledSale.entity_version || version,
-    payload: { ...(payload.sale || payload), ...cancelledSale, offline_invoice_ref: offlineInvoiceRef },
+    payload: { ...withoutDeviceDeclaredTotals(payload.sale || payload), ...cancelledSale, offline_invoice_ref: offlineInvoiceRef },
   });
   return {
     operation_id: operation.operation_id,
@@ -35851,6 +35881,10 @@ prepareDatabaseForStartup()
  * `app.listen`; requiring it directly is a mistake that harness refuses to let pass silently.
  */
 module.exports = {
+  // Exported so `salesSyncIntegrity.test.js` can see that a change published to the other counters
+  // carries the cloud's own money and not the pushing device's declaration of it.
+  DEVICE_DECLARED_SALE_TOTAL_KEYS,
+  withoutDeviceDeclaredTotals,
   SYNC_ENTITY_TYPES,
   SYNC_OPERATION_TYPES,
   processSyncOperation,
