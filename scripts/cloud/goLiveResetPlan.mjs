@@ -109,6 +109,7 @@ export const KEEP = Object.freeze({
   ledger_account_groups: "chart of accounts groups (assets, liabilities, equity, income, costs)",
   ledger_accounts: "chart of accounts; system accounts are seeded by the migration and must survive a reset",
   accounting_settings: "accounting settings per company (posting on/off, costing method, books start date)",
+  gst_rates: "GST rates per HSN code, and whether a tax professional has confirmed each one",
 
   // Replay guards: what stops a stale counter pushing a test bill back
   sync_processed_operations: "replay guard by operation id: a resent operation is answered 'already processed' instead of being applied again",

@@ -225,6 +225,7 @@ const migrationFiles = [
   "backend/migrations/cloud/045_bank_reconciliation.sql",
   "backend/migrations/cloud/046_period_lock_and_corrections.sql",
   "backend/migrations/cloud/047_fixed_assets.sql",
+  "backend/migrations/cloud/048_gst.sql",
 ];
 
 module.exports = { migrationFiles, deliberatelyNotRun };

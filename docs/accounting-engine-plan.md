@@ -886,6 +886,64 @@ text — the PR #125 rule, met a second time.
 
 ---
 
+## 8g. Phase 7 part 5 — GST, configurable, shipped switched OFF (18 December 2026)
+
+> The owner's specification says, in its own words: **"Validate applicable GST rules with a
+> qualified Indian tax professional before production deployment."** Nothing in this part is a
+> substitute for that, and the code enforces it literally rather than mentioning it: GST cannot be
+> switched on until the owner has recorded that a professional has checked the rates.
+
+Migration **048** adds six accounts — 2500/2510/2520 CGST/SGST/IGST **payable** on sales, and
+1700/1710/1720 CGST/SGST/IGST **paid on purchases**, which the shop can set against what it owes —
+plus `gst_rates` (one row per HSN code and effective date), `products.hsn_code`, and four settings
+columns. `accounting_settings.gst_enabled` has been FALSE since 040 and stays FALSE: **while it is
+FALSE not one figure in this shop's books changes.**
+
+### The two assumptions a CA has to confirm
+
+Written down rather than buried, because they are the thing most likely to be wrong for a
+particular shop:
+
+1. **Prices are GST-INCLUSIVE.** A fruit shop's board says ₹80 a kilo and the customer pays ₹80, so
+   the tax is worked BACK out: `taxable = total / (1 + rate/100)`, and **the bill's total never
+   changes**. That is what makes this safe to switch on over a shop's existing prices.
+   `gst_prices_include_tax` is a setting, so a CA can say otherwise.
+2. **Intra-state unless the bill says otherwise** — CGST and SGST at half the rate each. IGST is
+   carried and used only when a sale is marked inter-state.
+
+### The rules it holds
+
+- **A missing rate stays missing.** A product whose HSN code nobody has set has NO rate, which is
+  not 0%. Most fresh fruit genuinely IS 0%, and the two are identical in a total and entirely
+  different on a return. An unset product is named, counted and listed as a blocker, never quietly
+  taxed at nothing. The screen prints "0%" and "Not set" differently for the same reason.
+- **Taxable value and tax always add back to exactly the total the customer paid.** The taxable
+  value is what is rounded and the tax is the remainder; rounding the tax instead would leave a
+  paisa belonging to nobody, and an entry whose legs do not add to its total is one the balance
+  trigger refuses. An odd paisa between CGST and SGST goes to CGST — which half takes it is
+  arbitrary, that it is never dropped is not.
+- **The tax legs are NOT a change to `saleEntryLines`.** The money legs of a bill are tested and
+  shipped (Phase 3); `saleTaxLines` moves a slice of the SALES credit into the tax accounts and
+  touches nothing else, so with inclusive prices a bill's total, payment legs and cost legs are
+  exactly what they were.
+- **The summary is read from the ledger accounts**, never summed a second time over bills, and
+  `je.status` is not filtered (PR #119): a sale and its reversal cancel exactly.
+- **`netPayable` is named as an indication, not a return.** A real return sets each kind off in an
+  order the law prescribes, which is among the things a CA has to confirm.
+- **A failed read never renders as ₹0.00.** This matters more here than anywhere else in the track:
+  a fruit shop's true answer is very often nothing to pay, so a failure showing nothing to pay would
+  be invisible.
+- **A retired rate is never deleted** — a return already filed was read off it.
+
+Screen: Settings → **GST** (Owner only), logic in `frontend/src/local/gstView.js`.
+
+Two traps, both already in this document and both hit again: a bare `ALTER TABLE products` kills
+every rig that builds only the accounting schema (wrapped in the `DO $do$ ... to_regclass ...` guard
+migration 040 uses), and `appNavigation.test.mjs` rebuilds the Settings page from
+`<ModuleCard eyebrow="…" title="…">` with those two props adjacent, so no prop may come between them.
+
+---
+
 ---
 
 ## 9. Gate status for this PR

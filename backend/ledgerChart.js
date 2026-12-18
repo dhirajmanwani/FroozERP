@@ -59,12 +59,22 @@ const LEDGER_ACCOUNTS = [
   // A negative asset: what has been written off the equipment so far. It sits under the cost on
   // the balance sheet, so both the price paid and what is left of it stay readable.
   { code: "1650", system_key: "ACCUMULATED_DEPRECIATION", name: "Less: Written Off So Far", group_code: "ASSETS" },
+  // GST paid on purchases, which the shop can set against what it owes on sales. Three accounts,
+  // because a return reports each kind separately and a single figure cannot be split back out.
+  { code: "1700", system_key: "CGST_INPUT", name: "CGST Paid on Purchases", group_code: "ASSETS" },
+  { code: "1710", system_key: "SGST_INPUT", name: "SGST Paid on Purchases", group_code: "ASSETS" },
+  { code: "1720", system_key: "IGST_INPUT", name: "IGST Paid on Purchases", group_code: "ASSETS" },
 
   // Liabilities
   { code: "2100", system_key: "SUPPLIER_PAYABLE", name: "Supplier Payables", group_code: "LIABILITIES" },
   { code: "2200", system_key: "OUTSTANDING_EXPENSES", name: "Outstanding Expenses", group_code: "LIABILITIES" },
   { code: "2300", system_key: "LOANS_PAYABLE", name: "Loans Payable", group_code: "LIABILITIES" },
   { code: "2400", system_key: "CUSTOMER_ADVANCES", name: "Customer Advances", group_code: "LIABILITIES" },
+  // GST owed on sales. Nothing posts here until the owner switches GST on, which the screen will
+  // not let them do until a tax professional has been recorded as having checked the rates.
+  { code: "2500", system_key: "CGST_PAYABLE", name: "CGST Payable", group_code: "LIABILITIES" },
+  { code: "2510", system_key: "SGST_PAYABLE", name: "SGST Payable", group_code: "LIABILITIES" },
+  { code: "2520", system_key: "IGST_PAYABLE", name: "IGST Payable", group_code: "LIABILITIES" },
 
   // Equity. The shop started from nothing on the owner's own account -- "shuruat 0 se kri thi,
   // logo ne credit pr maal diya tha" -- so these open at zero and are not seeded with a figure.

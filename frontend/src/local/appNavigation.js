@@ -329,6 +329,7 @@ const modules = [
       { group: "business", id: "settings/delivery", label: "Delivery", eyebrow: "Delivery Settings", keywords: ["rapido", "uber", "rider", "pickup", "areas", "delivery charge", "whatsapp template", "late"] },
       { group: "business", id: "settings/supplier-rebate", label: "Payment-Speed Rebate Slabs", eyebrow: "Supplier Rebate Settings", keywords: ["rebate", "early payment", "discount days", "slab"] },
       { ownerOnly: true, group: "business", id: "settings/double-entry-books", label: "Double-Entry Books", eyebrow: "Accounting Settings", keywords: ["accounting", "books", "ledger", "journal", "double entry", "posting", "hisaab", "khata"] },
+      { ownerOnly: true, group: "business", id: "settings/gst", label: "GST", eyebrow: "Accounting Settings", keywords: ["tax", "cgst", "sgst", "igst", "hsn", "return", "input credit", "nil rated", "tax rate"] },
       { group: "business", id: "settings/sale-rate-suggestions", label: "Sale Rate Suggestions", eyebrow: "Sale Rate Settings", keywords: ["margin", "rounding", "suggested rate"] },
       { group: "people", id: "settings/permission-matrix", label: "Permission Matrix", eyebrow: "Role Management", keywords: ["roles", "access", "permissions", "cashier", "admin"] },
       { group: "people", id: "settings/users", label: "Users", eyebrow: "User Management", keywords: ["staff", "add user", "reset password", "deactivate", "user administration"] },
