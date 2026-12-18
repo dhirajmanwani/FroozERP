@@ -109,6 +109,7 @@ export const KEEP = Object.freeze({
   ledger_account_groups: "chart of accounts groups (assets, liabilities, equity, income, costs)",
   ledger_accounts: "chart of accounts; system accounts are seeded by the migration and must survive a reset",
   accounting_settings: "accounting settings per company (posting on/off, costing method, books start date)",
+  gst_rates: "GST rates per HSN code, and whether a tax professional has confirmed each one",
 
   // Replay guards: what stops a stale counter pushing a test bill back
   sync_processed_operations: "replay guard by operation id: a resent operation is answered 'already processed' instead of being applied again",
@@ -160,6 +161,12 @@ export const CLEAR = Object.freeze({
   accounting_periods: "accounting months; recreated on the first posting of a month",
   ledger_backfill_batches: "records of replays of old documents into the ledger",
   cash_sessions: "cash days: what the drawer opened with, what was counted, and the difference",
+  payment_settlements: "UPI and card settlements: what the gateway paid into the bank and what it kept",
+  bank_reconciliations: "bank statement agreements: what the bank said against what the books said",
+  bank_statement_marks: "which ledger lines have appeared on a bank statement",
+  journal_corrections: "requests to correct a posted ledger entry, and what was decided",
+  fixed_assets: "the shop's own equipment: a juicer, a chiller, the fittings",
+  depreciation_charges: "what has been written off each piece of equipment, month by month",
   financial_audit_log: "who changed what in the books, for test entries",
   payment_allocations: "v3 payment allocations",
   expenses: "expenses",

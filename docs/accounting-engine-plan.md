@@ -716,6 +716,236 @@ genuinely be empty.
 
 ---
 
+## 8c. Phase 7 part 2 — UPI and card money reaching the bank (18 December 2026)
+
+A UPI or card bill does not put money in the bank that day: the gateway holds it, keeps its charge
+and pays the rest in a day or two. The books have said so since migration 040 — a UPI bill debits
+**1120 UPI Receivable (not yet settled)**, a card bill **1125** — but nothing ever took money OUT of
+those accounts, so they could only grow. Six months on, the balance sheet would have shown lakhs
+"not yet settled" for money that reached the bank long ago.
+
+Migration **044** adds `payment_settlements`: one row per settlement, with what the gateway
+deposited, what it kept and which clearing account it empties. The posting is three legs — bank up
+by the net, the charge to **6500 Payment Gateway Charges**, the clearing account down by the
+**gross**. Posting only the deposit would leave the charge invisible (it would look as if the shop
+simply sold less) and leave the clearing account holding money that has already arrived.
+
+- **What is still to come is the clearing account's own balance**, read from the ledger. A second
+  sum over `sale_payments` would drift from it the first time a bill was edited.
+- **The net is never taken from the request.** The deposit and the charge are the two facts a person
+  has; `net = gross − charges` is arithmetic, and arithmetic that arrives in a request body is
+  arithmetic nobody checked.
+- **Settling more than the account is holding warns, and is not refused.** The gateway can settle a
+  bill that was entered late, and the books can be a day behind the bank. What it must not do is
+  pass silently: too much pushes a clearing account negative, which on the balance sheet reads as
+  the shop owing the gateway money. The same check runs on the server and in the screen.
+- A cancelled settlement is reversed, never deleted, and the money goes back to "not yet settled".
+
+Both halves live on one screen, **Cash & Bank** (Alt+G): a person asking "is the money where the
+books say it is" does not care whether it is in the drawer or still with the gateway.
+
+## 8d. Phase 7 part 2b — matching the bank statement (18 December 2026)
+
+Parts 1 and 2 answer where the shop's money is: in the drawer, or still with the gateway. The third
+place it sits is the bank itself, and the books can say what that balance ought to be without ever
+being able to say what it *is*. Only the statement says that.
+
+Migration **045** adds two tables. `bank_statement_marks` is a tick beside one journal LINE — one
+row per `journal_entry_lines.id`, because a voucher can touch the bank once and the cash drawer
+twice, and only the bank leg appears on a statement. `bank_reconciliations` stores what a statement
+said on a date, together with the four figures as they stood when it was checked, and whether it was
+agreed.
+
+The arithmetic the module exists to get right:
+
+```
+books balance  -  what has not cleared   =  what the bank should be showing
+that figure    -  the statement balance  =  the difference that needs explaining
+```
+
+- **Nothing here posts a journal entry.** A bank charge found on the statement is entered as an
+  expense, by the person, on the screen that already does that. Ticking a line changes no figure in
+  any statement; it is a mark beside the line, and nothing more.
+- **A statement balance nobody has typed is NULL, never zero.** "Not told yet" and "agrees to the
+  paisa" are different answers, and a screen that let one read as the other would report a check
+  that was never performed. The card shows four states: could not be read, loading, no statement
+  balance yet, and checked.
+- **A difference is never rounded away or softened.** It is the whole reason the screen exists, and
+  it is named with its figure and its direction.
+- **Agreeing a statement is offered only when the difference is actually nothing.** An agreed date
+  with a difference standing would be a record of a check that failed.
+- `je.status` is not filtered on the line list, for the PR #119 reason: a reversal pair nets to
+  nothing, and leaving the reversed original out would leave its reversal standing alone and take
+  the money off twice. A correction shows on the statement screen as the two lines it is.
+- Reading is on the reports permission; ticking and agreeing are Owner/Admin on the existing
+  `contra_entries` key, like every other bank movement.
+
+The card is the third on **Cash & Bank**: drawer, gateway, bank.
+
+---
+
+## 8e. Phase 7 part 3 — closing a month, and correcting what is inside one (18 December 2026)
+
+The engine has refused to post into a month that is not OPEN since migration 040. What never
+existed is any way to close one. Migration **046** adds the trail (who closed, who locked, who
+reopened and why, and how many times) and `journal_corrections`, which is the workflow of spec
+section 31.
+
+Three states, as 040 defines them: **OPEN** accepts postings, **CLOSED** is the month the owner has
+signed off, **LOCKED** is CLOSED that no route moves back.
+
+### Closing
+
+- **A month is closed only when its books hold together.** The month's own debits and credits are
+  read first and an out-of-balance month is refused, saying by how much. Closing a month whose
+  entries do not balance would record a sign-off on figures nobody checked.
+- **Months close oldest first.** Closing November while October is still open signs off a figure
+  that can still move underneath it. The refusal names the month in the way.
+- **Reopening needs a reason, and is counted.** `reopen_count` exists because a month reopened
+  three times is a month whose figures an owner should distrust, and nothing else on the screen
+  would say so.
+- **Locking is a second step, never part of closing.** Closing is the monthly habit; locking is the
+  decision that a year is finished. A habit that quietly made things permanent would be a trap, so
+  the screen says in plain words that nobody reopens a locked month.
+- Every one of these writes a `financial_audit_log` row.
+
+### Correcting (spec section 31)
+
+A posted entry is never edited and never deleted, so correcting one means posting its opposite —
+which `reverseJournalEntry` has always been able to do. What was missing is the asking.
+
+- **A request changes no figure.** Anyone who may read the books may ask; only the Owner decides.
+  That is why the request route carries the `reports` key and the decision route `getOwnerUser`.
+- **Approval posts the reversal through the engine's one door**, dated today, so the original is
+  marked REVERSED, the pair is linked both ways, and the correction lands in a month that is open.
+  The closed month it came from is never restated. A test asserts the original's lines are byte for
+  byte what they were.
+- **One open request per entry**, enforced by a partial unique index. Two people each getting their
+  own reversal of the same bill would take the money off twice.
+- **A refusal is kept**, with its reason: an owner saying no is as much a part of the record as
+  allowing it.
+
+Screen: **Month Closing** (Alt+M), logic in `frontend/src/local/periodCloseView.js`.
+
+A note on what the test rig can and cannot prove: the balance trigger is on `journal_entries`, not
+on its lines, so an unbalanced month cannot be created by posting — only by editing a line on its
+own, which is what a half-written row from an older release looks like, and which is what the test
+does. The guard is therefore belt-and-braces, and is kept for exactly that reason.
+
+---
+
+## 8f. Phase 7 part 4 — the shop's own equipment (18 December 2026)
+
+A juicer, a chiller, a weighing scale and the shop fittings are not stock and not an expense. Before
+this the books had no honest place to put one: entered as an expense, buying a chiller wipes out a
+month's profit for a thing the shop still owns; entered nowhere, the balance sheet is smaller than
+the shop.
+
+Migration **047** adds five accounts and two tables:
+
+```
+1600 FIXED_ASSETS                what the equipment cost
+1650 ACCUMULATED_DEPRECIATION    what has been written off it (a negative asset)
+6800 DEPRECIATION_EXPENSE        this month's share
+4500 ASSET_SALE_GAIN / 6900 ASSET_SALE_LOSS
+```
+
+`fixed_assets` is one row per thing owned; `depreciation_charges` is one row per asset per month.
+
+- **Depreciation never touches FIXED_ASSETS itself.** The cost stays on the balance sheet beside
+  what has been written off it, so years later both the price paid and what is left of it are still
+  readable. That is the whole reason ACCUMULATED_DEPRECIATION exists as its own account.
+- **Nothing is written off below what the owner said it will still be worth**, and the LAST
+  scheduled month takes whatever is left. 9,000 over 7 months is 1,285.714…, which rounds to
+  1,285.71 and leaves 3 paise after seven charges; charging the even figure every month would need
+  an eighth month for those 3 paise, and a "₹0.03" line on a P&L is a line somebody has to come and
+  ask about.
+- **A month already charged is never charged twice.** The unique index on
+  `(asset_id, period_code)` is what makes that true; the module only reports it politely, as a
+  replay rather than a failure, which is the right answer to a run pressed twice.
+- **What has been written off ONE asset is read from `depreciation_charges`, never from the control
+  account.** `journal_entry_lines` carries no asset column and never has, so the account holds every
+  asset's together. The two must agree to the paisa, and a test computes both and compares them.
+- **Selling names the gain or the loss.** Four legs: the written-off half off, the money in, the
+  cost off, and whatever is left over is a gain or a loss against the asset's BOOK value — not
+  against what it cost. Posting only the money received would leave the cost and its written-off
+  half on the balance sheet for a thing that has gone.
+- **Scrapping for nothing is a real answer; saying nothing is not.** A blank disposal amount is
+  refused with "enter 0 if it was scrapped", never read as zero.
+- **A cancel is refused once anything has been written off**, because those months have been read
+  on a P&L and may be signed off. The way back is a correction (§31), not a cancellation.
+- **The preview names what it will skip and why** — bought after this month, already charged, fully
+  written off, sold, cancelled — because a person looking for their chiller needs to be told why it
+  is not on the list.
+
+Screen: **Equipment** (Alt+K), logic in `frontend/src/local/fixedAssetView.js`.
+
+One trap worth recording again: `RETURNING *` on a table with a DATE column hands the posting engine
+a JS `Date`, which it refuses. Every read here goes through a column list that casts the dates to
+text — the PR #125 rule, met a second time.
+
+---
+
+## 8g. Phase 7 part 5 — GST, configurable, shipped switched OFF (18 December 2026)
+
+> The owner's specification says, in its own words: **"Validate applicable GST rules with a
+> qualified Indian tax professional before production deployment."** Nothing in this part is a
+> substitute for that, and the code enforces it literally rather than mentioning it: GST cannot be
+> switched on until the owner has recorded that a professional has checked the rates.
+
+Migration **048** adds six accounts — 2500/2510/2520 CGST/SGST/IGST **payable** on sales, and
+1700/1710/1720 CGST/SGST/IGST **paid on purchases**, which the shop can set against what it owes —
+plus `gst_rates` (one row per HSN code and effective date), `products.hsn_code`, and four settings
+columns. `accounting_settings.gst_enabled` has been FALSE since 040 and stays FALSE: **while it is
+FALSE not one figure in this shop's books changes.**
+
+### The two assumptions a CA has to confirm
+
+Written down rather than buried, because they are the thing most likely to be wrong for a
+particular shop:
+
+1. **Prices are GST-INCLUSIVE.** A fruit shop's board says ₹80 a kilo and the customer pays ₹80, so
+   the tax is worked BACK out: `taxable = total / (1 + rate/100)`, and **the bill's total never
+   changes**. That is what makes this safe to switch on over a shop's existing prices.
+   `gst_prices_include_tax` is a setting, so a CA can say otherwise.
+2. **Intra-state unless the bill says otherwise** — CGST and SGST at half the rate each. IGST is
+   carried and used only when a sale is marked inter-state.
+
+### The rules it holds
+
+- **A missing rate stays missing.** A product whose HSN code nobody has set has NO rate, which is
+  not 0%. Most fresh fruit genuinely IS 0%, and the two are identical in a total and entirely
+  different on a return. An unset product is named, counted and listed as a blocker, never quietly
+  taxed at nothing. The screen prints "0%" and "Not set" differently for the same reason.
+- **Taxable value and tax always add back to exactly the total the customer paid.** The taxable
+  value is what is rounded and the tax is the remainder; rounding the tax instead would leave a
+  paisa belonging to nobody, and an entry whose legs do not add to its total is one the balance
+  trigger refuses. An odd paisa between CGST and SGST goes to CGST — which half takes it is
+  arbitrary, that it is never dropped is not.
+- **The tax legs are NOT a change to `saleEntryLines`.** The money legs of a bill are tested and
+  shipped (Phase 3); `saleTaxLines` moves a slice of the SALES credit into the tax accounts and
+  touches nothing else, so with inclusive prices a bill's total, payment legs and cost legs are
+  exactly what they were.
+- **The summary is read from the ledger accounts**, never summed a second time over bills, and
+  `je.status` is not filtered (PR #119): a sale and its reversal cancel exactly.
+- **`netPayable` is named as an indication, not a return.** A real return sets each kind off in an
+  order the law prescribes, which is among the things a CA has to confirm.
+- **A failed read never renders as ₹0.00.** This matters more here than anywhere else in the track:
+  a fruit shop's true answer is very often nothing to pay, so a failure showing nothing to pay would
+  be invisible.
+- **A retired rate is never deleted** — a return already filed was read off it.
+
+Screen: Settings → **GST** (Owner only), logic in `frontend/src/local/gstView.js`.
+
+Two traps, both already in this document and both hit again: a bare `ALTER TABLE products` kills
+every rig that builds only the accounting schema (wrapped in the `DO $do$ ... to_regclass ...` guard
+migration 040 uses), and `appNavigation.test.mjs` rebuilds the Settings page from
+`<ModuleCard eyebrow="…" title="…">` with those two props adjacent, so no prop may come between them.
+
+---
+
+---
+
 ## 9. Gate status for this PR
 
 Documentation only — no source file, schema, migration or test changed, so lint, build,

@@ -276,6 +276,11 @@ import { findDuplicateProductName, isSameProduct, isServerProductId, productGlob
 import { expenseRecordStatus, expenseTotalExcludingCancelled } from "./local/expenses";
 import { capitalDraftRefusal, capitalEntryAllowsInterest, capitalEntryPayload, capitalEntryTypeChoices, capitalEntryTypeLabel, capitalPartyLabel, capitalPositionTiles, isCapitalEntryCancelled } from "./local/capitalEntries";
 import { CASH_DAY_STATE, CASH_DENOMINATIONS, cashDayHeadline, cashDayState, closeBlockedReason, countOutcome, denominationTotal, registerRows, registerSummary } from "./local/cashDrawerView";
+import { SETTLEMENT_MODE_LABELS, overPendingWarning, pendingTiles, settlementDraftRefusal, settlementNet, settlementRows } from "./local/settlementView";
+import { bankLineRows, reconciliationHeadline, reconciliationRows, reconciliationTiles, saveRefusal as bankSaveRefusal } from "./local/bankReconciliationView";
+import { closeBlockedReason as periodCloseBlockedReason, closeConsequence, correctionRequestRefusal, correctionRows, lockConsequence, periodRows, periodsHeadline, reopenRefusal } from "./local/periodCloseView";
+import { ASSET_PAYMENT_MODES, assetDraftRefusal, assetHeadline, assetRows, assetTiles, chargeRows, depreciationPreviewRows, disposalOutcome, disposalRefusal, monthlyShare } from "./local/fixedAssetView";
+import { GST_STATE, blockerList, gstHeadline, gstState, rateDraftRefusal, rateRows, summaryRows, summaryTiles, switchAvailability, switchConsequence } from "./local/gstView";
 import { MISSING_VALUE, PRODUCT_STATUS_FILTERS, PRODUCT_UNITS, filterProductMasterList, formatOptionalCount, formatOptionalMoney, formatOptionalQuantity, isActiveRecord, isLowStock, lotListEmptyMessage, lotPanelMatchesEdit, matchesProductCode, pickQuantity, pickRate, codeListPages, productCategoryLabel, productCode, productCodeListText, productCountSummary, productListEmptyMessage, unitDisplayName } from "./local/productMaster";
 import { DEFAULT_BRAND_IDENTITY, checkBrandLogo, createBrandIdentityStore, hasUnusableLogo, resolveBrandIdentity, shrinkBrandLogo } from "./local/brandIdentity";
 import { posTabFor, posTabsFor, posTileBadge, readPosTab, writePosTab } from "./local/posSections";
@@ -1371,6 +1376,8 @@ const icons = {
   "all-shops": "layers",
   capital: "rupee",
   "cash-drawer": "wallet",
+  "period-close": "calendar",
+  "fixed-assets": "layers",
   frost: "message",
 };
 
@@ -1396,7 +1403,12 @@ const navigationItems = [
   ["capital", "Capital & Loans"],
   // Beside the money screens: the one question the books could never answer on their own -- what
   // was actually in the drawer when somebody counted it (18 Dec 2026).
-  ["cash-drawer", "Cash Drawer"],
+  ["cash-drawer", "Cash & Bank"],
+  // The month the books are signed off in, and the only way something inside a signed-off month
+  // still gets corrected (18 Dec 2026). Owner's screen, opened once a month.
+  ["period-close", "Month Closing"],
+  // What the shop owns that is not stock: a juicer, a chiller, the fittings (18 Dec 2026).
+  ["fixed-assets", "Equipment"],
   ["distribution", "Stock Distribution"],
   ["reports", "Reports"],
   ["all-shops", "All Shops"],
@@ -1405,7 +1417,7 @@ const navigationItems = [
 ];
 
 const offlineLocalDataViews = new Set(["dashboard", "products", "sales", "reports", "settings", "orders"]);
-const offlineBackendRequiredViews = new Set(["purchase", "pending-bills", "accounts", "returns", "waste", "discounts", "combos", "frooz-pack", "sale-rates", "expenses", "capital", "cash-drawer", "all-shops"]);
+const offlineBackendRequiredViews = new Set(["purchase", "pending-bills", "accounts", "returns", "waste", "discounts", "combos", "frooz-pack", "sale-rates", "expenses", "capital", "cash-drawer", "period-close", "fixed-assets", "all-shops"]);
 
 const getErrorMessage = (error, fallback) =>
   plainServerMessage(error.response?.data?.message) || fallback;
@@ -2380,6 +2392,7 @@ function Icon({ name, size = 18 }) {
     receipt: <><path d="M5 3v18l3-2 4 2 4-2 3 2V3l-3 2-4-2-4 2Z" /><path d="M9 9h6M9 13h6" /></>,
     history: <><path d="M3 12a9 9 0 1 0 3-6.7" /><path d="M3 3v6h6M12 7v5l3 2" /></>,
     wallet: <><path d="M4 5h16v14H4a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2Z" /><path d="M16 12h4M16 12h.01" /></>,
+    calendar: <><rect height="16" rx="2" width="18" x="3" y="5" /><path d="M3 10h18M8 3v4M16 3v4" /><path d="m9 15 2 2 4-4" /></>,
     users: <><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2" /><circle cx="9" cy="7" r="4" /><path d="M22 21v-2a4 4 0 0 0-3-3.9M16 3.1a4 4 0 0 1 0 7.8" /></>,
     chart: <><path d="M3 3v18h18" /><path d="m7 16 4-5 4 3 5-7" /></>,
     settings: <><circle cx="12" cy="12" r="3" /><path d="M19.4 15a1.8 1.8 0 0 0 .4 2l.1.1-2.8 2.8-.1-.1a1.8 1.8 0 0 0-2-.4 1.8 1.8 0 0 0-1 1.6v.2h-4V21a1.8 1.8 0 0 0-1-1.6 1.8 1.8 0 0 0-2 .4l-.1.1-2.8-2.8.1-.1a1.8 1.8 0 0 0 .4-2A1.8 1.8 0 0 0 3 14H2.8v-4H3a1.8 1.8 0 0 0 1.6-1 1.8 1.8 0 0 0-.4-2l-.1-.1 2.8-2.8.1.1a1.8 1.8 0 0 0 2 .4A1.8 1.8 0 0 0 10 3v-.2h4V3a1.8 1.8 0 0 0 1 1.6 1.8 1.8 0 0 0 2-.4l.1-.1 2.8 2.8-.1.1a1.8 1.8 0 0 0-.4 2A1.8 1.8 0 0 0 21 10h.2v4H21a1.8 1.8 0 0 0-1.6 1Z" /></>,
@@ -2888,6 +2901,15 @@ function App() {
   // one request (GET /cash-sessions).
   const [cashDay, setCashDay] = useState(null);
   const [cashDayLoad, setCashDayLoad] = useState({ status: "idle", message: "" });
+  // UPI and card money the bank has not shown yet, read from the clearing accounts themselves.
+  const [settlements, setSettlements] = useState(null);
+  const [settlementsLoad, setSettlementsLoad] = useState({ status: "idle", message: "" });
+  const [bankRecon, setBankRecon] = useState(null);
+  const [bankReconLoad, setBankReconLoad] = useState({ status: "idle", message: "" });
+  const [accountingPeriods, setAccountingPeriods] = useState(null);
+  const [accountingPeriodsLoad, setAccountingPeriodsLoad] = useState({ status: "idle", message: "" });
+  const [shopAssets, setShopAssets] = useState(null);
+  const [shopAssetsLoad, setShopAssetsLoad] = useState({ status: "idle", message: "" });
   // Pending Bills reads the purchases list; a failed read must not look like "nothing pending".
   const [purchasesLoad, setPurchasesLoad] = useState({ status: "idle", message: "" });
   // Kept as one object rather than three pieces of state so the view can never render a stale
@@ -8549,6 +8571,72 @@ function App() {
     }
   };
 
+  const loadSettlements = async () => {
+    try {
+      setSettlementsLoad({ status: "loading", message: "" });
+      const response = await axios.get(`${API_URL}/payment-settlements`, createOperationalReadConfig(user));
+      setSettlements(response.data || null);
+      setSettlementsLoad({ status: "ready", message: "" });
+    } catch (error) {
+      // Cleared, not kept: a stale "still to come" figure would be read as today's.
+      setSettlements(null);
+      setSettlementsLoad({ status: "failed", message: getErrorMessage(error, "The UPI and card settlements could not be read.") });
+      throw error;
+    }
+  };
+
+  const loadBankReconciliation = async (asAt = null) => {
+    try {
+      setBankReconLoad({ status: "loading", message: "" });
+      const config = createOperationalReadConfig(user);
+      const response = await axios.get(`${API_URL}/reports/bank-reconciliation`, {
+        ...config,
+        params: { ...(config.params || {}), ...(asAt ? { as_at: asAt } : {}) },
+      });
+      setBankRecon(response.data || null);
+      setBankReconLoad({ status: "ready", message: "" });
+    } catch (error) {
+      // Cleared, not kept: a stale bank figure read as today's is exactly the mistake this
+      // screen exists to catch.
+      setBankRecon(null);
+      setBankReconLoad({ status: "failed", message: getErrorMessage(error, "The bank reconciliation could not be read.") });
+      throw error;
+    }
+  };
+
+  const loadAccountingPeriods = async () => {
+    try {
+      setAccountingPeriodsLoad({ status: "loading", message: "" });
+      const response = await axios.get(`${API_URL}/accounting/periods`, createOperationalReadConfig(user));
+      setAccountingPeriods(response.data || null);
+      setAccountingPeriodsLoad({ status: "ready", message: "" });
+    } catch (error) {
+      // Cleared, not kept: a screen showing stale months would offer to close one that has moved.
+      setAccountingPeriods(null);
+      setAccountingPeriodsLoad({ status: "failed", message: getErrorMessage(error, "The accounting months could not be read.") });
+      throw error;
+    }
+  };
+
+  const loadFixedAssets = async (period = null) => {
+    try {
+      setShopAssetsLoad({ status: "loading", message: "" });
+      const config = createOperationalReadConfig(user);
+      const response = await axios.get(`${API_URL}/fixed-assets`, {
+        ...config,
+        params: { ...(config.params || {}), ...(period ? { period } : {}) },
+      });
+      setShopAssets(response.data || null);
+      setShopAssetsLoad({ status: "ready", message: "" });
+    } catch (error) {
+      // Cleared, not kept: a stale "worth now" figure read as today's is the mistake this screen
+      // exists to prevent.
+      setShopAssets(null);
+      setShopAssetsLoad({ status: "failed", message: getErrorMessage(error, "The equipment could not be read.") });
+      throw error;
+    }
+  };
+
   const getDashboardParams = (range = dashboardRange, customRange = dashboardCustomRange) => {
     const userParam = { user_id: user?.id };
     if (range === "custom") {
@@ -10970,7 +11058,12 @@ function App() {
       if (view === "returns") await loadSaleReturns();
       if (view === "waste") await loadWasteEntries();
       if (view === "capital") await loadCapitalEntries();
-      if (view === "cash-drawer") await loadCashDay();
+      if (view === "cash-drawer") {
+        // Both halves of the screen, and one failing does not stop the other being shown.
+        await Promise.allSettled([loadCashDay(), loadSettlements(), loadBankReconciliation()]);
+      }
+      if (view === "period-close") await loadAccountingPeriods();
+      if (view === "fixed-assets") await loadFixedAssets();
       // The board is a cloud read; it used to load only the first time the screen opened, so a
       // consignment sent since then never appeared. This path is never reached in Local Only.
       if (view === "distribution" && distributionState.loadState !== "idle") await loadDistribution();
@@ -13024,7 +13117,37 @@ function App() {
               onReload={async () => {
                 await loadCashDay();
               }}
+              onReloadSettlements={async () => {
+                await loadSettlements();
+              }}
+              bankRecon={bankRecon}
+              bankReconLoad={bankReconLoad}
+              onReloadBankRecon={loadBankReconciliation}
               payload={cashDay}
+              settlements={settlements}
+              settlementsLoad={settlementsLoad}
+              user={user}
+            />
+          )}
+
+          {activeView === "fixed-assets" && (
+            <FixedAssetsModule
+              loadState={shopAssetsLoad}
+              onReload={async () => {
+                await loadFixedAssets();
+              }}
+              payload={shopAssets}
+              user={user}
+            />
+          )}
+
+          {activeView === "period-close" && (
+            <PeriodCloseModule
+              loadState={accountingPeriodsLoad}
+              onReload={async () => {
+                await loadAccountingPeriods();
+              }}
+              payload={accountingPeriods}
               user={user}
             />
           )}
@@ -24671,6 +24794,421 @@ function WasteManagementModule({ entries, inventory, loadState = { status: "idle
  * nobody can see is a correction nobody trusts.
  */
 /*
+ * UPI and card money arriving in the bank (Phase 7, 18 Dec 2026).
+ *
+ * Sits beside the drawer count on the same screen, because both answer one question: is the money
+ * the shop took actually where the books say it is. What is still to come is the clearing accounts'
+ * own balance; the two facts asked of a person are the gateway's deposit and its charge.
+ */
+function SettlementsCard({ payload = null, loadState = { status: "idle", message: "" }, onReload, user }) {
+  const emptyDraft = () => ({
+    settlement_mode: "UPI",
+    gross_amount: "",
+    charges_amount: "",
+    settlement_date: toDateKey(new Date()),
+    bank_reference: "",
+    remarks: "",
+  });
+  const [draft, setDraft] = useState(emptyDraft);
+  const [notice, showNotice, clearNotice] = useSaveNotice();
+  const [cancelId, setCancelId] = useState(null);
+  const [cancelReason, setCancelReason] = useState("");
+  const [cancelBusy, setCancelBusy] = useState(false);
+  const [saving, runSave] = useSaveInFlight();
+
+  const loadFailed = loadState.status === "failed";
+  const tiles = pendingTiles(payload, { status: loadState.status });
+  const refusal = settlementDraftRefusal(draft);
+  const net = settlementNet(draft);
+  const warning = overPendingWarning({ payload, draft });
+  const rows = settlementRows(payload?.register);
+  const totals = payload?.totals || null;
+  // Owner and Admin, which is what the server checks (`contra_entries`): this is a bank movement.
+  const mayRecord = ["Owner", "Admin"].includes(String(user?.role || ""));
+
+  const saveSettlement = () => runSave(async () => {
+    clearNotice();
+    if (refusal.message) {
+      showNotice(errorNotice(refusal.message, refusal.field));
+      focusField(refusal.field, { scroll: false });
+      return;
+    }
+    try {
+      const write = createOperationalWrite(user, {
+        settlement_mode: draft.settlement_mode,
+        gross_amount: Number(draft.gross_amount),
+        charges_amount: draft.charges_amount === "" ? 0 : Number(draft.charges_amount),
+        settlement_date: draft.settlement_date,
+        bank_reference: draft.bank_reference || null,
+        remarks: draft.remarks || null,
+        branch_id: user.branch_id,
+      });
+      await axios.post(`${API_URL}/api/v3/payment-settlements`, write.body, write.config);
+      setDraft(emptyDraft());
+      const refresh = await onReload().then(() => "", (error) => getErrorMessage(error, "the register did not refresh"));
+      const saved = `${SETTLEMENT_MODE_LABELS[draft.settlement_mode] || draft.settlement_mode} settlement of ${currency.format(Number(draft.gross_amount || 0))} recorded.`;
+      showNotice(refresh ? warningNotice(`${saved} But ${refresh}; press Refresh.`) : successNotice(saved));
+    } catch (error) {
+      showNotice(errorNotice(getErrorMessage(error, "The settlement could not be saved. Nothing was recorded; try again.")));
+    }
+  });
+
+  const confirmCancel = async (row) => {
+    const reason = String(cancelReason || "").trim();
+    if (!reason) {
+      showNotice(errorNotice("Say why this settlement is being cancelled."));
+      return;
+    }
+    setCancelBusy(true);
+    try {
+      const write = createOperationalWrite(user, { reason });
+      await axios.post(`${API_URL}/api/v3/payment-settlements/${row.id}/cancel`, write.body, write.config);
+      setCancelId(null);
+      setCancelReason("");
+      await onReload().catch(() => null);
+      showNotice(successNotice("Settlement cancelled. That money is back in 'not yet settled'."));
+    } catch (error) {
+      showNotice(errorNotice(getErrorMessage(error, "The settlement could not be cancelled. Nothing changed.")));
+    } finally {
+      setCancelBusy(false);
+    }
+  };
+
+  return (
+    <>
+      <ModuleCard
+        actions={<button className="secondary-button" onClick={() => onReload().catch(() => null)} type="button"><Icon name="refresh" size={15} />Refresh</button>}
+        eyebrow="UPI & card money"
+        id="settlement-form"
+        onChange={clearNotice}
+        subtitle="A UPI or card bill does not put money in the bank that day: the gateway holds it, keeps its charge and pays the rest in a day or two. Record the deposit here and the waiting money clears."
+        title="Money still to come"
+      >
+        {loadFailed && (
+          <div className="error-banner" role="alert">
+            {loadState.message || "The settlements could not be read."}{" "}
+            <button className="secondary-button" onClick={() => onReload().catch(() => null)} type="button">Try again</button>
+          </div>
+        )}
+        <div className="purchase-summary-grid supplier-payment-preview">
+          {tiles.map((tile) => (
+            <SummaryMetric
+              featured={tile.mode === "UPI"}
+              key={tile.mode}
+              label={tile.label}
+              value={tile.unknown ? tile.text : currency.format(tile.amount)}
+            />
+          ))}
+        </div>
+        {tiles.some((tile) => !tile.unknown && tile.oldestDate) && (
+          <small className="form-note">
+            {tiles.filter((tile) => !tile.unknown && tile.oldestDate && tile.amount > 0)
+              .map((tile) => `${tile.label.replace(" still to come", "")}: waiting since ${tile.oldestDate}`)
+              .join(" · ")}
+          </small>
+        )}
+
+        {mayRecord && (
+          <>
+            <div className="form-grid supplier-form-grid">
+              <Field label={<RequiredLabel>What kind of money</RequiredLabel>}>
+                <select id="settlement-mode" onChange={(event) => setDraft({ ...draft, settlement_mode: event.target.value })} value={draft.settlement_mode}>
+                  {Object.entries(SETTLEMENT_MODE_LABELS).map(([value, label]) => <option key={value} value={value}>{label}</option>)}
+                </select>
+              </Field>
+              <Field label={<RequiredLabel>What the gateway settled (₹)</RequiredLabel>}>
+                <input id="settlement-gross" min="0" onChange={(event) => setDraft({ ...draft, gross_amount: event.target.value })} step="0.01" type="number" value={draft.gross_amount} />
+              </Field>
+              <Field label="What the gateway kept (₹)">
+                <input id="settlement-charges" min="0" onChange={(event) => setDraft({ ...draft, charges_amount: event.target.value })} step="0.01" type="number" value={draft.charges_amount} />
+                <small className="form-note">Its charge. Left blank it is nothing, which is normal for most UPI money.</small>
+              </Field>
+              <Field label="Reached the bank on">
+                <input onChange={(event) => setDraft({ ...draft, settlement_date: event.target.value })} type="date" value={draft.settlement_date} />
+              </Field>
+              <Field label="Bank reference">
+                <input onChange={(event) => setDraft({ ...draft, bank_reference: event.target.value })} placeholder="What the statement calls it" value={draft.bank_reference} />
+              </Field>
+              <Field label="Deposit the bank will show">
+                <input readOnly value={net === null ? MISSING_VALUE : currency.format(net)} />
+                <small className="form-note">What was settled, less what the gateway kept. The charge shows on the Profit &amp; Loss.</small>
+              </Field>
+            </div>
+            {/* A warning, not a refusal: the gateway can settle a bill entered late. But too much
+                here leaves the account showing the shop owes the gateway, so it is never silent. */}
+            {warning && <div className="warning-note" role="status">{warning}</div>}
+            <div className="button-row">
+              <button className="primary-button" disabled={saving} onClick={saveSettlement} type="button">{saving ? "Saving…" : "Record settlement"}</button>
+            </div>
+          </>
+        )}
+        <SaveNotice notice={notice} />
+      </ModuleCard>
+
+      <ModuleCard eyebrow="History" subtitle="Cancelled settlements are listed too, saying so; they count nowhere." title="Settlements received">
+        {loadFailed ? (
+          <div className="error-banner" role="alert">{loadState.message || "The settlements could not be read."}</div>
+        ) : (
+          <>
+            {totals && (
+              <div className="purchase-summary-grid supplier-payment-preview">
+                <SummaryMetric label="Settlements" value={totals.settlements} />
+                <SummaryMetric label="Settled in total" value={currency.format(totals.grossTotal)} />
+                <SummaryMetric label="Gateway kept" value={currency.format(totals.chargesTotal)} />
+                <SummaryMetric featured label="Reached the bank" value={currency.format(totals.netTotal)} />
+              </div>
+            )}
+            <div className="table-wrap">
+              <table className="data-table">
+                <thead>
+                  <tr>
+                    <th>Date</th>
+                    <th>Kind</th>
+                    <th className="amount-cell">Settled</th>
+                    <th className="amount-cell">Gateway kept</th>
+                    <th className="amount-cell">Into the bank</th>
+                    <th>Reference</th>
+                    <th>Status</th>
+                    {mayRecord && <th>Action</th>}
+                  </tr>
+                </thead>
+                <tbody>
+                  {rows.length === 0 ? (
+                    <tr><td colSpan={mayRecord ? 8 : 7}>No settlement has been recorded yet.</td></tr>
+                  ) : rows.map((row) => (
+                    <tr className={row.cancelled ? "settlement-cancelled" : undefined} key={row.id}>
+                      <td>{row.settlementDate}</td>
+                      <td>{row.modeLabel}</td>
+                      <td className="amount-cell">{currency.format(row.grossAmount)}</td>
+                      <td className="amount-cell">{row.chargesAmount ? currency.format(row.chargesAmount) : MISSING_VALUE}</td>
+                      <td className="amount-cell">{currency.format(row.netAmount)}</td>
+                      <td>{row.reference || MISSING_VALUE}</td>
+                      <td>{row.statusLabel}{row.cancellationReason ? ` - ${row.cancellationReason}` : ""}</td>
+                      {mayRecord && (
+                        <td>
+                          {row.cancelled ? MISSING_VALUE : cancelId === row.id ? (
+                            <div className="button-row">
+                              <input autoFocus onChange={(event) => setCancelReason(event.target.value)} placeholder="Why?" value={cancelReason} />
+                              <button className="primary-button" disabled={cancelBusy} onClick={() => confirmCancel(row)} type="button">{cancelBusy ? "…" : "Confirm"}</button>
+                              <button className="secondary-button" disabled={cancelBusy} onClick={() => { setCancelId(null); setCancelReason(""); }} type="button">Keep</button>
+                            </div>
+                          ) : (
+                            <button className="secondary-button" onClick={() => { setCancelId(row.id); setCancelReason(""); clearNotice(); }} type="button">Cancel</button>
+                          )}
+                        </td>
+                      )}
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </>
+        )}
+      </ModuleCard>
+    </>
+  );
+}
+
+/*
+ * Bank reconciliation (Phase 7, 18 Dec 2026).
+ *
+ * The books can say what the bank balance ought to be. Only the person holds the one fact they
+ * cannot: what the statement says. So the card asks for that, ticks off the lines that have
+ * appeared, and shows the difference plainly. It posts nothing -- a bank charge found on the
+ * statement is entered as an expense, on the screen that already does that.
+ *
+ * Logic in local/bankReconciliationView.js. "Could not be read", "not entered yet" and "agrees to
+ * the paisa" are three different answers and the screen never lets one read as another.
+ */
+function BankReconciliationCard({ payload = null, loadState = { status: "idle", message: "" }, onReload, user }) {
+  const [asAt, setAsAt] = useState(() => toDateKey(new Date()));
+  const [statementBalance, setStatementBalance] = useState("");
+  const [notes, setNotes] = useState("");
+  const [notice, showNotice, clearNotice] = useSaveNotice();
+  const [busyLine, setBusyLine] = useState(null);
+  const [saving, runSave] = useSaveInFlight();
+
+  const loadFailed = loadState.status === "failed";
+  // The server computes against what it was told; while the person is typing, the card recomputes
+  // the two figures that depend on the statement balance so the difference moves as they type.
+  const typed = statementBalance === "" ? null : Number(statementBalance);
+  const live = payload && Number.isFinite(typed)
+    ? {
+      ...payload,
+      statementBalance: typed,
+      difference: Math.round((payload.expectedOnStatement - typed + Number.EPSILON) * 100) / 100,
+    }
+    : payload;
+  const tiles = reconciliationTiles(live, { status: loadState.status });
+  const headline = reconciliationHeadline(live, { status: loadState.status });
+  const lines = bankLineRows(payload);
+  const history = reconciliationRows(payload?.history);
+  const refusal = bankSaveRefusal({ statement_date: asAt, statement_balance: statementBalance }, payload);
+  // Owner and Admin, which is what the server checks on the `contra_entries` key.
+  const mayAgree = ["Owner", "Admin"].includes(String(user?.role || ""));
+
+  const reload = (date = asAt) => onReload(date).catch(() => null);
+
+  const toggleLine = async (row) => {
+    setBusyLine(row.lineId);
+    clearNotice();
+    try {
+      const write = createOperationalWrite(user, { cleared: !row.cleared, cleared_on: asAt });
+      await axios.post(`${API_URL}/bank-reconciliation/lines/${row.lineId}`, write.body, write.config);
+      await onReload(asAt).catch(() => null);
+    } catch (error) {
+      showNotice(errorNotice(getErrorMessage(error, "The line could not be ticked. Nothing changed.")));
+    } finally {
+      setBusyLine(null);
+    }
+  };
+
+  const save = (agree) => runSave(async () => {
+    clearNotice();
+    if (refusal.message) {
+      showNotice(errorNotice(refusal.message, refusal.field));
+      focusField(refusal.field, { scroll: false });
+      return;
+    }
+    try {
+      const write = createOperationalWrite(user, {
+        statement_date: asAt,
+        statement_balance: Number(statementBalance),
+        notes: notes || null,
+        agree: agree === true,
+        branch_id: user.branch_id,
+      });
+      await axios.post(`${API_URL}/bank-reconciliation`, write.body, write.config);
+      const refresh = await onReload(asAt).then(() => "", (error) => getErrorMessage(error, "the screen did not refresh"));
+      const done = agree ? "Bank statement agreed and saved." : "Bank statement saved. It is still open.";
+      showNotice(refresh ? warningNotice(`${done} But ${refresh}; press Refresh.`) : successNotice(done));
+    } catch (error) {
+      showNotice(errorNotice(getErrorMessage(error, "The bank statement could not be saved. Nothing was recorded; try again.")));
+    }
+  });
+
+  return (
+    <ModuleCard
+      actions={<button className="secondary-button" onClick={() => reload()} type="button"><Icon name="refresh" size={15} />Refresh</button>}
+      eyebrow="Bank statement"
+      id="bank-reconciliation"
+      onChange={clearNotice}
+      subtitle="Tick every line that has appeared on your bank statement, enter the closing balance it shows, and this says whether the two agree."
+      title="Match the bank"
+    >
+      {loadFailed && (
+        <div className="error-banner" role="alert">
+          {loadState.message || "The bank reconciliation could not be read."}{" "}
+          <button className="secondary-button" onClick={() => reload()} type="button">Try again</button>
+        </div>
+      )}
+      <div className="form-grid supplier-form-grid">
+        <Field label={<RequiredLabel>Statement closes on</RequiredLabel>}>
+          <input id="reconciliation-date" onChange={(event) => { setAsAt(event.target.value); reload(event.target.value); }} type="date" value={asAt} />
+        </Field>
+        <Field label={<RequiredLabel>Closing balance on the statement (₹)</RequiredLabel>}>
+          <input id="reconciliation-balance" onChange={(event) => setStatementBalance(event.target.value)} step="0.01" type="number" value={statementBalance} />
+          <small className="form-note">Left blank, nothing is compared. A blank is not a zero.</small>
+        </Field>
+      </div>
+      <div className="purchase-summary-grid supplier-payment-preview">
+        {tiles.map((tile) => (
+          <SummaryMetric
+            featured={tile.key === "difference"}
+            key={tile.key}
+            label={tile.note ? `${tile.label} (${tile.note})` : tile.label}
+            value={tile.unknown ? tile.text : currency.format(tile.amount)}
+          />
+        ))}
+      </div>
+      <p className={`return-note ${live && live.agrees === true ? "return-note-ok" : loadFailed ? "return-note-error" : live && live.agrees === false ? "return-note-warning" : ""}`} role="status">{headline}</p>
+
+      <div className="table-wrap">
+        <table className="data-table">
+          <thead>
+            <tr>
+              <th>Date</th>
+              <th>Voucher</th>
+              <th>What it was</th>
+              <th className="amount-cell">Into the bank</th>
+              <th className="amount-cell">Out of the bank</th>
+              <th>On the statement?</th>
+              {mayAgree && <th>Action</th>}
+            </tr>
+          </thead>
+          <tbody>
+            {loadFailed ? (
+              <tr><td colSpan={mayAgree ? 7 : 6}>The bank lines could not be read.</td></tr>
+            ) : lines.length === 0 ? (
+              <tr><td colSpan={mayAgree ? 7 : 6}>The books hold no bank line up to this date.</td></tr>
+            ) : lines.map((row) => (
+              <tr key={row.lineId}>
+                <td>{row.transactionDate}</td>
+                <td>{row.voucherNo || MISSING_VALUE}</td>
+                <td>{row.narration || row.voucherType || MISSING_VALUE}</td>
+                <td className="amount-cell">{row.amountIn ? currency.format(row.amountIn) : MISSING_VALUE}</td>
+                <td className="amount-cell">{row.amountOut ? currency.format(row.amountOut) : MISSING_VALUE}</td>
+                <td>{row.statusLabel}{row.clearedOn ? ` (${row.clearedOn})` : ""}</td>
+                {mayAgree && (
+                  <td>
+                    <button className="secondary-button" disabled={busyLine === row.lineId} onClick={() => toggleLine(row)} type="button">
+                      {busyLine === row.lineId ? "…" : row.cleared ? "Untick" : "Tick"}
+                    </button>
+                  </td>
+                )}
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+
+      {mayAgree && (
+        <>
+          <Field label="Note">
+            <input onChange={(event) => setNotes(event.target.value)} placeholder="Anything worth remembering about this statement" value={notes} />
+          </Field>
+          <div className="button-row">
+            <button className="secondary-button" disabled={saving} onClick={() => save(false)} type="button">{saving ? "Saving…" : "Save what the statement says"}</button>
+            <button className="primary-button" disabled={saving || !(live && live.agrees === true)} onClick={() => save(true)} type="button">Agree this statement</button>
+          </div>
+          {/* Agreeing is only offered once the difference is actually nothing: a date agreed with a
+              difference standing would record a check that was never passed. */}
+          {live && live.agrees === false && <small className="form-note">The difference has to be nothing before a statement can be agreed.</small>}
+        </>
+      )}
+      <SaveNotice notice={notice} />
+
+      {history.length > 0 && (
+        <div className="table-wrap">
+          <table className="data-table">
+            <thead>
+              <tr>
+                <th>Statement date</th>
+                <th className="amount-cell">Statement said</th>
+                <th className="amount-cell">Books said</th>
+                <th className="amount-cell">Difference</th>
+                <th>Status</th>
+              </tr>
+            </thead>
+            <tbody>
+              {history.map((row) => (
+                <tr key={row.id}>
+                  <td>{row.statementDate}</td>
+                  <td className="amount-cell">{row.statementBalance === null ? MISSING_VALUE : currency.format(row.statementBalance)}</td>
+                  <td className="amount-cell">{row.ledgerBalance === null ? MISSING_VALUE : currency.format(row.ledgerBalance)}</td>
+                  <td className="amount-cell">{currency.format(row.differenceAmount)}</td>
+                  <td>{row.statusLabel}{row.agreedByName ? ` - ${row.agreedByName}` : ""}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
+    </ModuleCard>
+  );
+}
+
+/*
  * Cash Drawer (Phase 7, 18 Dec 2026).
  *
  * One number is asked of a person here: what was in the drawer. Everything else on the screen is
@@ -24682,7 +25220,7 @@ function WasteManagementModule({ entries, inventory, loadState = { status: "idle
  * ever shown as "₹0.00 expected" -- a person counting against a zero would record the whole day's
  * takings as missing.
  */
-function CashDrawerModule({ payload = null, loadState = { status: "idle", message: "" }, onReload, user }) {
+function CashDrawerModule({ payload = null, loadState = { status: "idle", message: "" }, onReload, settlements = null, settlementsLoad = { status: "idle", message: "" }, onReloadSettlements, bankRecon = null, bankReconLoad = { status: "idle", message: "" }, onReloadBankRecon, user }) {
   const state = cashDayState({ loadState, payload });
   const session = payload?.session || null;
   const books = payload?.books || null;
@@ -24949,6 +25487,716 @@ function CashDrawerModule({ payload = null, loadState = { status: "idle", messag
           </>
         )}
       </ModuleCard>
+
+      {/* The other half of the same question: money the shop took that the bank has not shown yet.
+          One screen, because a counter asking "is the money where the books say it is" does not
+          care whether it is in the drawer or still with the gateway. */}
+      <SettlementsCard
+        loadState={settlementsLoad}
+        onReload={onReloadSettlements}
+        payload={settlements}
+        user={user}
+      />
+
+      {/* And the third place the shop's money sits: the bank itself. */}
+      <BankReconciliationCard
+        loadState={bankReconLoad}
+        onReload={onReloadBankRecon}
+        payload={bankRecon}
+        user={user}
+      />
+    </section>
+  );
+}
+
+/*
+ * Month Closing (Phase 7 part 3, 18 Dec 2026).
+ *
+ * Two things on one screen, because they are one idea. A month is closed so that its figures stop
+ * moving. A correction is the only thing that may still answer for something inside a closed month,
+ * and it answers by posting the opposite entry in an open month -- never by changing what is
+ * already posted.
+ *
+ * Logic in local/periodCloseView.js. Every refusal here is the server's refusal too: the screen
+ * says it early so a button is not offered for a thing that will be turned down, and the server is
+ * the one that decides, because a screen can be out of date and the books cannot.
+ */
+function PeriodCloseModule({ payload = null, loadState = { status: "idle", message: "" }, onReload, user }) {
+  const [notice, showNotice, clearNotice] = useSaveNotice();
+  const [confirm, setConfirm] = useState(null);
+  const [reason, setReason] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [draft, setDraft] = useState({ entry_id: "", reason: "" });
+  const [asking, runAsk] = useSaveInFlight();
+  const [decideId, setDecideId] = useState(null);
+  const [decisionNote, setDecisionNote] = useState("");
+
+  const loadFailed = loadState.status === "failed";
+  const rows = periodRows(payload?.periods);
+  const corrections = correctionRows(payload?.corrections);
+  const headline = periodsHeadline(payload, { status: loadState.status });
+  // Closing, locking and reopening are the Owner's alone, which is what `getOwnerUser` checks.
+  const isOwner = String(user?.role || "") === "Owner";
+  const requestRefusal = correctionRequestRefusal(draft);
+
+  const act = async (row, action) => {
+    const text = String(reason || "").trim();
+    if (action === "REOPEN") {
+      const refusal = reopenRefusal(row, text);
+      if (refusal) {
+        showNotice(errorNotice(refusal));
+        return;
+      }
+    }
+    setBusy(true);
+    clearNotice();
+    try {
+      const write = createOperationalWrite(user, action === "REOPEN" ? { action, reason: text } : { action, note: text || null });
+      await axios.post(`${API_URL}/accounting/periods/${row.id}`, write.body, write.config);
+      setConfirm(null);
+      setReason("");
+      const refresh = await onReload().then(() => "", (error) => getErrorMessage(error, "the list did not refresh"));
+      const done = action === "CLOSE"
+        ? `${row.periodCode} is closed. Nothing more posts into it.`
+        : action === "LOCK"
+          ? `${row.periodCode} is locked for good.`
+          : `${row.periodCode} is open again. It will say so, and how many times it has been reopened.`;
+      showNotice(refresh ? warningNotice(`${done} But ${refresh}; press Refresh.`) : successNotice(done));
+    } catch (error) {
+      showNotice(errorNotice(getErrorMessage(error, "The month could not be changed. Nothing changed in the books.")));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const askForCorrection = () => runAsk(async () => {
+    clearNotice();
+    if (requestRefusal.message) {
+      showNotice(errorNotice(requestRefusal.message, requestRefusal.field));
+      focusField(requestRefusal.field, { scroll: false });
+      return;
+    }
+    try {
+      const write = createOperationalWrite(user, { entry_id: Number(draft.entry_id), reason: draft.reason });
+      await axios.post(`${API_URL}/accounting/corrections`, write.body, write.config);
+      setDraft({ entry_id: "", reason: "" });
+      const refresh = await onReload().then(() => "", (error) => getErrorMessage(error, "the list did not refresh"));
+      const done = "The correction has been asked for. Nothing has changed in the books until the Owner allows it.";
+      showNotice(refresh ? warningNotice(`${done} But ${refresh}; press Refresh.`) : successNotice(done));
+    } catch (error) {
+      showNotice(errorNotice(getErrorMessage(error, "The correction could not be asked for. Nothing was recorded.")));
+    }
+  });
+
+  const decide = async (row, approve) => {
+    const note = String(decisionNote || "").trim();
+    if (!approve && !note) {
+      showNotice(errorNotice("Say why this correction is being refused."));
+      return;
+    }
+    setBusy(true);
+    clearNotice();
+    try {
+      const write = createOperationalWrite(user, { approve, decision_note: note || null });
+      await axios.post(`${API_URL}/accounting/corrections/${row.id}`, write.body, write.config);
+      setDecideId(null);
+      setDecisionNote("");
+      await onReload().catch(() => null);
+      showNotice(successNotice(approve
+        ? `Voucher ${row.voucherNo} has been reversed. The opposite entry is in today's month; ${row.periodCode || "the original month"} is untouched.`
+        : "The correction has been refused. The refusal is kept in the record."));
+    } catch (error) {
+      showNotice(errorNotice(getErrorMessage(error, "The correction could not be decided. Nothing changed.")));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <section className="module-section">
+      <ModuleCard
+        actions={<button className="secondary-button" onClick={() => onReload().catch(() => null)} type="button"><Icon name="refresh" size={15} />Refresh</button>}
+        eyebrow="Accounting months"
+        onChange={clearNotice}
+        subtitle={headline}
+        title="Month Closing"
+      >
+        {loadFailed && (
+          <div className="error-banner" role="alert">
+            {loadState.message || "The accounting months could not be read."}{" "}
+            <button className="secondary-button" onClick={() => onReload().catch(() => null)} type="button">Try again</button>
+          </div>
+        )}
+        {!isOwner && !loadFailed && (
+          <div className="warning-note" role="status">
+            Only the Owner can close, lock or reopen a month. You can see where the books stand, and
+            you can ask for an entry to be corrected.
+          </div>
+        )}
+        <div className="table-wrap">
+          <table className="data-table">
+            <thead>
+              <tr>
+                <th>Month</th>
+                <th>Year</th>
+                <th className="amount-cell">Entries</th>
+                <th className="amount-cell">Debits</th>
+                <th className="amount-cell">Credits</th>
+                <th>Status</th>
+                {isOwner && <th>Action</th>}
+              </tr>
+            </thead>
+            <tbody>
+              {loadFailed ? (
+                <tr><td colSpan={isOwner ? 7 : 6}>The months could not be read.</td></tr>
+              ) : rows.length === 0 ? (
+                <tr><td colSpan={isOwner ? 7 : 6}>The ledger holds no month yet. A month appears here the first time something posts into it.</td></tr>
+              ) : rows.map((row) => {
+                const blocked = periodCloseBlockedReason(row, rows);
+                return (
+                  <tr key={row.id}>
+                    <td>{row.periodCode}</td>
+                    <td>{row.financialYear}</td>
+                    <td className="amount-cell">{row.entryCount}</td>
+                    <td className="amount-cell">{currency.format(row.debitTotal)}</td>
+                    <td className="amount-cell">{currency.format(row.creditTotal)}</td>
+                    <td>
+                      <span className={row.balanced ? undefined : "return-note-error"}>{row.statusLabel}</span>
+                      {row.closedByName ? <small className="cell-note">by {row.closedByName}</small> : null}
+                      {/* A month reopened even once is one an owner should look at twice. */}
+                      {row.warn ? <small className="cell-note">reopened {row.reopenCount === 1 ? "once" : `${row.reopenCount} times`}</small> : null}
+                      {!row.balanced ? <small className="cell-note">off by {currency.format(Math.abs(row.difference))}</small> : null}
+                    </td>
+                    {isOwner && (
+                      <td>
+                        {confirm && confirm.id === row.id ? (
+                          <div className="confirm-inline">
+                            <p className={confirm.action === "LOCK" ? "return-note return-note-warning" : "return-note"}>
+                              {confirm.action === "CLOSE" ? closeConsequence(row) : confirm.action === "LOCK" ? lockConsequence(row) : `${row.periodCode} will accept postings again. Say why, and the books will keep the reason.`}
+                            </p>
+                            <input
+                              autoFocus
+                              onChange={(event) => setReason(event.target.value)}
+                              placeholder={confirm.action === "REOPEN" ? "Why is it being reopened?" : "Note (optional)"}
+                              value={reason}
+                            />
+                            <div className="button-row">
+                              <button className="primary-button" disabled={busy} onClick={() => act(row, confirm.action)} type="button">
+                                {busy ? "Working…" : confirm.action === "CLOSE" ? "Close the month" : confirm.action === "LOCK" ? "Lock for good" : "Reopen"}
+                              </button>
+                              <button className="secondary-button" disabled={busy} onClick={() => { setConfirm(null); setReason(""); }} type="button">Leave it</button>
+                            </div>
+                          </div>
+                        ) : (
+                          <div className="button-row">
+                            {row.canClose && (
+                              blocked
+                                ? <small className="form-note">{blocked}</small>
+                                : <button className="primary-button" onClick={() => { setConfirm({ id: row.id, action: "CLOSE" }); setReason(""); clearNotice(); }} type="button">Close</button>
+                            )}
+                            {row.canReopen && <button className="secondary-button" onClick={() => { setConfirm({ id: row.id, action: "REOPEN" }); setReason(""); clearNotice(); }} type="button">Reopen</button>}
+                            {row.canLock && <button className="secondary-button" onClick={() => { setConfirm({ id: row.id, action: "LOCK" }); setReason(""); clearNotice(); }} type="button">Lock</button>}
+                            {row.status === "LOCKED" && <small className="form-note">Locked for good.</small>}
+                          </div>
+                        )}
+                      </td>
+                    )}
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
+        </div>
+        <SaveNotice notice={notice} />
+      </ModuleCard>
+
+      <ModuleCard
+        eyebrow="Corrections"
+        id="correction-form"
+        onChange={clearNotice}
+        subtitle="A posted entry is never changed and never deleted. Correcting one means posting its opposite in the current month, so the month it came from stays exactly as it was signed off. Take the entry number from the Account Ledger report."
+        title="Correct an entry"
+      >
+        <div className="form-grid supplier-form-grid">
+          <Field label={<RequiredLabel>Entry number</RequiredLabel>}>
+            <input id="correction-entry" min="1" onChange={(event) => setDraft({ ...draft, entry_id: event.target.value })} step="1" type="number" value={draft.entry_id} />
+          </Field>
+          <Field label={<RequiredLabel>What is wrong with it</RequiredLabel>}>
+            <input id="correction-reason" onChange={(event) => setDraft({ ...draft, reason: event.target.value })} placeholder="The bill was for 800, not 1000" value={draft.reason} />
+          </Field>
+        </div>
+        <div className="button-row">
+          <button className="primary-button" disabled={asking} onClick={askForCorrection} type="button">{asking ? "Asking…" : "Ask for a correction"}</button>
+        </div>
+        <small className="form-note">Asking changes no figure. The Owner decides, and only then does anything post.</small>
+
+        <div className="table-wrap">
+          <table className="data-table">
+            <thead>
+              <tr>
+                <th>Voucher</th>
+                <th>Dated</th>
+                <th>Month</th>
+                <th className="amount-cell">Amount</th>
+                <th>What is wrong</th>
+                <th>Status</th>
+                {isOwner && <th>Action</th>}
+              </tr>
+            </thead>
+            <tbody>
+              {loadFailed ? (
+                <tr><td colSpan={isOwner ? 7 : 6}>The corrections could not be read.</td></tr>
+              ) : corrections.length === 0 ? (
+                <tr><td colSpan={isOwner ? 7 : 6}>Nobody has asked for a correction.</td></tr>
+              ) : corrections.map((row) => (
+                <tr key={row.id}>
+                  <td>{row.voucherNo || `#${row.entryId}`}</td>
+                  <td>{row.transactionDate || MISSING_VALUE}</td>
+                  <td>{row.periodCode || MISSING_VALUE}</td>
+                  <td className="amount-cell">{currency.format(row.amount)}</td>
+                  <td>
+                    {row.reason}
+                    {row.requestedByName ? <small className="cell-note">asked by {row.requestedByName}</small> : null}
+                  </td>
+                  <td>
+                    <span className={row.waiting ? "return-note-warning" : undefined}>{row.statusLabel}</span>
+                    {row.decidedByName ? <small className="cell-note">by {row.decidedByName}</small> : null}
+                    {row.decisionNote ? <small className="cell-note">{row.decisionNote}</small> : null}
+                    {row.reversalEntryId ? <small className="cell-note">reversed as entry #{row.reversalEntryId}</small> : null}
+                  </td>
+                  {isOwner && (
+                    <td>
+                      {!row.waiting ? MISSING_VALUE : decideId === row.id ? (
+                        <div className="confirm-inline">
+                          <input autoFocus onChange={(event) => setDecisionNote(event.target.value)} placeholder="Note (needed to refuse)" value={decisionNote} />
+                          <div className="button-row">
+                            <button className="primary-button" disabled={busy} onClick={() => decide(row, true)} type="button">{busy ? "…" : "Allow and reverse"}</button>
+                            <button className="secondary-button" disabled={busy} onClick={() => decide(row, false)} type="button">Refuse</button>
+                            <button className="secondary-button" disabled={busy} onClick={() => { setDecideId(null); setDecisionNote(""); }} type="button">Later</button>
+                          </div>
+                        </div>
+                      ) : (
+                        <button className="secondary-button" onClick={() => { setDecideId(row.id); setDecisionNote(""); clearNotice(); }} type="button">Decide</button>
+                      )}
+                    </td>
+                  )}
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      </ModuleCard>
+    </section>
+  );
+}
+
+/*
+ * Equipment (Phase 7 part 4, 18 Dec 2026).
+ *
+ * A juicer, a chiller, a scale and the shop fittings. Not stock and not an expense: entered as an
+ * expense, buying one wipes out a month's profit for a thing the shop still owns.
+ *
+ * Three jobs on one screen: record what was bought, write off a month across everything that has
+ * something left to write off, and take a thing off the books when it goes. The word that does the
+ * most work here is "written off" rather than "depreciation", because a shopkeeper reads one of
+ * those and not the other.
+ *
+ * Logic in local/fixedAssetView.js.
+ */
+function FixedAssetsModule({ payload = null, loadState = { status: "idle", message: "" }, onReload, user }) {
+  const emptyDraft = () => ({
+    asset_name: "",
+    asset_category: "",
+    purchase_date: toDateKey(new Date()),
+    cost_amount: "",
+    salvage_value: "",
+    useful_life_months: "60",
+    payment_mode: "CASH",
+    supplier_name: "",
+    remarks: "",
+  });
+  const [draft, setDraft] = useState(emptyDraft);
+  const [notice, showNotice, clearNotice] = useSaveNotice();
+  const [saving, runSave] = useSaveInFlight();
+  const [busy, setBusy] = useState(false);
+  const [disposeId, setDisposeId] = useState(null);
+  const [disposal, setDisposal] = useState({ disposal_date: toDateKey(new Date()), disposal_amount: "", payment_mode: "CASH", note: "" });
+  const [cancelId, setCancelId] = useState(null);
+  const [cancelReason, setCancelReason] = useState("");
+  const [runPeriod, setRunPeriod] = useState(() => toDateKey(new Date()).slice(0, 7));
+
+  const loadFailed = loadState.status === "failed";
+  const tiles = assetTiles(payload, { status: loadState.status });
+  const headline = assetHeadline(payload, { status: loadState.status });
+  const rows = assetRows(payload?.assets);
+  const preview = depreciationPreviewRows(payload?.preview);
+  const charges = chargeRows(payload?.charges);
+  const refusal = assetDraftRefusal(draft);
+  const share = monthlyShare(draft);
+  const disposeRow = rows.find((row) => row.id === disposeId) || null;
+  const disposeRefusal = disposalRefusal(disposal, disposeRow);
+  const outcome = disposalOutcome(disposal, disposeRow);
+  // Owner and Admin on the existing `contra_entries` key, which is what the server checks: this is
+  // the shop's own capital spending, the same class of decision as a bank movement.
+  const mayRecord = ["Owner", "Admin"].includes(String(user?.role || ""));
+
+  const saveAsset = () => runSave(async () => {
+    clearNotice();
+    if (refusal.message) {
+      showNotice(errorNotice(refusal.message, refusal.field));
+      focusField(refusal.field, { scroll: false });
+      return;
+    }
+    try {
+      const write = createOperationalWrite(user, {
+        asset_name: draft.asset_name,
+        asset_category: draft.asset_category || null,
+        purchase_date: draft.purchase_date,
+        cost_amount: Number(draft.cost_amount),
+        salvage_value: draft.salvage_value === "" ? 0 : Number(draft.salvage_value),
+        useful_life_months: Number(draft.useful_life_months),
+        payment_mode: draft.payment_mode,
+        supplier_name: draft.supplier_name || null,
+        remarks: draft.remarks || null,
+        branch_id: user.branch_id,
+      });
+      await axios.post(`${API_URL}/api/v3/fixed-assets`, write.body, write.config);
+      setDraft(emptyDraft());
+      const refresh = await onReload().then(() => "", (error) => getErrorMessage(error, "the list did not refresh"));
+      const done = `${draft.asset_name} recorded at ${currency.format(Number(draft.cost_amount || 0))}. It is on the balance sheet, not in this month's expenses.`;
+      showNotice(refresh ? warningNotice(`${done} But ${refresh}; press Refresh.`) : successNotice(done));
+    } catch (error) {
+      showNotice(errorNotice(getErrorMessage(error, "The equipment could not be saved. Nothing was recorded; try again.")));
+    }
+  });
+
+  const runWriteOff = async () => {
+    setBusy(true);
+    clearNotice();
+    try {
+      const write = createOperationalWrite(user, { period: runPeriod });
+      const response = await axios.post(`${API_URL}/api/v3/fixed-assets/depreciation`, write.body, write.config);
+      const charged = Array.isArray(response.data?.charged) ? response.data.charged.length : 0;
+      const replayed = Array.isArray(response.data?.replayed) ? response.data.replayed.length : 0;
+      await onReload().catch(() => null);
+      showNotice(charged === 0 && replayed === 0
+        ? warningNotice(`Nothing was left to write off for ${runPeriod}.`)
+        : successNotice(`${runPeriod}: ${charged} written off${replayed > 0 ? `, ${replayed} already done earlier` : ""}.`));
+    } catch (error) {
+      showNotice(errorNotice(getErrorMessage(error, "The month could not be written off. Nothing was recorded.")));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const confirmDispose = async () => {
+    if (disposeRefusal.message) {
+      showNotice(errorNotice(disposeRefusal.message, disposeRefusal.field));
+      focusField(disposeRefusal.field, { scroll: false });
+      return;
+    }
+    setBusy(true);
+    clearNotice();
+    try {
+      const write = createOperationalWrite(user, {
+        disposal_date: disposal.disposal_date,
+        disposal_amount: Number(disposal.disposal_amount),
+        payment_mode: disposal.payment_mode,
+        note: disposal.note || null,
+      });
+      await axios.post(`${API_URL}/api/v3/fixed-assets/${disposeRow.id}/dispose`, write.body, write.config);
+      setDisposeId(null);
+      setDisposal({ disposal_date: toDateKey(new Date()), disposal_amount: "", payment_mode: "CASH", note: "" });
+      await onReload().catch(() => null);
+      showNotice(successNotice(`${disposeRow.assetName} is off the books. ${outcome ? outcome.text : ""}`.trim()));
+    } catch (error) {
+      showNotice(errorNotice(getErrorMessage(error, "The equipment could not be taken off the books. Nothing changed.")));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const confirmCancel = async (row) => {
+    const reason = String(cancelReason || "").trim();
+    if (!reason) {
+      showNotice(errorNotice("Say why this entry is being cancelled."));
+      return;
+    }
+    setBusy(true);
+    clearNotice();
+    try {
+      const write = createOperationalWrite(user, { reason });
+      await axios.post(`${API_URL}/api/v3/fixed-assets/${row.id}/cancel`, write.body, write.config);
+      setCancelId(null);
+      setCancelReason("");
+      await onReload().catch(() => null);
+      showNotice(successNotice("The entry is cancelled and its cost is back off the balance sheet."));
+    } catch (error) {
+      showNotice(errorNotice(getErrorMessage(error, "The entry could not be cancelled. Nothing changed.")));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <section className="module-section">
+      <ModuleCard
+        actions={<button className="secondary-button" onClick={() => onReload().catch(() => null)} type="button"><Icon name="refresh" size={15} />Refresh</button>}
+        eyebrow="What the shop owns"
+        onChange={clearNotice}
+        subtitle={headline}
+        title="Equipment"
+      >
+        {loadFailed && (
+          <div className="error-banner" role="alert">
+            {loadState.message || "The equipment could not be read."}{" "}
+            <button className="secondary-button" onClick={() => onReload().catch(() => null)} type="button">Try again</button>
+          </div>
+        )}
+        <div className="purchase-summary-grid supplier-payment-preview">
+          {tiles.map((tile) => (
+            <SummaryMetric
+              featured={tile.key === "bookValueTotal"}
+              key={tile.key}
+              label={tile.label}
+              value={tile.unknown ? tile.text : currency.format(tile.amount)}
+            />
+          ))}
+        </div>
+        <div className="table-wrap">
+          <table className="data-table">
+            <thead>
+              <tr>
+                <th>What it is</th>
+                <th>Bought</th>
+                <th className="amount-cell">Cost</th>
+                <th className="amount-cell">Written off</th>
+                <th className="amount-cell">Worth now</th>
+                <th>Life</th>
+                <th>Status</th>
+                {mayRecord && <th>Action</th>}
+              </tr>
+            </thead>
+            <tbody>
+              {loadFailed ? (
+                <tr><td colSpan={mayRecord ? 8 : 7}>The equipment could not be read.</td></tr>
+              ) : rows.length === 0 ? (
+                <tr><td colSpan={mayRecord ? 8 : 7}>No equipment has been recorded yet.</td></tr>
+              ) : rows.map((row) => (
+                <tr className={row.live ? undefined : "settlement-cancelled"} key={row.id}>
+                  <td>
+                    {row.assetName}
+                    {row.assetCategory ? <small className="cell-note">{row.assetCategory}</small> : null}
+                    {row.supplierName ? <small className="cell-note">{row.supplierName}</small> : null}
+                  </td>
+                  <td>{row.purchaseDate}</td>
+                  <td className="amount-cell">{currency.format(row.costAmount)}</td>
+                  <td className="amount-cell">
+                    {currency.format(row.accumulatedAmount)}
+                    {row.monthsCharged > 0 ? <small className="cell-note">{row.monthsCharged} month(s)</small> : null}
+                  </td>
+                  <td className="amount-cell">{currency.format(row.bookValue)}</td>
+                  <td>
+                    {row.usefulLifeMonths} months
+                    {row.fullyCharged ? <small className="cell-note">fully written off</small> : null}
+                  </td>
+                  <td>
+                    {row.statusLabel}
+                    {row.disposalDate ? <small className="cell-note">{row.disposalDate}{row.disposalAmount === null ? "" : ` for ${currency.format(row.disposalAmount)}`}</small> : null}
+                    {row.cancellationReason ? <small className="cell-note">{row.cancellationReason}</small> : null}
+                  </td>
+                  {mayRecord && (
+                    <td>
+                      {!row.live ? MISSING_VALUE : cancelId === row.id ? (
+                        <div className="confirm-inline">
+                          <input autoFocus onChange={(event) => setCancelReason(event.target.value)} placeholder="Why?" value={cancelReason} />
+                          <div className="button-row">
+                            <button className="primary-button" disabled={busy} onClick={() => confirmCancel(row)} type="button">{busy ? "…" : "Confirm"}</button>
+                            <button className="secondary-button" disabled={busy} onClick={() => { setCancelId(null); setCancelReason(""); }} type="button">Keep</button>
+                          </div>
+                        </div>
+                      ) : (
+                        <div className="button-row">
+                          <button className="secondary-button" onClick={() => { setDisposeId(row.id); setCancelId(null); clearNotice(); }} type="button">Sold or scrapped</button>
+                          {/* A cancel is for an entry that should never have been made. Once a month
+                              has been written off it, a correction is the only honest way back. */}
+                          {row.cancelBlocked
+                            ? <small className="form-note">{row.cancelBlocked}</small>
+                            : <button className="secondary-button" onClick={() => { setCancelId(row.id); setCancelReason(""); setDisposeId(null); clearNotice(); }} type="button">Cancel entry</button>}
+                        </div>
+                      )}
+                    </td>
+                  )}
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+        <SaveNotice notice={notice} />
+      </ModuleCard>
+
+      {mayRecord && disposeRow && (
+        <ModuleCard
+          eyebrow="Off the books"
+          onChange={clearNotice}
+          subtitle={`${disposeRow.assetName} cost ${currency.format(disposeRow.costAmount)} and ${currency.format(disposeRow.bookValue)} of it is left in the books. What it sold for is measured against that figure, not against the price paid.`}
+          title="Sold or scrapped"
+        >
+          <div className="form-grid supplier-form-grid">
+            <Field label={<RequiredLabel>Left the shop on</RequiredLabel>}>
+              <input id="disposal-date" onChange={(event) => setDisposal({ ...disposal, disposal_date: event.target.value })} type="date" value={disposal.disposal_date} />
+            </Field>
+            <Field label={<RequiredLabel>Sold for (₹)</RequiredLabel>}>
+              <input id="disposal-amount" min="0" onChange={(event) => setDisposal({ ...disposal, disposal_amount: event.target.value })} step="0.01" type="number" value={disposal.disposal_amount} />
+              <small className="form-note">Enter 0 if it was scrapped for nothing. Blank is not nothing.</small>
+            </Field>
+            <Field label="Money came in as">
+              <select onChange={(event) => setDisposal({ ...disposal, payment_mode: event.target.value })} value={disposal.payment_mode}>
+                {Object.entries(ASSET_PAYMENT_MODES).filter(([value]) => value !== "CREDIT").map(([value, label]) => <option key={value} value={value}>{label}</option>)}
+              </select>
+            </Field>
+            <Field label="Note">
+              <input onChange={(event) => setDisposal({ ...disposal, note: event.target.value })} value={disposal.note} />
+            </Field>
+          </div>
+          {outcome && (
+            <p className={`return-note ${outcome.kind === "GAIN" ? "return-note-ok" : outcome.kind === "LOSS" ? "return-note-warning" : ""}`} role="status">
+              {outcome.text}
+            </p>
+          )}
+          <div className="button-row">
+            <button className="primary-button" disabled={busy} onClick={confirmDispose} type="button">{busy ? "Working…" : "Take it off the books"}</button>
+            <button className="secondary-button" disabled={busy} onClick={() => setDisposeId(null)} type="button">Leave it</button>
+          </div>
+        </ModuleCard>
+      )}
+
+      {mayRecord && (
+        <ModuleCard
+          eyebrow="Add"
+          id="asset-form"
+          onChange={clearNotice}
+          subtitle="A juicer, a chiller, a scale, the fittings. The cost goes on the balance sheet and a share of it comes off each month, so one month's profit is not wiped out for a thing the shop still owns."
+          title="Record a piece of equipment"
+        >
+          <div className="form-grid supplier-form-grid">
+            <Field label={<RequiredLabel>What it is</RequiredLabel>}>
+              <input id="asset-name" onChange={(event) => setDraft({ ...draft, asset_name: event.target.value })} placeholder="Cold room chiller" value={draft.asset_name} />
+            </Field>
+            <Field label="Kind">
+              <input onChange={(event) => setDraft({ ...draft, asset_category: event.target.value })} placeholder="Equipment, furniture, vehicle" value={draft.asset_category} />
+            </Field>
+            <Field label="Bought on">
+              <input onChange={(event) => setDraft({ ...draft, purchase_date: event.target.value })} type="date" value={draft.purchase_date} />
+            </Field>
+            <Field label={<RequiredLabel>What it cost (₹)</RequiredLabel>}>
+              <input id="asset-cost" min="0" onChange={(event) => setDraft({ ...draft, cost_amount: event.target.value })} step="0.01" type="number" value={draft.cost_amount} />
+              <small className="form-note">Everything paid to get it working, not only the price.</small>
+            </Field>
+            <Field label="What it will still be worth (₹)">
+              <input id="asset-salvage" min="0" onChange={(event) => setDraft({ ...draft, salvage_value: event.target.value })} step="0.01" type="number" value={draft.salvage_value} />
+              <small className="form-note">Nothing is written off below this. Blank means nothing will be left.</small>
+            </Field>
+            <Field label={<RequiredLabel>How long it will last (months)</RequiredLabel>}>
+              <input id="asset-life" min="1" onChange={(event) => setDraft({ ...draft, useful_life_months: event.target.value })} step="1" type="number" value={draft.useful_life_months} />
+            </Field>
+            <Field label={<RequiredLabel>Paid by</RequiredLabel>}>
+              <select id="asset-payment-mode" onChange={(event) => setDraft({ ...draft, payment_mode: event.target.value })} value={draft.payment_mode}>
+                {Object.entries(ASSET_PAYMENT_MODES).map(([value, label]) => <option key={value} value={value}>{label}</option>)}
+              </select>
+            </Field>
+            <Field label="Bought from">
+              <input onChange={(event) => setDraft({ ...draft, supplier_name: event.target.value })} value={draft.supplier_name} />
+            </Field>
+            <Field label="Comes off each month">
+              <input readOnly value={share === null ? MISSING_VALUE : currency.format(share)} />
+            </Field>
+          </div>
+          <div className="button-row">
+            <button className="primary-button" disabled={saving} onClick={saveAsset} type="button">{saving ? "Saving…" : "Record it"}</button>
+          </div>
+        </ModuleCard>
+      )}
+
+      <ModuleCard
+        eyebrow="Monthly write-off"
+        onChange={clearNotice}
+        subtitle="Safe to press twice: anything already written off for that month is left alone, not written off again."
+        title={`Write off ${runPeriod}`}
+      >
+        <div className="form-grid supplier-form-grid">
+          <Field label="Month">
+            <input onChange={(event) => setRunPeriod(event.target.value)} type="month" value={runPeriod} />
+          </Field>
+        </div>
+        <div className="table-wrap">
+          <table className="data-table">
+            <thead>
+              <tr>
+                <th>What it is</th>
+                <th className="amount-cell">Comes off</th>
+                <th className="amount-cell">Worth after</th>
+                <th>Note</th>
+              </tr>
+            </thead>
+            <tbody>
+              {loadFailed ? (
+                <tr><td colSpan={4}>This could not be read.</td></tr>
+              ) : preview.length === 0 ? (
+                <tr><td colSpan={4}>There is no equipment to write off.</td></tr>
+              ) : preview.map((row) => (
+                <tr className={row.skipped ? "settlement-cancelled" : undefined} key={row.assetId}>
+                  <td>{row.assetName}</td>
+                  <td className="amount-cell">{row.skipped ? MISSING_VALUE : currency.format(row.amount)}</td>
+                  <td className="amount-cell">{row.bookValueAfter === null ? MISSING_VALUE : currency.format(row.bookValueAfter)}</td>
+                  {/* Never silently missing: a person looking for their chiller needs to be told
+                      why it is not on the list. */}
+                  <td>{row.reason || (row.lastCharge ? "Last month of its life" : "")}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+        {mayRecord && (
+          <div className="button-row">
+            <button
+              className="primary-button"
+              disabled={busy || loadFailed || preview.every((row) => row.skipped)}
+              onClick={runWriteOff}
+              type="button"
+            >
+              {busy ? "Working…" : `Write off ${runPeriod}`}
+            </button>
+          </div>
+        )}
+      </ModuleCard>
+
+      {charges.length > 0 && (
+        <ModuleCard eyebrow="History" subtitle="Every month that has been written off, and the voucher that posted it." title="Written off so far">
+          <div className="table-wrap">
+            <table className="data-table">
+              <thead>
+                <tr>
+                  <th>Month</th>
+                  <th>What it is</th>
+                  <th className="amount-cell">Came off</th>
+                  <th>Voucher</th>
+                </tr>
+              </thead>
+              <tbody>
+                {charges.map((charge) => (
+                  <tr key={charge.id}>
+                    <td>{charge.periodCode}</td>
+                    <td>{charge.assetName}</td>
+                    <td className="amount-cell">{currency.format(charge.chargeAmount)}</td>
+                    <td>{charge.voucherNo || MISSING_VALUE}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </ModuleCard>
+      )}
     </section>
   );
 }
@@ -28609,6 +29857,9 @@ function SettingsModule({
     // Owner only in the registry, because only the Owner may change it -- and the card checks too,
     // because the registry decides what is shown and the server decides what is allowed.
     "settings/double-entry-books": <AccountingBooksSettings user={user} />,
+    // Beside the books, because it is the same switch one step further on: GST is off until a
+    // tax professional has been recorded as having checked the rates.
+    "settings/gst": <GstSettings user={user} />,
     "settings/sale-rate-suggestions": <SaleRateSettingsSection canManage={canManage} onReload={onReload} saleRateSettings={settingsData.saleRateSettings} user={user} />,
     "settings/permission-matrix": <PermissionSettings canManage={canManage} key={JSON.stringify(settingsData.roles || [])} notice={permissionNotice} onClearNotice={clearPermissionNotice} onNotice={showPermissionNotice} onReload={onReload} roles={settingsData.roles} user={user} />,
     "settings/users": <UserManagementSection canManage={canManage} key={JSON.stringify(settingsData.users || [])} notice={userNotice} onClearNotice={clearUserNotice} onNotice={showUserNotice} onReload={onReload} roles={settingsData.roles} user={user} users={settingsData.users || []} />,
@@ -29415,6 +30666,305 @@ function WhatsAppSettingsSection({ canManage, onReload, user, whatsappSettings }
  * load, a switched-off ledger, a half-filled one and a complete one are four different answers is
  * exactly the kind of thing that has to be pinned rather than looked at once.
  */
+/*
+ * GST (Phase 7 part 5, 18 Dec 2026). Shipped switched OFF.
+ *
+ * The owner's specification says: "Validate applicable GST rules with a qualified Indian tax
+ * professional before production deployment." This card holds that line rather than decorating it:
+ * the switch is not offered until the owner has recorded that a professional has checked the rates,
+ * and the server refuses it too.
+ *
+ * The thing most likely to go wrong here is not a bug. It is a rate. So the card says, in the
+ * shopkeeper's words, what has been assumed — that prices already include the tax — and that these
+ * figures are an indication for an accountant, never a filed return.
+ *
+ * Logic in local/gstView.js. Most fresh fruit is genuinely nil-rated, so ₹0.00 is very often the
+ * true answer, which is exactly why a failed read must never render as ₹0.00.
+ */
+function GstSettings({ user }) {
+  const [payload, setPayload] = useState(null);
+  const [loadState, setLoadState] = useState({ status: "idle", message: "" });
+  const [notice, showNotice, clearNotice] = useSaveNotice();
+  const [busy, setBusy] = useState(false);
+  const [reason, setReason] = useState("");
+  const [reviewNote, setReviewNote] = useState("");
+  const [draft, setDraft] = useState({ hsn_code: "", description: "", rate_percent: "", effective_from: toDateKey(new Date()), confirmed: false, confirmation_note: "" });
+  const [saving, runSave] = useSaveInFlight();
+
+  const load = async () => {
+    try {
+      setLoadState({ status: "loading", message: "" });
+      const response = await axios.get(`${API_URL}/reports/gst`, createOperationalReadConfig(user));
+      setPayload(response.data || null);
+      setLoadState({ status: "ready", message: "" });
+    } catch (error) {
+      // Cleared, not kept: a stale "nothing to pay" is the worst thing this screen could show.
+      setPayload(null);
+      setLoadState({ status: "failed", message: getErrorMessage(error, "The GST setup could not be read.") });
+    }
+  };
+
+  useEffect(() => {
+    load();
+    // Loaded once when the card opens; every change below reloads it itself.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  const state = gstState(payload, { status: loadState.status });
+  const headline = gstHeadline(payload, { status: loadState.status });
+  const availability = switchAvailability(payload, { status: loadState.status });
+  const blockers = blockerList(payload, { status: loadState.status });
+  const rates = rateRows(payload?.rates);
+  const tiles = summaryTiles(payload, { status: loadState.status });
+  const breakdown = summaryRows(payload);
+  const refusal = rateDraftRefusal(draft);
+  const consequence = switchConsequence(payload || {});
+  const isOwner = String(user?.role || user?.role_name || "").toUpperCase() === "OWNER";
+
+  const saveRate = () => runSave(async () => {
+    clearNotice();
+    if (refusal.message) {
+      showNotice(errorNotice(refusal.message, refusal.field));
+      focusField(refusal.field, { scroll: false });
+      return;
+    }
+    try {
+      await axios.post(`${API_URL}/accounting/gst/rates`, {
+        hsn_code: draft.hsn_code,
+        description: draft.description || null,
+        rate_percent: Number(draft.rate_percent),
+        effective_from: draft.effective_from,
+        confirmed: draft.confirmed === true,
+        confirmation_note: draft.confirmation_note || null,
+      }, createOperationalReadConfig(user));
+      setDraft({ hsn_code: "", description: "", rate_percent: "", effective_from: toDateKey(new Date()), confirmed: false, confirmation_note: "" });
+      await load();
+      showNotice(successNotice(`HSN ${draft.hsn_code} saved at ${Number(draft.rate_percent)}%.`));
+    } catch (error) {
+      showNotice(errorNotice(getErrorMessage(error, "The rate could not be saved. Nothing was changed.")));
+    }
+  });
+
+  const recordReview = async (reviewed) => {
+    const text = String(reviewNote || "").trim();
+    if (reviewed && !text) {
+      showNotice(errorNotice("Write down who checked it and when, so the record says more than 'somebody did'."));
+      return;
+    }
+    setBusy(true);
+    clearNotice();
+    try {
+      await axios.post(`${API_URL}/accounting/gst`, {
+        enabled: payload?.gstEnabled === true,
+        reviewed_by_professional: reviewed,
+        review_note: text || null,
+        reason: reviewed ? `Review recorded: ${text}` : "Review withdrawn",
+      }, createOperationalReadConfig(user));
+      setReviewNote("");
+      await load();
+      showNotice(successNotice(reviewed
+        ? "Recorded. GST can now be switched on."
+        : "The review has been withdrawn, so GST cannot be switched on."));
+    } catch (error) {
+      showNotice(errorNotice(getErrorMessage(error, "That could not be recorded. Nothing was changed.")));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const switchGst = async (enabled) => {
+    const text = String(reason || "").trim();
+    if (!text) {
+      showNotice(errorNotice("Say why GST is being switched, so the change can be read later."));
+      return;
+    }
+    setBusy(true);
+    clearNotice();
+    try {
+      await axios.post(`${API_URL}/accounting/gst`, { enabled, reason: text }, createOperationalReadConfig(user));
+      setReason("");
+      await load();
+      showNotice(successNotice(enabled
+        ? "GST is on. From now on every bill splits tax out of its total in the books."
+        : "GST is off. Nothing new is split, and everything already posted is untouched."));
+    } catch (error) {
+      showNotice(errorNotice(getErrorMessage(error, "GST could not be switched. Nothing was changed.")));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <ModuleCard
+      eyebrow="Accounting Settings"
+      title="GST"
+      actions={<button className="secondary-button" onClick={load} type="button"><Icon name="refresh" size={15} />Refresh</button>}
+      onChange={clearNotice}
+      subtitle="Whether each bill splits GST out of its total in the books, and at what rate. Off until a tax professional has checked it."
+    >
+      {state === GST_STATE.FAILED && (
+        <div className="error-banner" role="alert">
+          {loadState.message || "The GST setup could not be read."}{" "}
+          <button className="secondary-button" onClick={load} type="button">Try again</button>
+        </div>
+      )}
+      <p className={`return-note ${state === GST_STATE.FAILED ? "return-note-error" : state === GST_STATE.NOT_READY ? "return-note-warning" : ""}`}>{headline}</p>
+
+      {/* The specification's own rule, said where the owner will read it. */}
+      <div className="warning-note" role="status">
+        Have a qualified tax professional check the rates and the setup before switching this on.
+        Most fresh fruit and vegetables are nil-rated in India, so this shop may correctly have
+        nothing to pay — but that is for an accountant to say, not for this screen.
+      </div>
+
+      {blockers.length > 0 && (
+        <>
+          <p className="settings-note">In the way of switching GST on:</p>
+          <ul className="return-blockers">
+            {blockers.map((line) => <li key={line}>{line}</li>)}
+          </ul>
+          {Array.isArray(payload?.unsetProductNames) && payload.unsetProductNames.length > 0 && (
+            <small className="form-note">Without an HSN code: {payload.unsetProductNames.join(", ")}</small>
+          )}
+        </>
+      )}
+
+      <div className="purchase-summary-grid supplier-payment-preview">
+        {tiles.map((tile) => (
+          <SummaryMetric
+            featured={tile.key === "netPayable"}
+            key={tile.key}
+            label={tile.label}
+            value={tile.unknown ? tile.text : currency.format(tile.amount)}
+          />
+        ))}
+      </div>
+      {breakdown.length > 0 && (
+        <div className="table-wrap">
+          <table className="data-table">
+            <thead>
+              <tr>
+                <th>Kind</th>
+                <th className="amount-cell">Owed on sales</th>
+                <th className="amount-cell">Paid on purchases</th>
+                <th className="amount-cell">Difference</th>
+              </tr>
+            </thead>
+            <tbody>
+              {breakdown.map((row) => (
+                <tr key={row.kind}>
+                  <td>{row.kind}</td>
+                  <td className="amount-cell">{currency.format(row.output)}</td>
+                  <td className="amount-cell">{currency.format(row.input)}</td>
+                  <td className="amount-cell">{currency.format(row.net)}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
+
+      <div className="table-wrap">
+        <table className="data-table">
+          <thead>
+            <tr>
+              <th>HSN</th>
+              <th>What it covers</th>
+              <th className="amount-cell">Rate</th>
+              <th>From</th>
+              <th className="amount-cell">Products</th>
+              <th>Status</th>
+            </tr>
+          </thead>
+          <tbody>
+            {state === GST_STATE.FAILED ? (
+              <tr><td colSpan={6}>The rates could not be read.</td></tr>
+            ) : rates.length === 0 ? (
+              <tr><td colSpan={6}>No GST rate has been entered.</td></tr>
+            ) : rates.map((row) => (
+              <tr className={row.active ? undefined : "settlement-cancelled"} key={row.id}>
+                <td>{row.hsnCode}</td>
+                <td>{row.description || MISSING_VALUE}</td>
+                {/* "0%" and "Not set" are printed differently on purpose. */}
+                <td className="amount-cell">{row.rateLabel}</td>
+                <td>{row.effectiveFrom}</td>
+                <td className="amount-cell">{row.productCount}</td>
+                <td>
+                  <span className={row.confirmed ? undefined : "return-note-warning"}>{row.statusLabel}</span>
+                  {row.confirmationNote ? <small className="cell-note">{row.confirmationNote}</small> : null}
+                </td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+
+      {isOwner && (
+        <>
+          <div className="form-grid settings-add-grid">
+            <Field label={<RequiredLabel>HSN code</RequiredLabel>}>
+              <input id="gst-hsn" onChange={(event) => setDraft({ ...draft, hsn_code: event.target.value })} placeholder="0804" value={draft.hsn_code} />
+            </Field>
+            <Field label="What it covers">
+              <input onChange={(event) => setDraft({ ...draft, description: event.target.value })} placeholder="Fresh fruit" value={draft.description} />
+            </Field>
+            <Field label={<RequiredLabel>Rate (%)</RequiredLabel>}>
+              <input id="gst-rate" max="100" min="0" onChange={(event) => setDraft({ ...draft, rate_percent: event.target.value })} step="0.001" type="number" value={draft.rate_percent} />
+              <small className="form-note">Type 0 if it is nil-rated. A blank is not a zero.</small>
+            </Field>
+            <Field label="From">
+              <input id="gst-from" onChange={(event) => setDraft({ ...draft, effective_from: event.target.value })} type="date" value={draft.effective_from} />
+            </Field>
+            <Field label="A professional has confirmed this rate">
+              <select onChange={(event) => setDraft({ ...draft, confirmed: event.target.value === "yes" })} value={draft.confirmed ? "yes" : "no"}>
+                <option value="no">Not yet</option>
+                <option value="yes">Yes</option>
+              </select>
+            </Field>
+            <Field label="Who confirmed it">
+              <input onChange={(event) => setDraft({ ...draft, confirmation_note: event.target.value })} placeholder="CA name and date" value={draft.confirmation_note} />
+            </Field>
+          </div>
+          <div className="button-row">
+            <button className="secondary-button" disabled={saving} onClick={saveRate} type="button">{saving ? "Saving…" : "Save this rate"}</button>
+          </div>
+
+          <div className="form-grid settings-add-grid">
+            <Field label="A tax professional has checked this whole setup">
+              <input onChange={(event) => setReviewNote(event.target.value)} placeholder="CA name, what was checked, and when" value={reviewNote} />
+            </Field>
+          </div>
+          <div className="button-row">
+            {payload?.reviewedByProfessional === true ? (
+              <>
+                <small className="form-note">Recorded{payload.reviewNote ? `: ${payload.reviewNote}` : ""}.</small>
+                <button className="secondary-button" disabled={busy} onClick={() => recordReview(false)} type="button">Withdraw the review</button>
+              </>
+            ) : (
+              <button className="secondary-button" disabled={busy || state === GST_STATE.FAILED} onClick={() => recordReview(true)} type="button">Record the review</button>
+            )}
+          </div>
+
+          <ul className="return-blockers">
+            {consequence.map((line) => <li key={line}>{line}</li>)}
+          </ul>
+          <div className="form-grid settings-add-grid">
+            <Field label={<RequiredLabel>Why</RequiredLabel>}>
+              <input onChange={(event) => setReason(event.target.value)} placeholder="Why GST is being switched" value={reason} />
+            </Field>
+          </div>
+          <div className="button-row">
+            {availability.canSwitchOff && <button className="secondary-button" disabled={busy} onClick={() => switchGst(false)} type="button">Switch GST off</button>}
+            {availability.canSwitchOn && <button className="primary-button" disabled={busy} onClick={() => switchGst(true)} type="button">Switch GST on</button>}
+            {!availability.canSwitchOn && !availability.canSwitchOff && <small className="form-note">{availability.reason}</small>}
+          </div>
+        </>
+      )}
+      <SaveNotice notice={notice} />
+    </ModuleCard>
+  );
+}
+
 function AccountingBooksSettings({ user }) {
   const [settings, setSettings] = useState(null);
   const [loadError, setLoadError] = useState("");

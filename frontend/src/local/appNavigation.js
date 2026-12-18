@@ -211,12 +211,34 @@ const modules = [
     // Beside Capital & Loans (18 Dec 2026): what was actually in the drawer when somebody counted
     // it, which is the one cash question the books cannot answer by themselves. D for drawer.
     id: "cash-drawer",
-    label: "Cash Drawer",
+    label: "Cash & Bank",
     icon: "wallet",
     // G for galla, the counter's own word for the drawer. Alt+D is one of the three letters a
     // browser keeps for itself (RESERVED_SHORTCUT_LETTERS).
     shortcut: "G",
-    keywords: ["cash", "drawer", "counting", "count cash", "closing cash", "golla", "galla", "short", "shortage", "surplus", "day close", "cash tally"],
+    keywords: ["cash", "drawer", "counting", "count cash", "closing cash", "golla", "galla", "short", "shortage", "surplus", "day close", "cash tally", "upi", "card", "settlement", "gateway", "bank me kab aaya", "swipe machine"],
+    sections: [],
+  },
+  {
+    // Beside Cash & Bank (18 Dec 2026): signing a month off so its figures stop moving, and the
+    // one way something inside a signed-off month is still corrected. M for month.
+    id: "period-close",
+    label: "Month Closing",
+    icon: "calendar",
+    shortcut: "M",
+    keywords: ["month", "close month", "closing", "period", "lock", "year end", "sign off", "correction", "correct entry", "reverse", "mahina band", "audit", "financial year"],
+    sections: [],
+  },
+  {
+    // Beside Month Closing (18 Dec 2026): what the shop owns that is not stock. A share of its cost
+    // comes off each month, which is what makes it a neighbour of the closing screen. K, because the
+    // obvious letters are taken (M is Month Closing) and `appNavigation.test.mjs` keeps Q as its
+    // example of a letter that must do nothing.
+    id: "fixed-assets",
+    label: "Equipment",
+    icon: "layers",
+    shortcut: "K",
+    keywords: ["asset", "fixed asset", "machine", "machinery", "juicer", "chiller", "freezer", "scale", "furniture", "fittings", "vehicle", "depreciation", "written off", "saaman"],
     sections: [],
   },
   {
@@ -307,6 +329,7 @@ const modules = [
       { group: "business", id: "settings/delivery", label: "Delivery", eyebrow: "Delivery Settings", keywords: ["rapido", "uber", "rider", "pickup", "areas", "delivery charge", "whatsapp template", "late"] },
       { group: "business", id: "settings/supplier-rebate", label: "Payment-Speed Rebate Slabs", eyebrow: "Supplier Rebate Settings", keywords: ["rebate", "early payment", "discount days", "slab"] },
       { ownerOnly: true, group: "business", id: "settings/double-entry-books", label: "Double-Entry Books", eyebrow: "Accounting Settings", keywords: ["accounting", "books", "ledger", "journal", "double entry", "posting", "hisaab", "khata"] },
+      { ownerOnly: true, group: "business", id: "settings/gst", label: "GST", eyebrow: "Accounting Settings", keywords: ["tax", "cgst", "sgst", "igst", "hsn", "return", "input credit", "nil rated", "tax rate"] },
       { group: "business", id: "settings/sale-rate-suggestions", label: "Sale Rate Suggestions", eyebrow: "Sale Rate Settings", keywords: ["margin", "rounding", "suggested rate"] },
       { group: "people", id: "settings/permission-matrix", label: "Permission Matrix", eyebrow: "Role Management", keywords: ["roles", "access", "permissions", "cashier", "admin"] },
       { group: "people", id: "settings/users", label: "Users", eyebrow: "User Management", keywords: ["staff", "add user", "reset password", "deactivate", "user administration"] },

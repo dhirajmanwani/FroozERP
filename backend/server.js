@@ -105,6 +105,11 @@ const salesMandiTaxRules = require("./salesMandiTax");
 const rebateFormula = require("./rebateFormula");
 const capitalEntries = require("./capitalEntries");
 const cashSessions = require("./cashSessions");
+const paymentSettlements = require("./paymentSettlements");
+const bankReconciliation = require("./bankReconciliation");
+const accountingPeriods = require("./accountingPeriods");
+const fixedAssets = require("./fixedAssets");
+const gstTax = require("./gstTax");
 const { FINANCIAL_TOTALS_EARLIEST_DATE, financialTotalsSql, netProfitFromParts, profitAndLossFromTotals } = require("./financialTotals");
 const {
   LEDGER_POSTING_FAILED,
@@ -120,6 +125,7 @@ const {
   postPurchaseEntry,
   postSaleEntry,
   postSaleReturnEntry,
+  postSettlementEntry,
   postStockAdjustmentEntry,
   postSupplierPaymentEntry,
   postWasteEntry,
@@ -133,6 +139,7 @@ const {
   reversePurchaseEntry,
   reverseSaleEntry,
   reverseSaleReturnEntry,
+  reverseSettlementEntry,
   reverseSupplierPaymentEntry,
   reverseWasteEntry,
 } = require("./ledgerDocumentPosting");
@@ -2235,6 +2242,7 @@ const initializeDatabase = async () => {
     ALTER TABLE products ADD COLUMN IF NOT EXISTS origin_type VARCHAR(20) DEFAULT 'LOCAL';
     ALTER TABLE products ADD COLUMN IF NOT EXISTS category VARCHAR(80) DEFAULT 'Fruit';
     ALTER TABLE products ADD COLUMN IF NOT EXISTS active BOOLEAN DEFAULT TRUE;
+    ALTER TABLE products ADD COLUMN IF NOT EXISTS hsn_code VARCHAR(12);
     ALTER TABLE products ADD COLUMN IF NOT EXISTS remarks TEXT;
     ALTER TABLE products ADD COLUMN IF NOT EXISTS minimum_stock NUMERIC(14, 3) DEFAULT 0;
     ALTER TABLE products ADD COLUMN IF NOT EXISTS pos_section VARCHAR(20);
@@ -3945,6 +3953,169 @@ const initializeDatabase = async () => {
       ON cash_sessions ((COALESCE(branch_id, 0)), business_date);
     CREATE INDEX IF NOT EXISTS cash_sessions_branch_date_idx
       ON cash_sessions (branch_id, business_date DESC, id);
+
+    -- UPI and card money arriving in the bank (migration 044). A UPI bill debits "not yet
+    -- settled" (1120); nothing ever took money out of that account, so it could only grow. One row
+    -- per settlement: what the gateway paid in, what it kept, and which clearing account it empties.
+    CREATE TABLE IF NOT EXISTS payment_settlements (
+      id SERIAL PRIMARY KEY,
+      settlement_date DATE NOT NULL DEFAULT CURRENT_DATE,
+      settlement_mode VARCHAR(20) NOT NULL,
+      gross_amount NUMERIC(14, 2) NOT NULL DEFAULT 0 CHECK (gross_amount >= 0),
+      charges_amount NUMERIC(14, 2) NOT NULL DEFAULT 0 CHECK (charges_amount >= 0),
+      net_amount NUMERIC(14, 2) NOT NULL DEFAULT 0 CHECK (net_amount >= 0),
+      period_from DATE,
+      period_to DATE,
+      bank_reference VARCHAR(160),
+      remarks TEXT,
+      branch_id INTEGER REFERENCES branches(id),
+      company_id INTEGER,
+      operational_location_id INTEGER,
+      created_by INTEGER REFERENCES users(id),
+      created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+      settlement_status VARCHAR(20) NOT NULL DEFAULT 'ACTIVE',
+      cancelled_at TIMESTAMP,
+      cancelled_by INTEGER REFERENCES users(id),
+      cancellation_reason TEXT
+    );
+    CREATE INDEX IF NOT EXISTS payment_settlements_branch_date_idx
+      ON payment_settlements (branch_id, settlement_date DESC, id);
+
+    -- Ticking the bank statement against the books (migration 045). A posted journal line is never
+    -- edited in this track, so "cleared" is a mark beside the line and not a column on it; that is
+    -- also why unticking changes no figure in any statement.
+    CREATE TABLE IF NOT EXISTS bank_reconciliations (
+      id SERIAL PRIMARY KEY,
+      statement_date DATE NOT NULL,
+      statement_balance NUMERIC(14, 2) NOT NULL DEFAULT 0,
+      ledger_balance NUMERIC(14, 2),
+      uncleared_amount NUMERIC(14, 2),
+      difference_amount NUMERIC(14, 2),
+      notes TEXT,
+      branch_id INTEGER REFERENCES branches(id),
+      company_id INTEGER,
+      reconciliation_status VARCHAR(20) NOT NULL DEFAULT 'OPEN',
+      created_by INTEGER REFERENCES users(id),
+      created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+      agreed_by INTEGER REFERENCES users(id),
+      agreed_at TIMESTAMP
+    );
+    CREATE UNIQUE INDEX IF NOT EXISTS bank_reconciliations_branch_date_idx
+      ON bank_reconciliations ((COALESCE(branch_id, 0)), statement_date);
+
+    CREATE TABLE IF NOT EXISTS bank_statement_marks (
+      id SERIAL PRIMARY KEY,
+      line_id INTEGER NOT NULL REFERENCES journal_entry_lines(id) ON DELETE CASCADE,
+      reconciliation_id INTEGER REFERENCES bank_reconciliations(id) ON DELETE SET NULL,
+      cleared_on DATE NOT NULL DEFAULT CURRENT_DATE,
+      company_id INTEGER,
+      marked_by INTEGER REFERENCES users(id),
+      marked_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+    );
+    CREATE UNIQUE INDEX IF NOT EXISTS bank_statement_marks_line_idx
+      ON bank_statement_marks (line_id);
+    CREATE INDEX IF NOT EXISTS bank_statement_marks_reconciliation_idx
+      ON bank_statement_marks (reconciliation_id, id);
+
+    ALTER TABLE accounting_periods ADD COLUMN IF NOT EXISTS closing_note TEXT;
+    ALTER TABLE accounting_periods ADD COLUMN IF NOT EXISTS locked_by INTEGER REFERENCES users(id);
+    ALTER TABLE accounting_periods ADD COLUMN IF NOT EXISTS locked_at TIMESTAMP;
+    ALTER TABLE accounting_periods ADD COLUMN IF NOT EXISTS reopened_by INTEGER REFERENCES users(id);
+    ALTER TABLE accounting_periods ADD COLUMN IF NOT EXISTS reopened_at TIMESTAMP;
+    ALTER TABLE accounting_periods ADD COLUMN IF NOT EXISTS reopen_reason TEXT;
+    ALTER TABLE accounting_periods ADD COLUMN IF NOT EXISTS reopen_count INTEGER NOT NULL DEFAULT 0;
+
+    CREATE TABLE IF NOT EXISTS gst_rates (
+      id SERIAL PRIMARY KEY,
+      hsn_code VARCHAR(12) NOT NULL,
+      description VARCHAR(160),
+      rate_percent NUMERIC(6, 3) NOT NULL CHECK (rate_percent >= 0 AND rate_percent <= 100),
+      effective_from DATE NOT NULL,
+      effective_to DATE,
+      confirmed_by_professional BOOLEAN NOT NULL DEFAULT FALSE,
+      confirmation_note TEXT,
+      company_id INTEGER,
+      active BOOLEAN NOT NULL DEFAULT TRUE,
+      created_by INTEGER REFERENCES users(id),
+      created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+    );
+    CREATE UNIQUE INDEX IF NOT EXISTS gst_rates_hsn_from_idx
+      ON gst_rates ((COALESCE(company_id, 0)), hsn_code, effective_from);
+    CREATE INDEX IF NOT EXISTS gst_rates_active_idx ON gst_rates (active, hsn_code);
+
+    ALTER TABLE accounting_settings ADD COLUMN IF NOT EXISTS gst_reviewed_by_professional BOOLEAN NOT NULL DEFAULT FALSE;
+    ALTER TABLE accounting_settings ADD COLUMN IF NOT EXISTS gst_review_note TEXT;
+    ALTER TABLE accounting_settings ADD COLUMN IF NOT EXISTS gst_reviewed_at TIMESTAMP;
+    ALTER TABLE accounting_settings ADD COLUMN IF NOT EXISTS gst_prices_include_tax BOOLEAN NOT NULL DEFAULT TRUE;
+
+    CREATE TABLE IF NOT EXISTS fixed_assets (
+      id SERIAL PRIMARY KEY,
+      asset_name VARCHAR(160) NOT NULL,
+      asset_category VARCHAR(60),
+      purchase_date DATE NOT NULL,
+      cost_amount NUMERIC(14, 2) NOT NULL CHECK (cost_amount > 0),
+      salvage_value NUMERIC(14, 2) NOT NULL DEFAULT 0 CHECK (salvage_value >= 0),
+      useful_life_months INTEGER NOT NULL CHECK (useful_life_months > 0),
+      depreciation_method VARCHAR(20) NOT NULL DEFAULT 'STRAIGHT_LINE'
+        CHECK (depreciation_method IN ('STRAIGHT_LINE')),
+      payment_mode VARCHAR(20),
+      supplier_name VARCHAR(160),
+      remarks TEXT,
+      company_id INTEGER,
+      branch_id INTEGER REFERENCES branches(id),
+      operational_location_id INTEGER,
+      asset_status VARCHAR(20) NOT NULL DEFAULT 'ACTIVE'
+        CHECK (asset_status IN ('ACTIVE', 'DISPOSED', 'CANCELLED')),
+      disposal_date DATE,
+      disposal_amount NUMERIC(14, 2),
+      disposal_note TEXT,
+      disposed_by INTEGER REFERENCES users(id),
+      cancelled_by INTEGER REFERENCES users(id),
+      cancelled_at TIMESTAMP,
+      cancellation_reason TEXT,
+      created_by INTEGER REFERENCES users(id),
+      created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+    );
+    CREATE INDEX IF NOT EXISTS fixed_assets_branch_status_idx
+      ON fixed_assets ((COALESCE(branch_id, 0)), asset_status, purchase_date);
+
+    CREATE TABLE IF NOT EXISTS depreciation_charges (
+      id SERIAL PRIMARY KEY,
+      asset_id INTEGER NOT NULL REFERENCES fixed_assets(id),
+      period_code VARCHAR(10) NOT NULL,
+      charge_date DATE NOT NULL,
+      charge_amount NUMERIC(14, 2) NOT NULL CHECK (charge_amount > 0),
+      journal_entry_id INTEGER REFERENCES journal_entries(id),
+      company_id INTEGER,
+      branch_id INTEGER REFERENCES branches(id),
+      created_by INTEGER REFERENCES users(id),
+      created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+    );
+    CREATE UNIQUE INDEX IF NOT EXISTS depreciation_charges_asset_period_idx
+      ON depreciation_charges (asset_id, period_code);
+    CREATE INDEX IF NOT EXISTS depreciation_charges_period_idx
+      ON depreciation_charges (period_code, id);
+
+    CREATE TABLE IF NOT EXISTS journal_corrections (
+      id SERIAL PRIMARY KEY,
+      entry_id INTEGER NOT NULL REFERENCES journal_entries(id),
+      reversal_entry_id INTEGER REFERENCES journal_entries(id),
+      correction_status VARCHAR(20) NOT NULL DEFAULT 'REQUESTED'
+        CHECK (correction_status IN ('REQUESTED', 'APPROVED', 'REJECTED')),
+      reason TEXT NOT NULL,
+      decision_note TEXT,
+      company_id INTEGER,
+      branch_id INTEGER REFERENCES branches(id),
+      requested_by INTEGER REFERENCES users(id),
+      requested_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+      decided_by INTEGER REFERENCES users(id),
+      decided_at TIMESTAMP
+    );
+    CREATE UNIQUE INDEX IF NOT EXISTS journal_corrections_open_entry_idx
+      ON journal_corrections (entry_id)
+      WHERE correction_status = 'REQUESTED';
+    CREATE INDEX IF NOT EXISTS journal_corrections_status_idx
+      ON journal_corrections (correction_status, id DESC);
 
     CREATE TABLE IF NOT EXISTS financial_audit_log (
       id SERIAL PRIMARY KEY,
@@ -24673,6 +24844,856 @@ const reopenCashDayHandler = async (req, res) => {
   }
 };
 app.post("/cash-sessions/:id/reopen", reopenCashDayHandler);
+
+/*
+ * UPI and card settlements (Phase 7, 18 Dec 2026).
+ *
+ * `backend/paymentSettlements.js` holds the decisions. What is still to come is read from the
+ * clearing accounts themselves, so it cannot drift from the books.
+ */
+const readSettlementsHandler = async (req, res) => {
+  const client = await pool.connect();
+  try {
+    const branchId = req.auth.branchId;
+    const companyId = req.auth.companyId ?? null;
+    const [pending, register] = await Promise.all([
+      paymentSettlements.readPendingSettlement(client, { branchId, companyId }),
+      paymentSettlements.listSettlements(client, { branchId, limit: 60 }),
+    ]);
+    return res.json({
+      pending,
+      register,
+      totals: paymentSettlements.settlementTotals(register),
+      modes: paymentSettlements.SETTLEMENT_MODES,
+    });
+  } catch (error) {
+    console.error(error);
+    // Never an empty list or a zero pending figure on a failed load: a screen that cannot read the
+    // clearing accounts knows nothing about what is still to come.
+    return res.status(500).json({ code: "SETTLEMENTS_LOAD_FAILED", message: "Error Loading UPI and Card Settlements" });
+  } finally {
+    client.release();
+  }
+};
+app.get("/payment-settlements", readSettlementsHandler);
+
+const createSettlementHandler = async (req, res) => {
+  const client = await pool.connect();
+  try {
+    // The same authority as moving money between cash and the bank: this is a bank movement, not a
+    // customer or supplier settlement. Reusing that key keeps a shop from needing a new permission.
+    const manager = await getPermissionUser(req.auth.userId, "contra_entries", ["Owner", "Admin"], client);
+    if (!manager) {
+      return res.status(403).json({
+        code: "SETTLEMENT_PERMISSION_REQUIRED",
+        message: "You do not have permission to record a UPI or card settlement.",
+      });
+    }
+    const read = paymentSettlements.readSettlement(req.body);
+    if (read.error) {
+      return res.status(400).json({ code: paymentSettlements.SETTLEMENT_CODES.INVALID, message: read.error, field: read.field || null });
+    }
+    await client.query("BEGIN");
+    const replay = await beginV3BusinessOperation(client, req, "payment_settlement");
+    if (replay) return sendV3Replay(client, res, replay);
+    const context = req.v3OperationalContext;
+    const settlementDate = isDateInput(req.body.settlement_date) ? req.body.settlement_date : toDateKey(new Date());
+    const result = await client.query(
+      `
+      INSERT INTO payment_settlements (
+        settlement_date, settlement_mode, gross_amount, charges_amount, net_amount,
+        period_from, period_to, bank_reference, remarks,
+        branch_id, company_id, operational_location_id, created_by
+      )
+      VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)
+      RETURNING *, settlement_date::text AS settlement_date
+      `,
+      [
+        settlementDate,
+        read.mode,
+        read.grossAmount,
+        read.chargesAmount,
+        read.netAmount,
+        isDateInput(req.body.period_from) ? req.body.period_from : null,
+        isDateInput(req.body.period_to) ? req.body.period_to : null,
+        nullableText(req.body.bank_reference),
+        nullableText(req.body.remarks),
+        req.auth.branchId,
+        context?.company_id || req.auth.companyId || null,
+        context?.operational_location_id || null,
+        req.auth.userId,
+      ]
+    );
+    const posting = await postSettlementEntry(client, {
+      settlement: result.rows[0],
+      context: {
+        companyId: result.rows[0].company_id ?? req.auth.companyId ?? null,
+        branchId: result.rows[0].branch_id ?? null,
+        operationalLocationId: result.rows[0].operational_location_id ?? null,
+        transactionDate: settlementDate,
+        createdBy: req.auth.userId,
+        idempotencyKey: v3OperationKey(req) || null,
+        narration: `${read.label} settled${result.rows[0].bank_reference ? ` - ${result.rows[0].bank_reference}` : ""}`,
+      },
+    });
+    if (posting.error) return rejectLedgerPosting(client, res, posting);
+    await completeV3BusinessOperation(client, req, "payment_settlement", result.rows[0].id, result.rows[0], 201);
+    await client.query("COMMIT");
+    return res.status(201).json(result.rows[0]);
+  } catch (error) {
+    await client.query("ROLLBACK");
+    console.error(error);
+    return res.status(500).json({ code: "SETTLEMENT_SAVE_FAILED", message: "Error Saving the Settlement" });
+  } finally {
+    client.release();
+  }
+};
+app.post("/payment-settlements", createSettlementHandler);
+app.post("/api/v3/payment-settlements", rateLimitSyncRequest, v3WriteAdapter(createSettlementHandler));
+
+/* Cancelled: the money goes back to "not yet settled", and the row stays on the register. */
+const cancelSettlementHandler = async (req, res) => {
+  const client = await pool.connect();
+  try {
+    const manager = await getPermissionUser(req.auth.userId, "contra_entries", ["Owner", "Admin"], client);
+    if (!manager) {
+      return res.status(403).json({
+        code: "SETTLEMENT_PERMISSION_REQUIRED",
+        message: "You do not have permission to cancel a settlement.",
+      });
+    }
+    await client.query("BEGIN");
+    const cancelled = await paymentSettlements.cancelSettlement(client, {
+      settlementId: Number(req.params.id),
+      reason: req.body?.reason,
+      userId: req.auth.userId,
+    });
+    if (cancelled.error) {
+      await client.query("ROLLBACK");
+      return res.status(cancelled.error.code === paymentSettlements.SETTLEMENT_CODES.NOT_FOUND ? 404 : 409).json(cancelled.error);
+    }
+    const reversal = await reverseSettlementEntry(client, {
+      settlementId: cancelled.settlement.id,
+      reason: cancelled.settlement.cancellation_reason,
+      context: {
+        companyId: cancelled.settlement.company_id ?? req.auth.companyId ?? null,
+        createdBy: req.auth.userId,
+        transactionDate: cancelled.settlement.settlement_date,
+      },
+    });
+    if (reversal.error) return rejectLedgerPosting(client, res, reversal);
+    await client.query("COMMIT");
+    return res.json({ settlement: cancelled.settlement, reversed: reversal.posted === true });
+  } catch (error) {
+    await client.query("ROLLBACK");
+    console.error(error);
+    return res.status(500).json({ code: "SETTLEMENT_CANCEL_FAILED", message: "Error Cancelling the Settlement" });
+  } finally {
+    client.release();
+  }
+};
+app.post("/payment-settlements/:id/cancel", cancelSettlementHandler);
+app.post("/api/v3/payment-settlements/:id/cancel", rateLimitSyncRequest, v3WriteAdapter(cancelSettlementHandler));
+
+/*
+ * Bank reconciliation (Phase 7, 18 Dec 2026).
+ *
+ * `backend/bankReconciliation.js` holds the arithmetic. Nothing here posts an entry: a bank charge
+ * found on the statement is entered as an expense, by the person, on the screen that already does
+ * that. Ticking a line changes no figure in any statement -- it is a mark beside the line.
+ */
+const readBankReconciliationHandler = async (req, res) => {
+  const client = await pool.connect();
+  try {
+    if (await denyWithoutReportsPermission(req, res)) return;
+    const asAt = isDateInput(req.query?.as_at) ? req.query.as_at : toDateKey(new Date());
+    const [books, history] = await Promise.all([
+      bankReconciliation.readBankReconciliation(client, {
+        branchId: req.auth.branchId,
+        companyId: req.auth.companyId ?? null,
+        asAt,
+        statementBalance: req.query?.statement_balance ?? null,
+      }),
+      bankReconciliation.listBankReconciliations(client, { branchId: req.auth.branchId, limit: 24 }),
+    ]);
+    return res.json({ ...books, history });
+  } catch (error) {
+    console.error(error);
+    // Never an empty list on a failed read: a screen that could not read the bank lines knows
+    // nothing about what has cleared, and a tidy "everything agrees" would be a lie.
+    return res.status(500).json({ code: "BANK_RECONCILIATION_LOAD_FAILED", message: "Error Loading the Bank Reconciliation" });
+  } finally {
+    client.release();
+  }
+};
+app.get("/reports/bank-reconciliation", readBankReconciliationHandler);
+
+/* Tick or untick one bank line. */
+const markBankLineHandler = async (req, res) => {
+  const client = await pool.connect();
+  try {
+    const manager = await getPermissionUser(req.auth.userId, "contra_entries", ["Owner", "Admin"], client);
+    if (!manager) {
+      return res.status(403).json({
+        code: "BANK_RECONCILIATION_PERMISSION_REQUIRED",
+        message: "You do not have permission to tick the bank statement.",
+      });
+    }
+    const lineId = Number(req.params.lineId);
+    const clear = req.body?.cleared !== false;
+    await client.query("BEGIN");
+    const result = clear
+      ? await bankReconciliation.markLineCleared(client, {
+        lineId,
+        reconciliationId: Number(req.body?.reconciliation_id) || null,
+        clearedOn: isDateInput(req.body?.cleared_on) ? req.body.cleared_on : null,
+        companyId: req.auth.companyId ?? null,
+        userId: req.auth.userId,
+      })
+      : await bankReconciliation.unmarkLineCleared(client, { lineId });
+    if (result.error) {
+      await client.query("ROLLBACK");
+      return res.status(result.error.code === bankReconciliation.BANK_RECONCILIATION_CODES.NOT_FOUND ? 404 : 409).json(result.error);
+    }
+    await client.query("COMMIT");
+    return res.json({ lineId, cleared: clear });
+  } catch (error) {
+    await client.query("ROLLBACK");
+    console.error(error);
+    return res.status(500).json({ code: "BANK_RECONCILIATION_MARK_FAILED", message: "Error Ticking the Bank Line" });
+  } finally {
+    client.release();
+  }
+};
+app.post("/bank-reconciliation/lines/:lineId", markBankLineHandler);
+
+/* Save what the statement says, and agree the date when it is asked for. */
+const saveBankReconciliationHandler = async (req, res) => {
+  const client = await pool.connect();
+  try {
+    const manager = await getPermissionUser(req.auth.userId, "contra_entries", ["Owner", "Admin"], client);
+    if (!manager) {
+      return res.status(403).json({
+        code: "BANK_RECONCILIATION_PERMISSION_REQUIRED",
+        message: "You do not have permission to agree a bank statement.",
+      });
+    }
+    const statementDate = isDateInput(req.body?.statement_date) ? req.body.statement_date : toDateKey(new Date());
+    await client.query("BEGIN");
+    const saved = await bankReconciliation.saveBankReconciliation(client, {
+      branchId: req.auth.branchId,
+      companyId: req.auth.companyId ?? null,
+      statementDate,
+      statementBalance: req.body?.statement_balance,
+      notes: nullableText(req.body?.notes),
+      agree: req.body?.agree === true,
+      userId: req.auth.userId,
+    });
+    if (saved.error) {
+      await client.query("ROLLBACK");
+      return res.status(400).json(saved.error);
+    }
+    await client.query("COMMIT");
+    return res.json(saved);
+  } catch (error) {
+    await client.query("ROLLBACK");
+    console.error(error);
+    return res.status(500).json({ code: "BANK_RECONCILIATION_SAVE_FAILED", message: "Error Saving the Bank Reconciliation" });
+  } finally {
+    client.release();
+  }
+};
+app.post("/bank-reconciliation", saveBankReconciliationHandler);
+
+/*
+ * Period closing and the correction workflow (Phase 7 part 3, 18 Dec 2026).
+ *
+ * `backend/accountingPeriods.js` holds the rules. The engine has refused to post into a month that
+ * is not OPEN since migration 040; these routes are how a month gets closed, and how a mistake in
+ * a closed month is still put right -- by posting its opposite in an open month, never by touching
+ * what is already posted.
+ */
+const readAccountingPeriodsHandler = async (req, res) => {
+  const client = await pool.connect();
+  try {
+    if (await denyWithoutReportsPermission(req, res)) return;
+    const [periods, corrections] = await Promise.all([
+      accountingPeriods.listPeriods(client, { companyId: req.auth.companyId ?? null }),
+      accountingPeriods.listCorrections(client, { companyId: req.auth.companyId ?? null, limit: 50 }),
+    ]);
+    return res.json({ periods, corrections });
+  } catch (error) {
+    console.error(error);
+    // Never an empty list: a screen that could not read the months knows nothing about which are
+    // closed, and offering to close one over that would be acting on a guess.
+    return res.status(500).json({ code: "ACCOUNTING_PERIODS_LOAD_FAILED", message: "Error Loading the Accounting Months" });
+  } finally {
+    client.release();
+  }
+};
+app.get("/accounting/periods", readAccountingPeriodsHandler);
+
+/* Close, lock or reopen one month. Owner only -- this is a sign-off, not a daily task. */
+const changeAccountingPeriodHandler = async (req, res) => {
+  const client = await pool.connect();
+  try {
+    const owner = await getOwnerUser(req.auth.userId, client);
+    if (!owner) {
+      return res.status(403).json({
+        code: "ACCOUNTING_PERIOD_PERMISSION_REQUIRED",
+        message: "Only the Owner can close, lock or reopen an accounting month.",
+      });
+    }
+    const action = String(req.body?.action || "").toUpperCase();
+    const periodId = Number(req.params.periodId);
+    if (!Number.isFinite(periodId)) {
+      return res.status(400).json({ code: "ACCOUNTING_PERIOD_NOT_FOUND", message: "That month was not found." });
+    }
+    await client.query("BEGIN");
+    const args = {
+      periodId,
+      companyId: req.auth.companyId ?? null,
+      userId: req.auth.userId,
+    };
+    let result;
+    if (action === "CLOSE") result = await accountingPeriods.closePeriod(client, { ...args, note: nullableText(req.body?.note) });
+    else if (action === "LOCK") result = await accountingPeriods.lockPeriod(client, { ...args, note: nullableText(req.body?.note) });
+    else if (action === "REOPEN") result = await accountingPeriods.reopenPeriod(client, { ...args, reason: req.body?.reason });
+    else {
+      await client.query("ROLLBACK");
+      return res.status(400).json({ code: "ACCOUNTING_PERIOD_UNKNOWN_ACTION", message: "Say whether to close, lock or reopen the month." });
+    }
+    if (result.error) {
+      await client.query("ROLLBACK");
+      return res.status(409).json(result.error);
+    }
+    await client.query("COMMIT");
+    return res.json(result);
+  } catch (error) {
+    await client.query("ROLLBACK");
+    console.error(error);
+    return res.status(500).json({ code: "ACCOUNTING_PERIOD_CHANGE_FAILED", message: "Error Changing the Accounting Month" });
+  } finally {
+    client.release();
+  }
+};
+app.post("/accounting/periods/:periodId", changeAccountingPeriodHandler);
+
+/*
+ * Ask for a posted entry to be corrected (spec section 31).
+ *
+ * Asking changes no figure, so anybody who may see the books may ask. Deciding is the Owner's.
+ */
+const requestJournalCorrectionHandler = async (req, res) => {
+  const client = await pool.connect();
+  try {
+    // Asking changes no figure, so this is the `reports` key -- anybody the Owner lets read the
+    // books may say one looks wrong. Deciding is `getOwnerUser` below, and that is where the
+    // money moves.
+    const reader = await getPermissionUser(req.auth.userId, "reports", ["Owner", "Admin", "Manager"], client);
+    if (!reader) {
+      return res.status(403).json({
+        code: "JOURNAL_CORRECTION_PERMISSION_REQUIRED",
+        message: "You do not have permission to read the books, so you cannot ask for an entry to be corrected.",
+      });
+    }
+    await client.query("BEGIN");
+    const result = await accountingPeriods.requestCorrection(client, {
+      entryId: Number(req.body?.entry_id),
+      reason: req.body?.reason,
+      companyId: req.auth.companyId ?? null,
+      branchId: req.auth.branchId ?? null,
+      userId: req.auth.userId,
+    });
+    if (result.error) {
+      await client.query("ROLLBACK");
+      return res.status(result.error.code === accountingPeriods.PERIOD_CODES.ENTRY_NOT_FOUND ? 404 : 409).json(result.error);
+    }
+    await client.query("COMMIT");
+    return res.json(result);
+  } catch (error) {
+    await client.query("ROLLBACK");
+    console.error(error);
+    return res.status(500).json({ code: "JOURNAL_CORRECTION_FAILED", message: "Error Recording the Correction Request" });
+  } finally {
+    client.release();
+  }
+};
+app.post("/accounting/corrections", requestJournalCorrectionHandler);
+
+/*
+ * Allow or refuse a correction. Owner only.
+ *
+ * Allowing posts the opposite entry through `reverseJournalEntry` -- the engine's one door for a
+ * correction -- dated today, so the closed month it came from is never restated.
+ */
+const decideJournalCorrectionHandler = async (req, res) => {
+  const client = await pool.connect();
+  try {
+    const owner = await getOwnerUser(req.auth.userId, client);
+    if (!owner) {
+      return res.status(403).json({
+        code: "JOURNAL_CORRECTION_PERMISSION_REQUIRED",
+        message: "Only the Owner can allow or refuse a correction to the books.",
+      });
+    }
+    const correctionId = Number(req.params.correctionId);
+    const approve = req.body?.approve === true;
+    await client.query("BEGIN");
+    const result = approve
+      ? await accountingPeriods.approveCorrection(client, {
+        correctionId,
+        decisionNote: nullableText(req.body?.decision_note),
+        companyId: req.auth.companyId ?? null,
+        userId: req.auth.userId,
+        today: isDateInput(req.body?.correction_date) ? req.body.correction_date : toDateKey(new Date()),
+      })
+      : await accountingPeriods.rejectCorrection(client, {
+        correctionId,
+        decisionNote: req.body?.decision_note,
+        companyId: req.auth.companyId ?? null,
+        userId: req.auth.userId,
+      });
+    if (result.error) {
+      await client.query("ROLLBACK");
+      return res.status(result.error.code === accountingPeriods.PERIOD_CODES.CORRECTION_NOT_FOUND ? 404 : 409).json(result.error);
+    }
+    await client.query("COMMIT");
+    return res.json(result);
+  } catch (error) {
+    await client.query("ROLLBACK");
+    console.error(error);
+    return res.status(500).json({ code: "JOURNAL_CORRECTION_DECISION_FAILED", message: "Error Deciding the Correction" });
+  } finally {
+    client.release();
+  }
+};
+app.post("/accounting/corrections/:correctionId", decideJournalCorrectionHandler);
+
+/*
+ * Equipment and depreciation (Phase 7 part 4, 18 Dec 2026).
+ *
+ * `backend/fixedAssets.js` holds the arithmetic. A juicer is not stock and not an expense, so its
+ * cost goes onto the balance sheet and a share of it is written off each month.
+ *
+ * Owner and Admin on the existing `contra_entries` key -- this is the shop's own capital spending,
+ * the same class of decision as a bank movement.
+ */
+const readFixedAssetsHandler = async (req, res) => {
+  const client = await pool.connect();
+  try {
+    if (await denyWithoutReportsPermission(req, res)) return;
+    const periodCode = /^\d{4}-\d{2}$/.test(String(req.query?.period || "")) ? req.query.period : toDateKey(new Date()).slice(0, 7);
+    const assets = await fixedAssets.listAssets(client, {
+      companyId: req.auth.companyId ?? null,
+      branchId: req.auth.branchId ?? null,
+    });
+    const [preview, charges] = await Promise.all([
+      fixedAssets.previewDepreciation(client, { periodCode, companyId: req.auth.companyId ?? null, branchId: req.auth.branchId ?? null }),
+      fixedAssets.listCharges(client, { companyId: req.auth.companyId ?? null, limit: 60 }),
+    ]);
+    return res.json({ assets, totals: fixedAssets.assetTotals(assets), preview, charges });
+  } catch (error) {
+    console.error(error);
+    // Never an empty list on a failed read: "the shop owns no equipment" and "the equipment could
+    // not be read" are different answers, and only one of them is ever true here.
+    return res.status(500).json({ code: "FIXED_ASSETS_LOAD_FAILED", message: "Error Loading the Equipment" });
+  } finally {
+    client.release();
+  }
+};
+app.get("/fixed-assets", readFixedAssetsHandler);
+
+/* Buy a piece of equipment: the row, and the cost onto the balance sheet, in one transaction. */
+const createFixedAssetHandler = async (req, res) => {
+  const client = await pool.connect();
+  try {
+    const manager = await getPermissionUser(req.auth.userId, "contra_entries", ["Owner", "Admin"], client);
+    if (!manager) {
+      return res.status(403).json({
+        code: "FIXED_ASSET_PERMISSION_REQUIRED",
+        message: "You do not have permission to record the shop's equipment.",
+      });
+    }
+    await client.query("BEGIN");
+    const created = await fixedAssets.createAsset(client, {
+      assetName: req.body?.asset_name,
+      assetCategory: req.body?.asset_category,
+      purchaseDate: isDateInput(req.body?.purchase_date) ? req.body.purchase_date : toDateKey(new Date()),
+      costAmount: req.body?.cost_amount,
+      salvageValue: req.body?.salvage_value,
+      usefulLifeMonths: req.body?.useful_life_months,
+      paymentMode: req.body?.payment_mode,
+      supplierName: nullableText(req.body?.supplier_name),
+      remarks: nullableText(req.body?.remarks),
+      companyId: req.auth.companyId ?? null,
+      branchId: req.auth.branchId ?? null,
+      operationalLocationId: req.auth.operationalLocationId ?? null,
+      userId: req.auth.userId,
+    });
+    if (created.error) {
+      await client.query("ROLLBACK");
+      return res.status(400).json(created.error);
+    }
+    const posted = await ledgerDocumentPosting.postFixedAssetEntry(client, {
+      asset: created.asset,
+      context: {
+        companyId: req.auth.companyId ?? null,
+        branchId: created.asset.branch_id ?? null,
+        operationalLocationId: created.asset.operational_location_id ?? null,
+        transactionDate: created.asset.purchase_date,
+        createdBy: req.auth.userId,
+        narration: `Equipment bought: ${created.asset.asset_name}`,
+      },
+    });
+    if (posted.error) return rejectLedgerPosting(client, res, posted);
+    await client.query("COMMIT");
+    return res.json({ asset: created.asset, posted: posted.posted === true });
+  } catch (error) {
+    await client.query("ROLLBACK");
+    console.error(error);
+    return res.status(500).json({ code: "FIXED_ASSET_SAVE_FAILED", message: "Error Saving the Equipment" });
+  } finally {
+    client.release();
+  }
+};
+app.post("/fixed-assets", createFixedAssetHandler);
+app.post("/api/v3/fixed-assets", rateLimitSyncRequest, v3WriteAdapter(createFixedAssetHandler));
+
+/*
+ * Write off a month, across every asset that has something left to write off.
+ *
+ * Safe to press twice: a charge already made for that asset and month is reported as a replay, not
+ * written again, and the unique index is what makes that true rather than this loop.
+ */
+const runDepreciationHandler = async (req, res) => {
+  const client = await pool.connect();
+  try {
+    const manager = await getPermissionUser(req.auth.userId, "contra_entries", ["Owner", "Admin"], client);
+    if (!manager) {
+      return res.status(403).json({
+        code: "FIXED_ASSET_PERMISSION_REQUIRED",
+        message: "You do not have permission to write off the shop's equipment.",
+      });
+    }
+    const periodCode = /^\d{4}-\d{2}$/.test(String(req.body?.period || "")) ? req.body.period : toDateKey(new Date()).slice(0, 7);
+    await client.query("BEGIN");
+    const preview = await fixedAssets.previewDepreciation(client, {
+      periodCode,
+      companyId: req.auth.companyId ?? null,
+      branchId: req.auth.branchId ?? null,
+    });
+    // The last day of that month, which is the day a month's depreciation belongs to.
+    const [year, month] = periodCode.split("-").map(Number);
+    const chargeDate = `${periodCode}-${String(new Date(Date.UTC(year, month, 0)).getUTCDate()).padStart(2, "0")}`;
+    const charged = [];
+    const replayed = [];
+    for (const row of preview.rows.filter((entry) => !entry.skipped)) {
+      const charge = await fixedAssets.chargeDepreciation(client, {
+        assetId: row.assetId,
+        periodCode,
+        chargeDate,
+        companyId: req.auth.companyId ?? null,
+        branchId: req.auth.branchId ?? null,
+        userId: req.auth.userId,
+      });
+      if (charge.error) {
+        await client.query("ROLLBACK");
+        return res.status(409).json(charge.error);
+      }
+      if (charge.replayed) {
+        replayed.push(row.assetId);
+        continue;
+      }
+      const posted = await ledgerDocumentPosting.postDepreciationEntry(client, {
+        charge: charge.charge,
+        asset: charge.asset,
+        context: {
+          companyId: req.auth.companyId ?? null,
+          branchId: charge.charge.branch_id ?? null,
+          transactionDate: chargeDate,
+          createdBy: req.auth.userId,
+        },
+      });
+      if (posted.error) return rejectLedgerPosting(client, res, posted);
+      if (posted.entry?.id) await fixedAssets.linkChargeEntry(client, { chargeId: charge.charge.id, entryId: posted.entry.id });
+      charged.push({ assetId: row.assetId, amount: Number(charge.charge.charge_amount) });
+    }
+    await client.query("COMMIT");
+    return res.json({ periodCode, charged, replayed, chargeTotal: preview.chargeTotal, skipped: preview.skippedCount });
+  } catch (error) {
+    await client.query("ROLLBACK");
+    console.error(error);
+    return res.status(500).json({ code: "DEPRECIATION_RUN_FAILED", message: "Error Writing Off the Equipment" });
+  } finally {
+    client.release();
+  }
+};
+app.post("/fixed-assets/depreciation", runDepreciationHandler);
+app.post("/api/v3/fixed-assets/depreciation", rateLimitSyncRequest, v3WriteAdapter(runDepreciationHandler));
+
+/* Sell or scrap a piece of equipment. */
+const disposeFixedAssetHandler = async (req, res) => {
+  const client = await pool.connect();
+  try {
+    const manager = await getPermissionUser(req.auth.userId, "contra_entries", ["Owner", "Admin"], client);
+    if (!manager) {
+      return res.status(403).json({
+        code: "FIXED_ASSET_PERMISSION_REQUIRED",
+        message: "You do not have permission to take the shop's equipment off the books.",
+      });
+    }
+    await client.query("BEGIN");
+    const disposed = await fixedAssets.disposeAsset(client, {
+      assetId: Number(req.params.id),
+      disposalDate: isDateInput(req.body?.disposal_date) ? req.body.disposal_date : toDateKey(new Date()),
+      disposalAmount: req.body?.disposal_amount,
+      paymentMode: req.body?.payment_mode,
+      note: nullableText(req.body?.note),
+      companyId: req.auth.companyId ?? null,
+      userId: req.auth.userId,
+    });
+    if (disposed.error) {
+      await client.query("ROLLBACK");
+      return res.status(disposed.error.code === fixedAssets.ASSET_CODES.NOT_FOUND ? 404 : 409).json(disposed.error);
+    }
+    const posted = await ledgerDocumentPosting.postFixedAssetDisposalEntry(client, {
+      asset: disposed.asset,
+      accumulatedAmount: disposed.accumulatedAmount,
+      context: {
+        companyId: req.auth.companyId ?? null,
+        branchId: disposed.asset.branch_id ?? null,
+        transactionDate: disposed.asset.disposal_date,
+        createdBy: req.auth.userId,
+        narration: `Equipment sold or scrapped: ${disposed.asset.asset_name}`,
+      },
+    });
+    if (posted.error) return rejectLedgerPosting(client, res, posted);
+    await client.query("COMMIT");
+    return res.json({ asset: disposed.asset, bookValue: disposed.bookValue, result: disposed.result, posted: posted.posted === true });
+  } catch (error) {
+    await client.query("ROLLBACK");
+    console.error(error);
+    return res.status(500).json({ code: "FIXED_ASSET_DISPOSE_FAILED", message: "Error Taking the Equipment off the Books" });
+  } finally {
+    client.release();
+  }
+};
+app.post("/fixed-assets/:id/dispose", disposeFixedAssetHandler);
+app.post("/api/v3/fixed-assets/:id/dispose", rateLimitSyncRequest, v3WriteAdapter(disposeFixedAssetHandler));
+
+/* Cancel an entry that should never have been made. Refused once anything has been written off. */
+const cancelFixedAssetHandler = async (req, res) => {
+  const client = await pool.connect();
+  try {
+    const manager = await getPermissionUser(req.auth.userId, "contra_entries", ["Owner", "Admin"], client);
+    if (!manager) {
+      return res.status(403).json({
+        code: "FIXED_ASSET_PERMISSION_REQUIRED",
+        message: "You do not have permission to cancel an equipment entry.",
+      });
+    }
+    await client.query("BEGIN");
+    const cancelled = await fixedAssets.cancelAsset(client, {
+      assetId: Number(req.params.id),
+      reason: req.body?.reason,
+      companyId: req.auth.companyId ?? null,
+      userId: req.auth.userId,
+    });
+    if (cancelled.error) {
+      await client.query("ROLLBACK");
+      return res.status(cancelled.error.code === fixedAssets.ASSET_CODES.NOT_FOUND ? 404 : 409).json(cancelled.error);
+    }
+    const reversal = await ledgerDocumentPosting.reverseFixedAssetEntry(client, {
+      assetId: cancelled.asset.id,
+      reason: req.body?.reason,
+      context: { companyId: req.auth.companyId ?? null, createdBy: req.auth.userId },
+    });
+    if (reversal.error) return rejectLedgerPosting(client, res, reversal);
+    await client.query("COMMIT");
+    return res.json({ asset: cancelled.asset, reversed: reversal.posted === true });
+  } catch (error) {
+    await client.query("ROLLBACK");
+    console.error(error);
+    return res.status(500).json({ code: "FIXED_ASSET_CANCEL_FAILED", message: "Error Cancelling the Equipment Entry" });
+  } finally {
+    client.release();
+  }
+};
+app.post("/fixed-assets/:id/cancel", cancelFixedAssetHandler);
+app.post("/api/v3/fixed-assets/:id/cancel", rateLimitSyncRequest, v3WriteAdapter(cancelFixedAssetHandler));
+
+/*
+ * GST (Phase 7 part 5, 18 Dec 2026). Shipped switched OFF.
+ *
+ * `backend/gstTax.js` holds the arithmetic, and its header says what a CA has to confirm. The
+ * owner's specification says: "Validate applicable GST rules with a qualified Indian tax
+ * professional before production deployment." These routes enforce that literally -- GST cannot be
+ * switched on until the owner has recorded that a professional has seen the setup.
+ */
+const readGstHandler = async (req, res) => {
+  const client = await pool.connect();
+  try {
+    if (await denyWithoutReportsPermission(req, res)) return;
+    const reportRange = getReportDateRange(req.query);
+    const dateFrom = req.query.date_from || reportRange.dateFrom;
+    const dateTo = req.query.date_to || reportRange.dateTo;
+    const settings = await client.query(
+      `SELECT gst_enabled, gst_reviewed_by_professional, gst_review_note, gst_reviewed_at, gst_prices_include_tax
+       FROM accounting_settings WHERE company_id IS NOT DISTINCT FROM $1`,
+      [req.auth.companyId ?? null]
+    );
+    const [readiness, summary] = await Promise.all([
+      gstTax.gstReadiness(client, { companyId: req.auth.companyId ?? null, settings: settings.rows[0] || null }),
+      gstTax.gstSummary(client, {
+        dateFrom,
+        dateTo,
+        branchId: req.auth.branchId ?? null,
+        companyId: req.auth.companyId ?? null,
+      }),
+    ]);
+    return res.json({ ...readiness, summary, reviewedAt: settings.rows[0]?.gst_reviewed_at || null });
+  } catch (error) {
+    console.error(error);
+    // Never an empty answer: a screen that could not read the rates knows nothing about whether GST
+    // is ready, and a tidy "nothing to pay" would be the worst lie this engine could tell.
+    return res.status(500).json({ code: "GST_LOAD_FAILED", message: "Error Loading the GST Setup" });
+  } finally {
+    client.release();
+  }
+};
+app.get("/reports/gst", readGstHandler);
+
+/* Add or change a rate. Owner only: a wrong rate here becomes a wrong return. */
+const saveGstRateHandler = async (req, res) => {
+  const client = await pool.connect();
+  try {
+    const owner = await getOwnerUser(req.auth.userId, client);
+    if (!owner) {
+      return res.status(403).json({ code: "OWNER_ONLY", message: "Only the Owner can set a GST rate." });
+    }
+    await client.query("BEGIN");
+    const saved = await gstTax.saveRate(client, {
+      hsnCode: req.body?.hsn_code,
+      description: nullableText(req.body?.description),
+      ratePercent: req.body?.rate_percent,
+      effectiveFrom: isDateInput(req.body?.effective_from) ? req.body.effective_from : toDateKey(new Date()),
+      confirmed: req.body?.confirmed === true,
+      confirmationNote: nullableText(req.body?.confirmation_note),
+      companyId: req.auth.companyId ?? null,
+      userId: owner.id,
+    });
+    if (saved.error) {
+      await client.query("ROLLBACK");
+      return res.status(400).json(saved.error);
+    }
+    await client.query(
+      `INSERT INTO financial_audit_log (action, company_id, actor_id, reason, detail)
+       VALUES ('GST_RATE_SAVED', $1, $2, $3, $4::jsonb)`,
+      [req.auth.companyId ?? null, owner.id, nullableText(req.body?.confirmation_note), JSON.stringify(saved.rate)]
+    );
+    await client.query("COMMIT");
+    return res.json(saved);
+  } catch (error) {
+    await client.query("ROLLBACK");
+    console.error(error);
+    return res.status(500).json({ code: "GST_RATE_SAVE_FAILED", message: "Error Saving the GST Rate" });
+  } finally {
+    client.release();
+  }
+};
+app.post("/accounting/gst/rates", saveGstRateHandler);
+
+/* Retire a rate. It is never deleted: a return already filed was read off it. */
+const retireGstRateHandler = async (req, res) => {
+  const client = await pool.connect();
+  try {
+    const owner = await getOwnerUser(req.auth.userId, client);
+    if (!owner) {
+      return res.status(403).json({ code: "OWNER_ONLY", message: "Only the Owner can retire a GST rate." });
+    }
+    const retired = await gstTax.retireRate(client, { rateId: Number(req.params.rateId), companyId: req.auth.companyId ?? null });
+    if (retired.error) return res.status(404).json(retired.error);
+    return res.json(retired);
+  } catch (error) {
+    console.error(error);
+    return res.status(500).json({ code: "GST_RATE_RETIRE_FAILED", message: "Error Retiring the GST Rate" });
+  } finally {
+    client.release();
+  }
+};
+app.post("/accounting/gst/rates/:rateId/retire", retireGstRateHandler);
+
+/*
+ * Record that a tax professional has checked the setup, and switch GST on or off.
+ *
+ * The two are one route on purpose: the review is what the switch waits for, and a switch that
+ * could be flipped without it would make the review decorative.
+ */
+const setGstHandler = async (req, res) => {
+  const client = await pool.connect();
+  try {
+    const owner = await getOwnerUser(req.auth.userId, client);
+    if (!owner) {
+      return res.status(403).json({ code: "OWNER_ONLY", message: "Only the Owner can switch GST on or off." });
+    }
+    const reason = String(req.body?.reason || "").trim();
+    if (!reason) {
+      return res.status(400).json({ code: "GST_REASON_REQUIRED", message: "Say why GST is being switched, so the change can be read later." });
+    }
+    const companyId = req.auth.companyId ?? null;
+    await client.query("BEGIN");
+    const current = await client.query(
+      `SELECT gst_enabled, gst_reviewed_by_professional FROM accounting_settings WHERE company_id IS NOT DISTINCT FROM $1`,
+      [companyId]
+    );
+    const was = current.rows[0]?.gst_enabled === true;
+    const reviewed = req.body?.reviewed_by_professional === undefined
+      ? current.rows[0]?.gst_reviewed_by_professional === true
+      : req.body.reviewed_by_professional === true;
+    const enabled = req.body?.enabled === true || req.body?.enabled === "true";
+
+    // The specification's own rule, in code. Switching OFF is always allowed -- it is the rollback.
+    if (enabled && !reviewed) {
+      await client.query("ROLLBACK");
+      return res.status(409).json({
+        code: gstTax.GST_CODES.NOT_REVIEWED,
+        message: "GST cannot be switched on until a qualified tax professional has checked the rates and that is recorded here. Record the review first.",
+      });
+    }
+    const saved = await client.query(
+      `INSERT INTO accounting_settings (company_id, gst_enabled, gst_reviewed_by_professional, gst_review_note, gst_reviewed_at, gst_prices_include_tax)
+       VALUES ($1, $2, $3, $4, CASE WHEN $3 THEN CURRENT_TIMESTAMP ELSE NULL END, $5)
+       ON CONFLICT (company_id) DO UPDATE SET
+         gst_enabled = EXCLUDED.gst_enabled,
+         gst_reviewed_by_professional = EXCLUDED.gst_reviewed_by_professional,
+         gst_review_note = COALESCE(EXCLUDED.gst_review_note, accounting_settings.gst_review_note),
+         gst_reviewed_at = CASE WHEN EXCLUDED.gst_reviewed_by_professional
+           THEN COALESCE(accounting_settings.gst_reviewed_at, CURRENT_TIMESTAMP) ELSE NULL END,
+         gst_prices_include_tax = EXCLUDED.gst_prices_include_tax,
+         updated_at = CURRENT_TIMESTAMP
+       RETURNING gst_enabled, gst_reviewed_by_professional, gst_review_note, gst_reviewed_at, gst_prices_include_tax`,
+      [
+        companyId, enabled, reviewed, nullableText(req.body?.review_note),
+        req.body?.prices_include_tax === undefined ? true : req.body.prices_include_tax === true,
+      ]
+    );
+    await client.query(
+      `INSERT INTO financial_audit_log (action, company_id, actor_id, reason, detail)
+       VALUES ($1, $2, $3, $4, $5::jsonb)`,
+      [enabled ? "GST_ENABLED" : "GST_DISABLED", companyId, owner.id, reason, JSON.stringify({ was, now: enabled, reviewed })]
+    );
+    await client.query("COMMIT");
+    return res.json(saved.rows[0]);
+  } catch (error) {
+    await client.query("ROLLBACK");
+    console.error(error);
+    return res.status(500).json({ code: "GST_SWITCH_FAILED", message: "GST could not be switched. Nothing was changed." });
+  } finally {
+    client.release();
+  }
+};
+app.post("/accounting/gst", setGstHandler);
 
 app.get("/reports/balance-sheet/details/:lineKey", async (req, res) => {
   try {
