@@ -47,6 +47,12 @@ const REFUND_TYPE_ACCOUNTS = Object.freeze({
   FUTURE_ADJUSTMENT: "CUSTOMER_RECEIVABLE",
 });
 
+/** One half of a set-off, offered to a door that posts movements of money. Never placed. */
+const SET_OFF_HALF_REFUSAL = "Half of a set-off cannot be posted on its own: it moves no money. "
+  + "The set-off is one voucher (setOffEntryLines).";
+
+const isSetOffMode = (mode) => String(mode || "").trim().toUpperCase() === "SET_OFF";
+
 const paymentAccountFor = (mode) =>
   PAYMENT_MODE_ACCOUNTS[String(mode || "").trim().toUpperCase()] || null;
 
@@ -200,12 +206,47 @@ const customerReceiptEntryLines = ({ amount, paymentMode, customerId = null } = 
     return { error: "This receipt has no amount the ledger can post." };
   }
   const account = paymentAccountFor(paymentMode);
+  // SET_OFF is refused here on purpose, and loudly: it is one half of a set-off, which moves no
+  // money at all and is a single voucher of its own (`setOffEntryLines`). Posting the half would
+  // put the shop's cash drawer against a receivable nobody paid.
+  if (isSetOffMode(paymentMode)) {
+    return { error: SET_OFF_HALF_REFUSAL };
+  }
   if (!account || account === "CUSTOMER_RECEIVABLE") {
     return { error: `This receipt was taken in a way the ledger cannot place: ${paymentMode || "(blank)"}.` };
   }
   const party = customerId ? { party_type: "CUSTOMER", party_id: customerId } : {};
   return {
     lines: [debit(account, paise), credit("CUSTOMER_RECEIVABLE", paise, party)],
+  };
+};
+
+/**
+ * One firm that both buys from the shop and sells to it, settling the two accounts against each
+ * other. **No money moves.** The shop's receivable from them goes down and its payable to them goes
+ * down by the same amount, and that is the whole voucher.
+ *
+ * It is recorded operationally as TWO rows -- one `customer_payments` and one `supplier_payments`,
+ * both with mode SET_OFF and a shared `set_off_ref` -- but it must never be posted as two payment
+ * vouchers. Each half on its own looks like money arriving or leaving, and the pair would put the
+ * cash drawer on both sides of a movement that never happened. One document, one entry, keyed by
+ * the `set_off_ref` the two halves share.
+ *
+ * Until 18 Dec 2026 nothing posted it at all: the set-off was the one money document of this shop
+ * that reached the operational tables and no ledger.
+ */
+const setOffEntryLines = ({ amount, customerId = null, supplierId = null } = {}) => {
+  const paise = toPaise(amount);
+  if (!Number.isInteger(paise) || paise <= 0) {
+    return { error: "This set-off has no amount the ledger can post." };
+  }
+  const customer = customerId ? { party_type: "CUSTOMER", party_id: customerId } : {};
+  const supplier = supplierId ? { party_type: "SUPPLIER", party_id: supplierId } : {};
+  return {
+    lines: [
+      debit("SUPPLIER_PAYABLE", paise, supplier),
+      credit("CUSTOMER_RECEIVABLE", paise, customer),
+    ],
   };
 };
 
@@ -271,6 +312,13 @@ const supplierPaymentEntryLines = ({
   const rebatePaise = Math.max(0, toPaise(rebateAmount) || 0);
   if (paidPaise + rebatePaise === 0) return { lines: [] };
 
+  // The dangerous one. An unknown mode falls back to the cash drawer by design, and SET_OFF is a
+  // mode this table really carries -- so a set-off's supplier half would have credited CASH_IN_HAND
+  // for money that never left the shop, and the drawer would have read short by that amount for
+  // ever. A set-off is one voucher of its own; see `setOffEntryLines`.
+  if (isSetOffMode(paymentMode)) {
+    return { error: SET_OFF_HALF_REFUSAL };
+  }
   const account = paymentAccountFor(paymentMode) || "CASH_IN_HAND";
   if (account === "CUSTOMER_RECEIVABLE") {
     return { error: `This payment was made in a way the ledger cannot place: ${paymentMode}.` };
@@ -694,6 +742,7 @@ module.exports = {
   EXPENSE_CATEGORY_ACCOUNTS,
   PAYMENT_MODE_ACCOUNTS,
   REFUND_TYPE_ACCOUNTS,
+  SET_OFF_HALF_REFUSAL,
   SETTLEMENT_MODE_ACCOUNTS,
   capitalEntryLines,
   cashCountDifferenceLines,
@@ -712,6 +761,7 @@ module.exports = {
   openingBalanceLines,
   openingStockLines,
   saleReturnEntryLines,
+  setOffEntryLines,
   settlementAccountFor,
   settlementEntryLines,
   stockAdjustmentLines,

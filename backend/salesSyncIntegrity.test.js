@@ -528,7 +528,8 @@ const dashboardCall = (failing) => call("GET", "/dashboard-metrics", (sql) => {
 });
 
 test("GET /dashboard-metrics: a failed tile comes back null and named in failed_metrics, the rest as figures", async () => {
-  const { response } = await dashboardCall(/FROM expenses WHERE branch_id = \$1 AND expense_date = CURRENT_DATE/);
+  // `$2::date`: the shop's day as a parameter, not the database's UTC `CURRENT_DATE`.
+  const { response } = await dashboardCall(/FROM expenses WHERE branch_id = \$1 AND expense_date = \$2::date/);
   assert.equal(response.status, 200, JSON.stringify(response.body));
   assert.equal(response.body.todayExpenses, null, "a failed read is not a quiet day");
   assert.deepEqual(response.body.failed_metrics, ["todayExpenses"]);

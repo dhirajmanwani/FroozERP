@@ -24,6 +24,7 @@ const {
   contraEntryLines,
   customerReceiptEntryLines,
   expenseEntryLines,
+  setOffEntryLines,
   openingStockLines,
   purchaseEntryLines,
   saleEntryLines,
@@ -189,6 +190,11 @@ const SOURCE_MODULES = Object.freeze({
   // lot taken out of or put back into use. One module name, one source ref -- the lot's id -- and
   // the event says which of them happened.
   INVENTORY_LOT: "inventory_batches",
+  // Two firms' accounts settled against each other. Not a table: the document lives as one
+  // `customer_payments` row and one `supplier_payments` row sharing a `set_off_ref`, and that ref
+  // is the source ref. Keying it to either table would make one half the document and the other
+  // half nothing.
+  SET_OFF: "party_set_offs",
 });
 
 /**
@@ -787,6 +793,38 @@ const postCustomerReceiptEntry = (client, { receipt, customerId = null, event = 
       }),
   });
 
+/**
+ * A set-off between one firm's two accounts. One voucher, keyed by the `set_off_ref` its two
+ * operational halves share, because neither half is the document on its own.
+ */
+const postSetOffEntry = (client, { setOffRef, amount, customerId = null, supplierId = null, event = "CREATE", context = {} } = {}) =>
+  postDocumentEntry(client, {
+    companyId: context.companyId ?? null,
+    branchId: context.branchId ?? null,
+    operationalLocationId: context.operationalLocationId ?? null,
+    voucherType: "SET_OFF",
+    transactionDate: context.transactionDate,
+    sourceModule: SOURCE_MODULES.SET_OFF,
+    sourceRef: setOffRef,
+    sourceEvent: event,
+    idempotencyKey: context.idempotencyKey ?? null,
+    narration: context.narration ?? null,
+    createdBy: context.createdBy ?? null,
+    buildLines: () => setOffEntryLines({ amount, customerId, supplierId }),
+  });
+
+/** A set-off cancelled: the one voucher is reversed, never the halves. */
+const reverseSetOffEntry = (client, { setOffRef, reason, context = {} } = {}) =>
+  reverseDocumentEntry(client, {
+    companyId: context.companyId ?? null,
+    sourceModule: SOURCE_MODULES.SET_OFF,
+    sourceRef: setOffRef,
+    sourceEvent: null,
+    reason,
+    createdBy: context.createdBy ?? null,
+    transactionDate: context.transactionDate ?? null,
+  });
+
 /** A receipt edited: reversed and posted again at its new figures. */
 const restateCustomerReceiptEntry = async (client, { receipt, customerId = null, reason, context = {} } = {}) => {
   const reversal = await reverseDocumentEntry(client, {
@@ -855,6 +893,7 @@ module.exports = {
   postPurchaseEntry,
   postSaleEntry,
   postSaleReturnEntry,
+  postSetOffEntry,
   postSettlementEntry,
   postStockAdjustmentEntry,
   postStockTransferDispatch,
@@ -872,6 +911,7 @@ module.exports = {
   reversePurchaseEntry,
   reverseSaleEntry,
   reverseSaleReturnEntry,
+  reverseSetOffEntry,
   postDepreciationEntry,
   postFixedAssetDisposalEntry,
   postFixedAssetEntry,

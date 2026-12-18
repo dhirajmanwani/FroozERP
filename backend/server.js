@@ -125,6 +125,7 @@ const {
   postPurchaseEntry,
   postSaleEntry,
   postSaleReturnEntry,
+  postSetOffEntry,
   postSettlementEntry,
   postStockAdjustmentEntry,
   postSupplierPaymentEntry,
@@ -139,6 +140,7 @@ const {
   reversePurchaseEntry,
   reverseSaleEntry,
   reverseSaleReturnEntry,
+  reverseSetOffEntry,
   reverseSettlementEntry,
   reverseSupplierPaymentEntry,
   reverseWasteEntry,
@@ -6352,6 +6354,11 @@ const getDashboardSummary = async (branchId) => {
   if (!parsePositiveInteger(branchId)) {
     throw new Error("getDashboardSummary requires a branchId");
   }
+  // The shop's day, not the database's. `CURRENT_DATE` on a hosted Postgres is the UTC date, so
+  // from midnight to 05:30 IST every "today" tile answered for YESTERDAY -- on the phone and the
+  // hosted web UI, which read this. The desktop app builds its Dashboard from this computer's own
+  // rows and was right all along, which is why only one of the two was ever wrong at a time.
+  const shopToday = saleReturnRules.indiaBusinessDateKey();
   const [
     todaySales,
     todayProfit,
@@ -6371,17 +6378,17 @@ const getDashboardSummary = async (branchId) => {
     supplierOutstanding,
     customerOutstanding,
   ] = await Promise.all([
-    readDashboardMetric("todaySales", "SELECT COALESCE(SUM(total_amount), 0) AS value FROM sales WHERE branch_id = $1 AND sale_date = CURRENT_DATE AND COALESCE(sale_status, 'COMPLETED') <> 'CANCELLED'", [branchId]),
-    readDashboardMetric("todayProfit", "SELECT COALESCE(SUM(profit), 0) AS value FROM sales WHERE branch_id = $1 AND sale_date = CURRENT_DATE AND COALESCE(sale_status, 'COMPLETED') <> 'CANCELLED'", [branchId]),
+    readDashboardMetric("todaySales", "SELECT COALESCE(SUM(total_amount), 0) AS value FROM sales WHERE branch_id = $1 AND sale_date = $2::date AND COALESCE(sale_status, 'COMPLETED') <> 'CANCELLED'", [branchId, shopToday]),
+    readDashboardMetric("todayProfit", "SELECT COALESCE(SUM(profit), 0) AS value FROM sales WHERE branch_id = $1 AND sale_date = $2::date AND COALESCE(sale_status, 'COMPLETED') <> 'CANCELLED'", [branchId, shopToday]),
     readDashboardMetric("stockValue", "SELECT COALESCE(SUM(remaining_qty * COALESCE(effective_cost_per_unit, purchase_rate, 0)), 0) AS value FROM inventory_batches WHERE branch_id = $1 AND COALESCE(batch_status, 'ACTIVE') <> 'CANCELLED'", [branchId]),
     readDashboardMetric("lowStockItems", `SELECT COALESCE(COUNT(*), 0) AS value FROM (${DASHBOARD_LOW_STOCK_SQL}) low_stock`, [branchId]),
-    readDashboardMetric("transactions", "SELECT COALESCE(COUNT(*), 0) AS value FROM sales WHERE branch_id = $1 AND sale_date = CURRENT_DATE AND COALESCE(sale_status, 'COMPLETED') <> 'CANCELLED'", [branchId]),
-    readDashboardMetric("todayExpenses", "SELECT COALESCE(SUM(amount), 0) AS value FROM expenses WHERE branch_id = $1 AND expense_date = CURRENT_DATE AND active IS DISTINCT FROM FALSE AND COALESCE(status, 'ACTIVE') <> 'CANCELLED'", [branchId]),
-    readDashboardMetric("todayReturns", "SELECT COALESCE(SUM(total_return_amount), 0) AS value FROM sale_returns WHERE branch_id = $1 AND return_date = CURRENT_DATE AND COALESCE(return_status, 'ACTIVE') <> 'CANCELLED'", [branchId]),
-    readDashboardMetric("monthlyReturns", "SELECT COALESCE(SUM(total_return_amount), 0) AS value FROM sale_returns WHERE branch_id = $1 AND return_date >= DATE_TRUNC('month', CURRENT_DATE)::date AND COALESCE(return_status, 'ACTIVE') <> 'CANCELLED'", [branchId]),
-    readDashboardMetric("todayWaste", "SELECT COALESCE(SUM(cost_amount), 0) AS value FROM waste_entries WHERE branch_id = $1 AND waste_date = CURRENT_DATE AND COALESCE(waste_status, 'ACTIVE') <> 'CANCELLED'", [branchId]),
-    readDashboardMetric("monthlyWaste", "SELECT COALESCE(SUM(cost_amount), 0) AS value FROM waste_entries WHERE branch_id = $1 AND waste_date >= DATE_TRUNC('month', CURRENT_DATE)::date AND COALESCE(waste_status, 'ACTIVE') <> 'CANCELLED'", [branchId]),
-    readDashboardMetric("monthlyWasteQuantity", "SELECT COALESCE(SUM(quantity), 0) AS value FROM waste_entries WHERE branch_id = $1 AND waste_date >= DATE_TRUNC('month', CURRENT_DATE)::date AND COALESCE(waste_status, 'ACTIVE') <> 'CANCELLED'", [branchId]),
+    readDashboardMetric("transactions", "SELECT COALESCE(COUNT(*), 0) AS value FROM sales WHERE branch_id = $1 AND sale_date = $2::date AND COALESCE(sale_status, 'COMPLETED') <> 'CANCELLED'", [branchId, shopToday]),
+    readDashboardMetric("todayExpenses", "SELECT COALESCE(SUM(amount), 0) AS value FROM expenses WHERE branch_id = $1 AND expense_date = $2::date AND active IS DISTINCT FROM FALSE AND COALESCE(status, 'ACTIVE') <> 'CANCELLED'", [branchId, shopToday]),
+    readDashboardMetric("todayReturns", "SELECT COALESCE(SUM(total_return_amount), 0) AS value FROM sale_returns WHERE branch_id = $1 AND return_date = $2::date AND COALESCE(return_status, 'ACTIVE') <> 'CANCELLED'", [branchId, shopToday]),
+    readDashboardMetric("monthlyReturns", "SELECT COALESCE(SUM(total_return_amount), 0) AS value FROM sale_returns WHERE branch_id = $1 AND return_date >= DATE_TRUNC('month', $2::date)::date AND COALESCE(return_status, 'ACTIVE') <> 'CANCELLED'", [branchId, shopToday]),
+    readDashboardMetric("todayWaste", "SELECT COALESCE(SUM(cost_amount), 0) AS value FROM waste_entries WHERE branch_id = $1 AND waste_date = $2::date AND COALESCE(waste_status, 'ACTIVE') <> 'CANCELLED'", [branchId, shopToday]),
+    readDashboardMetric("monthlyWaste", "SELECT COALESCE(SUM(cost_amount), 0) AS value FROM waste_entries WHERE branch_id = $1 AND waste_date >= DATE_TRUNC('month', $2::date)::date AND COALESCE(waste_status, 'ACTIVE') <> 'CANCELLED'", [branchId, shopToday]),
+    readDashboardMetric("monthlyWasteQuantity", "SELECT COALESCE(SUM(quantity), 0) AS value FROM waste_entries WHERE branch_id = $1 AND waste_date >= DATE_TRUNC('month', $2::date)::date AND COALESCE(waste_status, 'ACTIVE') <> 'CANCELLED'", [branchId, shopToday]),
     readDashboardMetric("totalRebateReceived", `
       SELECT
         COALESCE((SELECT SUM(rebate_amount) FROM purchases WHERE branch_id = $1 AND COALESCE(purchase_status, 'ACTIVE') <> 'CANCELLED' AND COALESCE(purchase_bill_status, 'BILL_COMPLETED') = 'BILL_COMPLETED'), 0)
@@ -6389,9 +6396,9 @@ const getDashboardSummary = async (branchId) => {
     `, [branchId]),
     readDashboardMetric("todaySupplierPayments", `
       SELECT
-        COALESCE((SELECT SUM(payment_amount) FROM supplier_payments WHERE branch_id = $1 AND payment_date = CURRENT_DATE AND cancelled = FALSE AND payment_mode IS DISTINCT FROM 'SET_OFF'), 0)
-        + COALESCE((SELECT SUM(paid_amount) FROM purchases WHERE branch_id = $1 AND COALESCE(payment_date, purchase_date) = CURRENT_DATE AND COALESCE(purchase_status, 'ACTIVE') <> 'CANCELLED' AND COALESCE(purchase_bill_status, 'BILL_COMPLETED') = 'BILL_COMPLETED'), 0) AS value
-    `, [branchId]),
+        COALESCE((SELECT SUM(payment_amount) FROM supplier_payments WHERE branch_id = $1 AND payment_date = $2::date AND cancelled = FALSE AND payment_mode IS DISTINCT FROM 'SET_OFF'), 0)
+        + COALESCE((SELECT SUM(paid_amount) FROM purchases WHERE branch_id = $1 AND COALESCE(payment_date, purchase_date) = $2::date AND COALESCE(purchase_status, 'ACTIVE') <> 'CANCELLED' AND COALESCE(purchase_bill_status, 'BILL_COMPLETED') = 'BILL_COMPLETED'), 0) AS value
+    `, [branchId, shopToday]),
     readDashboardMetric("supplier_count", "SELECT COALESCE(COUNT(*), 0) AS value FROM suppliers"),
     readDashboardMetric("active_supplier_count", "SELECT COALESCE(COUNT(*), 0) AS value FROM suppliers WHERE active = TRUE"),
     readDashboardOutstanding("supplier", getSupplierSummaryRows, buildSupplierSummaryPayload, branchId),
@@ -7683,24 +7690,21 @@ const rejectLedgerPosting = async (client, res, posting) => {
  * wired to the ledger yet, so today these find nothing to reverse and say so; once it is, this
  * already takes both sides off. Returns a refusal, or null when all is well.
  */
-const reverseSetOffPairEntries = async (client, { pair, reason, companyId = null, actorId = null }) => {
-  for (const row of pair?.supplier || []) {
-    const reversed = await reverseSupplierPaymentEntry(client, {
-      paymentId: row.id,
-      reason: `Set-off cancelled: ${reason}`,
-      context: { companyId: companyId ?? null, createdBy: actorId },
-    });
-    if (reversed.error) return reversed;
-  }
-  for (const row of pair?.customer || []) {
-    const reversed = await reverseCustomerReceiptEntry(client, {
-      receiptId: row.id,
-      reason: `Set-off cancelled: ${reason}`,
-      context: { companyId: companyId ?? null, createdBy: actorId },
-    });
-    if (reversed.error) return reversed;
-  }
-  return null;
+const reverseSetOffPairEntries = async (client, { pair, setOffRef = null, reason, companyId = null, actorId = null }) => {
+  // ONE voucher, not the two halves. This used to reverse each half through the receipt and
+  // supplier-payment doors, which posted nothing (mode SET_OFF is refused there, because a half on
+  // its own reads as money arriving or leaving) -- so a cancelled set-off reversed nothing at all.
+  const ref = setOffRef
+    || pair?.customer?.[0]?.set_off_ref
+    || pair?.supplier?.[0]?.set_off_ref
+    || null;
+  if (!ref) return null;
+  const reversed = await reverseSetOffEntry(client, {
+    setOffRef: ref,
+    reason: `Set-off cancelled: ${reason}`,
+    context: { companyId: companyId ?? null, createdBy: actorId },
+  });
+  return reversed.error ? reversed : null;
 };
 
 const rejectSaleChange = async (client, res, approval) => {
@@ -22316,6 +22320,22 @@ app.post("/accounts/party-links/:id/settle", async (req, res) => {
         branchId, req.auth.userId, link.id, setOffRef,
       ]
     );
+    // Inside the route's own transaction, through the one door, as every other money document is.
+    // A set-off moves no money: the receivable and the payable both come down by the same amount.
+    const setOffPosting = await postSetOffEntry(client, {
+      setOffRef,
+      amount: decision.amount,
+      customerId: link.customer_id,
+      supplierId: link.supplier_id,
+      context: {
+        companyId: req.auth.companyId ?? null,
+        branchId,
+        transactionDate: settleDate,
+        createdBy: req.auth.userId,
+        narration: `Set-off: ${customerName} against ${supplierName}`,
+      },
+    });
+    if (setOffPosting.error) return rejectLedgerPosting(client, res, setOffPosting);
     await client.query("COMMIT");
     return res.status(201).json({
       set_off_ref: setOffRef,
@@ -22910,7 +22930,7 @@ app.post("/accounts/payments/:paymentKey/cancel", async (req, res) => {
           return res.status(403).json(SET_OFF_CANCEL_REFUSAL);
         }
         const pair = await cancelSetOffPair(client, { setOffRef: oldPayment.set_off_ref, cancelledBy, reason });
-        const pairReversal = await reverseSetOffPairEntries(client, { pair, reason, companyId: req.auth.companyId, actorId: cancelledBy });
+        const pairReversal = await reverseSetOffPairEntries(client, { pair, setOffRef: oldPayment.set_off_ref, reason, companyId: req.auth.companyId, actorId: cancelledBy });
         if (pairReversal) return rejectLedgerPosting(client, res, pairReversal);
         await client.query("COMMIT");
         return res.json({ success: true, payment: pair.customer[0] || null, set_off_cancelled: pair });
@@ -22957,7 +22977,7 @@ app.post("/accounts/payments/:paymentKey/cancel", async (req, res) => {
           return res.status(403).json(SET_OFF_CANCEL_REFUSAL);
         }
         const pair = await cancelSetOffPair(client, { setOffRef: oldPayment.set_off_ref, cancelledBy, reason });
-        const pairReversal = await reverseSetOffPairEntries(client, { pair, reason, companyId: req.auth.companyId, actorId: cancelledBy });
+        const pairReversal = await reverseSetOffPairEntries(client, { pair, setOffRef: oldPayment.set_off_ref, reason, companyId: req.auth.companyId, actorId: cancelledBy });
         if (pairReversal) return rejectLedgerPosting(client, res, pairReversal);
         await client.query("COMMIT");
         return res.json({ success: true, payment: pair.supplier[0] || null, set_off_cancelled: pair });
@@ -28083,25 +28103,14 @@ app.post("/supplier-payments/:id/cancel", async (req, res) => {
         return res.status(403).json(SET_OFF_CANCEL_REFUSAL);
       }
       const pair = await cancelSetOffPair(client, { setOffRef: oldPayment.set_off_ref, cancelledBy, reason });
-      // A set-off is one supplier payment against one customer receipt. Neither side's entry is
-      // posted yet (the set-off is recorded by `recordCustomerSetOff`, which is not wired to the
-      // ledger), so these reverse nothing today and will reverse both sides once it is.
-      for (const row of pair.supplier || []) {
-        const reversed = await reverseSupplierPaymentEntry(client, {
-          paymentId: row.id,
-          reason: `Set-off cancelled: ${reason}`,
-          context: { companyId: req.auth.companyId ?? null, createdBy: cancelledBy },
-        });
-        if (reversed.error) return rejectLedgerPosting(client, res, reversed);
-      }
-      for (const row of pair.customer || []) {
-        const reversed = await reverseCustomerReceiptEntry(client, {
-          receiptId: row.id,
-          reason: `Set-off cancelled: ${reason}`,
-          context: { companyId: req.auth.companyId ?? null, createdBy: cancelledBy },
-        });
-        if (reversed.error) return rejectLedgerPosting(client, res, reversed);
-      }
+      const pairReversal = await reverseSetOffPairEntries(client, {
+        pair,
+        setOffRef: oldPayment.set_off_ref,
+        reason,
+        companyId: req.auth.companyId,
+        actorId: cancelledBy,
+      });
+      if (pairReversal) return rejectLedgerPosting(client, res, pairReversal);
       await client.query("COMMIT");
       return res.json({ success: true, payment: pair.supplier[0] || null, set_off_cancelled: pair });
     }
