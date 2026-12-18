@@ -104,11 +104,13 @@ const purchaseRebate = require("./purchaseRebate");
 const salesMandiTaxRules = require("./salesMandiTax");
 const rebateFormula = require("./rebateFormula");
 const capitalEntries = require("./capitalEntries");
+const cashSessions = require("./cashSessions");
 const { FINANCIAL_TOTALS_EARLIEST_DATE, financialTotalsSql, netProfitFromParts, profitAndLossFromTotals } = require("./financialTotals");
 const {
   LEDGER_POSTING_FAILED,
   isPostingEnabled,
   postCapitalEntry,
+  postCashSessionEntry,
   postContraEntry,
   postCustomerReceiptEntry,
   postExpenseEntry,
@@ -125,6 +127,7 @@ const {
   restateExpenseEntry,
   restateSupplierPaymentEntry,
   reverseCapitalEntry,
+  reverseCashSessionEntry,
   reverseCustomerReceiptEntry,
   reverseExpenseEntry,
   reversePurchaseEntry,
@@ -3907,6 +3910,41 @@ const initializeDatabase = async () => {
     CREATE INDEX IF NOT EXISTS journal_entries_backfill_batch_idx
       ON journal_entries (backfill_batch_id)
       WHERE backfill_batch_id IS NOT NULL;
+
+    -- The cash day (migration 043): one row per shop per business day holding what the drawer
+    -- opened with, what somebody counted at the end, what the books expected, and the difference.
+    -- A day, not a shift, because a journal entry carries a DATE and not a clock time, so the
+    -- ledger cannot support an expected figure for half a day.
+    CREATE TABLE IF NOT EXISTS cash_sessions (
+      id SERIAL PRIMARY KEY,
+      business_date DATE NOT NULL,
+      branch_id INTEGER REFERENCES branches(id),
+      company_id INTEGER,
+      operational_location_id INTEGER,
+      opening_amount NUMERIC(14, 2) NOT NULL DEFAULT 0 CHECK (opening_amount >= 0),
+      -- NULL while the day is open, never 0: nobody has counted yet is not a count of nothing.
+      counted_amount NUMERIC(14, 2) CHECK (counted_amount IS NULL OR counted_amount >= 0),
+      expected_amount NUMERIC(14, 2),
+      difference_amount NUMERIC(14, 2),
+      denomination_counts JSONB,
+      -- How many times this day has been counted. The journal entry of the second count
+      -- cannot reuse the first one's event name -- (source_module, source_ref, source_event)
+      -- is unique -- so the event carries this number.
+      close_count INTEGER NOT NULL DEFAULT 0,
+      session_status VARCHAR(20) NOT NULL DEFAULT 'OPEN',
+      opened_by INTEGER REFERENCES users(id),
+      opened_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+      closed_by INTEGER REFERENCES users(id),
+      closed_at TIMESTAMP,
+      close_remarks TEXT,
+      reopened_by INTEGER REFERENCES users(id),
+      reopened_at TIMESTAMP,
+      reopen_reason TEXT
+    );
+    CREATE UNIQUE INDEX IF NOT EXISTS cash_sessions_branch_day_idx
+      ON cash_sessions ((COALESCE(branch_id, 0)), business_date);
+    CREATE INDEX IF NOT EXISTS cash_sessions_branch_date_idx
+      ON cash_sessions (branch_id, business_date DESC, id);
 
     CREATE TABLE IF NOT EXISTS financial_audit_log (
       id SERIAL PRIMARY KEY,
@@ -24424,6 +24462,217 @@ app.get("/capital-entries", async (req, res) => {
     return res.status(500).json({ code: "CAPITAL_ENTRIES_LOAD_FAILED", message: "Error Loading Capital, Loans and Deposits" });
   }
 });
+
+/*
+ * The cash day (Phase 7, 18 Dec 2026).
+ *
+ * The books could always say what cash the shop ought to have. Nothing recorded that anybody
+ * opened the drawer and counted it, so a shortage could repeat every week and show up nowhere.
+ * These four routes are the count: open the day, close it with what was counted, see the register,
+ * and -- for the Owner alone -- take a close back.
+ *
+ * `backend/cashSessions.js` holds every decision; expected cash is the ledger's CASH_IN_HAND
+ * balance and is worked out there, never sent in a request body.
+ */
+const readCashDayHandler = async (req, res) => {
+  const client = await pool.connect();
+  try {
+    const branchId = req.auth.branchId;
+    const companyId = req.auth.companyId ?? null;
+    const businessDate = isDateInput(req.query?.date) ? req.query.date : toDateKey(new Date());
+    const settings = await client.query(
+      `SELECT posting_enabled, books_start_date::text AS books_start_date
+       FROM accounting_settings WHERE company_id IS NOT DISTINCT FROM $1`,
+      [companyId]
+    );
+    const [session, books, register] = await Promise.all([
+      cashSessions.readCashSession(client, { branchId, businessDate }),
+      cashSessions.readExpectedCash(client, { branchId, companyId, businessDate }),
+      cashSessions.listCashSessions(client, { branchId, limit: 60 }),
+    ]);
+    return res.json({
+      businessDate,
+      postingEnabled: settings.rows[0]?.posting_enabled === true,
+      booksStartDate: settings.rows[0]?.books_start_date || null,
+      session,
+      books,
+      register,
+    });
+  } catch (error) {
+    console.error(error);
+    // Never an empty day on a failed load: a screen that cannot read the books must say so, or a
+    // counter would count against an expected figure of zero and record a shortage of the day's
+    // whole takings.
+    return res.status(500).json({ code: "CASH_DAY_LOAD_FAILED", message: "Error Loading the Cash Day" });
+  } finally {
+    client.release();
+  }
+};
+app.get("/cash-sessions", readCashDayHandler);
+
+/** Opening is not a decision: the first look at a date creates it with the books' own figure. */
+const openCashDayHandler = async (req, res) => {
+  const client = await pool.connect();
+  try {
+    // Whoever bills at the counter counts the drawer: `billing` is the Cashier's own key, and a
+    // Cashier who could not record a count would simply not count. The sensitive action here is
+    // taking a count back, and that one is Owner/Admin with a reason (see below).
+    const counter = await getPermissionUser(req.auth.userId, "billing", ["Owner", "Admin", "Cashier"], client);
+    if (!counter) {
+      return res.status(403).json({
+        code: "CASH_DAY_PERMISSION_REQUIRED",
+        message: "You do not have permission to count the cash drawer.",
+      });
+    }
+    const businessDate = isDateInput(req.body?.business_date) ? req.body.business_date : toDateKey(new Date());
+    if (businessDate > toDateKey(new Date())) {
+      return res.status(400).json({
+        code: cashSessions.CASH_SESSION_CODES.FUTURE_DAY,
+        message: "A day that has not happened yet cannot be opened.",
+      });
+    }
+    await client.query("BEGIN");
+    const replay = await beginV3BusinessOperation(client, req, "cash_session_open");
+    if (replay) return sendV3Replay(client, res, replay);
+    const context = req.v3OperationalContext;
+    const opened = await cashSessions.openCashSession(client, {
+      branchId: req.auth.branchId,
+      companyId: context?.company_id || req.auth.companyId || null,
+      operationalLocationId: context?.operational_location_id || null,
+      businessDate,
+      userId: req.auth.userId,
+    });
+    await completeV3BusinessOperation(client, req, "cash_session_open", opened.session?.id, opened.session, 200);
+    await client.query("COMMIT");
+    return res.json(opened.session);
+  } catch (error) {
+    await client.query("ROLLBACK");
+    console.error(error);
+    return res.status(500).json({ code: "CASH_DAY_OPEN_FAILED", message: "Error Opening the Cash Day" });
+  } finally {
+    client.release();
+  }
+};
+app.post("/cash-sessions/open", openCashDayHandler);
+app.post("/api/v3/cash-sessions/open", rateLimitSyncRequest, v3WriteAdapter(openCashDayHandler));
+
+/*
+ * Close the day with what was counted, and post the difference.
+ *
+ * Refused while the books are off: expected cash is the ledger's cash balance, and with posting
+ * off today's bills are not in the ledger, so the expected figure would be short by the whole
+ * day's takings and the count would record a shortage that did not happen. Saying so is the only
+ * honest answer -- a count against a figure nobody is maintaining is worse than no count.
+ */
+const closeCashDayHandler = async (req, res) => {
+  const client = await pool.connect();
+  try {
+    const counter = await getPermissionUser(req.auth.userId, "billing", ["Owner", "Admin", "Cashier"], client);
+    if (!counter) {
+      return res.status(403).json({
+        code: "CASH_DAY_PERMISSION_REQUIRED",
+        message: "You do not have permission to count the cash drawer.",
+      });
+    }
+    const companyId = req.auth.companyId ?? null;
+    if (!(await isPostingEnabled(client, companyId))) {
+      return res.status(409).json({
+        code: cashSessions.CASH_SESSION_CODES.BOOKS_OFF,
+        message: "Turn the double-entry books on before counting the drawer: until then the books hold no expected cash for today.",
+      });
+    }
+    await client.query("BEGIN");
+    const replay = await beginV3BusinessOperation(client, req, "cash_session_close");
+    if (replay) return sendV3Replay(client, res, replay);
+    const closed = await cashSessions.closeCashSession(client, {
+      sessionId: Number(req.params.id),
+      countedAmount: req.body?.counted_amount,
+      remarks: nullableText(req.body?.remarks),
+      denominations: req.body?.denominations || null,
+      userId: req.auth.userId,
+      branchId: req.auth.branchId,
+      companyId,
+    });
+    if (closed.error) {
+      await client.query("ROLLBACK");
+      return res.status(closed.error.code === cashSessions.CASH_SESSION_CODES.NOT_FOUND ? 404 : 409).json(closed.error);
+    }
+    const posting = await postCashSessionEntry(client, {
+      session: closed.session,
+      event: cashSessions.closeEventName(closed.session.close_count),
+      context: {
+        companyId: closed.session.company_id ?? companyId,
+        branchId: closed.session.branch_id ?? null,
+        operationalLocationId: closed.session.operational_location_id ?? null,
+        transactionDate: closed.session.business_date,
+        createdBy: req.auth.userId,
+        idempotencyKey: v3OperationKey(req) || null,
+        narration: `Cash counted ${closed.session.business_date}`,
+      },
+    });
+    if (posting.error) return rejectLedgerPosting(client, res, posting);
+    await completeV3BusinessOperation(client, req, "cash_session_close", closed.session.id, closed.session, 200);
+    await client.query("COMMIT");
+    return res.json({ session: closed.session, books: closed.books, posted: posting.posted === true });
+  } catch (error) {
+    await client.query("ROLLBACK");
+    console.error(error);
+    return res.status(500).json({ code: "CASH_DAY_CLOSE_FAILED", message: "Error Closing the Cash Day" });
+  } finally {
+    client.release();
+  }
+};
+app.post("/cash-sessions/:id/close", closeCashDayHandler);
+app.post("/api/v3/cash-sessions/:id/close", rateLimitSyncRequest, v3WriteAdapter(closeCashDayHandler));
+
+/*
+ * Take a close back, so the day can be counted again.
+ *
+ * Owner or Admin only and a reason is required, because this is the one action here that removes a
+ * figure the books already carry: the difference entry is reversed, never deleted, so the register
+ * and the day book still show that the day was counted once and counted again.
+ */
+const reopenCashDayHandler = async (req, res) => {
+  const client = await pool.connect();
+  try {
+    const manager = await getPermissionUser(req.auth.userId, "contra_entries", ["Owner", "Admin"], client);
+    if (!manager) {
+      return res.status(403).json({
+        code: "CASH_DAY_REOPEN_PERMISSION_REQUIRED",
+        message: "Only the Owner or an Admin can reopen a counted day.",
+      });
+    }
+    await client.query("BEGIN");
+    const reopened = await cashSessions.reopenCashSession(client, {
+      sessionId: Number(req.params.id),
+      reason: req.body?.reason,
+      userId: req.auth.userId,
+    });
+    if (reopened.error) {
+      await client.query("ROLLBACK");
+      return res.status(reopened.error.code === cashSessions.CASH_SESSION_CODES.NOT_FOUND ? 404 : 409).json(reopened.error);
+    }
+    const reversal = await reverseCashSessionEntry(client, {
+      sessionId: reopened.session.id,
+      reason: reopened.session.reopen_reason,
+      context: {
+        companyId: reopened.session.company_id ?? req.auth.companyId ?? null,
+        createdBy: req.auth.userId,
+        transactionDate: reopened.session.business_date,
+      },
+    });
+    if (reversal.error) return rejectLedgerPosting(client, res, reversal);
+    await client.query("COMMIT");
+    return res.json({ session: reopened.session, reversed: reversal.posted === true });
+  } catch (error) {
+    await client.query("ROLLBACK");
+    console.error(error);
+    return res.status(500).json({ code: "CASH_DAY_REOPEN_FAILED", message: "Error Reopening the Cash Day" });
+  } finally {
+    client.release();
+  }
+};
+app.post("/cash-sessions/:id/reopen", reopenCashDayHandler);
 
 app.get("/reports/balance-sheet/details/:lineKey", async (req, res) => {
   try {

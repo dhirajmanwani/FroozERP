@@ -75,6 +75,9 @@ const LEDGER_ACCOUNTS = [
   // already shows it below gross profit (backend/financialTotals.js).
   { code: "4200", system_key: "OTHER_OPERATING_INCOME", name: "Crate, Labour and Delivery Charged", group_code: "INCOME" },
   { code: "4300", system_key: "PURCHASE_REBATE_RECEIVED", name: "Supplier Rebate Received", group_code: "INCOME" },
+  // What was in the drawer over and above what the books expected. Not income the shop earned, but
+  // it has to go somewhere the owner can see it, and a surplus that keeps appearing is a sign.
+  { code: "4400", system_key: "CASH_SURPLUS", name: "Cash Over on Counting", group_code: "INCOME" },
 
   // Direct costs
   { code: "5100", system_key: "COST_OF_GOODS_SOLD", name: "Cost of Goods Sold", group_code: "DIRECT_COSTS" },
@@ -88,6 +91,9 @@ const LEDGER_ACCOUNTS = [
   // What a UPI or card gateway keeps out of a settlement.
   { code: "6500", system_key: "GATEWAY_CHARGES", name: "Payment Gateway Charges", group_code: "OPERATING_EXPENSES" },
   { code: "6600", system_key: "INTEREST_EXPENSE", name: "Interest Paid", group_code: "OPERATING_EXPENSES" },
+  // What the drawer was short by when the counter counted it at the end of the day. A shortage is
+  // an expense of the shop, not a correction to sales: the sales happened, the money is missing.
+  { code: "6700", system_key: "CASH_SHORTAGE", name: "Cash Short on Counting", group_code: "OPERATING_EXPENSES" },
 
   // Inventory losses. Fruit retail's real cost: what rots, what is cut away, what is given away.
   { code: "7100", system_key: "WASTAGE", name: "Wastage and Spoilage", group_code: "INVENTORY_LOSSES" },

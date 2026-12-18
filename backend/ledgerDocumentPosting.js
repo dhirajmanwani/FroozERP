@@ -20,6 +20,7 @@
 const { POSTING_CODES, postJournalEntry, reverseJournalEntry } = require("./ledgerPosting");
 const {
   capitalEntryLines,
+  cashCountDifferenceLines,
   contraEntryLines,
   customerReceiptEntryLines,
   expenseEntryLines,
@@ -174,6 +175,7 @@ const SOURCE_MODULES = Object.freeze({
   CONTRA: "contra_entries",
   STOCK_TRANSFER: "inventory_transfers",
   STOCK_ADJUSTMENT: "stock_adjustments",
+  CASH_SESSION: "cash_sessions",
   // Every document that is the lot itself: opening stock, quantity added to an opening lot, and a
   // lot taken out of or put back into use. One module name, one source ref -- the lot's id -- and
   // the event says which of them happened.
@@ -459,6 +461,44 @@ const reverseCapitalEntry = (client, { capitalEntryId, event = null, reason, con
     transactionDate: context.transactionDate ?? null,
   });
 
+/**
+ * A cash day closed: the difference between what was counted and what the books expected.
+ *
+ * Posted the same way every other document is -- inside the close's own transaction, through this
+ * one door -- so a day cannot be recorded as counted while its difference stayed out of the books.
+ */
+const postCashSessionEntry = (client, { session, event = "CLOSE", context = {} } = {}) =>
+  postDocumentEntry(client, {
+    companyId: context.companyId ?? null,
+    branchId: context.branchId ?? null,
+    operationalLocationId: context.operationalLocationId ?? null,
+    voucherType: "CASH_COUNT",
+    transactionDate: context.transactionDate,
+    sourceModule: SOURCE_MODULES.CASH_SESSION,
+    sourceRef: session?.id,
+    sourceEvent: event,
+    idempotencyKey: context.idempotencyKey ?? null,
+    narration: context.narration ?? null,
+    createdBy: context.createdBy ?? null,
+    buildLines: () =>
+      cashCountDifferenceLines({
+        expectedAmount: session?.expected_amount,
+        countedAmount: session?.counted_amount,
+      }),
+  });
+
+/** A close taken back, so the day can be counted again. */
+const reverseCashSessionEntry = (client, { sessionId, event = null, reason, context = {} } = {}) =>
+  reverseDocumentEntry(client, {
+    companyId: context.companyId ?? null,
+    sourceModule: SOURCE_MODULES.CASH_SESSION,
+    sourceRef: sessionId,
+    sourceEvent: event,
+    reason,
+    createdBy: context.createdBy ?? null,
+    transactionDate: context.transactionDate ?? null,
+  });
+
 /** A payment to a supplier, with any rebate it earned. */
 const postSupplierPaymentEntry = (client, { payment, supplierId = null, event = "CREATE", context = {} } = {}) =>
   postDocumentEntry(client, {
@@ -682,6 +722,7 @@ module.exports = {
   SOURCE_MODULES,
   isPostingEnabled,
   postCapitalEntry,
+  postCashSessionEntry,
   postContraEntry,
   postCustomerReceiptEntry,
   postDocumentEntry,
@@ -701,6 +742,7 @@ module.exports = {
   restateExpenseEntry,
   restateSupplierPaymentEntry,
   reverseCapitalEntry,
+  reverseCashSessionEntry,
   reverseCustomerReceiptEntry,
   reverseDocumentEntry,
   reverseExpenseEntry,

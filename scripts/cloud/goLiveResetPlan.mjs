@@ -159,6 +159,7 @@ export const CLEAR = Object.freeze({
   journal_entry_lines: "ledger voucher lines (debit/credit in paise)",
   accounting_periods: "accounting months; recreated on the first posting of a month",
   ledger_backfill_batches: "records of replays of old documents into the ledger",
+  cash_sessions: "cash days: what the drawer opened with, what was counted, and the difference",
   financial_audit_log: "who changed what in the books, for test entries",
   payment_allocations: "v3 payment allocations",
   expenses: "expenses",

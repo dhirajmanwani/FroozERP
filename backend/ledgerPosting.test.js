@@ -45,6 +45,8 @@ const CHART_MIGRATIONS = [
   // 042 is not a chart migration, but it adds a column `postJournalEntry` writes
   // (`backfill_batch_id`), so a rig that leaves it out tests a schema the product does not have.
   "042_ledger_backfill.sql",
+  // 043 adds the two accounts a counted drawer can differ into, and the cash_sessions table.
+  "043_cash_sessions.sql",
 ];
 const MIGRATION_SQL = CHART_MIGRATIONS
   .map((name) => readFileSync(path.join(__dirname, "migrations", "cloud", name), "utf8"))
