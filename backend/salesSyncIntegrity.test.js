@@ -624,3 +624,61 @@ test("a resend answered from the processed store carries the first answer's bill
   assert.equal(ack.status, "accepted");
   assert.deepEqual(ack.result_payload, { sale_id: 9, invoice_no: "INV-9", offline_invoice_ref: "OFF-1" });
 });
+
+/**
+ * A pushed bill is priced twice: once by the counter, which prints it, and once by the cloud,
+ * which saves it. Only the cloud's figure is in `sales`, and only `sales` is read by the reports,
+ * the statements and the ledger. The change the cloud publishes to the other counters must
+ * therefore carry the cloud's figure -- it carried the pusher's, because the device's payload was
+ * spread under the saved row and the two name the same money differently, so the device's names
+ * survived. The next counter then stored the printed figure, and its Dashboard disagreed with
+ * Sales History on the same bills for ever (2026-12-18: 23 bills, 18,663.77 against 18,646.01).
+ */
+test("a published pos_sale change carries the cloud's money, not the pushing counter's", () => {
+  const { withoutDeviceDeclaredTotals, DEVICE_DECLARED_SALE_TOTAL_KEYS } = require("./server");
+  const devicePayload = {
+    offline_invoice_ref: "OFF-77",
+    net_total: 1000,
+    gross_total: 1000,
+    item_discount_total: 0,
+    bill_discount_total: 0,
+    tax_total: 0,
+    other_charges: [{ charge_name: "Delivery", amount: 20 }],
+    items: [{ product_id: 3 }],
+  };
+  const savedRow = {
+    id: 77,
+    total_amount: 1017.76,
+    gross_amount: 1000,
+    item_discount_amount: 0,
+    invoice_discount_amount: 0,
+    tax_amount: 0,
+  };
+  const published = { ...withoutDeviceDeclaredTotals(devicePayload), ...savedRow };
+
+  // Not one of the counter's five money keys is left to win over the saved row's.
+  for (const key of DEVICE_DECLARED_SALE_TOTAL_KEYS) {
+    assert.equal(Object.prototype.hasOwnProperty.call(published, key), false, `${key} must not be published`);
+  }
+  assert.equal(published.total_amount, 1017.76);
+  // Everything else the counter sent is untouched: the charge lines are the bill's and a device
+  // reading this change still needs them.
+  assert.deepEqual(published.other_charges, [{ charge_name: "Delivery", amount: 20 }]);
+  assert.equal(published.offline_invoice_ref, "OFF-77");
+  assert.deepEqual(published.items, [{ product_id: 3 }]);
+  // The helper does not mutate what it was given.
+  assert.equal(devicePayload.net_total, 1000);
+});
+
+test("every published pos_sale change strips the counter's declared totals", () => {
+  // Three paths publish a pos_sale change built from a device payload -- create, edit and cancel
+  // during a sync push. A fourth added later without the guard would reintroduce the whole defect,
+  // silently, so the call count and the absence of a raw spread are both pinned.
+  const calls = SOURCE.match(/withoutDeviceDeclaredTotals\(/g) || [];
+  assert.equal(calls.length, 3, `expected the three callers, saw ${calls.length}`);
+  assert.doesNotMatch(
+    SOURCE,
+    /payload: \{ \.\.\.\(?payload[\s\S]{0,20}\.\.\./,
+    "a published change still spreads a raw device payload under the saved row",
+  );
+});
