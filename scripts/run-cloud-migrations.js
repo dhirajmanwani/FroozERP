@@ -214,6 +214,9 @@ const migrationFiles = [
   // shop already has, a mark on every entry a run produced so an unsatisfactory run can be removed
   // without touching anything else, and the date the books begin on.
   "backend/migrations/cloud/042_ledger_backfill.sql",
+  // 043 is the cash day: one row per shop per business day holding what the drawer opened with,
+  // what was counted at the end and the difference, plus the two accounts a difference lands in.
+  "backend/migrations/cloud/043_cash_sessions.sql",
 ];
 
 module.exports = { migrationFiles, deliberatelyNotRun };

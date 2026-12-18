@@ -42,6 +42,7 @@ const LEDGER_MIGRATIONS = [
   "040_accounting_foundation.sql",
   "041_stock_in_transit_account.sql",
   "042_ledger_backfill.sql",
+  "043_cash_sessions.sql",
 ];
 const MIGRATION_SQL = LEDGER_MIGRATIONS
   .map((name) => readFileSync(path.join(__dirname, "migrations", "cloud", name), "utf8"))

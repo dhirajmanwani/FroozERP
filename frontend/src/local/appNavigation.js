@@ -208,6 +208,18 @@ const modules = [
     sections: [],
   },
   {
+    // Beside Capital & Loans (18 Dec 2026): what was actually in the drawer when somebody counted
+    // it, which is the one cash question the books cannot answer by themselves. D for drawer.
+    id: "cash-drawer",
+    label: "Cash Drawer",
+    icon: "wallet",
+    // G for galla, the counter's own word for the drawer. Alt+D is one of the three letters a
+    // browser keeps for itself (RESERVED_SHORTCUT_LETTERS).
+    shortcut: "G",
+    keywords: ["cash", "drawer", "counting", "count cash", "closing cash", "golla", "galla", "short", "shortage", "surplus", "day close", "cash tally"],
+    sections: [],
+  },
+  {
     id: "distribution",
     label: "Stock Distribution",
     icon: "truck",

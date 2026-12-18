@@ -63,6 +63,7 @@ export const LEDGER_ACCOUNT_CHOICES = Object.freeze([
   { systemKey: "SALES_RETURNS", code: "4150", name: "Sales Returns" },
   { systemKey: "OTHER_OPERATING_INCOME", code: "4200", name: "Crate, Labour and Delivery Charged" },
   { systemKey: "PURCHASE_REBATE_RECEIVED", code: "4300", name: "Supplier Rebate Received" },
+  { systemKey: "CASH_SURPLUS", code: "4400", name: "Cash Over on Counting" },
   { systemKey: "COST_OF_GOODS_SOLD", code: "5100", name: "Cost of Goods Sold" },
   { systemKey: "PACKING_CONSUMED", code: "5200", name: "Packing Material Consumed" },
   { systemKey: "GENERAL_EXPENSES", code: "6100", name: "General Expenses" },
@@ -71,6 +72,7 @@ export const LEDGER_ACCOUNT_CHOICES = Object.freeze([
   { systemKey: "FREIGHT_EXPENSE", code: "6400", name: "Freight and Transport" },
   { systemKey: "GATEWAY_CHARGES", code: "6500", name: "Payment Gateway Charges" },
   { systemKey: "INTEREST_EXPENSE", code: "6600", name: "Interest Paid" },
+  { systemKey: "CASH_SHORTAGE", code: "6700", name: "Cash Short on Counting" },
   { systemKey: "WASTAGE", code: "7100", name: "Wastage and Spoilage" },
   { systemKey: "STOCK_ADJUSTMENT", code: "7200", name: "Stock Adjustment" },
 ]);

@@ -275,6 +275,7 @@ import { checkProductPhoto, imageFromTransfer, indexProductPhotos, photoForProdu
 import { findDuplicateProductName, isSameProduct, isServerProductId, productGlobalIdFrom, productIdentityKeys, resolveServerProductId } from "./local/productIdentity";
 import { expenseRecordStatus, expenseTotalExcludingCancelled } from "./local/expenses";
 import { capitalDraftRefusal, capitalEntryAllowsInterest, capitalEntryPayload, capitalEntryTypeChoices, capitalEntryTypeLabel, capitalPartyLabel, capitalPositionTiles, isCapitalEntryCancelled } from "./local/capitalEntries";
+import { CASH_DAY_STATE, CASH_DENOMINATIONS, cashDayHeadline, cashDayState, closeBlockedReason, countOutcome, denominationTotal, registerRows, registerSummary } from "./local/cashDrawerView";
 import { MISSING_VALUE, PRODUCT_STATUS_FILTERS, PRODUCT_UNITS, filterProductMasterList, formatOptionalCount, formatOptionalMoney, formatOptionalQuantity, isActiveRecord, isLowStock, lotListEmptyMessage, lotPanelMatchesEdit, matchesProductCode, pickQuantity, pickRate, codeListPages, productCategoryLabel, productCode, productCodeListText, productCountSummary, productListEmptyMessage, unitDisplayName } from "./local/productMaster";
 import { DEFAULT_BRAND_IDENTITY, checkBrandLogo, createBrandIdentityStore, hasUnusableLogo, resolveBrandIdentity, shrinkBrandLogo } from "./local/brandIdentity";
 import { posTabFor, posTabsFor, posTileBadge, readPosTab, writePosTab } from "./local/posSections";
@@ -1369,6 +1370,7 @@ const icons = {
   branches: "shopfront",
   "all-shops": "layers",
   capital: "rupee",
+  "cash-drawer": "wallet",
   frost: "message",
 };
 
@@ -1392,6 +1394,9 @@ const navigationItems = [
   // Beside Expenses: the same question ("where did the money go?") asked of the owner's own money,
   // a loan and a deposit, which the books had nowhere to put before 16 Dec 2026.
   ["capital", "Capital & Loans"],
+  // Beside the money screens: the one question the books could never answer on their own -- what
+  // was actually in the drawer when somebody counted it (18 Dec 2026).
+  ["cash-drawer", "Cash Drawer"],
   ["distribution", "Stock Distribution"],
   ["reports", "Reports"],
   ["all-shops", "All Shops"],
@@ -1400,7 +1405,7 @@ const navigationItems = [
 ];
 
 const offlineLocalDataViews = new Set(["dashboard", "products", "sales", "reports", "settings", "orders"]);
-const offlineBackendRequiredViews = new Set(["purchase", "pending-bills", "accounts", "returns", "waste", "discounts", "combos", "frooz-pack", "sale-rates", "expenses", "capital", "all-shops"]);
+const offlineBackendRequiredViews = new Set(["purchase", "pending-bills", "accounts", "returns", "waste", "discounts", "combos", "frooz-pack", "sale-rates", "expenses", "capital", "cash-drawer", "all-shops"]);
 
 const getErrorMessage = (error, fallback) =>
   plainServerMessage(error.response?.data?.message) || fallback;
@@ -2879,6 +2884,10 @@ function App() {
   const [expensesLoad, setExpensesLoad] = useState({ status: "idle", message: "" });
   const [wasteLoad, setWasteLoad] = useState({ status: "idle", message: "" });
   const [capitalLoad, setCapitalLoad] = useState({ status: "idle", message: "" });
+  // The cash day: the books' figures, the row for today and the counted-day register, all read in
+  // one request (GET /cash-sessions).
+  const [cashDay, setCashDay] = useState(null);
+  const [cashDayLoad, setCashDayLoad] = useState({ status: "idle", message: "" });
   // Pending Bills reads the purchases list; a failed read must not look like "nothing pending".
   const [purchasesLoad, setPurchasesLoad] = useState({ status: "idle", message: "" });
   // Kept as one object rather than three pieces of state so the view can never render a stale
@@ -8524,6 +8533,22 @@ function App() {
     }
   };
 
+  const loadCashDay = async () => {
+    try {
+      setCashDayLoad({ status: "loading", message: "" });
+      const response = await axios.get(`${API_URL}/cash-sessions`, createOperationalReadConfig(user));
+      setCashDay(response.data || null);
+      setCashDayLoad({ status: "ready", message: "" });
+    } catch (error) {
+      // The payload is cleared on a failed read: a screen that cannot reach the books must not go
+      // on showing the last expected figure as if it were today's, because somebody would count
+      // against it.
+      setCashDay(null);
+      setCashDayLoad({ status: "failed", message: getErrorMessage(error, "The cash day could not be read.") });
+      throw error;
+    }
+  };
+
   const getDashboardParams = (range = dashboardRange, customRange = dashboardCustomRange) => {
     const userParam = { user_id: user?.id };
     if (range === "custom") {
@@ -10945,6 +10970,7 @@ function App() {
       if (view === "returns") await loadSaleReturns();
       if (view === "waste") await loadWasteEntries();
       if (view === "capital") await loadCapitalEntries();
+      if (view === "cash-drawer") await loadCashDay();
       // The board is a cloud read; it used to load only the first time the screen opened, so a
       // consignment sent since then never appeared. This path is never reached in Local Only.
       if (view === "distribution" && distributionState.loadState !== "idle") await loadDistribution();
@@ -12988,6 +13014,17 @@ function App() {
                 await Promise.all([loadWasteEntries(), loadDashboardData()]);
               }}
               products={products}
+              user={user}
+            />
+          )}
+
+          {activeView === "cash-drawer" && (
+            <CashDrawerModule
+              loadState={cashDayLoad}
+              onReload={async () => {
+                await loadCashDay();
+              }}
+              payload={cashDay}
               user={user}
             />
           )}
@@ -24627,6 +24664,289 @@ function WasteManagementModule({ entries, inventory, loadState = { status: "idle
  * refuse to show, and a cancelled entry stays on the register struck through, because a correction
  * nobody can see is a correction nobody trusts.
  */
+/*
+ * Cash Drawer (Phase 7, 18 Dec 2026).
+ *
+ * One number is asked of a person here: what was in the drawer. Everything else on the screen is
+ * the books' own figure, and the difference between the two is posted to the ledger when the day
+ * is closed, so the books stop carrying a cash figure the shop has already proved wrong.
+ *
+ * Every state the screen can be in says which one it is (local/cashDrawerView.js): a failed load,
+ * the books being off, an uncounted day and a counted day read differently, and none of them is
+ * ever shown as "₹0.00 expected" -- a person counting against a zero would record the whole day's
+ * takings as missing.
+ */
+function CashDrawerModule({ payload = null, loadState = { status: "idle", message: "" }, onReload, user }) {
+  const state = cashDayState({ loadState, payload });
+  const session = payload?.session || null;
+  const books = payload?.books || null;
+  const [countedAmount, setCountedAmount] = useState("");
+  const [remarks, setRemarks] = useState("");
+  const [denominations, setDenominations] = useState({});
+  const [showNotes, setShowNotes] = useState(false);
+  const [cashNotice, showCashNotice, clearCashNotice] = useSaveNotice();
+  const [reopenAsked, setReopenAsked] = useState(false);
+  const [reopenReason, setReopenReason] = useState("");
+  const [reopenBusy, setReopenBusy] = useState(false);
+  const [cashSaving, runCashSave] = useSaveInFlight();
+
+  // Owner and Admin only, which is what the server checks. A button that could only ever fail is
+  // worse than no button.
+  const mayReopen = ["Owner", "Admin"].includes(String(user?.role || ""));
+  const notesTotal = denominationTotal(denominations);
+  const blocked = closeBlockedReason({ state, countedAmount, saving: cashSaving });
+  const outcome = countOutcome({ expected: books?.expectedAmount, counted: countedAmount });
+  const closedOutcome = countOutcome({ expected: session?.expected_amount, counted: session?.counted_amount });
+  const register = registerRows(payload?.register);
+  const summary = registerSummary(payload?.register);
+  const loadFailed = state === CASH_DAY_STATE.ERROR;
+  // The books have no cash line on or before this day at all. Not the same as a balance of zero,
+  // and the difference matters: one is "the drawer should be empty", the other is "the books do
+  // not reach this day".
+  const booksSilent = Boolean(books) && Number(books.lineCount || 0) === 0;
+
+  const closeDay = () => runCashSave(async () => {
+    clearCashNotice();
+    if (blocked) {
+      showCashNotice(errorNotice(blocked));
+      return;
+    }
+    try {
+      // The day's row is created first, by the server, from the books' own opening figure: nobody
+      // is asked to type an opening balance, which would be asking them to restate the books.
+      const open = createOperationalWrite(user, { business_date: payload?.businessDate });
+      const opened = await axios.post(`${API_URL}/api/v3/cash-sessions/open`, open.body, open.config);
+      const sessionId = opened.data?.id || session?.id;
+      const write = createOperationalWrite(user, {
+        counted_amount: Number(countedAmount),
+        remarks: remarks || null,
+        denominations: showNotes && notesTotal > 0 ? denominations : null,
+      });
+      const saved = await axios.post(`${API_URL}/api/v3/cash-sessions/${sessionId}/close`, write.body, write.config);
+      const difference = Number(saved.data?.session?.difference_amount || 0);
+      setCountedAmount("");
+      setRemarks("");
+      setDenominations({});
+      const refresh = await onReload().then(() => "", (error) => getErrorMessage(error, "the register did not refresh"));
+      const words = difference === 0
+        ? "Day closed. The drawer matched the books exactly."
+        : difference < 0
+          ? `Day closed. Short by ${currency.format(Math.abs(difference))}, recorded in the books as a shortage.`
+          : `Day closed. ${currency.format(difference)} more than expected, recorded in the books as a surplus.`;
+      showCashNotice(refresh ? warningNotice(`${words} But ${refresh}; press Refresh.`) : successNotice(words));
+    } catch (error) {
+      showCashNotice(errorNotice(getErrorMessage(error, "The count could not be saved. Nothing was recorded; try again.")));
+    }
+  });
+
+  const confirmReopen = async () => {
+    const reason = String(reopenReason || "").trim();
+    if (!reason) {
+      showCashNotice(errorNotice("Say why the day is being reopened."));
+      return;
+    }
+    setReopenBusy(true);
+    try {
+      await axios.post(
+        `${API_URL}/cash-sessions/${session.id}/reopen`,
+        { reason },
+        createOperationalReadConfig(user)
+      );
+      setReopenAsked(false);
+      setReopenReason("");
+      await onReload().catch(() => null);
+      showCashNotice(successNotice("Day reopened. The difference that was posted has been reversed; count it again."));
+    } catch (error) {
+      showCashNotice(errorNotice(getErrorMessage(error, "The day could not be reopened. Nothing changed.")));
+    } finally {
+      setReopenBusy(false);
+    }
+  };
+
+  return (
+    <section className="settings-layout">
+      <ModuleCard
+        actions={<button className="secondary-button" onClick={() => onReload().catch(() => null)} type="button"><Icon name="refresh" size={15} />Refresh</button>}
+        eyebrow="Cash Drawer"
+        id="cash-day"
+        onChange={clearCashNotice}
+        subtitle={cashDayHeadline(state, payload || {})}
+        title={`Today's drawer${payload?.businessDate ? ` - ${payload.businessDate}` : ""}`}
+      >
+        {loadFailed && (
+          <div className="error-banner" role="alert">
+            {loadState.message || "The cash day could not be read."}{" "}
+            <button className="secondary-button" onClick={() => onReload().catch(() => null)} type="button">Try again</button>
+          </div>
+        )}
+        {state === CASH_DAY_STATE.BOOKS_OFF && (
+          <div className="warning-note" role="status">
+            The double-entry books are off, so the books hold no expected cash for today. Turn them on in Settings &gt; Double-Entry Books, then count the drawer.
+          </div>
+        )}
+        {booksSilent && state === CASH_DAY_STATE.OPEN && (
+          <div className="warning-note" role="status">
+            The books carry no cash entry up to this day yet, so there is nothing to count against. That is not a drawer of ₹0.00 - it is a day the books do not reach.
+          </div>
+        )}
+
+        {!loadFailed && books && (
+          <div className="purchase-summary-grid supplier-payment-preview">
+            <SummaryMetric label="Opened with" value={currency.format(books.openingAmount)} />
+            <SummaryMetric label="Money in and out today" value={currency.format(books.movementAmount)} />
+            <SummaryMetric featured label="Books say the drawer holds" value={currency.format(books.expectedAmount)} />
+          </div>
+        )}
+
+        {state === CASH_DAY_STATE.COUNTED ? (
+          <div className="purchase-summary-grid supplier-payment-preview">
+            <SummaryMetric label="Counted" value={currency.format(Number(session?.counted_amount || 0))} />
+            <SummaryMetric
+              featured
+              label={closedOutcome.kind === "SHORT" ? "Short by" : closedOutcome.kind === "OVER" ? "Extra" : "Difference"}
+              value={currency.format(Math.abs(Number(session?.difference_amount || 0)))}
+            />
+            <SummaryMetric label="Counted by" value={session?.closed_by_name || "-"} />
+          </div>
+        ) : (
+          <div className="form-grid supplier-form-grid">
+            <Field label={<RequiredLabel>Cash counted in the drawer (₹)</RequiredLabel>}>
+              <input
+                id="cash-counted"
+                min="0"
+                onChange={(event) => setCountedAmount(event.target.value)}
+                step="0.01"
+                type="number"
+                value={countedAmount}
+              />
+              {/* The difference is shown before the press, so nobody closes a day by surprise. */}
+              {outcome.kind !== "UNKNOWN" && <small className="form-note">{outcome.sentence}</small>}
+            </Field>
+            <Field label="Note for the day">
+              <input onChange={(event) => setRemarks(event.target.value)} placeholder="Anything worth remembering about today's cash" value={remarks} />
+            </Field>
+          </div>
+        )}
+
+        {state !== CASH_DAY_STATE.COUNTED && (
+          <>
+            <div className="button-row">
+              <button className="secondary-button" onClick={() => setShowNotes(!showNotes)} type="button">
+                {showNotes ? "Hide notes and coins" : "Count notes and coins"}
+              </button>
+            </div>
+            {showNotes && (
+              <div className="form-grid supplier-form-grid">
+                {CASH_DENOMINATIONS.map((note) => (
+                  <Field key={note} label={`₹${note} notes`}>
+                    <input
+                      min="0"
+                      onChange={(event) => setDenominations({ ...denominations, [note]: event.target.value })}
+                      step="1"
+                      type="number"
+                      value={denominations[note] ?? ""}
+                    />
+                  </Field>
+                ))}
+                <Field label="Notes and coins add up to">
+                  <input readOnly value={currency.format(notesTotal)} />
+                  <small className="form-note">
+                    {notesTotal > 0
+                      ? <button className="pm-link-button" onClick={() => setCountedAmount(String(notesTotal))} type="button">Use this as the counted cash</button>
+                      : "Counting by denomination is optional."}
+                  </small>
+                </Field>
+              </div>
+            )}
+            <div className="button-row">
+              <button className="primary-button" disabled={Boolean(blocked)} onClick={closeDay} type="button">
+                {cashSaving ? "Saving…" : "Close the day with this count"}
+              </button>
+              {/* Never a disabled button that says nothing: the reason is the point. */}
+              {blocked && !cashSaving && <small className="form-note">{blocked}</small>}
+            </div>
+          </>
+        )}
+
+        {state === CASH_DAY_STATE.COUNTED && mayReopen && (
+          reopenAsked ? (
+            <div className="form-grid supplier-form-grid">
+              <Field label={<RequiredLabel>Why is the day being reopened?</RequiredLabel>}>
+                <input autoFocus onChange={(event) => setReopenReason(event.target.value)} value={reopenReason} />
+                <small className="form-note">The posted difference is reversed, never deleted: the register keeps both counts.</small>
+              </Field>
+              <div className="button-row">
+                <button className="primary-button" disabled={reopenBusy} onClick={confirmReopen} type="button">{reopenBusy ? "Reopening…" : "Confirm reopen"}</button>
+                <button className="secondary-button" disabled={reopenBusy} onClick={() => setReopenAsked(false)} type="button">Keep it closed</button>
+              </div>
+            </div>
+          ) : (
+            <div className="button-row">
+              <button className="secondary-button" onClick={() => setReopenAsked(true)} type="button">Reopen and count again</button>
+            </div>
+          )
+        )}
+        <SaveNotice notice={cashNotice} />
+      </ModuleCard>
+
+      <ModuleCard
+        eyebrow="History"
+        subtitle="Every day that was counted, and what the drawer was short or over by. A shop that is short a little every day is the pattern worth seeing."
+        title="Counted days"
+      >
+        {loadFailed ? (
+          <div className="error-banner" role="alert">{loadState.message || "The counted days could not be read."}</div>
+        ) : (
+          <>
+            <div className="purchase-summary-grid supplier-payment-preview">
+              <SummaryMetric label="Days counted" value={summary.countedDays} />
+              <SummaryMetric label="Days short" value={summary.shortDays} />
+              <SummaryMetric label="Short in total" value={currency.format(summary.shortTotal)} />
+              <SummaryMetric featured label="Short less over" value={currency.format(summary.netTotal)} />
+            </div>
+            <div className="table-wrap">
+              <table className="data-table">
+                <thead>
+                  <tr>
+                    <th>Day</th>
+                    <th className="amount-cell">Opened with</th>
+                    <th className="amount-cell">Books expected</th>
+                    <th className="amount-cell">Counted</th>
+                    <th className="amount-cell">Difference</th>
+                    <th>Counted by</th>
+                    <th>Note</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {register.length === 0 ? (
+                    <tr><td colSpan={7}>No day has been counted yet.</td></tr>
+                  ) : register.map((row) => (
+                    <tr key={row.id}>
+                      <td>{row.businessDate}{row.countedTimes > 1 ? ` (counted ${row.countedTimes} times)` : ""}</td>
+                      <td className="amount-cell">{currency.format(row.openingAmount)}</td>
+                      <td className="amount-cell">{row.expectedAmount === null ? MISSING_VALUE : currency.format(row.expectedAmount)}</td>
+                      <td className="amount-cell">{row.countedAmount === null ? row.statusLabel : currency.format(row.countedAmount)}</td>
+                      <td className="amount-cell">
+                        {row.difference === null
+                          ? MISSING_VALUE
+                          : row.difference === 0
+                            ? "Matched"
+                            : `${row.difference < 0 ? "Short " : "Over "}${currency.format(Math.abs(row.difference))}`}
+                      </td>
+                      <td>{row.countedBy || MISSING_VALUE}</td>
+                      <td>{row.remarks || row.reopenReason || MISSING_VALUE}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </>
+        )}
+      </ModuleCard>
+    </section>
+  );
+}
+
 function CapitalEntriesModule({ entries = [], loadState = { status: "idle", message: "" }, onReload, position = null, serverTypes = null, user }) {
   const loadFailed = loadState.status === "failed";
   const emptyDraft = () => ({

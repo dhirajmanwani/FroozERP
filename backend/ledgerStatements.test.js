@@ -40,6 +40,7 @@ const CHART_MIGRATIONS = [
   "041_stock_in_transit_account.sql",
   // Not a chart migration: 042 adds the column `postJournalEntry` writes for a replayed document.
   "042_ledger_backfill.sql",
+  "043_cash_sessions.sql",
 ];
 const MIGRATION_SQL = CHART_MIGRATIONS
   .map((name) => readFileSync(path.join(__dirname, "migrations", "cloud", name), "utf8"))

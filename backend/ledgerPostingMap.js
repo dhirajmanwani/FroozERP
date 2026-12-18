@@ -533,6 +533,38 @@ const contraEntryLines = ({ contraType, amount } = {}) => {
     : { lines: [debit("CASH_IN_HAND", paise), credit("BANK", paise)] };
 };
 
+/**
+ * The end of a cash day: what was counted against what the books expected.
+ *
+ * Short money is an expense of the shop, not a correction to sales -- the sales happened and the
+ * money is missing, and writing the sale down instead would hide both facts. Extra money is not
+ * income the shop earned either, but it has to be visible somewhere, and a surplus that keeps
+ * coming back is a sign worth seeing.
+ *
+ * A day that counted exactly right posts nothing at all: there is no entry to make, and an entry
+ * of zero would only clutter the day book.
+ */
+const cashCountDifferenceLines = ({ expectedAmount, countedAmount } = {}) => {
+  // `toPaise` reads null and "" as 0, because Number() does, so a missing figure has to be caught
+  // here. "Nobody has counted yet" must never post as a count of nothing: that would book the
+  // whole drawer as short.
+  const missing = (value) => value === null || value === undefined || value === "";
+  if (missing(expectedAmount)) return { error: "The books have no expected cash for this day." };
+  if (missing(countedAmount)) return { error: "Enter the cash that was counted before closing the day." };
+  const expectedPaise = toPaise(expectedAmount);
+  const countedPaise = toPaise(countedAmount);
+  if (!Number.isInteger(expectedPaise)) return { error: "The books have no expected cash for this day." };
+  if (!Number.isInteger(countedPaise) || countedPaise < 0) {
+    return { error: "Enter the cash that was counted before closing the day." };
+  }
+
+  const differencePaise = countedPaise - expectedPaise;
+  if (differencePaise === 0) return { lines: [] };
+  return differencePaise < 0
+    ? { lines: [debit("CASH_SHORTAGE", -differencePaise), credit("CASH_IN_HAND", -differencePaise)] }
+    : { lines: [debit("CASH_IN_HAND", differencePaise), credit("CASH_SURPLUS", differencePaise)] };
+};
+
 module.exports = {
   CAPITAL_ENTRY_POSTINGS,
   CONTRA_DEPOSIT_TYPES,
@@ -540,6 +572,7 @@ module.exports = {
   PAYMENT_MODE_ACCOUNTS,
   REFUND_TYPE_ACCOUNTS,
   capitalEntryLines,
+  cashCountDifferenceLines,
   contraEntryLines,
   customerReceiptEntryLines,
   expenseAccountFor,

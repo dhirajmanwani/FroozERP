@@ -547,7 +547,7 @@ leaving the product shippable if the next phase never happens.
     wrote a column their rigs had not been given. That failure is the rule working.
 - **Phase 7 — Advanced.** Clearing accounts and settlement, cash drawer sessions and counted
   cash, bank reconciliation, GST, fixed assets and depreciation, period closing, the
-  correction/reversal workflow of spec §31.
+  correction/reversal workflow of spec §31. **Part 1 (the cash day) is built — see §8b.**
 - **Phase 8 — Multi-location and production readiness.** Location-wise and consolidated
   statements, the permission matrix, the acceptance tests of spec §28, performance under a
   year of data.
@@ -672,6 +672,47 @@ it that no test had caught, both worth recording because both are a class, not a
 
    The general rule for this track: **never let a date cross the driver boundary as a `Date`.**
    Cast it in SQL.
+
+---
+
+## 8b. Phase 7 part 1 — the cash day (18 December 2026)
+
+The books could always say what cash the shop ought to hold. Nothing recorded that a person opened
+the drawer, counted it and found something else, so a shortage could repeat every week and appear
+nowhere. Migration **043** adds `cash_sessions` — one row per shop per business day — and the two
+accounts a count can land in: **6700 Cash Short on Counting** (an operating expense) and **4400
+Cash Over on Counting** (income). `backend/cashSessions.js` holds the decisions, the screen is
+**Cash Drawer** (Alt+G), and its logic is `frontend/src/local/cashDrawerView.js`.
+
+Four decisions behind it:
+
+1. **Expected cash is the ledger's `CASH_IN_HAND` balance as at the business date, and nothing
+   else.** Not a second sum over the operational tables: two definitions that agree until the day
+   they don't is the defect PR #111 existed to end. `je.status` is never filtered, so a reversal
+   pair nets to nothing and a reopened day's expected figure returns to what it was.
+2. **A day, not a shift.** A journal entry carries a DATE, not a clock time, so the ledger cannot
+   say which half of a day a cash movement belongs to. An expected figure for four hours would be
+   a number the books cannot support.
+3. **The close posts the difference**, through the same one door every other document uses, inside
+   the close's own transaction. After a close the ledger's cash balance equals what was counted —
+   without that the books would go on carrying a figure the shop has already proved wrong. A day
+   that counted exactly right posts nothing at all.
+4. **Counting needs the books on.** With posting off, today's bills are not in the ledger, so the
+   expected figure would be short by the whole day's takings and the count would record a shortage
+   that did not happen. The close is refused with `CASH_SESSION_BOOKS_OFF` and the screen says so.
+
+Opening a day is not a decision anybody makes: the first look at a date creates the row from the
+books' own opening figure. Asking a counter to type the opening cash would be asking them to
+restate the books from memory. Reopening a counted day is Owner/Admin only, needs a reason, and
+reverses the posted difference rather than deleting it; the second count posts under its own event
+name (`CLOSE:2`), because `(source_module, source_ref, source_event)` is unique and the first entry
+survives its reversal.
+
+**`Number(null)` is 0, and that caught this feature three times** — in the posting map, in the
+module and in the screen. "Nobody has counted yet" must be NULL in the column, `UNKNOWN` in the
+view and a refusal in the map; saved as 0 it books the whole drawer as short. Absence is now
+checked before every conversion, and a counted zero is still a real count, because a drawer can
+genuinely be empty.
 
 ---
 
