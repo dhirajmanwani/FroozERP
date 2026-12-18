@@ -105,6 +105,7 @@ const salesMandiTaxRules = require("./salesMandiTax");
 const rebateFormula = require("./rebateFormula");
 const capitalEntries = require("./capitalEntries");
 const cashSessions = require("./cashSessions");
+const paymentSettlements = require("./paymentSettlements");
 const { FINANCIAL_TOTALS_EARLIEST_DATE, financialTotalsSql, netProfitFromParts, profitAndLossFromTotals } = require("./financialTotals");
 const {
   LEDGER_POSTING_FAILED,
@@ -120,6 +121,7 @@ const {
   postPurchaseEntry,
   postSaleEntry,
   postSaleReturnEntry,
+  postSettlementEntry,
   postStockAdjustmentEntry,
   postSupplierPaymentEntry,
   postWasteEntry,
@@ -133,6 +135,7 @@ const {
   reversePurchaseEntry,
   reverseSaleEntry,
   reverseSaleReturnEntry,
+  reverseSettlementEntry,
   reverseSupplierPaymentEntry,
   reverseWasteEntry,
 } = require("./ledgerDocumentPosting");
@@ -3945,6 +3948,33 @@ const initializeDatabase = async () => {
       ON cash_sessions ((COALESCE(branch_id, 0)), business_date);
     CREATE INDEX IF NOT EXISTS cash_sessions_branch_date_idx
       ON cash_sessions (branch_id, business_date DESC, id);
+
+    -- UPI and card money arriving in the bank (migration 044). A UPI bill debits "not yet
+    -- settled" (1120); nothing ever took money out of that account, so it could only grow. One row
+    -- per settlement: what the gateway paid in, what it kept, and which clearing account it empties.
+    CREATE TABLE IF NOT EXISTS payment_settlements (
+      id SERIAL PRIMARY KEY,
+      settlement_date DATE NOT NULL DEFAULT CURRENT_DATE,
+      settlement_mode VARCHAR(20) NOT NULL,
+      gross_amount NUMERIC(14, 2) NOT NULL DEFAULT 0 CHECK (gross_amount >= 0),
+      charges_amount NUMERIC(14, 2) NOT NULL DEFAULT 0 CHECK (charges_amount >= 0),
+      net_amount NUMERIC(14, 2) NOT NULL DEFAULT 0 CHECK (net_amount >= 0),
+      period_from DATE,
+      period_to DATE,
+      bank_reference VARCHAR(160),
+      remarks TEXT,
+      branch_id INTEGER REFERENCES branches(id),
+      company_id INTEGER,
+      operational_location_id INTEGER,
+      created_by INTEGER REFERENCES users(id),
+      created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+      settlement_status VARCHAR(20) NOT NULL DEFAULT 'ACTIVE',
+      cancelled_at TIMESTAMP,
+      cancelled_by INTEGER REFERENCES users(id),
+      cancellation_reason TEXT
+    );
+    CREATE INDEX IF NOT EXISTS payment_settlements_branch_date_idx
+      ON payment_settlements (branch_id, settlement_date DESC, id);
 
     CREATE TABLE IF NOT EXISTS financial_audit_log (
       id SERIAL PRIMARY KEY,
@@ -24673,6 +24703,156 @@ const reopenCashDayHandler = async (req, res) => {
   }
 };
 app.post("/cash-sessions/:id/reopen", reopenCashDayHandler);
+
+/*
+ * UPI and card settlements (Phase 7, 18 Dec 2026).
+ *
+ * `backend/paymentSettlements.js` holds the decisions. What is still to come is read from the
+ * clearing accounts themselves, so it cannot drift from the books.
+ */
+const readSettlementsHandler = async (req, res) => {
+  const client = await pool.connect();
+  try {
+    const branchId = req.auth.branchId;
+    const companyId = req.auth.companyId ?? null;
+    const [pending, register] = await Promise.all([
+      paymentSettlements.readPendingSettlement(client, { branchId, companyId }),
+      paymentSettlements.listSettlements(client, { branchId, limit: 60 }),
+    ]);
+    return res.json({
+      pending,
+      register,
+      totals: paymentSettlements.settlementTotals(register),
+      modes: paymentSettlements.SETTLEMENT_MODES,
+    });
+  } catch (error) {
+    console.error(error);
+    // Never an empty list or a zero pending figure on a failed load: a screen that cannot read the
+    // clearing accounts knows nothing about what is still to come.
+    return res.status(500).json({ code: "SETTLEMENTS_LOAD_FAILED", message: "Error Loading UPI and Card Settlements" });
+  } finally {
+    client.release();
+  }
+};
+app.get("/payment-settlements", readSettlementsHandler);
+
+const createSettlementHandler = async (req, res) => {
+  const client = await pool.connect();
+  try {
+    // The same authority as moving money between cash and the bank: this is a bank movement, not a
+    // customer or supplier settlement. Reusing that key keeps a shop from needing a new permission.
+    const manager = await getPermissionUser(req.auth.userId, "contra_entries", ["Owner", "Admin"], client);
+    if (!manager) {
+      return res.status(403).json({
+        code: "SETTLEMENT_PERMISSION_REQUIRED",
+        message: "You do not have permission to record a UPI or card settlement.",
+      });
+    }
+    const read = paymentSettlements.readSettlement(req.body);
+    if (read.error) {
+      return res.status(400).json({ code: paymentSettlements.SETTLEMENT_CODES.INVALID, message: read.error, field: read.field || null });
+    }
+    await client.query("BEGIN");
+    const replay = await beginV3BusinessOperation(client, req, "payment_settlement");
+    if (replay) return sendV3Replay(client, res, replay);
+    const context = req.v3OperationalContext;
+    const settlementDate = isDateInput(req.body.settlement_date) ? req.body.settlement_date : toDateKey(new Date());
+    const result = await client.query(
+      `
+      INSERT INTO payment_settlements (
+        settlement_date, settlement_mode, gross_amount, charges_amount, net_amount,
+        period_from, period_to, bank_reference, remarks,
+        branch_id, company_id, operational_location_id, created_by
+      )
+      VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)
+      RETURNING *, settlement_date::text AS settlement_date
+      `,
+      [
+        settlementDate,
+        read.mode,
+        read.grossAmount,
+        read.chargesAmount,
+        read.netAmount,
+        isDateInput(req.body.period_from) ? req.body.period_from : null,
+        isDateInput(req.body.period_to) ? req.body.period_to : null,
+        nullableText(req.body.bank_reference),
+        nullableText(req.body.remarks),
+        req.auth.branchId,
+        context?.company_id || req.auth.companyId || null,
+        context?.operational_location_id || null,
+        req.auth.userId,
+      ]
+    );
+    const posting = await postSettlementEntry(client, {
+      settlement: result.rows[0],
+      context: {
+        companyId: result.rows[0].company_id ?? req.auth.companyId ?? null,
+        branchId: result.rows[0].branch_id ?? null,
+        operationalLocationId: result.rows[0].operational_location_id ?? null,
+        transactionDate: settlementDate,
+        createdBy: req.auth.userId,
+        idempotencyKey: v3OperationKey(req) || null,
+        narration: `${read.label} settled${result.rows[0].bank_reference ? ` - ${result.rows[0].bank_reference}` : ""}`,
+      },
+    });
+    if (posting.error) return rejectLedgerPosting(client, res, posting);
+    await completeV3BusinessOperation(client, req, "payment_settlement", result.rows[0].id, result.rows[0], 201);
+    await client.query("COMMIT");
+    return res.status(201).json(result.rows[0]);
+  } catch (error) {
+    await client.query("ROLLBACK");
+    console.error(error);
+    return res.status(500).json({ code: "SETTLEMENT_SAVE_FAILED", message: "Error Saving the Settlement" });
+  } finally {
+    client.release();
+  }
+};
+app.post("/payment-settlements", createSettlementHandler);
+app.post("/api/v3/payment-settlements", rateLimitSyncRequest, v3WriteAdapter(createSettlementHandler));
+
+/* Cancelled: the money goes back to "not yet settled", and the row stays on the register. */
+const cancelSettlementHandler = async (req, res) => {
+  const client = await pool.connect();
+  try {
+    const manager = await getPermissionUser(req.auth.userId, "contra_entries", ["Owner", "Admin"], client);
+    if (!manager) {
+      return res.status(403).json({
+        code: "SETTLEMENT_PERMISSION_REQUIRED",
+        message: "You do not have permission to cancel a settlement.",
+      });
+    }
+    await client.query("BEGIN");
+    const cancelled = await paymentSettlements.cancelSettlement(client, {
+      settlementId: Number(req.params.id),
+      reason: req.body?.reason,
+      userId: req.auth.userId,
+    });
+    if (cancelled.error) {
+      await client.query("ROLLBACK");
+      return res.status(cancelled.error.code === paymentSettlements.SETTLEMENT_CODES.NOT_FOUND ? 404 : 409).json(cancelled.error);
+    }
+    const reversal = await reverseSettlementEntry(client, {
+      settlementId: cancelled.settlement.id,
+      reason: cancelled.settlement.cancellation_reason,
+      context: {
+        companyId: cancelled.settlement.company_id ?? req.auth.companyId ?? null,
+        createdBy: req.auth.userId,
+        transactionDate: cancelled.settlement.settlement_date,
+      },
+    });
+    if (reversal.error) return rejectLedgerPosting(client, res, reversal);
+    await client.query("COMMIT");
+    return res.json({ settlement: cancelled.settlement, reversed: reversal.posted === true });
+  } catch (error) {
+    await client.query("ROLLBACK");
+    console.error(error);
+    return res.status(500).json({ code: "SETTLEMENT_CANCEL_FAILED", message: "Error Cancelling the Settlement" });
+  } finally {
+    client.release();
+  }
+};
+app.post("/payment-settlements/:id/cancel", cancelSettlementHandler);
+app.post("/api/v3/payment-settlements/:id/cancel", rateLimitSyncRequest, v3WriteAdapter(cancelSettlementHandler));
 
 app.get("/reports/balance-sheet/details/:lineKey", async (req, res) => {
   try {

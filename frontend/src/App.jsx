@@ -276,6 +276,7 @@ import { findDuplicateProductName, isSameProduct, isServerProductId, productGlob
 import { expenseRecordStatus, expenseTotalExcludingCancelled } from "./local/expenses";
 import { capitalDraftRefusal, capitalEntryAllowsInterest, capitalEntryPayload, capitalEntryTypeChoices, capitalEntryTypeLabel, capitalPartyLabel, capitalPositionTiles, isCapitalEntryCancelled } from "./local/capitalEntries";
 import { CASH_DAY_STATE, CASH_DENOMINATIONS, cashDayHeadline, cashDayState, closeBlockedReason, countOutcome, denominationTotal, registerRows, registerSummary } from "./local/cashDrawerView";
+import { SETTLEMENT_MODE_LABELS, overPendingWarning, pendingTiles, settlementDraftRefusal, settlementNet, settlementRows } from "./local/settlementView";
 import { MISSING_VALUE, PRODUCT_STATUS_FILTERS, PRODUCT_UNITS, filterProductMasterList, formatOptionalCount, formatOptionalMoney, formatOptionalQuantity, isActiveRecord, isLowStock, lotListEmptyMessage, lotPanelMatchesEdit, matchesProductCode, pickQuantity, pickRate, codeListPages, productCategoryLabel, productCode, productCodeListText, productCountSummary, productListEmptyMessage, unitDisplayName } from "./local/productMaster";
 import { DEFAULT_BRAND_IDENTITY, checkBrandLogo, createBrandIdentityStore, hasUnusableLogo, resolveBrandIdentity, shrinkBrandLogo } from "./local/brandIdentity";
 import { posTabFor, posTabsFor, posTileBadge, readPosTab, writePosTab } from "./local/posSections";
@@ -1396,7 +1397,7 @@ const navigationItems = [
   ["capital", "Capital & Loans"],
   // Beside the money screens: the one question the books could never answer on their own -- what
   // was actually in the drawer when somebody counted it (18 Dec 2026).
-  ["cash-drawer", "Cash Drawer"],
+  ["cash-drawer", "Cash & Bank"],
   ["distribution", "Stock Distribution"],
   ["reports", "Reports"],
   ["all-shops", "All Shops"],
@@ -2888,6 +2889,9 @@ function App() {
   // one request (GET /cash-sessions).
   const [cashDay, setCashDay] = useState(null);
   const [cashDayLoad, setCashDayLoad] = useState({ status: "idle", message: "" });
+  // UPI and card money the bank has not shown yet, read from the clearing accounts themselves.
+  const [settlements, setSettlements] = useState(null);
+  const [settlementsLoad, setSettlementsLoad] = useState({ status: "idle", message: "" });
   // Pending Bills reads the purchases list; a failed read must not look like "nothing pending".
   const [purchasesLoad, setPurchasesLoad] = useState({ status: "idle", message: "" });
   // Kept as one object rather than three pieces of state so the view can never render a stale
@@ -8549,6 +8553,20 @@ function App() {
     }
   };
 
+  const loadSettlements = async () => {
+    try {
+      setSettlementsLoad({ status: "loading", message: "" });
+      const response = await axios.get(`${API_URL}/payment-settlements`, createOperationalReadConfig(user));
+      setSettlements(response.data || null);
+      setSettlementsLoad({ status: "ready", message: "" });
+    } catch (error) {
+      // Cleared, not kept: a stale "still to come" figure would be read as today's.
+      setSettlements(null);
+      setSettlementsLoad({ status: "failed", message: getErrorMessage(error, "The UPI and card settlements could not be read.") });
+      throw error;
+    }
+  };
+
   const getDashboardParams = (range = dashboardRange, customRange = dashboardCustomRange) => {
     const userParam = { user_id: user?.id };
     if (range === "custom") {
@@ -10970,7 +10988,10 @@ function App() {
       if (view === "returns") await loadSaleReturns();
       if (view === "waste") await loadWasteEntries();
       if (view === "capital") await loadCapitalEntries();
-      if (view === "cash-drawer") await loadCashDay();
+      if (view === "cash-drawer") {
+        // Both halves of the screen, and one failing does not stop the other being shown.
+        await Promise.allSettled([loadCashDay(), loadSettlements()]);
+      }
       // The board is a cloud read; it used to load only the first time the screen opened, so a
       // consignment sent since then never appeared. This path is never reached in Local Only.
       if (view === "distribution" && distributionState.loadState !== "idle") await loadDistribution();
@@ -13024,7 +13045,12 @@ function App() {
               onReload={async () => {
                 await loadCashDay();
               }}
+              onReloadSettlements={async () => {
+                await loadSettlements();
+              }}
               payload={cashDay}
+              settlements={settlements}
+              settlementsLoad={settlementsLoad}
               user={user}
             />
           )}
@@ -24665,6 +24691,222 @@ function WasteManagementModule({ entries, inventory, loadState = { status: "idle
  * nobody can see is a correction nobody trusts.
  */
 /*
+ * UPI and card money arriving in the bank (Phase 7, 18 Dec 2026).
+ *
+ * Sits beside the drawer count on the same screen, because both answer one question: is the money
+ * the shop took actually where the books say it is. What is still to come is the clearing accounts'
+ * own balance; the two facts asked of a person are the gateway's deposit and its charge.
+ */
+function SettlementsCard({ payload = null, loadState = { status: "idle", message: "" }, onReload, user }) {
+  const emptyDraft = () => ({
+    settlement_mode: "UPI",
+    gross_amount: "",
+    charges_amount: "",
+    settlement_date: toDateKey(new Date()),
+    bank_reference: "",
+    remarks: "",
+  });
+  const [draft, setDraft] = useState(emptyDraft);
+  const [notice, showNotice, clearNotice] = useSaveNotice();
+  const [cancelId, setCancelId] = useState(null);
+  const [cancelReason, setCancelReason] = useState("");
+  const [cancelBusy, setCancelBusy] = useState(false);
+  const [saving, runSave] = useSaveInFlight();
+
+  const loadFailed = loadState.status === "failed";
+  const tiles = pendingTiles(payload, { status: loadState.status });
+  const refusal = settlementDraftRefusal(draft);
+  const net = settlementNet(draft);
+  const warning = overPendingWarning({ payload, draft });
+  const rows = settlementRows(payload?.register);
+  const totals = payload?.totals || null;
+  // Owner and Admin, which is what the server checks (`contra_entries`): this is a bank movement.
+  const mayRecord = ["Owner", "Admin"].includes(String(user?.role || ""));
+
+  const saveSettlement = () => runSave(async () => {
+    clearNotice();
+    if (refusal.message) {
+      showNotice(errorNotice(refusal.message, refusal.field));
+      focusField(refusal.field, { scroll: false });
+      return;
+    }
+    try {
+      const write = createOperationalWrite(user, {
+        settlement_mode: draft.settlement_mode,
+        gross_amount: Number(draft.gross_amount),
+        charges_amount: draft.charges_amount === "" ? 0 : Number(draft.charges_amount),
+        settlement_date: draft.settlement_date,
+        bank_reference: draft.bank_reference || null,
+        remarks: draft.remarks || null,
+        branch_id: user.branch_id,
+      });
+      await axios.post(`${API_URL}/api/v3/payment-settlements`, write.body, write.config);
+      setDraft(emptyDraft());
+      const refresh = await onReload().then(() => "", (error) => getErrorMessage(error, "the register did not refresh"));
+      const saved = `${SETTLEMENT_MODE_LABELS[draft.settlement_mode] || draft.settlement_mode} settlement of ${currency.format(Number(draft.gross_amount || 0))} recorded.`;
+      showNotice(refresh ? warningNotice(`${saved} But ${refresh}; press Refresh.`) : successNotice(saved));
+    } catch (error) {
+      showNotice(errorNotice(getErrorMessage(error, "The settlement could not be saved. Nothing was recorded; try again.")));
+    }
+  });
+
+  const confirmCancel = async (row) => {
+    const reason = String(cancelReason || "").trim();
+    if (!reason) {
+      showNotice(errorNotice("Say why this settlement is being cancelled."));
+      return;
+    }
+    setCancelBusy(true);
+    try {
+      const write = createOperationalWrite(user, { reason });
+      await axios.post(`${API_URL}/api/v3/payment-settlements/${row.id}/cancel`, write.body, write.config);
+      setCancelId(null);
+      setCancelReason("");
+      await onReload().catch(() => null);
+      showNotice(successNotice("Settlement cancelled. That money is back in 'not yet settled'."));
+    } catch (error) {
+      showNotice(errorNotice(getErrorMessage(error, "The settlement could not be cancelled. Nothing changed.")));
+    } finally {
+      setCancelBusy(false);
+    }
+  };
+
+  return (
+    <>
+      <ModuleCard
+        actions={<button className="secondary-button" onClick={() => onReload().catch(() => null)} type="button"><Icon name="refresh" size={15} />Refresh</button>}
+        eyebrow="UPI & card money"
+        id="settlement-form"
+        onChange={clearNotice}
+        subtitle="A UPI or card bill does not put money in the bank that day: the gateway holds it, keeps its charge and pays the rest in a day or two. Record the deposit here and the waiting money clears."
+        title="Money still to come"
+      >
+        {loadFailed && (
+          <div className="error-banner" role="alert">
+            {loadState.message || "The settlements could not be read."}{" "}
+            <button className="secondary-button" onClick={() => onReload().catch(() => null)} type="button">Try again</button>
+          </div>
+        )}
+        <div className="purchase-summary-grid supplier-payment-preview">
+          {tiles.map((tile) => (
+            <SummaryMetric
+              featured={tile.mode === "UPI"}
+              key={tile.mode}
+              label={tile.label}
+              value={tile.unknown ? tile.text : currency.format(tile.amount)}
+            />
+          ))}
+        </div>
+        {tiles.some((tile) => !tile.unknown && tile.oldestDate) && (
+          <small className="form-note">
+            {tiles.filter((tile) => !tile.unknown && tile.oldestDate && tile.amount > 0)
+              .map((tile) => `${tile.label.replace(" still to come", "")}: waiting since ${tile.oldestDate}`)
+              .join(" · ")}
+          </small>
+        )}
+
+        {mayRecord && (
+          <>
+            <div className="form-grid supplier-form-grid">
+              <Field label={<RequiredLabel>What kind of money</RequiredLabel>}>
+                <select id="settlement-mode" onChange={(event) => setDraft({ ...draft, settlement_mode: event.target.value })} value={draft.settlement_mode}>
+                  {Object.entries(SETTLEMENT_MODE_LABELS).map(([value, label]) => <option key={value} value={value}>{label}</option>)}
+                </select>
+              </Field>
+              <Field label={<RequiredLabel>What the gateway settled (₹)</RequiredLabel>}>
+                <input id="settlement-gross" min="0" onChange={(event) => setDraft({ ...draft, gross_amount: event.target.value })} step="0.01" type="number" value={draft.gross_amount} />
+              </Field>
+              <Field label="What the gateway kept (₹)">
+                <input id="settlement-charges" min="0" onChange={(event) => setDraft({ ...draft, charges_amount: event.target.value })} step="0.01" type="number" value={draft.charges_amount} />
+                <small className="form-note">Its charge. Left blank it is nothing, which is normal for most UPI money.</small>
+              </Field>
+              <Field label="Reached the bank on">
+                <input onChange={(event) => setDraft({ ...draft, settlement_date: event.target.value })} type="date" value={draft.settlement_date} />
+              </Field>
+              <Field label="Bank reference">
+                <input onChange={(event) => setDraft({ ...draft, bank_reference: event.target.value })} placeholder="What the statement calls it" value={draft.bank_reference} />
+              </Field>
+              <Field label="Deposit the bank will show">
+                <input readOnly value={net === null ? MISSING_VALUE : currency.format(net)} />
+                <small className="form-note">What was settled, less what the gateway kept. The charge shows on the Profit &amp; Loss.</small>
+              </Field>
+            </div>
+            {/* A warning, not a refusal: the gateway can settle a bill entered late. But too much
+                here leaves the account showing the shop owes the gateway, so it is never silent. */}
+            {warning && <div className="warning-note" role="status">{warning}</div>}
+            <div className="button-row">
+              <button className="primary-button" disabled={saving} onClick={saveSettlement} type="button">{saving ? "Saving…" : "Record settlement"}</button>
+            </div>
+          </>
+        )}
+        <SaveNotice notice={notice} />
+      </ModuleCard>
+
+      <ModuleCard eyebrow="History" subtitle="Cancelled settlements are listed too, saying so; they count nowhere." title="Settlements received">
+        {loadFailed ? (
+          <div className="error-banner" role="alert">{loadState.message || "The settlements could not be read."}</div>
+        ) : (
+          <>
+            {totals && (
+              <div className="purchase-summary-grid supplier-payment-preview">
+                <SummaryMetric label="Settlements" value={totals.settlements} />
+                <SummaryMetric label="Settled in total" value={currency.format(totals.grossTotal)} />
+                <SummaryMetric label="Gateway kept" value={currency.format(totals.chargesTotal)} />
+                <SummaryMetric featured label="Reached the bank" value={currency.format(totals.netTotal)} />
+              </div>
+            )}
+            <div className="table-wrap">
+              <table className="data-table">
+                <thead>
+                  <tr>
+                    <th>Date</th>
+                    <th>Kind</th>
+                    <th className="amount-cell">Settled</th>
+                    <th className="amount-cell">Gateway kept</th>
+                    <th className="amount-cell">Into the bank</th>
+                    <th>Reference</th>
+                    <th>Status</th>
+                    {mayRecord && <th>Action</th>}
+                  </tr>
+                </thead>
+                <tbody>
+                  {rows.length === 0 ? (
+                    <tr><td colSpan={mayRecord ? 8 : 7}>No settlement has been recorded yet.</td></tr>
+                  ) : rows.map((row) => (
+                    <tr className={row.cancelled ? "settlement-cancelled" : undefined} key={row.id}>
+                      <td>{row.settlementDate}</td>
+                      <td>{row.modeLabel}</td>
+                      <td className="amount-cell">{currency.format(row.grossAmount)}</td>
+                      <td className="amount-cell">{row.chargesAmount ? currency.format(row.chargesAmount) : MISSING_VALUE}</td>
+                      <td className="amount-cell">{currency.format(row.netAmount)}</td>
+                      <td>{row.reference || MISSING_VALUE}</td>
+                      <td>{row.statusLabel}{row.cancellationReason ? ` - ${row.cancellationReason}` : ""}</td>
+                      {mayRecord && (
+                        <td>
+                          {row.cancelled ? MISSING_VALUE : cancelId === row.id ? (
+                            <div className="button-row">
+                              <input autoFocus onChange={(event) => setCancelReason(event.target.value)} placeholder="Why?" value={cancelReason} />
+                              <button className="primary-button" disabled={cancelBusy} onClick={() => confirmCancel(row)} type="button">{cancelBusy ? "…" : "Confirm"}</button>
+                              <button className="secondary-button" disabled={cancelBusy} onClick={() => { setCancelId(null); setCancelReason(""); }} type="button">Keep</button>
+                            </div>
+                          ) : (
+                            <button className="secondary-button" onClick={() => { setCancelId(row.id); setCancelReason(""); clearNotice(); }} type="button">Cancel</button>
+                          )}
+                        </td>
+                      )}
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </>
+        )}
+      </ModuleCard>
+    </>
+  );
+}
+
+/*
  * Cash Drawer (Phase 7, 18 Dec 2026).
  *
  * One number is asked of a person here: what was in the drawer. Everything else on the screen is
@@ -24676,7 +24918,7 @@ function WasteManagementModule({ entries, inventory, loadState = { status: "idle
  * ever shown as "₹0.00 expected" -- a person counting against a zero would record the whole day's
  * takings as missing.
  */
-function CashDrawerModule({ payload = null, loadState = { status: "idle", message: "" }, onReload, user }) {
+function CashDrawerModule({ payload = null, loadState = { status: "idle", message: "" }, onReload, settlements = null, settlementsLoad = { status: "idle", message: "" }, onReloadSettlements, user }) {
   const state = cashDayState({ loadState, payload });
   const session = payload?.session || null;
   const books = payload?.books || null;
@@ -24943,6 +25185,16 @@ function CashDrawerModule({ payload = null, loadState = { status: "idle", messag
           </>
         )}
       </ModuleCard>
+
+      {/* The other half of the same question: money the shop took that the bank has not shown yet.
+          One screen, because a counter asking "is the money where the books say it is" does not
+          care whether it is in the drawer or still with the gateway. */}
+      <SettlementsCard
+        loadState={settlementsLoad}
+        onReload={onReloadSettlements}
+        payload={settlements}
+        user={user}
+      />
     </section>
   );
 }

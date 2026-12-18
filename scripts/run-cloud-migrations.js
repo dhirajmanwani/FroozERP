@@ -217,6 +217,9 @@ const migrationFiles = [
   // 043 is the cash day: one row per shop per business day holding what the drawer opened with,
   // what was counted at the end and the difference, plus the two accounts a difference lands in.
   "backend/migrations/cloud/043_cash_sessions.sql",
+  // 044 is how UPI and card money leaves the "not yet settled" accounts: one row per settlement,
+  // with what the gateway kept, so those accounts empty as the money actually reaches the bank.
+  "backend/migrations/cloud/044_payment_settlements.sql",
 ];
 
 module.exports = { migrationFiles, deliberatelyNotRun };

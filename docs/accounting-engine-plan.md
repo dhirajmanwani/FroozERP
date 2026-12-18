@@ -716,6 +716,36 @@ genuinely be empty.
 
 ---
 
+## 8c. Phase 7 part 2 — UPI and card money reaching the bank (18 December 2026)
+
+A UPI or card bill does not put money in the bank that day: the gateway holds it, keeps its charge
+and pays the rest in a day or two. The books have said so since migration 040 — a UPI bill debits
+**1120 UPI Receivable (not yet settled)**, a card bill **1125** — but nothing ever took money OUT of
+those accounts, so they could only grow. Six months on, the balance sheet would have shown lakhs
+"not yet settled" for money that reached the bank long ago.
+
+Migration **044** adds `payment_settlements`: one row per settlement, with what the gateway
+deposited, what it kept and which clearing account it empties. The posting is three legs — bank up
+by the net, the charge to **6500 Payment Gateway Charges**, the clearing account down by the
+**gross**. Posting only the deposit would leave the charge invisible (it would look as if the shop
+simply sold less) and leave the clearing account holding money that has already arrived.
+
+- **What is still to come is the clearing account's own balance**, read from the ledger. A second
+  sum over `sale_payments` would drift from it the first time a bill was edited.
+- **The net is never taken from the request.** The deposit and the charge are the two facts a person
+  has; `net = gross − charges` is arithmetic, and arithmetic that arrives in a request body is
+  arithmetic nobody checked.
+- **Settling more than the account is holding warns, and is not refused.** The gateway can settle a
+  bill that was entered late, and the books can be a day behind the bank. What it must not do is
+  pass silently: too much pushes a clearing account negative, which on the balance sheet reads as
+  the shop owing the gateway money. The same check runs on the server and in the screen.
+- A cancelled settlement is reversed, never deleted, and the money goes back to "not yet settled".
+
+Both halves live on one screen, **Cash & Bank** (Alt+G): a person asking "is the money where the
+books say it is" does not care whether it is in the drawer or still with the gateway.
+
+---
+
 ## 9. Gate status for this PR
 
 Documentation only — no source file, schema, migration or test changed, so lint, build,

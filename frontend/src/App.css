@@ -15301,6 +15301,18 @@ td.wrap-cell {
   text-decoration: line-through;
 }
 
+/* A cancelled UPI or card settlement (18 Dec 2026), the same treatment again: the row stays so the
+   correction is visible, with the three money columns of THIS register struck through -- what was
+   settled, what the gateway kept and what reached the bank -- and the reason left plain to read. */
+.settlement-cancelled td {
+  color: var(--ink-muted);
+}
+.settlement-cancelled td:nth-child(3),
+.settlement-cancelled td:nth-child(4),
+.settlement-cancelled td:nth-child(5) {
+  text-decoration: line-through;
+}
+
 /* Ten columns, two of them free text. At Large and Extra Large text the table scrolls sideways
    (see the `--font-scale` rules near the top of this file), so all that is needed here is that a
    long party name or note wraps between words instead of pushing the amounts off the row. */

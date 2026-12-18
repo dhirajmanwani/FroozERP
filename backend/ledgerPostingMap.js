@@ -565,12 +565,58 @@ const cashCountDifferenceLines = ({ expectedAmount, countedAmount } = {}) => {
     : { lines: [debit("CASH_IN_HAND", differencePaise), credit("CASH_SURPLUS", differencePaise)] };
 };
 
+/** Which "not yet settled" account a settlement empties, by the mode the shop was paid in. */
+const SETTLEMENT_MODE_ACCOUNTS = Object.freeze({
+  UPI: "UPI_CLEARING",
+  CARD: "CARD_CLEARING",
+});
+
+const settlementAccountFor = (mode) =>
+  SETTLEMENT_MODE_ACCOUNTS[String(mode || "").trim().toUpperCase()] || null;
+
+/**
+ * A gateway settlement: UPI or card money reaching the bank.
+ *
+ * Three legs, because a settlement is three facts: the bank has the net, the gateway kept its
+ * charge, and the clearing account is emptied by the gross. Posting only the net deposit would
+ * leave the charge invisible -- it would look like the shop simply sold less -- and leave the
+ * clearing account carrying money that has already arrived.
+ *
+ * The gross is the figure that clears, so `net` is never taken from the caller: it is
+ * `gross - charges`, worked out here, and a charge larger than the gross is refused rather than
+ * posted as a negative deposit.
+ */
+const settlementEntryLines = ({ mode, grossAmount, chargesAmount = 0 } = {}) => {
+  const clearingAccount = settlementAccountFor(mode);
+  if (!clearingAccount) return { error: "A settlement has to say whether it is UPI or card money." };
+
+  const grossPaise = toPaise(grossAmount);
+  const chargesPaise = toPaise(chargesAmount) || 0;
+  if (!Number.isInteger(grossPaise) || grossPaise <= 0) {
+    return { error: "A settlement needs the amount the gateway settled." };
+  }
+  if (!Number.isInteger(chargesPaise) || chargesPaise < 0) {
+    return { error: "The gateway's charge has to be an amount, or nothing." };
+  }
+  if (chargesPaise > grossPaise) {
+    return { error: "The gateway's charge cannot be more than the amount it settled." };
+  }
+
+  const netPaise = grossPaise - chargesPaise;
+  const lines = [];
+  if (netPaise > 0) lines.push(debit("BANK", netPaise));
+  if (chargesPaise > 0) lines.push(debit("GATEWAY_CHARGES", chargesPaise));
+  lines.push(credit(clearingAccount, grossPaise));
+  return { lines };
+};
+
 module.exports = {
   CAPITAL_ENTRY_POSTINGS,
   CONTRA_DEPOSIT_TYPES,
   EXPENSE_CATEGORY_ACCOUNTS,
   PAYMENT_MODE_ACCOUNTS,
   REFUND_TYPE_ACCOUNTS,
+  SETTLEMENT_MODE_ACCOUNTS,
   capitalEntryLines,
   cashCountDifferenceLines,
   contraEntryLines,
@@ -585,6 +631,8 @@ module.exports = {
   openingBalanceLines,
   openingStockLines,
   saleReturnEntryLines,
+  settlementAccountFor,
+  settlementEntryLines,
   stockAdjustmentLines,
   stockTransferDispatchLines,
   stockTransferReceiptLines,
