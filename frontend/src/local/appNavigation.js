@@ -230,6 +230,18 @@ const modules = [
     sections: [],
   },
   {
+    // Beside Month Closing (18 Dec 2026): what the shop owns that is not stock. A share of its cost
+    // comes off each month, which is what makes it a neighbour of the closing screen. K, because the
+    // obvious letters are taken (M is Month Closing) and `appNavigation.test.mjs` keeps Q as its
+    // example of a letter that must do nothing.
+    id: "fixed-assets",
+    label: "Equipment",
+    icon: "layers",
+    shortcut: "K",
+    keywords: ["asset", "fixed asset", "machine", "machinery", "juicer", "chiller", "freezer", "scale", "furniture", "fittings", "vehicle", "depreciation", "written off", "saaman"],
+    sections: [],
+  },
+  {
     id: "distribution",
     label: "Stock Distribution",
     icon: "truck",

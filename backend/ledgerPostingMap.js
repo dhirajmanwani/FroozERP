@@ -610,6 +610,84 @@ const settlementEntryLines = ({ mode, grossAmount, chargesAmount = 0 } = {}) => 
   return { lines };
 };
 
+/*
+ * Buying a piece of equipment.
+ *
+ * The cost goes to FIXED_ASSETS, not to an expense: the shop still owns the thing. Which account
+ * the money left is decided by the payment mode, through the same map every other payment uses, so
+ * a cheque reaches the bank here exactly as it does everywhere else. An unpaid purchase sits in
+ * SUPPLIER_PAYABLE, which is what CREDIT means for a supplier.
+ */
+const fixedAssetPurchaseLines = ({ costAmount, paymentMode } = {}) => {
+  const costPaise = toPaise(costAmount);
+  if (!Number.isInteger(costPaise) || costPaise <= 0) {
+    return { error: "A piece of equipment needs what it cost." };
+  }
+  const mode = String(paymentMode || "").trim().toUpperCase();
+  // CREDIT on a purchase means the supplier is owed, which is not where the customer-receivable
+  // row in PAYMENT_MODE_ACCOUNTS points. Named here rather than bent there.
+  const payFrom = mode === "CREDIT" || mode === "" ? "SUPPLIER_PAYABLE" : paymentAccountFor(mode);
+  if (!payFrom) {
+    return { error: `${paymentMode} is not a way this shop can pay for equipment.` };
+  }
+  return { lines: [debit("FIXED_ASSETS", costPaise), credit(payFrom, costPaise)] };
+};
+
+/*
+ * One month's depreciation.
+ *
+ * Never against FIXED_ASSETS itself: the cost stays on the balance sheet beside what has been
+ * written off it, so both the price paid and what is left of it stay readable years later. That is
+ * the whole reason ACCUMULATED_DEPRECIATION exists as its own account.
+ */
+const depreciationLines = ({ amount } = {}) => {
+  const paise = toPaise(amount);
+  if (!Number.isInteger(paise) || paise <= 0) {
+    return { error: "A depreciation charge needs an amount." };
+  }
+  return { lines: [debit("DEPRECIATION_EXPENSE", paise), credit("ACCUMULATED_DEPRECIATION", paise)] };
+};
+
+/*
+ * Selling or scrapping a piece of equipment.
+ *
+ * Four legs, and the fourth is the point: what the shop got for it, less what was left of it in the
+ * books, is a gain or a loss, and it has to be named. Posting only the money received would leave
+ * the cost and its written-off half sitting on the balance sheet for a thing that has gone.
+ *
+ *   debit  ACCUMULATED_DEPRECIATION   everything written off this asset
+ *   debit  wherever the money arrived  what it sold for (nothing when it was scrapped)
+ *   credit FIXED_ASSETS               what it originally cost
+ *   and whatever is left over is the gain (credit) or the loss (debit)
+ */
+const fixedAssetDisposalLines = ({ costAmount, accumulatedAmount, proceedsAmount = 0, paymentMode = "CASH" } = {}) => {
+  const costPaise = toPaise(costAmount);
+  const accumulatedPaise = toPaise(accumulatedAmount) || 0;
+  const proceedsPaise = toPaise(proceedsAmount) || 0;
+  if (!Number.isInteger(costPaise) || costPaise <= 0) {
+    return { error: "The equipment's cost is needed before it can be taken off the books." };
+  }
+  if (!Number.isInteger(accumulatedPaise) || accumulatedPaise < 0 || accumulatedPaise > costPaise) {
+    return { error: "What has been written off cannot be more than what the equipment cost." };
+  }
+  if (!Number.isInteger(proceedsPaise) || proceedsPaise < 0) {
+    return { error: "What the equipment sold for has to be an amount, or nothing." };
+  }
+  const intoAccount = proceedsPaise > 0 ? paymentAccountFor(paymentMode) : null;
+  if (proceedsPaise > 0 && !intoAccount) {
+    return { error: `${paymentMode} is not a way this shop can be paid for equipment.` };
+  }
+  const bookValuePaise = costPaise - accumulatedPaise;
+  const lines = [];
+  if (accumulatedPaise > 0) lines.push(debit("ACCUMULATED_DEPRECIATION", accumulatedPaise));
+  if (proceedsPaise > 0) lines.push(debit(intoAccount, proceedsPaise));
+  lines.push(credit("FIXED_ASSETS", costPaise));
+  const result = proceedsPaise - bookValuePaise;
+  if (result > 0) lines.push(credit("ASSET_SALE_GAIN", result));
+  if (result < 0) lines.push(debit("ASSET_SALE_LOSS", -result));
+  return { lines, bookValuePaise, resultPaise: result };
+};
+
 module.exports = {
   CAPITAL_ENTRY_POSTINGS,
   CONTRA_DEPOSIT_TYPES,
@@ -621,8 +699,11 @@ module.exports = {
   cashCountDifferenceLines,
   contraEntryLines,
   customerReceiptEntryLines,
+  depreciationLines,
   expenseAccountFor,
   expenseEntryLines,
+  fixedAssetDisposalLines,
+  fixedAssetPurchaseLines,
   paymentAccountFor,
   purchaseEntryLines,
   refundAccountFor,

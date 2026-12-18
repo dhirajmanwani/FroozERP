@@ -224,6 +224,7 @@ const migrationFiles = [
   // beside each journal line that has appeared. Neither table touches the ledger itself.
   "backend/migrations/cloud/045_bank_reconciliation.sql",
   "backend/migrations/cloud/046_period_lock_and_corrections.sql",
+  "backend/migrations/cloud/047_fixed_assets.sql",
 ];
 
 module.exports = { migrationFiles, deliberatelyNotRun };

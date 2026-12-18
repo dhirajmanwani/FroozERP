@@ -834,6 +834,58 @@ does. The guard is therefore belt-and-braces, and is kept for exactly that reaso
 
 ---
 
+## 8f. Phase 7 part 4 — the shop's own equipment (18 December 2026)
+
+A juicer, a chiller, a weighing scale and the shop fittings are not stock and not an expense. Before
+this the books had no honest place to put one: entered as an expense, buying a chiller wipes out a
+month's profit for a thing the shop still owns; entered nowhere, the balance sheet is smaller than
+the shop.
+
+Migration **047** adds five accounts and two tables:
+
+```
+1600 FIXED_ASSETS                what the equipment cost
+1650 ACCUMULATED_DEPRECIATION    what has been written off it (a negative asset)
+6800 DEPRECIATION_EXPENSE        this month's share
+4500 ASSET_SALE_GAIN / 6900 ASSET_SALE_LOSS
+```
+
+`fixed_assets` is one row per thing owned; `depreciation_charges` is one row per asset per month.
+
+- **Depreciation never touches FIXED_ASSETS itself.** The cost stays on the balance sheet beside
+  what has been written off it, so years later both the price paid and what is left of it are still
+  readable. That is the whole reason ACCUMULATED_DEPRECIATION exists as its own account.
+- **Nothing is written off below what the owner said it will still be worth**, and the LAST
+  scheduled month takes whatever is left. 9,000 over 7 months is 1,285.714…, which rounds to
+  1,285.71 and leaves 3 paise after seven charges; charging the even figure every month would need
+  an eighth month for those 3 paise, and a "₹0.03" line on a P&L is a line somebody has to come and
+  ask about.
+- **A month already charged is never charged twice.** The unique index on
+  `(asset_id, period_code)` is what makes that true; the module only reports it politely, as a
+  replay rather than a failure, which is the right answer to a run pressed twice.
+- **What has been written off ONE asset is read from `depreciation_charges`, never from the control
+  account.** `journal_entry_lines` carries no asset column and never has, so the account holds every
+  asset's together. The two must agree to the paisa, and a test computes both and compares them.
+- **Selling names the gain or the loss.** Four legs: the written-off half off, the money in, the
+  cost off, and whatever is left over is a gain or a loss against the asset's BOOK value — not
+  against what it cost. Posting only the money received would leave the cost and its written-off
+  half on the balance sheet for a thing that has gone.
+- **Scrapping for nothing is a real answer; saying nothing is not.** A blank disposal amount is
+  refused with "enter 0 if it was scrapped", never read as zero.
+- **A cancel is refused once anything has been written off**, because those months have been read
+  on a P&L and may be signed off. The way back is a correction (§31), not a cancellation.
+- **The preview names what it will skip and why** — bought after this month, already charged, fully
+  written off, sold, cancelled — because a person looking for their chiller needs to be told why it
+  is not on the list.
+
+Screen: **Equipment** (Alt+K), logic in `frontend/src/local/fixedAssetView.js`.
+
+One trap worth recording again: `RETURNING *` on a table with a DATE column hands the posting engine
+a JS `Date`, which it refuses. Every read here goes through a column list that casts the dates to
+text — the PR #125 rule, met a second time.
+
+---
+
 ---
 
 ## 9. Gate status for this PR

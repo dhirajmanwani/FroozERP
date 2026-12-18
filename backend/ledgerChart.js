@@ -52,6 +52,13 @@ const LEDGER_ACCOUNTS = [
   { code: "1350", system_key: "STOCK_IN_TRANSIT", name: "Stock in Transit (between shops)", group_code: "ASSETS" },
   { code: "1400", system_key: "DEPOSITS_RECEIVABLE", name: "Security Deposits Paid", group_code: "ASSETS" },
   { code: "1500", system_key: "PACKING_INVENTORY", name: "Packing Material Stock", group_code: "ASSETS" },
+  // The shop's own equipment: a juicer, a chiller, a scale, the fittings. Not stock and not an
+  // expense -- entered as an expense it would wipe out a month's profit for a thing the shop still
+  // owns, and entered nowhere it would make the balance sheet smaller than the shop.
+  { code: "1600", system_key: "FIXED_ASSETS", name: "Equipment and Fittings", group_code: "ASSETS" },
+  // A negative asset: what has been written off the equipment so far. It sits under the cost on
+  // the balance sheet, so both the price paid and what is left of it stay readable.
+  { code: "1650", system_key: "ACCUMULATED_DEPRECIATION", name: "Less: Written Off So Far", group_code: "ASSETS" },
 
   // Liabilities
   { code: "2100", system_key: "SUPPLIER_PAYABLE", name: "Supplier Payables", group_code: "LIABILITIES" },
@@ -78,6 +85,8 @@ const LEDGER_ACCOUNTS = [
   // What was in the drawer over and above what the books expected. Not income the shop earned, but
   // it has to go somewhere the owner can see it, and a surplus that keeps appearing is a sign.
   { code: "4400", system_key: "CASH_SURPLUS", name: "Cash Over on Counting", group_code: "INCOME" },
+  // Equipment sold for more than what was left of it in the books.
+  { code: "4500", system_key: "ASSET_SALE_GAIN", name: "Gain on Selling Equipment", group_code: "INCOME" },
 
   // Direct costs
   { code: "5100", system_key: "COST_OF_GOODS_SOLD", name: "Cost of Goods Sold", group_code: "DIRECT_COSTS" },
@@ -94,6 +103,10 @@ const LEDGER_ACCOUNTS = [
   // What the drawer was short by when the counter counted it at the end of the day. A shortage is
   // an expense of the shop, not a correction to sales: the sales happened, the money is missing.
   { code: "6700", system_key: "CASH_SHORTAGE", name: "Cash Short on Counting", group_code: "OPERATING_EXPENSES" },
+  // This month's share of the equipment's cost. Straight line over the life the owner gave it.
+  { code: "6800", system_key: "DEPRECIATION_EXPENSE", name: "Equipment Written Off This Year", group_code: "OPERATING_EXPENSES" },
+  // Equipment sold for less than what was left of it in the books.
+  { code: "6900", system_key: "ASSET_SALE_LOSS", name: "Loss on Selling Equipment", group_code: "OPERATING_EXPENSES" },
 
   // Inventory losses. Fruit retail's real cost: what rots, what is cut away, what is given away.
   { code: "7100", system_key: "WASTAGE", name: "Wastage and Spoilage", group_code: "INVENTORY_LOSSES" },
