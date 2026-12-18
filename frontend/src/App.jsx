@@ -21589,7 +21589,7 @@ function ReportsModule({ accounts = [], loadPackingStock = null, canCancelSales,
         // Card counts as bank money, a mixed bill is split by its own `payments`, and Gross reads
         // `gross_amount` (it read the net figure) -- over the invoices on screen, and for one shown
         // only in part, over the items shown (local/salesReportTotals.js).
-        const { cash: totalCash, upiBank: totalUpiBank, gross: grossTotal, discount: discountTotal, net: netTotal, partial: partlyShown } = salesHistoryMoneyTotals(activeInvoices, { itemGross: saleItemGross });
+        const { cash: totalCash, upiBank: totalUpiBank, discount: discountTotal, net: netTotal, partial: partlyShown } = salesHistoryMoneyTotals(activeInvoices, { itemGross: saleItemGross });
         // Cash from sales less cash expenses over the same dates, only when every sale of the period is
         // on screen (local/salesReportTotals.js).
         const narrowed = Boolean(search.trim() || salesFilters.date || salesFilters.status !== "ACTIVE" || salesFilters.customerMode !== "ALL" || salesFilters.userMode !== "ALL" || salesFilters.product || salesFilters.lot || salesFilters.paymentMode);
@@ -21607,10 +21607,11 @@ function ReportsModule({ accounts = [], loadPackingStock = null, canCancelSales,
           ["Cash from sales", money(totalCash)],
           ...cashTiles,
           ["Total UPI / Bank", money(totalUpiBank)],
-          // Gross is before discount and is bigger than the shop's sales, so it is never shown on
-          // its own: Discount and Net Sales stand beside it. Net Sales is the bill's own total --
-          // the figure the Dashboard, the P&L and the books all use.
-          ["Gross Total", money(grossTotal)],
+          // The owner, 18 Dec 2026: "actual me sahi jo hota he vo hi rakhna". The shop's sales
+          // figure is the net -- the bill's own total, after every discount, and the same figure
+          // the Dashboard, the P&L and the books use. Gross (before discount) is no longer a tile
+          // at all, because on a card it reads as the shop's sales and is larger than them; it is
+          // still on every row of the table, beside that bill's discount and net.
           ["Discount Given", partlyShown ? "Clear item filter to see" : money(discountTotal)],
           ["Net Sales", partlyShown ? "Clear item filter to see" : money(netTotal), true],
         ];
