@@ -784,6 +784,56 @@ The card is the third on **Cash & Bank**: drawer, gateway, bank.
 
 ---
 
+## 8e. Phase 7 part 3 — closing a month, and correcting what is inside one (18 December 2026)
+
+The engine has refused to post into a month that is not OPEN since migration 040. What never
+existed is any way to close one. Migration **046** adds the trail (who closed, who locked, who
+reopened and why, and how many times) and `journal_corrections`, which is the workflow of spec
+section 31.
+
+Three states, as 040 defines them: **OPEN** accepts postings, **CLOSED** is the month the owner has
+signed off, **LOCKED** is CLOSED that no route moves back.
+
+### Closing
+
+- **A month is closed only when its books hold together.** The month's own debits and credits are
+  read first and an out-of-balance month is refused, saying by how much. Closing a month whose
+  entries do not balance would record a sign-off on figures nobody checked.
+- **Months close oldest first.** Closing November while October is still open signs off a figure
+  that can still move underneath it. The refusal names the month in the way.
+- **Reopening needs a reason, and is counted.** `reopen_count` exists because a month reopened
+  three times is a month whose figures an owner should distrust, and nothing else on the screen
+  would say so.
+- **Locking is a second step, never part of closing.** Closing is the monthly habit; locking is the
+  decision that a year is finished. A habit that quietly made things permanent would be a trap, so
+  the screen says in plain words that nobody reopens a locked month.
+- Every one of these writes a `financial_audit_log` row.
+
+### Correcting (spec section 31)
+
+A posted entry is never edited and never deleted, so correcting one means posting its opposite —
+which `reverseJournalEntry` has always been able to do. What was missing is the asking.
+
+- **A request changes no figure.** Anyone who may read the books may ask; only the Owner decides.
+  That is why the request route carries the `reports` key and the decision route `getOwnerUser`.
+- **Approval posts the reversal through the engine's one door**, dated today, so the original is
+  marked REVERSED, the pair is linked both ways, and the correction lands in a month that is open.
+  The closed month it came from is never restated. A test asserts the original's lines are byte for
+  byte what they were.
+- **One open request per entry**, enforced by a partial unique index. Two people each getting their
+  own reversal of the same bill would take the money off twice.
+- **A refusal is kept**, with its reason: an owner saying no is as much a part of the record as
+  allowing it.
+
+Screen: **Month Closing** (Alt+M), logic in `frontend/src/local/periodCloseView.js`.
+
+A note on what the test rig can and cannot prove: the balance trigger is on `journal_entries`, not
+on its lines, so an unbalanced month cannot be created by posting — only by editing a line on its
+own, which is what a half-written row from an older release looks like, and which is what the test
+does. The guard is therefore belt-and-braces, and is kept for exactly that reason.
+
+---
+
 ---
 
 ## 9. Gate status for this PR

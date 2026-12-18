@@ -223,6 +223,7 @@ const migrationFiles = [
   // 045 is ticking the bank statement against the books: one row per statement date, and a mark
   // beside each journal line that has appeared. Neither table touches the ledger itself.
   "backend/migrations/cloud/045_bank_reconciliation.sql",
+  "backend/migrations/cloud/046_period_lock_and_corrections.sql",
 ];
 
 module.exports = { migrationFiles, deliberatelyNotRun };

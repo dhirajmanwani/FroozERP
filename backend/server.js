@@ -107,6 +107,7 @@ const capitalEntries = require("./capitalEntries");
 const cashSessions = require("./cashSessions");
 const paymentSettlements = require("./paymentSettlements");
 const bankReconciliation = require("./bankReconciliation");
+const accountingPeriods = require("./accountingPeriods");
 const { FINANCIAL_TOTALS_EARLIEST_DATE, financialTotalsSql, netProfitFromParts, profitAndLossFromTotals } = require("./financialTotals");
 const {
   LEDGER_POSTING_FAILED,
@@ -4012,6 +4013,35 @@ const initializeDatabase = async () => {
       ON bank_statement_marks (line_id);
     CREATE INDEX IF NOT EXISTS bank_statement_marks_reconciliation_idx
       ON bank_statement_marks (reconciliation_id, id);
+
+    ALTER TABLE accounting_periods ADD COLUMN IF NOT EXISTS closing_note TEXT;
+    ALTER TABLE accounting_periods ADD COLUMN IF NOT EXISTS locked_by INTEGER REFERENCES users(id);
+    ALTER TABLE accounting_periods ADD COLUMN IF NOT EXISTS locked_at TIMESTAMP;
+    ALTER TABLE accounting_periods ADD COLUMN IF NOT EXISTS reopened_by INTEGER REFERENCES users(id);
+    ALTER TABLE accounting_periods ADD COLUMN IF NOT EXISTS reopened_at TIMESTAMP;
+    ALTER TABLE accounting_periods ADD COLUMN IF NOT EXISTS reopen_reason TEXT;
+    ALTER TABLE accounting_periods ADD COLUMN IF NOT EXISTS reopen_count INTEGER NOT NULL DEFAULT 0;
+
+    CREATE TABLE IF NOT EXISTS journal_corrections (
+      id SERIAL PRIMARY KEY,
+      entry_id INTEGER NOT NULL REFERENCES journal_entries(id),
+      reversal_entry_id INTEGER REFERENCES journal_entries(id),
+      correction_status VARCHAR(20) NOT NULL DEFAULT 'REQUESTED'
+        CHECK (correction_status IN ('REQUESTED', 'APPROVED', 'REJECTED')),
+      reason TEXT NOT NULL,
+      decision_note TEXT,
+      company_id INTEGER,
+      branch_id INTEGER REFERENCES branches(id),
+      requested_by INTEGER REFERENCES users(id),
+      requested_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+      decided_by INTEGER REFERENCES users(id),
+      decided_at TIMESTAMP
+    );
+    CREATE UNIQUE INDEX IF NOT EXISTS journal_corrections_open_entry_idx
+      ON journal_corrections (entry_id)
+      WHERE correction_status = 'REQUESTED';
+    CREATE INDEX IF NOT EXISTS journal_corrections_status_idx
+      ON journal_corrections (correction_status, id DESC);
 
     CREATE TABLE IF NOT EXISTS financial_audit_log (
       id SERIAL PRIMARY KEY,
@@ -25000,6 +25030,171 @@ const saveBankReconciliationHandler = async (req, res) => {
   }
 };
 app.post("/bank-reconciliation", saveBankReconciliationHandler);
+
+/*
+ * Period closing and the correction workflow (Phase 7 part 3, 18 Dec 2026).
+ *
+ * `backend/accountingPeriods.js` holds the rules. The engine has refused to post into a month that
+ * is not OPEN since migration 040; these routes are how a month gets closed, and how a mistake in
+ * a closed month is still put right -- by posting its opposite in an open month, never by touching
+ * what is already posted.
+ */
+const readAccountingPeriodsHandler = async (req, res) => {
+  const client = await pool.connect();
+  try {
+    if (await denyWithoutReportsPermission(req, res)) return;
+    const [periods, corrections] = await Promise.all([
+      accountingPeriods.listPeriods(client, { companyId: req.auth.companyId ?? null }),
+      accountingPeriods.listCorrections(client, { companyId: req.auth.companyId ?? null, limit: 50 }),
+    ]);
+    return res.json({ periods, corrections });
+  } catch (error) {
+    console.error(error);
+    // Never an empty list: a screen that could not read the months knows nothing about which are
+    // closed, and offering to close one over that would be acting on a guess.
+    return res.status(500).json({ code: "ACCOUNTING_PERIODS_LOAD_FAILED", message: "Error Loading the Accounting Months" });
+  } finally {
+    client.release();
+  }
+};
+app.get("/accounting/periods", readAccountingPeriodsHandler);
+
+/* Close, lock or reopen one month. Owner only -- this is a sign-off, not a daily task. */
+const changeAccountingPeriodHandler = async (req, res) => {
+  const client = await pool.connect();
+  try {
+    const owner = await getOwnerUser(req.auth.userId, client);
+    if (!owner) {
+      return res.status(403).json({
+        code: "ACCOUNTING_PERIOD_PERMISSION_REQUIRED",
+        message: "Only the Owner can close, lock or reopen an accounting month.",
+      });
+    }
+    const action = String(req.body?.action || "").toUpperCase();
+    const periodId = Number(req.params.periodId);
+    if (!Number.isFinite(periodId)) {
+      return res.status(400).json({ code: "ACCOUNTING_PERIOD_NOT_FOUND", message: "That month was not found." });
+    }
+    await client.query("BEGIN");
+    const args = {
+      periodId,
+      companyId: req.auth.companyId ?? null,
+      userId: req.auth.userId,
+    };
+    let result;
+    if (action === "CLOSE") result = await accountingPeriods.closePeriod(client, { ...args, note: nullableText(req.body?.note) });
+    else if (action === "LOCK") result = await accountingPeriods.lockPeriod(client, { ...args, note: nullableText(req.body?.note) });
+    else if (action === "REOPEN") result = await accountingPeriods.reopenPeriod(client, { ...args, reason: req.body?.reason });
+    else {
+      await client.query("ROLLBACK");
+      return res.status(400).json({ code: "ACCOUNTING_PERIOD_UNKNOWN_ACTION", message: "Say whether to close, lock or reopen the month." });
+    }
+    if (result.error) {
+      await client.query("ROLLBACK");
+      return res.status(409).json(result.error);
+    }
+    await client.query("COMMIT");
+    return res.json(result);
+  } catch (error) {
+    await client.query("ROLLBACK");
+    console.error(error);
+    return res.status(500).json({ code: "ACCOUNTING_PERIOD_CHANGE_FAILED", message: "Error Changing the Accounting Month" });
+  } finally {
+    client.release();
+  }
+};
+app.post("/accounting/periods/:periodId", changeAccountingPeriodHandler);
+
+/*
+ * Ask for a posted entry to be corrected (spec section 31).
+ *
+ * Asking changes no figure, so anybody who may see the books may ask. Deciding is the Owner's.
+ */
+const requestJournalCorrectionHandler = async (req, res) => {
+  const client = await pool.connect();
+  try {
+    // Asking changes no figure, so this is the `reports` key -- anybody the Owner lets read the
+    // books may say one looks wrong. Deciding is `getOwnerUser` below, and that is where the
+    // money moves.
+    const reader = await getPermissionUser(req.auth.userId, "reports", ["Owner", "Admin", "Manager"], client);
+    if (!reader) {
+      return res.status(403).json({
+        code: "JOURNAL_CORRECTION_PERMISSION_REQUIRED",
+        message: "You do not have permission to read the books, so you cannot ask for an entry to be corrected.",
+      });
+    }
+    await client.query("BEGIN");
+    const result = await accountingPeriods.requestCorrection(client, {
+      entryId: Number(req.body?.entry_id),
+      reason: req.body?.reason,
+      companyId: req.auth.companyId ?? null,
+      branchId: req.auth.branchId ?? null,
+      userId: req.auth.userId,
+    });
+    if (result.error) {
+      await client.query("ROLLBACK");
+      return res.status(result.error.code === accountingPeriods.PERIOD_CODES.ENTRY_NOT_FOUND ? 404 : 409).json(result.error);
+    }
+    await client.query("COMMIT");
+    return res.json(result);
+  } catch (error) {
+    await client.query("ROLLBACK");
+    console.error(error);
+    return res.status(500).json({ code: "JOURNAL_CORRECTION_FAILED", message: "Error Recording the Correction Request" });
+  } finally {
+    client.release();
+  }
+};
+app.post("/accounting/corrections", requestJournalCorrectionHandler);
+
+/*
+ * Allow or refuse a correction. Owner only.
+ *
+ * Allowing posts the opposite entry through `reverseJournalEntry` -- the engine's one door for a
+ * correction -- dated today, so the closed month it came from is never restated.
+ */
+const decideJournalCorrectionHandler = async (req, res) => {
+  const client = await pool.connect();
+  try {
+    const owner = await getOwnerUser(req.auth.userId, client);
+    if (!owner) {
+      return res.status(403).json({
+        code: "JOURNAL_CORRECTION_PERMISSION_REQUIRED",
+        message: "Only the Owner can allow or refuse a correction to the books.",
+      });
+    }
+    const correctionId = Number(req.params.correctionId);
+    const approve = req.body?.approve === true;
+    await client.query("BEGIN");
+    const result = approve
+      ? await accountingPeriods.approveCorrection(client, {
+        correctionId,
+        decisionNote: nullableText(req.body?.decision_note),
+        companyId: req.auth.companyId ?? null,
+        userId: req.auth.userId,
+        today: isDateInput(req.body?.correction_date) ? req.body.correction_date : toDateKey(new Date()),
+      })
+      : await accountingPeriods.rejectCorrection(client, {
+        correctionId,
+        decisionNote: req.body?.decision_note,
+        companyId: req.auth.companyId ?? null,
+        userId: req.auth.userId,
+      });
+    if (result.error) {
+      await client.query("ROLLBACK");
+      return res.status(result.error.code === accountingPeriods.PERIOD_CODES.CORRECTION_NOT_FOUND ? 404 : 409).json(result.error);
+    }
+    await client.query("COMMIT");
+    return res.json(result);
+  } catch (error) {
+    await client.query("ROLLBACK");
+    console.error(error);
+    return res.status(500).json({ code: "JOURNAL_CORRECTION_DECISION_FAILED", message: "Error Deciding the Correction" });
+  } finally {
+    client.release();
+  }
+};
+app.post("/accounting/corrections/:correctionId", decideJournalCorrectionHandler);
 
 app.get("/reports/balance-sheet/details/:lineKey", async (req, res) => {
   try {

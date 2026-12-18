@@ -220,6 +220,16 @@ const modules = [
     sections: [],
   },
   {
+    // Beside Cash & Bank (18 Dec 2026): signing a month off so its figures stop moving, and the
+    // one way something inside a signed-off month is still corrected. M for month.
+    id: "period-close",
+    label: "Month Closing",
+    icon: "calendar",
+    shortcut: "M",
+    keywords: ["month", "close month", "closing", "period", "lock", "year end", "sign off", "correction", "correct entry", "reverse", "mahina band", "audit", "financial year"],
+    sections: [],
+  },
+  {
     id: "distribution",
     label: "Stock Distribution",
     icon: "truck",

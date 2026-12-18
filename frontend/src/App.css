@@ -15313,6 +15313,19 @@ td.wrap-cell {
   text-decoration: line-through;
 }
 
+/* The confirm block that opens inside a Month Closing row. A month is closed, locked or reopened
+   from inside its own row, so the sentence saying what will happen sits where the eye already is,
+   and the whole block is narrow enough not to push the amount columns about. */
+.confirm-inline {
+  display: grid;
+  gap: 8px;
+  min-width: 240px;
+  max-width: 340px;
+}
+.confirm-inline p {
+  margin: 0;
+}
+
 /* Ten columns, two of them free text. At Large and Extra Large text the table scrolls sideways
    (see the `--font-scale` rules near the top of this file), so all that is needed here is that a
    long party name or note wraps between words instead of pushing the amounts off the row. */
