@@ -58,25 +58,55 @@ export const salePaymentAmountIn = (row, modes = []) => {
 /** A sale's gross (before discounts). `gross_amount` first; zero is a real gross, not "missing". */
 export const saleGrossAmount = (row = {}) => pickFinite(row.gross_amount, row.gross_total, row.total_amount) ?? 0;
 
+/** What a bill took off its gross: item discounts and the bill discount together. */
+export const saleDiscountAmount = (row = {}) => (
+  pickFinite(
+    row.discount_amount,
+    amountOf(row.item_discount_amount) + amountOf(row.invoice_discount_amount),
+  ) ?? 0
+);
+
+/** What the bill actually came to, after every discount. Never the gross. */
+export const saleNetAmount = (row = {}) => pickFinite(row.total_amount, row.net_total) ?? 0;
+
 /**
- * Cash, UPI/Bank and Gross for the invoices on screen. When an invoice is shown only in part (an
- * item or search filter narrowed it), its gross is the sum of the items shown, through `itemGross`,
- * so the tile agrees with the rows under it.
+ * Cash, UPI/Bank, Gross, Discount and Net for the invoices on screen. When an invoice is shown only
+ * in part (an item or search filter narrowed it), its gross is the sum of the items shown, through
+ * `itemGross`, so the tile agrees with the rows under it.
+ *
+ * Gross is BEFORE discount, which is what "Gross" means and what the Gross Total column has always
+ * shown. It is reported beside `discount` and `net` because on its own it reads as the shop's sales
+ * and is larger than them -- the owner, 18 Dec 2026: "discount ko b sales me entry de rha he".
+ * `net` is the bill's own total, the same figure the Dashboard, the P&L and the ledger use.
+ *
+ * A part-shown invoice has no honest discount or net of its own: the bill discount belongs to the
+ * whole bill, not to the items left on screen. Such a period answers `partial: true` and the caller
+ * must say so rather than print a number that is quietly short.
  */
 export const salesHistoryMoneyTotals = (invoices = [], { itemGross = () => 0 } = {}) => {
   let cash = 0;
   let upiBank = 0;
   let gross = 0;
+  let discount = 0;
+  let net = 0;
+  let partial = false;
   for (const row of Array.isArray(invoices) ? invoices : []) {
     cash += salePaymentAmountIn(row, CASH_PAYMENT_MODES);
     upiBank += salePaymentAmountIn(row, UPI_BANK_PAYMENT_MODES);
     const visible = Array.isArray(row.visible_items) ? row.visible_items : null;
     const all = Array.isArray(row.all_items) ? row.all_items : null;
-    gross += visible && all && visible.length < all.length
+    const shownInPart = Boolean(visible && all && visible.length < all.length);
+    gross += shownInPart
       ? visible.reduce((sum, item) => sum + amountOf(itemGross(item)), 0)
       : saleGrossAmount(row);
+    if (shownInPart) {
+      partial = true;
+      continue;
+    }
+    discount += saleDiscountAmount(row);
+    net += saleNetAmount(row);
   }
-  return { cash, upiBank, gross };
+  return { cash, upiBank, gross, discount, net, partial };
 };
 
 /**

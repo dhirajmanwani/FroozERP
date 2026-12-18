@@ -28,6 +28,37 @@ test("an invoice shown in part counts only the items shown", () => {
   assert.equal(salesHistoryMoneyTotals([row], { itemGross: (item) => item.gross }).gross, 30);
 });
 
+test("discount and net stand beside gross, so gross is never read as the shop's sales", () => {
+  // The owner, 18 Dec 2026: "sales history me discount ko b sales me entry de rha he". Gross is
+  // before discount by definition; what was missing is the net figure next to it.
+  const totals = salesHistoryMoneyTotals([
+    { payment_mode: "CASH", gross_amount: 1000, item_discount_amount: 50, invoice_discount_amount: 30, total_amount: 920 },
+    { payment_mode: "UPI", gross_amount: 500, discount_amount: 100, total_amount: 400 },
+  ]);
+  assert.equal(totals.gross, 1500);
+  assert.equal(totals.discount, 180);
+  assert.equal(totals.net, 1320, "the bill's own total -- the Dashboard and the ledger figure");
+  assert.equal(totals.gross - totals.discount, totals.net);
+  assert.equal(totals.partial, false);
+});
+
+test("a part-shown invoice has no honest net, and says so instead of printing a short one", () => {
+  const row = {
+    payment_mode: "CASH", gross_amount: 100, total_amount: 90, discount_amount: 10,
+    visible_items: [{ gross: 30 }], all_items: [{ gross: 30 }, { gross: 70 }],
+  };
+  const totals = salesHistoryMoneyTotals([row], { itemGross: (item) => item.gross });
+  assert.equal(totals.partial, true, "the caller must say so, not show a number that is quietly short");
+  assert.equal(totals.net, 0);
+  assert.equal(totals.discount, 0);
+});
+
+test("a bill with no discount at all reports zero discount and a net equal to its gross", () => {
+  const totals = salesHistoryMoneyTotals([{ payment_mode: "CASH", gross_amount: 200, total_amount: 200 }]);
+  assert.equal(totals.discount, 0);
+  assert.equal(totals.net, 200);
+});
+
 test("gross keeps a real zero", () => {
   assert.equal(saleGrossAmount({ gross_amount: 0, total_amount: 40 }), 0);
   assert.equal(saleGrossAmount({ total_amount: 40 }), 40);
