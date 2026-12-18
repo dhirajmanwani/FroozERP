@@ -60,14 +60,24 @@ const {
   wasteEntryLines,
 } = require("./ledgerPostingMap");
 
-/** A date column read back out of Postgres is a Date; the ledger posts a plain YYYY-MM-DD. */
+/*
+ * The ledger posts a plain YYYY-MM-DD, and every SELECT above casts its date column to text with
+ * `::text` so that is exactly what arrives here.
+ *
+ * The cast is not decoration. `pg` hands a DATE column back as a JS Date built at LOCAL midnight,
+ * and reading UTC parts off that Date moves the day backwards on any machine east of Greenwich:
+ * on the owner's IST laptop every document dated the 1st was replayed into the previous month, so
+ * the month-by-month comparison showed two months out by the same amount in opposite directions
+ * while the year and the trial balance were both right. Do not take a Date into this function.
+ */
 const dateKey = (value) => {
   if (!value) return null;
   if (typeof value === "string") return value.slice(0, 10);
   if (value instanceof Date) {
-    const year = value.getUTCFullYear();
-    const month = String(value.getUTCMonth() + 1).padStart(2, "0");
-    const day = String(value.getUTCDate()).padStart(2, "0");
+    // A column that escaped the cast. Read LOCAL parts, because that is the midnight `pg` built.
+    const year = value.getFullYear();
+    const month = String(value.getMonth() + 1).padStart(2, "0");
+    const day = String(value.getDate()).padStart(2, "0");
     return `${year}-${month}-${day}`;
   }
   return null;
@@ -137,7 +147,7 @@ const BACKFILL_DOCUMENTS = Object.freeze([
     // posted by the transfer's receipt, so neither belongs here.
     sql: `
       SELECT b.id, b.product_id, b.net_payable, b.purchase_rate, b.effective_cost_per_unit,
-             b.purchase_qty, b.purchase_date, b.lot_name, b.company_id, b.branch_id,
+             b.purchase_qty, b.purchase_date::text AS purchase_date, b.lot_name, b.company_id, b.branch_id,
              b.operational_location_id
       FROM inventory_batches b
       WHERE b.purchase_id IS NULL
@@ -176,7 +186,7 @@ const BACKFILL_DOCUMENTS = Object.freeze([
     // it posts nothing on the live path either (Phase 3 part 2), so it must post nothing here.
     sql: `
       SELECT p.id, p.bill_number, p.supplier_id, p.supplier_name, p.net_payable, p.paid_amount,
-             p.payment_mode, p.purchase_date, p.company_id, p.branch_id, p.operational_location_id,
+             p.payment_mode, p.purchase_date::text AS purchase_date, p.company_id, p.branch_id, p.operational_location_id,
              p.created_by
       FROM purchases p
       WHERE COALESCE(p.purchase_status, 'ACTIVE') <> 'CANCELLED'
@@ -208,7 +218,7 @@ const BACKFILL_DOCUMENTS = Object.freeze([
     // remainder anyway. The paise are identical either way.
     sql: `
       SELECT s.id, s.invoice_no, s.total_amount, s.other_charges_amount, s.total_cost,
-             s.payment_mode, s.customer_id, s.sale_date, s.company_id, s.branch_id,
+             s.payment_mode, s.customer_id, s.sale_date::text AS sale_date, s.company_id, s.branch_id,
              s.operational_location_id, s.created_by,
              COALESCE(
                (SELECT json_agg(json_build_object('mode', sp.payment_mode, 'amount', sp.amount)
@@ -246,7 +256,7 @@ const BACKFILL_DOCUMENTS = Object.freeze([
     // The customer and the shop both come from the parent bill, not from the return: a return is
     // deliberately filed under the bill's shop, and `sale_returns` keeps only the customer's name.
     sql: `
-      SELECT r.id, r.return_no, r.return_date, r.refund_type, r.total_return_amount,
+      SELECT r.id, r.return_no, r.return_date::text AS return_date, r.refund_type, r.total_return_amount,
              r.total_cost_amount, r.created_by,
              s.customer_id, s.invoice_no, s.company_id, s.branch_id, s.operational_location_id
       FROM sale_returns r
@@ -276,7 +286,7 @@ const BACKFILL_DOCUMENTS = Object.freeze([
     label: "Money received from customers",
     voucherType: "RECEIPT",
     sql: `
-      SELECT cp.id, cp.customer_id, cp.payment_date, cp.payment_amount, cp.payment_mode,
+      SELECT cp.id, cp.customer_id, cp.payment_date::text AS payment_date, cp.payment_amount, cp.payment_mode,
              cp.branch_id, cp.created_by, b.company_id
       FROM customer_payments cp
       LEFT JOIN branches b ON b.id = cp.branch_id
@@ -302,7 +312,7 @@ const BACKFILL_DOCUMENTS = Object.freeze([
     label: "Money paid to suppliers",
     voucherType: "SUPPLIER_PAYMENT",
     sql: `
-      SELECT sp.id, sp.supplier_id, sp.payment_date, sp.payment_amount, sp.rebate_amount,
+      SELECT sp.id, sp.supplier_id, sp.payment_date::text AS payment_date, sp.payment_amount, sp.rebate_amount,
              sp.payment_mode, sp.purchase_id, sp.branch_id, sp.created_by,
              p.bill_number, COALESCE(p.company_id, b.company_id) AS company_id
       FROM supplier_payments sp
@@ -335,7 +345,7 @@ const BACKFILL_DOCUMENTS = Object.freeze([
     // Packing-material purchases are expensed through this same table and this same id, so they
     // are already here. Replaying `packing_purchases` as well would post the same money twice.
     sql: `
-      SELECT e.id, e.expense_date, e.category, e.amount, e.payment_mode, e.paid_to,
+      SELECT e.id, e.expense_date::text AS expense_date, e.category, e.amount, e.payment_mode, e.paid_to,
              e.branch_id, e.created_by, b.company_id
       FROM expenses e
       LEFT JOIN branches b ON b.id = e.branch_id
@@ -363,7 +373,7 @@ const BACKFILL_DOCUMENTS = Object.freeze([
     label: "Cash and bank transfers",
     voucherType: "CONTRA",
     sql: `
-      SELECT ce.id, ce.contra_date, ce.contra_type, ce.amount, ce.branch_id, ce.created_by,
+      SELECT ce.id, ce.contra_date::text AS contra_date, ce.contra_type, ce.amount, ce.branch_id, ce.created_by,
              b.company_id
       FROM contra_entries ce
       LEFT JOIN branches b ON b.id = ce.branch_id
@@ -386,7 +396,7 @@ const BACKFILL_DOCUMENTS = Object.freeze([
     label: "Capital, drawings, loans and deposits",
     voucherType: "CAPITAL",
     sql: `
-      SELECT ce.id, ce.entry_date, ce.entry_type, ce.amount, ce.interest_amount, ce.payment_mode,
+      SELECT ce.id, ce.entry_date::text AS entry_date, ce.entry_type, ce.amount, ce.interest_amount, ce.payment_mode,
              ce.party_name, ce.company_id, ce.branch_id, ce.operational_location_id, ce.created_by
       FROM capital_entries ce
       WHERE COALESCE(ce.entry_status, 'ACTIVE') <> 'CANCELLED'
@@ -413,7 +423,7 @@ const BACKFILL_DOCUMENTS = Object.freeze([
     label: "Waste",
     voucherType: "WASTE",
     sql: `
-      SELECT w.id, w.cost_amount, w.waste_date, w.waste_type, w.created_by, w.company_id,
+      SELECT w.id, w.cost_amount, w.waste_date::text AS waste_date, w.waste_type, w.created_by, w.company_id,
              w.branch_id, w.operational_location_id
       FROM waste_entries w
       WHERE COALESCE(w.waste_status, 'ACTIVE') <> 'CANCELLED'
@@ -517,7 +527,7 @@ const EARLIEST_DOCUMENT_SQL = `
     COALESCE((SELECT MIN(sale_date) FROM sales), CURRENT_DATE),
     COALESCE((SELECT MIN(purchase_date) FROM purchases), CURRENT_DATE),
     COALESCE((SELECT MIN(purchase_date) FROM inventory_batches), CURRENT_DATE)
-  ) AS first_document`;
+  )::text AS first_document`;
 
 /** Opens a batch. Every entry a run posts carries its id, so the run can be undone as a unit. */
 const startBackfillBatch = async (client, { companyId = null, fromDate = null, toDate = null, startedBy = null, notes = null } = {}) => {

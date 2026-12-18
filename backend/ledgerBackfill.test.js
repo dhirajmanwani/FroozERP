@@ -258,7 +258,7 @@ test("the command's own lookups run against the real schema", async () => {
     const earliest = await db.query(EARLIEST_DOCUMENT_SQL);
     // The opening lot is 1 Nov, earlier than the first bill on the 5th: the books begin at the
     // earliest document of any kind, not at the first sale.
-    assert.equal(new Date(earliest.rows[0].first_document).toISOString().slice(0, 10), "2026-11-01");
+    assert.equal(String(earliest.rows[0].first_document).slice(0, 10), "2026-11-01");
   });
 });
 
@@ -294,10 +294,48 @@ test("an opening balance posts against the suspense account and never invents ca
 });
 
 test("dateKey reads a Date, a timestamp string and nothing at all", () => {
-  assert.equal(dateKey(new Date(Date.UTC(2026, 11, 5))), "2026-12-05");
+  // A Date for a DATE column is the one `pg` builds: LOCAL midnight. Reading UTC parts off it
+  // moved the day backwards east of Greenwich -- the bug that put the owner's 1 December
+  // documents into November -- so this stands whatever timezone the suite runs in.
+  assert.equal(dateKey(new Date(2026, 11, 5)), "2026-12-05");
   assert.equal(dateKey("2026-12-05T10:00:00.000Z"), "2026-12-05");
   assert.equal(dateKey(null), null);
   assert.equal(dateKey(undefined), null);
+});
+
+test("every date a replay reads comes back as text, so no timezone can move it", async () => {
+  /*
+   * The defect this pins: `pg` returns a DATE column as a JS Date at LOCAL midnight, `dateKey`
+   * read UTC parts off it, and on the owner's IST laptop every document dated the 1st was replayed
+   * into the previous month. The year total and the trial balance were both right, so only the
+   * month-by-month comparison showed it: November +Rs 6,710.27 and December -Rs 6,710.27.
+   *
+   * The fix is `::text` on every date in every SELECT, and this test is what keeps it there: it
+   * executes all eleven definitions and insists no date arrives as a Date.
+   */
+  await withShop(async (db) => {
+    await seedHistory(db);
+    let checked = 0;
+    for (const definition of BACKFILL_DOCUMENTS) {
+      const params = definition.ignoresDateRange ? [1] : [1, null, null];
+      const rows = await db.query(definition.sql, params);
+      for (const row of rows.rows) {
+        for (const [column, value] of Object.entries(row)) {
+          if (!/date$/.test(column) || value === null) continue;
+          assert.equal(
+            typeof value,
+            "string",
+            `${definition.key}.${column} must be cast to text, not read back as a Date`,
+          );
+          assert.match(value, /^\d{4}-\d{2}-\d{2}/, `${definition.key}.${column}`);
+          checked += 1;
+        }
+      }
+    }
+    assert.ok(checked > 0, "the fixture must carry at least one document of each dated kind");
+    const earliest = await db.query(EARLIEST_DOCUMENT_SQL);
+    assert.equal(typeof earliest.rows[0].first_document, "string");
+  });
 });
 
 test("a replay posts every live document and skips every cancelled one", async () => {
