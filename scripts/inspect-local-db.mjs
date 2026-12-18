@@ -19,9 +19,20 @@
  * Opens read-only and never writes. Prints **counts and identifiers only** -- never a customer, a
  * price or an amount -- so the output can be pasted into a chat or an issue while a shop is down.
  *
+ * ## The day's bills
+ *
+ * On 2026-12-18 the Dashboard's "Today's Sales" read higher than the same day in Sales History:
+ * the Dashboard counts this computer's own `local_pos_invoices` rows, Sales History counts the
+ * cloud's. Answering "which bills does this laptop hold that the cloud does not" needed the one
+ * thing nobody had: a look inside. `--bills` prints that day's rows by id, status and sync state,
+ * and names the two shapes that make the totals disagree -- a bill held twice under different ids,
+ * and a bill the cloud has never acknowledged. Still no amounts, so the output stays pasteable.
+ *
  * Usage:
  *   node scripts/inspect-local-db.mjs
  *   node scripts/inspect-local-db.mjs "D:\\some\\other\\froozerp-local.sqlite3"
+ *   node scripts/inspect-local-db.mjs --bills            (today's bills on this computer)
+ *   node scripts/inspect-local-db.mjs --bills 2026-12-18
  */
 
 import fs from "node:fs";
@@ -62,8 +73,124 @@ const openDatabase = async (file) => {
   return new DatabaseSync(file, { readOnly: true });
 };
 
+/** Today where the shop is, not in UTC: a bill is dated by the counter's own calendar. */
+const localDateKey = (date = new Date()) => date.toLocaleDateString("en-CA");
+
+const ISO_DATE = /^\d{4}-\d{2}-\d{2}$/;
+
+/** A token that was plainly meant as a date: it starts with a digit and holds nothing but a date's
+ *  characters. A database path never looks like this, so one can follow `--bills` unambiguously. */
+const LOOKS_LIKE_A_DATE = /^\d[\d\-/.]*$/;
+
+/** ISO shape AND a real day: `2026-13-45` has the shape and is not a date. */
+const isCalendarDate = (value) => {
+  if (!ISO_DATE.test(value)) return false;
+  const [year, month, day] = value.split("-").map(Number);
+  const date = new Date(Date.UTC(year, month - 1, day));
+  return date.getUTCFullYear() === year && date.getUTCMonth() === month - 1 && date.getUTCDate() === day;
+};
+
+/**
+ * The arguments, kept apart from the path so `--bills` can be given with or without a date and
+ * with or without a database. An unparseable date is refused rather than quietly read as today,
+ * because "today" printed under a heading naming another day is worse than an error.
+ */
+export const readArguments = (argv = []) => {
+  const rest = [];
+  let bills = false;
+  let billsDate = "";
+  for (let i = 0; i < argv.length; i += 1) {
+    const arg = String(argv[i]);
+    if (arg === "--bills") {
+      bills = true;
+      const next = argv[i + 1] === undefined ? "" : String(argv[i + 1]);
+      if (next && !next.startsWith("--") && (isCalendarDate(next) || LOOKS_LIKE_A_DATE.test(next))) {
+        if (!isCalendarDate(next)) return { error: `--bills wants a date as YYYY-MM-DD (got ${next}).` };
+        billsDate = next;
+        i += 1;
+      }
+      continue;
+    }
+    rest.push(arg);
+  }
+  return { file: rest[0] || "", bills, billsDate };
+};
+
+/**
+ * What the day's rows say about themselves. Two shapes make the Dashboard disagree with the cloud:
+ *
+ * - **twins**: two rows carrying the same `server_sale_id` under different ids -- the counter's own
+ *   bill and a copy pulled back down from the cloud. The pull guards against this by looking for an
+ *   existing row with that `server_sale_id`, so a bill whose push was only ever acknowledged as a
+ *   `duplicate` (no payload, so no `server_sale_id` stored) slips past the guard.
+ * - **unacknowledged**: a row with no `server_sale_id` at all. Either it never reached the cloud, or
+ *   the acknowledgement that would have carried the id never arrived.
+ *
+ * A cancelled row is reported separately because no total counts it on either side.
+ */
+export const summariseBills = (rows = []) => {
+  const live = rows.filter((row) => String(row.status || "").toUpperCase() !== "CANCELLED");
+  const cancelled = rows.length - live.length;
+  const byServerId = new Map();
+  for (const row of live) {
+    const key = row.server_sale_id === null || row.server_sale_id === undefined || String(row.server_sale_id).trim() === ""
+      ? null
+      : String(row.server_sale_id);
+    if (key === null) continue;
+    if (!byServerId.has(key)) byServerId.set(key, []);
+    byServerId.get(key).push(row);
+  }
+  const twins = [...byServerId.entries()].filter(([, group]) => group.length > 1);
+  const unacknowledged = live.filter((row) => !row.server_sale_id || !String(row.server_sale_id).trim());
+  const extraRows = twins.reduce((sum, [, group]) => sum + group.length - 1, 0);
+  return { total: rows.length, live: live.length, cancelled, twins, unacknowledged, extraRows };
+};
+
+const reportBills = (db, tables, day) => {
+  console.log(`\nBills this computer holds for ${day}:`);
+  if (!tables.includes("local_pos_invoices")) {
+    console.log("  (this database has no local_pos_invoices table)");
+    return;
+  }
+  const rows = db.prepare(
+    `SELECT id, bill_no, server_invoice_no, server_sale_id, status, sync_status, device_id, branch_id
+     FROM local_pos_invoices
+     WHERE substr(bill_date, 1, 10) = ?
+     ORDER BY bill_datetime, created_at`,
+  ).all(day);
+  if (rows.length === 0) {
+    console.log("  (none -- this computer holds no bill dated that day)");
+    return;
+  }
+  const summary = summariseBills(rows);
+  console.log(`  rows: ${summary.total}   counted by the Dashboard: ${summary.live}   cancelled: ${summary.cancelled}`);
+  for (const row of rows) {
+    const cloud = row.server_sale_id ? `cloud=${row.server_sale_id}` : "cloud=NOT ACKNOWLEDGED";
+    console.log(`  ${row.id}  bill=${row.bill_no || row.server_invoice_no || "?"}  ${cloud}  status=${row.status || "?"}  sync=${row.sync_status || "?"}  device=${row.device_id || "?"}  branch=${row.branch_id ?? "?"}`);
+  }
+  console.log("");
+  if (summary.twins.length > 0) {
+    console.log(`  HELD TWICE: ${summary.twins.length} cloud bill(s) are here under more than one id, which is ${summary.extraRows} row(s) too many.`);
+    for (const [serverSaleId, group] of summary.twins) {
+      console.log(`    cloud sale ${serverSaleId}: ${group.map((row) => row.id).join("  ")}`);
+    }
+  }
+  if (summary.unacknowledged.length > 0) {
+    console.log(`  NOT ACKNOWLEDGED BY THE CLOUD: ${summary.unacknowledged.length} row(s) -- ${summary.unacknowledged.map((row) => row.id).join("  ")}`);
+  }
+  if (summary.twins.length === 0 && summary.unacknowledged.length === 0) {
+    console.log("  Every bill here is held once and acknowledged by the cloud. If the totals still");
+    console.log("  disagree, the difference is in the figures on these bills, not in which bills they are.");
+  }
+};
+
 const main = async () => {
-  const file = process.argv[2] || defaultDatabasePath();
+  const args = readArguments(process.argv.slice(2));
+  if (args.error) {
+    console.error(args.error);
+    process.exit(2);
+  }
+  const file = args.file || defaultDatabasePath();
   console.log(`Database: ${file}`);
 
   if (!fs.existsSync(file)) {
@@ -135,6 +262,8 @@ const main = async () => {
     }
   }
 
+  if (args.bills) reportBills(db, tables, args.billsDate || localDateKey());
+
   console.log("");
   console.log(businessRows > 0
     ? `RESULT: this database holds business data -- ${businessRows} rows in tables that carry products, stock, bills, purchases, parties or accounts.`
@@ -143,7 +272,11 @@ const main = async () => {
   db.close();
 };
 
-main().catch((error) => {
-  console.error(`Could not inspect the database: ${error?.message || error}`);
-  process.exit(1);
-});
+// Only when run as the command. The two pure helpers above are exported so a test can hold them
+// to their rules, and importing this file must not open a database or print anything.
+if (process.argv[1] && path.resolve(process.argv[1]) === path.resolve(new URL(import.meta.url).pathname)) {
+  main().catch((error) => {
+    console.error(`Could not inspect the database: ${error?.message || error}`);
+    process.exit(1);
+  });
+}
