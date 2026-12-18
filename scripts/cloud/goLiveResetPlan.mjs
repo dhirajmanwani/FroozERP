@@ -163,6 +163,7 @@ export const CLEAR = Object.freeze({
   payment_settlements: "UPI and card settlements: what the gateway paid into the bank and what it kept",
   bank_reconciliations: "bank statement agreements: what the bank said against what the books said",
   bank_statement_marks: "which ledger lines have appeared on a bank statement",
+  journal_corrections: "requests to correct a posted ledger entry, and what was decided",
   financial_audit_log: "who changed what in the books, for test entries",
   payment_allocations: "v3 payment allocations",
   expenses: "expenses",
