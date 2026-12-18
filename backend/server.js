@@ -106,6 +106,7 @@ const rebateFormula = require("./rebateFormula");
 const capitalEntries = require("./capitalEntries");
 const cashSessions = require("./cashSessions");
 const paymentSettlements = require("./paymentSettlements");
+const bankReconciliation = require("./bankReconciliation");
 const { FINANCIAL_TOTALS_EARLIEST_DATE, financialTotalsSql, netProfitFromParts, profitAndLossFromTotals } = require("./financialTotals");
 const {
   LEDGER_POSTING_FAILED,
@@ -3975,6 +3976,42 @@ const initializeDatabase = async () => {
     );
     CREATE INDEX IF NOT EXISTS payment_settlements_branch_date_idx
       ON payment_settlements (branch_id, settlement_date DESC, id);
+
+    -- Ticking the bank statement against the books (migration 045). A posted journal line is never
+    -- edited in this track, so "cleared" is a mark beside the line and not a column on it; that is
+    -- also why unticking changes no figure in any statement.
+    CREATE TABLE IF NOT EXISTS bank_reconciliations (
+      id SERIAL PRIMARY KEY,
+      statement_date DATE NOT NULL,
+      statement_balance NUMERIC(14, 2) NOT NULL DEFAULT 0,
+      ledger_balance NUMERIC(14, 2),
+      uncleared_amount NUMERIC(14, 2),
+      difference_amount NUMERIC(14, 2),
+      notes TEXT,
+      branch_id INTEGER REFERENCES branches(id),
+      company_id INTEGER,
+      reconciliation_status VARCHAR(20) NOT NULL DEFAULT 'OPEN',
+      created_by INTEGER REFERENCES users(id),
+      created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+      agreed_by INTEGER REFERENCES users(id),
+      agreed_at TIMESTAMP
+    );
+    CREATE UNIQUE INDEX IF NOT EXISTS bank_reconciliations_branch_date_idx
+      ON bank_reconciliations ((COALESCE(branch_id, 0)), statement_date);
+
+    CREATE TABLE IF NOT EXISTS bank_statement_marks (
+      id SERIAL PRIMARY KEY,
+      line_id INTEGER NOT NULL REFERENCES journal_entry_lines(id) ON DELETE CASCADE,
+      reconciliation_id INTEGER REFERENCES bank_reconciliations(id) ON DELETE SET NULL,
+      cleared_on DATE NOT NULL DEFAULT CURRENT_DATE,
+      company_id INTEGER,
+      marked_by INTEGER REFERENCES users(id),
+      marked_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+    );
+    CREATE UNIQUE INDEX IF NOT EXISTS bank_statement_marks_line_idx
+      ON bank_statement_marks (line_id);
+    CREATE INDEX IF NOT EXISTS bank_statement_marks_reconciliation_idx
+      ON bank_statement_marks (reconciliation_id, id);
 
     CREATE TABLE IF NOT EXISTS financial_audit_log (
       id SERIAL PRIMARY KEY,
@@ -24853,6 +24890,116 @@ const cancelSettlementHandler = async (req, res) => {
 };
 app.post("/payment-settlements/:id/cancel", cancelSettlementHandler);
 app.post("/api/v3/payment-settlements/:id/cancel", rateLimitSyncRequest, v3WriteAdapter(cancelSettlementHandler));
+
+/*
+ * Bank reconciliation (Phase 7, 18 Dec 2026).
+ *
+ * `backend/bankReconciliation.js` holds the arithmetic. Nothing here posts an entry: a bank charge
+ * found on the statement is entered as an expense, by the person, on the screen that already does
+ * that. Ticking a line changes no figure in any statement -- it is a mark beside the line.
+ */
+const readBankReconciliationHandler = async (req, res) => {
+  const client = await pool.connect();
+  try {
+    if (await denyWithoutReportsPermission(req, res)) return;
+    const asAt = isDateInput(req.query?.as_at) ? req.query.as_at : toDateKey(new Date());
+    const [books, history] = await Promise.all([
+      bankReconciliation.readBankReconciliation(client, {
+        branchId: req.auth.branchId,
+        companyId: req.auth.companyId ?? null,
+        asAt,
+        statementBalance: req.query?.statement_balance ?? null,
+      }),
+      bankReconciliation.listBankReconciliations(client, { branchId: req.auth.branchId, limit: 24 }),
+    ]);
+    return res.json({ ...books, history });
+  } catch (error) {
+    console.error(error);
+    // Never an empty list on a failed read: a screen that could not read the bank lines knows
+    // nothing about what has cleared, and a tidy "everything agrees" would be a lie.
+    return res.status(500).json({ code: "BANK_RECONCILIATION_LOAD_FAILED", message: "Error Loading the Bank Reconciliation" });
+  } finally {
+    client.release();
+  }
+};
+app.get("/reports/bank-reconciliation", readBankReconciliationHandler);
+
+/* Tick or untick one bank line. */
+const markBankLineHandler = async (req, res) => {
+  const client = await pool.connect();
+  try {
+    const manager = await getPermissionUser(req.auth.userId, "contra_entries", ["Owner", "Admin"], client);
+    if (!manager) {
+      return res.status(403).json({
+        code: "BANK_RECONCILIATION_PERMISSION_REQUIRED",
+        message: "You do not have permission to tick the bank statement.",
+      });
+    }
+    const lineId = Number(req.params.lineId);
+    const clear = req.body?.cleared !== false;
+    await client.query("BEGIN");
+    const result = clear
+      ? await bankReconciliation.markLineCleared(client, {
+        lineId,
+        reconciliationId: Number(req.body?.reconciliation_id) || null,
+        clearedOn: isDateInput(req.body?.cleared_on) ? req.body.cleared_on : null,
+        companyId: req.auth.companyId ?? null,
+        userId: req.auth.userId,
+      })
+      : await bankReconciliation.unmarkLineCleared(client, { lineId });
+    if (result.error) {
+      await client.query("ROLLBACK");
+      return res.status(result.error.code === bankReconciliation.BANK_RECONCILIATION_CODES.NOT_FOUND ? 404 : 409).json(result.error);
+    }
+    await client.query("COMMIT");
+    return res.json({ lineId, cleared: clear });
+  } catch (error) {
+    await client.query("ROLLBACK");
+    console.error(error);
+    return res.status(500).json({ code: "BANK_RECONCILIATION_MARK_FAILED", message: "Error Ticking the Bank Line" });
+  } finally {
+    client.release();
+  }
+};
+app.post("/bank-reconciliation/lines/:lineId", markBankLineHandler);
+
+/* Save what the statement says, and agree the date when it is asked for. */
+const saveBankReconciliationHandler = async (req, res) => {
+  const client = await pool.connect();
+  try {
+    const manager = await getPermissionUser(req.auth.userId, "contra_entries", ["Owner", "Admin"], client);
+    if (!manager) {
+      return res.status(403).json({
+        code: "BANK_RECONCILIATION_PERMISSION_REQUIRED",
+        message: "You do not have permission to agree a bank statement.",
+      });
+    }
+    const statementDate = isDateInput(req.body?.statement_date) ? req.body.statement_date : toDateKey(new Date());
+    await client.query("BEGIN");
+    const saved = await bankReconciliation.saveBankReconciliation(client, {
+      branchId: req.auth.branchId,
+      companyId: req.auth.companyId ?? null,
+      statementDate,
+      statementBalance: req.body?.statement_balance,
+      notes: nullableText(req.body?.notes),
+      agree: req.body?.agree === true,
+      userId: req.auth.userId,
+    });
+    if (saved.error) {
+      await client.query("ROLLBACK");
+      return res.status(400).json(saved.error);
+    }
+    await client.query("COMMIT");
+    return res.json(saved);
+  } catch (error) {
+    await client.query("ROLLBACK");
+    console.error(error);
+    return res.status(500).json({ code: "BANK_RECONCILIATION_SAVE_FAILED", message: "Error Saving the Bank Reconciliation" });
+  } finally {
+    client.release();
+  }
+};
+app.post("/bank-reconciliation", saveBankReconciliationHandler);
 
 app.get("/reports/balance-sheet/details/:lineKey", async (req, res) => {
   try {

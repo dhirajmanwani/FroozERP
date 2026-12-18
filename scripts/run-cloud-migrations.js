@@ -220,6 +220,9 @@ const migrationFiles = [
   // 044 is how UPI and card money leaves the "not yet settled" accounts: one row per settlement,
   // with what the gateway kept, so those accounts empty as the money actually reaches the bank.
   "backend/migrations/cloud/044_payment_settlements.sql",
+  // 045 is ticking the bank statement against the books: one row per statement date, and a mark
+  // beside each journal line that has appeared. Neither table touches the ledger itself.
+  "backend/migrations/cloud/045_bank_reconciliation.sql",
 ];
 
 module.exports = { migrationFiles, deliberatelyNotRun };

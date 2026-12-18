@@ -277,6 +277,7 @@ import { expenseRecordStatus, expenseTotalExcludingCancelled } from "./local/exp
 import { capitalDraftRefusal, capitalEntryAllowsInterest, capitalEntryPayload, capitalEntryTypeChoices, capitalEntryTypeLabel, capitalPartyLabel, capitalPositionTiles, isCapitalEntryCancelled } from "./local/capitalEntries";
 import { CASH_DAY_STATE, CASH_DENOMINATIONS, cashDayHeadline, cashDayState, closeBlockedReason, countOutcome, denominationTotal, registerRows, registerSummary } from "./local/cashDrawerView";
 import { SETTLEMENT_MODE_LABELS, overPendingWarning, pendingTiles, settlementDraftRefusal, settlementNet, settlementRows } from "./local/settlementView";
+import { bankLineRows, reconciliationHeadline, reconciliationRows, reconciliationTiles, saveRefusal as bankSaveRefusal } from "./local/bankReconciliationView";
 import { MISSING_VALUE, PRODUCT_STATUS_FILTERS, PRODUCT_UNITS, filterProductMasterList, formatOptionalCount, formatOptionalMoney, formatOptionalQuantity, isActiveRecord, isLowStock, lotListEmptyMessage, lotPanelMatchesEdit, matchesProductCode, pickQuantity, pickRate, codeListPages, productCategoryLabel, productCode, productCodeListText, productCountSummary, productListEmptyMessage, unitDisplayName } from "./local/productMaster";
 import { DEFAULT_BRAND_IDENTITY, checkBrandLogo, createBrandIdentityStore, hasUnusableLogo, resolveBrandIdentity, shrinkBrandLogo } from "./local/brandIdentity";
 import { posTabFor, posTabsFor, posTileBadge, readPosTab, writePosTab } from "./local/posSections";
@@ -2892,6 +2893,8 @@ function App() {
   // UPI and card money the bank has not shown yet, read from the clearing accounts themselves.
   const [settlements, setSettlements] = useState(null);
   const [settlementsLoad, setSettlementsLoad] = useState({ status: "idle", message: "" });
+  const [bankRecon, setBankRecon] = useState(null);
+  const [bankReconLoad, setBankReconLoad] = useState({ status: "idle", message: "" });
   // Pending Bills reads the purchases list; a failed read must not look like "nothing pending".
   const [purchasesLoad, setPurchasesLoad] = useState({ status: "idle", message: "" });
   // Kept as one object rather than three pieces of state so the view can never render a stale
@@ -8567,6 +8570,25 @@ function App() {
     }
   };
 
+  const loadBankReconciliation = async (asAt = null) => {
+    try {
+      setBankReconLoad({ status: "loading", message: "" });
+      const config = createOperationalReadConfig(user);
+      const response = await axios.get(`${API_URL}/reports/bank-reconciliation`, {
+        ...config,
+        params: { ...(config.params || {}), ...(asAt ? { as_at: asAt } : {}) },
+      });
+      setBankRecon(response.data || null);
+      setBankReconLoad({ status: "ready", message: "" });
+    } catch (error) {
+      // Cleared, not kept: a stale bank figure read as today's is exactly the mistake this
+      // screen exists to catch.
+      setBankRecon(null);
+      setBankReconLoad({ status: "failed", message: getErrorMessage(error, "The bank reconciliation could not be read.") });
+      throw error;
+    }
+  };
+
   const getDashboardParams = (range = dashboardRange, customRange = dashboardCustomRange) => {
     const userParam = { user_id: user?.id };
     if (range === "custom") {
@@ -10990,7 +11012,7 @@ function App() {
       if (view === "capital") await loadCapitalEntries();
       if (view === "cash-drawer") {
         // Both halves of the screen, and one failing does not stop the other being shown.
-        await Promise.allSettled([loadCashDay(), loadSettlements()]);
+        await Promise.allSettled([loadCashDay(), loadSettlements(), loadBankReconciliation()]);
       }
       // The board is a cloud read; it used to load only the first time the screen opened, so a
       // consignment sent since then never appeared. This path is never reached in Local Only.
@@ -13048,6 +13070,9 @@ function App() {
               onReloadSettlements={async () => {
                 await loadSettlements();
               }}
+              bankRecon={bankRecon}
+              bankReconLoad={bankReconLoad}
+              onReloadBankRecon={loadBankReconciliation}
               payload={cashDay}
               settlements={settlements}
               settlementsLoad={settlementsLoad}
@@ -24907,6 +24932,205 @@ function SettlementsCard({ payload = null, loadState = { status: "idle", message
 }
 
 /*
+ * Bank reconciliation (Phase 7, 18 Dec 2026).
+ *
+ * The books can say what the bank balance ought to be. Only the person holds the one fact they
+ * cannot: what the statement says. So the card asks for that, ticks off the lines that have
+ * appeared, and shows the difference plainly. It posts nothing -- a bank charge found on the
+ * statement is entered as an expense, on the screen that already does that.
+ *
+ * Logic in local/bankReconciliationView.js. "Could not be read", "not entered yet" and "agrees to
+ * the paisa" are three different answers and the screen never lets one read as another.
+ */
+function BankReconciliationCard({ payload = null, loadState = { status: "idle", message: "" }, onReload, user }) {
+  const [asAt, setAsAt] = useState(() => toDateKey(new Date()));
+  const [statementBalance, setStatementBalance] = useState("");
+  const [notes, setNotes] = useState("");
+  const [notice, showNotice, clearNotice] = useSaveNotice();
+  const [busyLine, setBusyLine] = useState(null);
+  const [saving, runSave] = useSaveInFlight();
+
+  const loadFailed = loadState.status === "failed";
+  // The server computes against what it was told; while the person is typing, the card recomputes
+  // the two figures that depend on the statement balance so the difference moves as they type.
+  const typed = statementBalance === "" ? null : Number(statementBalance);
+  const live = payload && Number.isFinite(typed)
+    ? {
+      ...payload,
+      statementBalance: typed,
+      difference: Math.round((payload.expectedOnStatement - typed + Number.EPSILON) * 100) / 100,
+    }
+    : payload;
+  const tiles = reconciliationTiles(live, { status: loadState.status });
+  const headline = reconciliationHeadline(live, { status: loadState.status });
+  const lines = bankLineRows(payload);
+  const history = reconciliationRows(payload?.history);
+  const refusal = bankSaveRefusal({ statement_date: asAt, statement_balance: statementBalance }, payload);
+  // Owner and Admin, which is what the server checks on the `contra_entries` key.
+  const mayAgree = ["Owner", "Admin"].includes(String(user?.role || ""));
+
+  const reload = (date = asAt) => onReload(date).catch(() => null);
+
+  const toggleLine = async (row) => {
+    setBusyLine(row.lineId);
+    clearNotice();
+    try {
+      const write = createOperationalWrite(user, { cleared: !row.cleared, cleared_on: asAt });
+      await axios.post(`${API_URL}/bank-reconciliation/lines/${row.lineId}`, write.body, write.config);
+      await onReload(asAt).catch(() => null);
+    } catch (error) {
+      showNotice(errorNotice(getErrorMessage(error, "The line could not be ticked. Nothing changed.")));
+    } finally {
+      setBusyLine(null);
+    }
+  };
+
+  const save = (agree) => runSave(async () => {
+    clearNotice();
+    if (refusal.message) {
+      showNotice(errorNotice(refusal.message, refusal.field));
+      focusField(refusal.field, { scroll: false });
+      return;
+    }
+    try {
+      const write = createOperationalWrite(user, {
+        statement_date: asAt,
+        statement_balance: Number(statementBalance),
+        notes: notes || null,
+        agree: agree === true,
+        branch_id: user.branch_id,
+      });
+      await axios.post(`${API_URL}/bank-reconciliation`, write.body, write.config);
+      const refresh = await onReload(asAt).then(() => "", (error) => getErrorMessage(error, "the screen did not refresh"));
+      const done = agree ? "Bank statement agreed and saved." : "Bank statement saved. It is still open.";
+      showNotice(refresh ? warningNotice(`${done} But ${refresh}; press Refresh.`) : successNotice(done));
+    } catch (error) {
+      showNotice(errorNotice(getErrorMessage(error, "The bank statement could not be saved. Nothing was recorded; try again.")));
+    }
+  });
+
+  return (
+    <ModuleCard
+      actions={<button className="secondary-button" onClick={() => reload()} type="button"><Icon name="refresh" size={15} />Refresh</button>}
+      eyebrow="Bank statement"
+      id="bank-reconciliation"
+      onChange={clearNotice}
+      subtitle="Tick every line that has appeared on your bank statement, enter the closing balance it shows, and this says whether the two agree."
+      title="Match the bank"
+    >
+      {loadFailed && (
+        <div className="error-banner" role="alert">
+          {loadState.message || "The bank reconciliation could not be read."}{" "}
+          <button className="secondary-button" onClick={() => reload()} type="button">Try again</button>
+        </div>
+      )}
+      <div className="form-grid supplier-form-grid">
+        <Field label={<RequiredLabel>Statement closes on</RequiredLabel>}>
+          <input id="reconciliation-date" onChange={(event) => { setAsAt(event.target.value); reload(event.target.value); }} type="date" value={asAt} />
+        </Field>
+        <Field label={<RequiredLabel>Closing balance on the statement (₹)</RequiredLabel>}>
+          <input id="reconciliation-balance" onChange={(event) => setStatementBalance(event.target.value)} step="0.01" type="number" value={statementBalance} />
+          <small className="form-note">Left blank, nothing is compared. A blank is not a zero.</small>
+        </Field>
+      </div>
+      <div className="purchase-summary-grid supplier-payment-preview">
+        {tiles.map((tile) => (
+          <SummaryMetric
+            featured={tile.key === "difference"}
+            key={tile.key}
+            label={tile.note ? `${tile.label} (${tile.note})` : tile.label}
+            value={tile.unknown ? tile.text : currency.format(tile.amount)}
+          />
+        ))}
+      </div>
+      <p className={`return-note ${live && live.agrees === true ? "return-note-ok" : loadFailed ? "return-note-error" : live && live.agrees === false ? "return-note-warning" : ""}`} role="status">{headline}</p>
+
+      <div className="table-wrap">
+        <table className="data-table">
+          <thead>
+            <tr>
+              <th>Date</th>
+              <th>Voucher</th>
+              <th>What it was</th>
+              <th className="amount-cell">Into the bank</th>
+              <th className="amount-cell">Out of the bank</th>
+              <th>On the statement?</th>
+              {mayAgree && <th>Action</th>}
+            </tr>
+          </thead>
+          <tbody>
+            {loadFailed ? (
+              <tr><td colSpan={mayAgree ? 7 : 6}>The bank lines could not be read.</td></tr>
+            ) : lines.length === 0 ? (
+              <tr><td colSpan={mayAgree ? 7 : 6}>The books hold no bank line up to this date.</td></tr>
+            ) : lines.map((row) => (
+              <tr key={row.lineId}>
+                <td>{row.transactionDate}</td>
+                <td>{row.voucherNo || MISSING_VALUE}</td>
+                <td>{row.narration || row.voucherType || MISSING_VALUE}</td>
+                <td className="amount-cell">{row.amountIn ? currency.format(row.amountIn) : MISSING_VALUE}</td>
+                <td className="amount-cell">{row.amountOut ? currency.format(row.amountOut) : MISSING_VALUE}</td>
+                <td>{row.statusLabel}{row.clearedOn ? ` (${row.clearedOn})` : ""}</td>
+                {mayAgree && (
+                  <td>
+                    <button className="secondary-button" disabled={busyLine === row.lineId} onClick={() => toggleLine(row)} type="button">
+                      {busyLine === row.lineId ? "…" : row.cleared ? "Untick" : "Tick"}
+                    </button>
+                  </td>
+                )}
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+
+      {mayAgree && (
+        <>
+          <Field label="Note">
+            <input onChange={(event) => setNotes(event.target.value)} placeholder="Anything worth remembering about this statement" value={notes} />
+          </Field>
+          <div className="button-row">
+            <button className="secondary-button" disabled={saving} onClick={() => save(false)} type="button">{saving ? "Saving…" : "Save what the statement says"}</button>
+            <button className="primary-button" disabled={saving || !(live && live.agrees === true)} onClick={() => save(true)} type="button">Agree this statement</button>
+          </div>
+          {/* Agreeing is only offered once the difference is actually nothing: a date agreed with a
+              difference standing would record a check that was never passed. */}
+          {live && live.agrees === false && <small className="form-note">The difference has to be nothing before a statement can be agreed.</small>}
+        </>
+      )}
+      <SaveNotice notice={notice} />
+
+      {history.length > 0 && (
+        <div className="table-wrap">
+          <table className="data-table">
+            <thead>
+              <tr>
+                <th>Statement date</th>
+                <th className="amount-cell">Statement said</th>
+                <th className="amount-cell">Books said</th>
+                <th className="amount-cell">Difference</th>
+                <th>Status</th>
+              </tr>
+            </thead>
+            <tbody>
+              {history.map((row) => (
+                <tr key={row.id}>
+                  <td>{row.statementDate}</td>
+                  <td className="amount-cell">{row.statementBalance === null ? MISSING_VALUE : currency.format(row.statementBalance)}</td>
+                  <td className="amount-cell">{row.ledgerBalance === null ? MISSING_VALUE : currency.format(row.ledgerBalance)}</td>
+                  <td className="amount-cell">{currency.format(row.differenceAmount)}</td>
+                  <td>{row.statusLabel}{row.agreedByName ? ` - ${row.agreedByName}` : ""}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
+    </ModuleCard>
+  );
+}
+
+/*
  * Cash Drawer (Phase 7, 18 Dec 2026).
  *
  * One number is asked of a person here: what was in the drawer. Everything else on the screen is
@@ -24918,7 +25142,7 @@ function SettlementsCard({ payload = null, loadState = { status: "idle", message
  * ever shown as "₹0.00 expected" -- a person counting against a zero would record the whole day's
  * takings as missing.
  */
-function CashDrawerModule({ payload = null, loadState = { status: "idle", message: "" }, onReload, settlements = null, settlementsLoad = { status: "idle", message: "" }, onReloadSettlements, user }) {
+function CashDrawerModule({ payload = null, loadState = { status: "idle", message: "" }, onReload, settlements = null, settlementsLoad = { status: "idle", message: "" }, onReloadSettlements, bankRecon = null, bankReconLoad = { status: "idle", message: "" }, onReloadBankRecon, user }) {
   const state = cashDayState({ loadState, payload });
   const session = payload?.session || null;
   const books = payload?.books || null;
@@ -25193,6 +25417,14 @@ function CashDrawerModule({ payload = null, loadState = { status: "idle", messag
         loadState={settlementsLoad}
         onReload={onReloadSettlements}
         payload={settlements}
+        user={user}
+      />
+
+      {/* And the third place the shop's money sits: the bank itself. */}
+      <BankReconciliationCard
+        loadState={bankReconLoad}
+        onReload={onReloadBankRecon}
+        payload={bankRecon}
         user={user}
       />
     </section>

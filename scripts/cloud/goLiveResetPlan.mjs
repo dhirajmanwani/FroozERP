@@ -161,6 +161,8 @@ export const CLEAR = Object.freeze({
   ledger_backfill_batches: "records of replays of old documents into the ledger",
   cash_sessions: "cash days: what the drawer opened with, what was counted, and the difference",
   payment_settlements: "UPI and card settlements: what the gateway paid into the bank and what it kept",
+  bank_reconciliations: "bank statement agreements: what the bank said against what the books said",
+  bank_statement_marks: "which ledger lines have appeared on a bank statement",
   financial_audit_log: "who changed what in the books, for test entries",
   payment_allocations: "v3 payment allocations",
   expenses: "expenses",

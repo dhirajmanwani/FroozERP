@@ -744,6 +744,46 @@ simply sold less) and leave the clearing account holding money that has already 
 Both halves live on one screen, **Cash & Bank** (Alt+G): a person asking "is the money where the
 books say it is" does not care whether it is in the drawer or still with the gateway.
 
+## 8d. Phase 7 part 2b — matching the bank statement (18 December 2026)
+
+Parts 1 and 2 answer where the shop's money is: in the drawer, or still with the gateway. The third
+place it sits is the bank itself, and the books can say what that balance ought to be without ever
+being able to say what it *is*. Only the statement says that.
+
+Migration **045** adds two tables. `bank_statement_marks` is a tick beside one journal LINE — one
+row per `journal_entry_lines.id`, because a voucher can touch the bank once and the cash drawer
+twice, and only the bank leg appears on a statement. `bank_reconciliations` stores what a statement
+said on a date, together with the four figures as they stood when it was checked, and whether it was
+agreed.
+
+The arithmetic the module exists to get right:
+
+```
+books balance  -  what has not cleared   =  what the bank should be showing
+that figure    -  the statement balance  =  the difference that needs explaining
+```
+
+- **Nothing here posts a journal entry.** A bank charge found on the statement is entered as an
+  expense, by the person, on the screen that already does that. Ticking a line changes no figure in
+  any statement; it is a mark beside the line, and nothing more.
+- **A statement balance nobody has typed is NULL, never zero.** "Not told yet" and "agrees to the
+  paisa" are different answers, and a screen that let one read as the other would report a check
+  that was never performed. The card shows four states: could not be read, loading, no statement
+  balance yet, and checked.
+- **A difference is never rounded away or softened.** It is the whole reason the screen exists, and
+  it is named with its figure and its direction.
+- **Agreeing a statement is offered only when the difference is actually nothing.** An agreed date
+  with a difference standing would be a record of a check that failed.
+- `je.status` is not filtered on the line list, for the PR #119 reason: a reversal pair nets to
+  nothing, and leaving the reversed original out would leave its reversal standing alone and take
+  the money off twice. A correction shows on the statement screen as the two lines it is.
+- Reading is on the reports permission; ticking and agreeing are Owner/Admin on the existing
+  `contra_entries` key, like every other bank movement.
+
+The card is the third on **Cash & Bank**: drawer, gateway, bank.
+
+---
+
 ---
 
 ## 9. Gate status for this PR
