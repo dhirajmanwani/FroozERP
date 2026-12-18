@@ -9,7 +9,7 @@ use tauri::{AppHandle, Manager};
 use crate::entitlement::{self, EntitlementState};
 use crate::machine_identity::{self, AnchorOutcome, AnchorWritePolicy, MachineContext};
 
-const CURRENT_SCHEMA_VERSION: &str = "035_product_code";
+const CURRENT_SCHEMA_VERSION: &str = "036_dedupe_cached_sale_copies_again";
 const LOCAL_DB_FILE: &str = "froozerp-local.sqlite3";
 const MIGRATION_001: &str = include_str!("../migrations/sqlite/001_local_foundation.sql");
 const MIGRATION_002: &str = include_str!("../migrations/sqlite/002_sync_engine_foundation.sql");
@@ -45,6 +45,7 @@ const MIGRATION_032: &str = include_str!("../migrations/sqlite/032_deliveries.sq
 const MIGRATION_033: &str = include_str!("../migrations/sqlite/033_inventory_lot_unit.sql");
 const MIGRATION_034: &str = include_str!("../migrations/sqlite/034_offline_purchase_supplier_name.sql");
 const MIGRATION_035: &str = include_str!("../migrations/sqlite/035_product_code.sql");
+const MIGRATION_036: &str = include_str!("../migrations/sqlite/036_dedupe_cached_sale_copies_again.sql");
 
 #[derive(Debug, Serialize)]
 pub struct LocalDbStatus {
@@ -5985,6 +5986,56 @@ fn sale_line_combo(item: &serde_json::Value) -> Result<SaleLineCombo, String> {
     Ok(line)
 }
 
+/// Drop the sign-in cache's copy of a bill, now that the bill itself is here under its own id.
+///
+/// `cache_reference_snapshot_at` already refuses to store a list row whose bill this counter
+/// holds, but that guard only looks backwards. When the cached list arrives BEFORE the bill's own
+/// `pos_sale` change -- which is what happens to the newest bills of the day -- the copy is
+/// already stored and the guard never runs again. The Dashboard reads this device's rows and
+/// counted those bills twice (seen 2026-12-18: 27 rows for 23 bills).
+///
+/// The predicate is migration 030's, unchanged: only a `cloud-sale-*` row goes, only when the real
+/// bill is here under an id of its own, and only when the copy carries no work of this counter's
+/// -- no outbox row, no stock movement, no audit row, no customer ledger entry. A copy somebody
+/// edited or cancelled here is left alone rather than silently losing that work.
+fn drop_cached_sale_copy(tx: &rusqlite::Transaction, kept_id: &str, server_sale_id: &str) -> Result<(), String> {
+    if server_sale_id.trim().is_empty() || kept_id.starts_with("cloud-sale-") {
+        return Ok(());
+    }
+    let copies: Vec<String> = {
+        let mut stmt = tx
+            .prepare(
+                "SELECT c.id FROM local_pos_invoices c
+                 WHERE c.id LIKE 'cloud-sale-%'
+                   AND c.server_sale_id = ?1
+                   AND c.id <> ?2
+                   AND NOT EXISTS (SELECT 1 FROM sync_outbox o WHERE o.entity_id = c.id)
+                   AND NOT EXISTS (SELECT 1 FROM local_stock_movements m WHERE m.invoice_id = c.id)
+                   AND NOT EXISTS (SELECT 1 FROM local_sale_audit_log a WHERE a.invoice_id = c.id)
+                   AND NOT EXISTS (SELECT 1 FROM local_customer_ledger_entries l WHERE l.invoice_id = c.id)",
+            )
+            .map_err(to_error)?;
+        let found = stmt
+            .query_map(params![server_sale_id, kept_id], |row| row.get::<_, String>(0))
+            .map_err(to_error)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(to_error)?;
+        found
+    };
+    for copy_id in copies {
+        for sql in [
+            "DELETE FROM local_pos_invoice_items WHERE invoice_id = ?1",
+            "DELETE FROM local_payment_postings WHERE invoice_id = ?1",
+            "DELETE FROM local_sale_charges WHERE sale_id = ?1",
+            "DELETE FROM local_pos_invoice_packing WHERE invoice_id = ?1",
+            "DELETE FROM local_pos_invoices WHERE id = ?1",
+        ] {
+            tx.execute(sql, params![copy_id]).map_err(to_error)?;
+        }
+    }
+    Ok(())
+}
+
 fn load_invoice_snapshot(conn: &Connection, invoice_id: &str) -> Result<serde_json::Value, String> {
     let invoice = conn
         .query_row(
@@ -6770,6 +6821,7 @@ fn initialize_at(path: &Path) -> Result<(), String> {
     apply_migration(&mut conn, "033_inventory_lot_unit", MIGRATION_033)?;
     apply_migration(&mut conn, "034_offline_purchase_supplier_name", MIGRATION_034)?;
     apply_migration(&mut conn, "035_product_code", MIGRATION_035)?;
+    apply_migration(&mut conn, "036_dedupe_cached_sale_copies_again", MIGRATION_036)?;
     if first_open_in_this_process(path) {
         release_interrupted_syncing_at(&conn)?;
     }
@@ -10333,6 +10385,9 @@ fn apply_pulled_pos_sale_with_tx(
             if charges_supplied {
                 write_sale_charges(tx, &change.entity_id, incoming_version, &charge_lines, other_charges_amount)?;
             }
+            if let Some(ref cloud_id) = server_sale_id {
+                drop_cached_sale_copy(tx, &change.entity_id, cloud_id)?;
+            }
         }
         return Ok(());
     }
@@ -10416,6 +10471,13 @@ fn apply_pulled_pos_sale_with_tx(
         ],
     )
     .map_err(to_error)?;
+
+    // The bill is now here under its own id. If the sign-in cache had already stored it as
+    // `cloud-sale-<id>` -- which it does whenever the cached list arrives before this change --
+    // that copy is a second bill on this counter and every local total counts it twice.
+    if let Some(ref cloud_id) = server_sale_id {
+        drop_cached_sale_copy(tx, &change.entity_id, cloud_id)?;
+    }
 
     if let Some(items) = payload.get("items").and_then(|value| value.as_array()) {
         for (index, item) in items.iter().enumerate() {
@@ -11652,7 +11714,7 @@ mod tests {
     /// three at once with nothing but `left: 18, right: 17` to explain why, and the failures were
     /// mistaken for the environment for long enough to reach a merge check. One named constant is
     /// the whole fix: **bump this when you add a migration**, and the number says what it counts.
-    const EXPECTED_APPLIED_MIGRATIONS: i64 = 34;
+    const EXPECTED_APPLIED_MIGRATIONS: i64 = 35;
 
     #[test]
     fn snapshot_preflight_rejects_malformed_database_without_replacing_it() {
@@ -15792,6 +15854,154 @@ mod tests {
             drop(conn);
             let _ = fs::remove_file(&path);
         }
+    }
+
+    /// The shop's laptop, 18 Dec 2026: the Dashboard said 27 bills where the cloud had 23. Four
+    /// bills were held twice -- once as `cloud-sale-<id>` from the sign-in cache's copy of
+    /// GET /sales, once under the global id their own `pos_sale` change carried.
+    ///
+    /// The cache's guard asks "is the real bill already here?", so it only helps when the change
+    /// lands FIRST. This is the other order, which is what happens to the newest bills of a day:
+    /// the copy is stored, then the change arrives. Nothing used to take the copy away.
+    #[test]
+    fn a_pulled_sale_removes_the_cached_copy_that_arrived_before_it() {
+        let path = std::env::temp_dir().join(format!(
+            "froozerp-cached-copy-{}-{}.sqlite3",
+            std::process::id(),
+            unique_local_id("test")
+        ));
+        let _ = fs::remove_file(&path);
+        initialize_at(&path).expect("initialize database");
+
+        // The cache's copy, stored first, exactly as `cache_reference_snapshot_at` mints it.
+        {
+            let conn = Connection::open(&path).expect("open to seed the copy");
+            conn.execute(
+                "INSERT INTO local_pos_invoices (id, offline_invoice_ref, branch_id, device_id, bill_date, bill_datetime, payment_mode, net_total, status, sync_status, server_sale_id, bill_no)
+                 VALUES ('cloud-sale-492', 'CLOUD-cloud-sale-492', '1', 'device-b', '2026-12-18', '2026-12-18T10:00', 'CASH', 450.75, 'COMPLETED', 'synced', '492', '181226-010')",
+                [],
+            )
+            .expect("seed the cached copy");
+            // A second bill nobody holds twice: it must survive untouched.
+            conn.execute(
+                "INSERT INTO local_pos_invoices (id, offline_invoice_ref, branch_id, device_id, bill_date, bill_datetime, payment_mode, net_total, status, sync_status, server_sale_id, bill_no)
+                 VALUES ('cloud-sale-600', 'CLOUD-cloud-sale-600', '1', 'device-b', '2026-12-18', '2026-12-18T11:00', 'CASH', 100.00, 'COMPLETED', 'synced', '600', '181226-099')",
+                [],
+            )
+            .expect("seed a lone cached bill");
+        }
+
+        let change = PulledChange {
+            change_id: serde_json::json!(900),
+            branch_id: Some(1),
+            entity_type: "pos_sale".to_string(),
+            entity_id: "invoice-edffddf4-7f01-4277-b2b3-f739f19dcacf".to_string(),
+            operation_type: "UPSERT".to_string(),
+            version: Some(1),
+            updated_at: Some("2026-12-18T10:00:00.000Z".to_string()),
+            payload: serde_json::json!({
+                "id": 492,
+                "offline_invoice_ref": "OFF-492",
+                "branch_id": 1,
+                "source_device_id": "device-b",
+                "bill_no": "181226-010",
+                "sale_date": "2026-12-18",
+                "bill_datetime": "2026-12-18T10:00",
+                "payment_mode": "CASH",
+                "total_amount": 450.75,
+                "invoice_no": "181226-010",
+                "items": []
+            }),
+        };
+        {
+            let mut conn = Connection::open(&path).expect("open to apply");
+            let tx = conn.transaction().expect("start transaction");
+            apply_change_with_tx(&tx, &change).expect("apply the pulled sale");
+            tx.commit().expect("commit");
+        }
+
+        let conn = Connection::open(&path).expect("inspect");
+        let held: Vec<String> = conn
+            .prepare("SELECT id FROM local_pos_invoices ORDER BY id")
+            .unwrap()
+            .query_map([], |row| row.get::<_, String>(0))
+            .unwrap()
+            .map(|row| row.unwrap())
+            .collect();
+        assert_eq!(
+            held,
+            vec!["cloud-sale-600", "invoice-edffddf4-7f01-4277-b2b3-f739f19dcacf"],
+            "the copy of 492 is gone, the bill itself is here under its own id, and the lone cached bill is untouched",
+        );
+
+        // Applying it again must stay at one row: the cleanup is not a one-shot.
+        {
+            let mut conn2 = Connection::open(&path).expect("open to re-apply");
+            let tx = conn2.transaction().expect("start transaction");
+            apply_change_with_tx(&tx, &change).expect("re-apply the pulled sale");
+            tx.commit().expect("commit");
+        }
+        let total: i64 = conn
+            .query_row("SELECT COUNT(*) FROM local_pos_invoices", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(total, 2);
+        drop(conn);
+        let _ = fs::remove_file(&path);
+    }
+
+    /// A copy this counter has worked on is never deleted: removing it would lose that work. The
+    /// rule is migration 030's, and it is the half that makes the cleanup safe.
+    #[test]
+    fn a_cached_copy_with_local_work_on_it_is_left_alone() {
+        let path = std::env::temp_dir().join(format!(
+            "froozerp-cached-copy-kept-{}-{}.sqlite3",
+            std::process::id(),
+            unique_local_id("test")
+        ));
+        let _ = fs::remove_file(&path);
+        initialize_at(&path).expect("initialize database");
+        {
+            let conn = Connection::open(&path).expect("open to seed");
+            conn.execute(
+                "INSERT INTO local_pos_invoices (id, offline_invoice_ref, branch_id, device_id, bill_date, bill_datetime, payment_mode, net_total, status, sync_status, server_sale_id)
+                 VALUES ('cloud-sale-493', 'CLOUD-cloud-sale-493', '1', 'device-b', '2026-12-18', '2026-12-18T10:30', 'CASH', 300.00, 'COMPLETED', 'synced', '493')",
+                [],
+            )
+            .expect("seed the cached copy");
+            conn.execute(
+                "INSERT INTO local_sale_audit_log (id, invoice_id, action, user_id, created_at)
+                 VALUES ('audit-1', 'cloud-sale-493', 'EDIT', '1', '2026-12-18T10:35:00.000Z')",
+                [],
+            )
+            .expect("seed work done on the copy");
+        }
+        let change = PulledChange {
+            change_id: serde_json::json!(901),
+            branch_id: Some(1),
+            entity_type: "pos_sale".to_string(),
+            entity_id: "invoice-572468b4-15c6-4b62-9c8c-527949075523".to_string(),
+            operation_type: "UPSERT".to_string(),
+            version: Some(1),
+            updated_at: Some("2026-12-18T10:30:00.000Z".to_string()),
+            payload: serde_json::json!({
+                "id": 493, "offline_invoice_ref": "OFF-493", "branch_id": 1,
+                "sale_date": "2026-12-18", "bill_datetime": "2026-12-18T10:30",
+                "payment_mode": "CASH", "total_amount": 300.00, "items": []
+            }),
+        };
+        {
+            let mut conn = Connection::open(&path).expect("open to apply");
+            let tx = conn.transaction().expect("start transaction");
+            apply_change_with_tx(&tx, &change).expect("apply the pulled sale");
+            tx.commit().expect("commit");
+        }
+        let conn = Connection::open(&path).expect("inspect");
+        let kept: i64 = conn
+            .query_row("SELECT COUNT(*) FROM local_pos_invoices WHERE id = 'cloud-sale-493'", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(kept, 1, "a copy carrying this counter's own audit row is kept, not silently deleted");
+        drop(conn);
+        let _ = fs::remove_file(&path);
     }
 
     #[test]
