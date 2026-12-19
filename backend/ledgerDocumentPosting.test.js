@@ -32,6 +32,8 @@ const {
   saleReturnEntryLines,
   stockAdjustmentLines,
   stockTransferDispatchLines,
+  setOffEntryLines,
+  SET_OFF_HALF_REFUSAL,
   stockTransferReceiptLines,
   supplierPaymentEntryLines,
   wasteEntryLines,
@@ -43,6 +45,8 @@ const {
   postPurchaseBillRestated,
   postPurchaseEntry,
   postSaleEntry,
+  postSetOffEntry,
+  reverseSetOffEntry,
   reversePurchaseEntry,
   reverseSaleEntry,
 } = require("./ledgerDocumentPosting");
@@ -772,4 +776,116 @@ test("every call site in server.js refuses the document when its posting fails",
     checks.length >= postings.length,
     `every posting call must be checked: ${postings.length} calls, ${checks.length} checks`
   );
+});
+
+/**
+ * A set-off: one firm that both buys from the shop and sells to it, its two accounts settled
+ * against each other. Until 18 Dec 2026 nothing posted it -- it was the one money document that
+ * reached the operational tables and no ledger at all.
+ */
+test("a set-off moves no money: the receivable and the payable both come down", () => {
+  const { lines, error } = setOffEntryLines({ amount: "1000.50", customerId: 7, supplierId: 9 });
+  assert.equal(error, undefined);
+  assertBalanced(lines);
+  assert.deepEqual(byAccount(lines), {
+    SUPPLIER_PAYABLE: 100050,
+    CUSTOMER_RECEIVABLE: -100050,
+  });
+  // No cash, no bank, no clearing account anywhere in it.
+  for (const line of lines) {
+    assert.ok(
+      !["CASH_IN_HAND", "BANK", "UPI_CLEARING", "CARD_CLEARING"].includes(line.account),
+      `${line.account} is money, and a set-off moves none`,
+    );
+  }
+  // Each side carries its own party, so both ledgers show the settlement.
+  assert.deepEqual(
+    lines.map((line) => [line.account, line.party_type, line.party_id]),
+    [["SUPPLIER_PAYABLE", "SUPPLIER", 9], ["CUSTOMER_RECEIVABLE", "CUSTOMER", 7]],
+  );
+  assert.match(setOffEntryLines({ amount: 0 }).error, /no amount/);
+  assert.match(setOffEntryLines({ amount: -5 }).error, /no amount/);
+});
+
+test("half of a set-off is refused by both payment doors, and never lands in the cash drawer", () => {
+  // The supplier-payment builder falls back to CASH_IN_HAND for a mode it does not know, and
+  // SET_OFF is a mode `supplier_payments` really carries -- so the half would have credited the
+  // drawer for money that never left the shop, and the drawer would have read short for ever.
+  const payment = supplierPaymentEntryLines({ amount: "1000.50", paymentMode: "SET_OFF", supplierId: 9 });
+  assert.equal(payment.lines, undefined);
+  assert.equal(payment.error, SET_OFF_HALF_REFUSAL);
+  const receipt = customerReceiptEntryLines({ amount: "1000.50", paymentMode: "SET_OFF", customerId: 7 });
+  assert.equal(receipt.lines, undefined);
+  assert.equal(receipt.error, SET_OFF_HALF_REFUSAL);
+  // Lower case and padding are the same mode.
+  assert.equal(supplierPaymentEntryLines({ amount: 10, paymentMode: " set_off " }).error, SET_OFF_HALF_REFUSAL);
+  // And a mode it genuinely does not know still goes to the drawer, as before.
+  assert.deepEqual(
+    byAccount(supplierPaymentEntryLines({ amount: "100.00", paymentMode: "BARTER" }).lines),
+    { SUPPLIER_PAYABLE: 10000, CASH_IN_HAND: -10000 },
+  );
+});
+
+test("a set-off posts once per set_off_ref, and cancelling it reverses that one voucher", async () => {
+  await withLedger(async (db) => {
+    await enablePosting(db);
+    const setOffRef = "SETOFF-3-9f1c2d7e";
+    const context = { companyId: COMPANY, branchId: 1, transactionDate: DAY, createdBy: 1 };
+    const posted = await inTransaction(db, () =>
+      postSetOffEntry(db, { setOffRef, amount: "1000.50", customerId: 7, supplierId: 9, context })
+    );
+    assert.equal(posted.error, undefined);
+    assert.equal(posted.posted, true);
+
+    const entries = await db.query(
+      "SELECT voucher_type, source_module, source_ref, source_event, status, total_debit_paise FROM journal_entries ORDER BY id"
+    );
+    assert.equal(entries.rows.length, 1);
+    assert.equal(entries.rows[0].voucher_type, "SET_OFF");
+    assert.equal(entries.rows[0].source_module, "party_set_offs");
+    assert.equal(entries.rows[0].source_ref, setOffRef);
+    assert.equal(Number(entries.rows[0].total_debit_paise), 100050);
+
+    // The same set-off again is a replay, not a second settlement.
+    const again = await inTransaction(db, () =>
+      postSetOffEntry(db, { setOffRef, amount: "1000.50", customerId: 7, supplierId: 9, context })
+    );
+    assert.equal(again.error, undefined);
+    assert.equal((await db.query("SELECT COUNT(*)::int AS n FROM journal_entries")).rows[0].n, 1);
+
+    const reversed = await inTransaction(db, () =>
+      reverseSetOffEntry(db, { setOffRef, reason: "Set-off cancelled: entered twice", context })
+    );
+    assert.equal(reversed.error, undefined);
+    assert.equal(reversed.posted, true);
+
+    const after = await db.query("SELECT status FROM journal_entries ORDER BY id");
+    assert.deepEqual(after.rows.map((row) => row.status), ["REVERSED", "POSTED"]);
+    // The pair nets to nothing: neither account is left moved.
+    const net = await db.query(
+      `SELECT a.system_key, SUM(l.debit_paise - l.credit_paise)::bigint AS net
+       FROM journal_entry_lines l
+       JOIN ledger_accounts a ON a.id = l.ledger_account_id
+       GROUP BY a.system_key`
+    );
+    for (const row of net.rows) assert.equal(Number(row.net), 0, `${row.system_key} is left moved`);
+  });
+});
+
+test("a set-off with no amount the ledger can place refuses the document", async () => {
+  await withLedger(async (db) => {
+    await enablePosting(db);
+    const result = await inTransaction(db, () =>
+      postSetOffEntry(db, {
+        setOffRef: "SETOFF-4-0000",
+        amount: 0,
+        customerId: 7,
+        supplierId: 9,
+        context: { companyId: COMPANY, branchId: 1, transactionDate: DAY, createdBy: 1 },
+      })
+    );
+    assert.equal(result.code, LEDGER_POSTING_FAILED);
+    assert.match(result.error, /no amount/);
+    assert.equal((await db.query("SELECT COUNT(*)::int AS n FROM journal_entries")).rows[0].n, 0);
+  });
 });

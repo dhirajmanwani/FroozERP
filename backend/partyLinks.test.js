@@ -163,6 +163,13 @@ test("a set-off locks the link and both accounts, then re-reads both balances on
   assert.ok(lockSupplier < readCustomer && lockSupplier < readSupplier, "balances are read after the locks");
   assert.ok(readCustomer < decide && readSupplier < decide && decide < insertReceipt, "the amount is checked against the fresh balances");
   assert.ok(insertReceipt < commit && insertPayment < commit);
+  // The books, inside the same transaction and before the commit. A set-off used to reach the
+  // operational tables and no ledger at all -- the only money document of this shop that did.
+  const post = at(/postSetOffEntry\(client, \{/);
+  assert.ok(insertPayment < post && post < commit, "the set-off posts after both halves and before the commit");
+  assert.match(settle, /setOffRef,/, "the voucher is keyed by the ref the two halves share");
+  assert.match(settle, /if \(setOffPosting\.error\) return rejectLedgerPosting\(client, res, setOffPosting\);/,
+    "a refused posting takes the whole set-off down, like every other money document");
   assert.match(settle, /VALUES \(\$1, \$2, \$3, 'SET_OFF'/, "the receipt is a set-off");
   assert.match(settle, /VALUES \(\$1, \$2, \$3, 0, 'SET_OFF'/, "the supplier payment is a set-off with no rebate");
   // The balance readers really do run on the client they are handed.
@@ -191,8 +198,10 @@ test("a set-off is in no cash, bank or payment-mode figure", () => {
   assert.doesNotMatch(bankModes[1], /SET_OFF/);
   assert.match(code, /if \(mode === "CASH" \|\| mode === "CASH_REFUND"\) return "CASH";/);
 
-  // The Dashboard's "paid to suppliers today".
-  assert.match(code, /SUM\(payment_amount\) FROM supplier_payments WHERE branch_id = \$1 AND payment_date = CURRENT_DATE AND cancelled = FALSE AND payment_mode IS DISTINCT FROM 'SET_OFF'/);
+  // The Dashboard's "paid to suppliers today". `$2::date` is the shop's day, handed in as a
+  // parameter: `CURRENT_DATE` on a hosted Postgres is the UTC date, so until 05:30 IST this tile
+  // answered for yesterday.
+  assert.match(code, /SUM\(payment_amount\) FROM supplier_payments WHERE branch_id = \$1 AND payment_date = \$2::date AND cancelled = FALSE AND payment_mode IS DISTINCT FROM 'SET_OFF'/);
 
   // Every statement that adds payments up by mode, in the server and in FROST: either it leaves
   // the set-off out, or it only counts named money modes (CASH, UPI, ...), which never include it.
@@ -533,4 +542,18 @@ test("only the Owner or an Admin links, unlinks or settles", async () => {
     const written = await db.query("SELECT (SELECT COUNT(*) FROM customer_payments)::INT AS receipts, (SELECT COUNT(*) FROM party_links WHERE unlinked_at IS NULL)::INT AS links");
     assert.deepEqual(written.rows[0], { receipts: 1, links: 1 }, "nothing was written");
   }, { role: "Cashier" });
+});
+
+test("cancelling a set-off reverses the one voucher, never the two halves", () => {
+  // Reversing the halves through the receipt and supplier-payment doors posted nothing at all
+  // (SET_OFF is refused there), so a cancelled set-off used to leave its entry standing.
+  const helper = code.slice(code.indexOf("const reverseSetOffPairEntries"));
+  const body = helper.slice(0, helper.indexOf("\n};"));
+  assert.match(body, /reverseSetOffEntry\(client, \{/);
+  assert.doesNotMatch(body, /reverseSupplierPaymentEntry/, "a half is not the document");
+  assert.doesNotMatch(body, /reverseCustomerReceiptEntry/, "a half is not the document");
+  assert.match(body, /set_off_ref/, "it is keyed by the ref the two halves share");
+  // Every cancel path goes through it -- there are three, and one used to inline the loops.
+  const callers = code.match(/reverseSetOffPairEntries\(client, \{/g) || [];
+  assert.equal(callers.length, 3, `expected the three cancel paths, saw ${callers.length}`);
 });
