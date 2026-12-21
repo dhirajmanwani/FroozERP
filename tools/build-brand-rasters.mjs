@@ -84,7 +84,9 @@ function svgDataUri(file) {
   const viewBox = svg.match(/viewBox="([^"]+)"/);
   if (!viewBox) throw new Error(`${file} has no viewBox`);
   const [, , width, height] = viewBox[1].split(/\s+/).map(Number);
-  const sized = svg.replace(/<svg\b/, `<svg width="${width}" height="${height}"`);
+  // The generated art has carried its own width/height since the html2canvas fix; older copies
+  // may not. Adding a second pair would make the file unparseable, so size it only if it is bare.
+  const sized = /<svg\b[^>]*\bwidth="/.test(svg) ? svg : svg.replace(/<svg\b/, `<svg width="${width}" height="${height}"`);
   return { uri: `data:image/svg+xml;base64,${Buffer.from(sized).toString("base64")}`, ratio: height / width };
 }
 

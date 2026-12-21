@@ -10,6 +10,7 @@ import {
   counterQuantity,
   counterQuantityWithUnit,
   invoiceCloseLabel,
+  lotAgeNote,
   lotShortMessage,
   orderSavedText,
   ordersNeedCheckingText,
@@ -17,6 +18,7 @@ import {
   posTileStockLine,
   returnInvoiceOptionLabel,
   returnItemsText,
+  sellFirstMark,
   shouldShowLotFilters,
 } from "./counterScreens.js";
 
@@ -193,4 +195,25 @@ test("FROST never covers a figure on the counter screens", () => {
   assert.match(app, /<div className="content-area" data-view=\{activeView\}>/);
   assert.match(appCss, /\.content-area:is\(\[data-view="dashboard"\], \[data-view="returns"\], \[data-view="orders"\], \[data-view="discounts"\]\) \{\s*padding-right:/);
   assert.match(appCss, /\.checkout-card \{[^}]*max-height: calc\(100vh - 18px - 106px - var\(--topbar-height, 0px\)\);/);
+});
+
+// 21 Dec 2026: "konsa lot kab liya hua he, clarity nhi he". A date alone is not an age, and an age
+// is what a cashier picks a crate by.
+test("a lot's age is said in days, and an undated lot is not called fresh", () => {
+  assert.equal(lotAgeNote("2026-12-21", "2026-12-21"), "came in today");
+  assert.equal(lotAgeNote("2026-12-20", "2026-12-21"), "1 day old");
+  assert.equal(lotAgeNote("2026-12-14", "2026-12-21"), "7 days old");
+  assert.equal(lotAgeNote("2026-12-14T06:30:00Z", "2026-12-21"), "7 days old");
+  assert.equal(lotAgeNote("2026-12-22", "2026-12-21"), "dated ahead");
+  // No date at all: nothing is said. "came in today" here would send the wrong crate out.
+  assert.equal(lotAgeNote("", "2026-12-21"), "");
+  assert.equal(lotAgeNote(null, "2026-12-21"), "");
+  assert.equal(lotAgeNote("not a date", "2026-12-21"), "");
+});
+
+test("only the oldest lot is marked to sell first, and never on a list of one", () => {
+  assert.equal(sellFirstMark({ index: 0, total: 3 }), "Sell this first");
+  assert.equal(sellFirstMark({ index: 1, total: 3 }), "");
+  assert.equal(sellFirstMark({ index: 0, total: 1 }), "");
+  assert.equal(sellFirstMark(), "");
 });

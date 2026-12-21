@@ -5169,19 +5169,27 @@ tbody tr:has(> .empty-cell):hover {
   background: #fff;
   box-shadow: none;
   /* A bill is rasterised by html2canvas before it is printed, saved as a PDF or handed to
-     WhatsApp, and html2canvas does not implement `object-fit`: it stretches every image to fill
-     its box. On screen the mark sat in a 1.6:1 box and `contain` kept its true 1.91:1 shape, so
-     the squash showed only on the sent bill - the "pep" letters came out fat and the leaf moved.
-     So the invoice's box is sized by height alone and takes its width from the picture itself:
-     box and picture then have the same shape, and the stretch has nothing left to stretch. This
-     also covers an owner's own logo, which is not square and was squashed into the square box the
-     same way. Do not put an `aspect-ratio` back on this box. */
+     WhatsApp, and that rasteriser does no layout: it reads each element's style and paints it. So
+     `object-fit`, `width: auto` and a percentage height are all things it cannot resolve, and on
+     the sent bill the mark came out first squashed (stretched to fill a 1.6:1 box) and then, once
+     the box was sized by height alone, several times too big and clipped. The box is therefore
+     given a width in whole pixels by `local/rasterLogoSize.js` as soon as the picture loads --
+     worked out from the picture's own proportions, so it is the width the browser would have
+     chosen and the screen does not move -- and the picture simply fills it. Do not put an
+     `aspect-ratio` back on this box, and do not give the picture `auto` or a percentage of
+     anything but this box. */
   width: auto;
   aspect-ratio: auto;
 }
 
+.brand-lockup-invoice .brand-monogram.brand-monogram-wide {
+  /* `.brand-monogram.brand-monogram-wide` further down scores the same as the rule above and wins
+     on order, so the screen's 1.6:1 shape has to be turned off by a rule that outscores it. */
+  aspect-ratio: auto;
+}
+
 .brand-lockup-invoice .brand-monogram img {
-  width: auto;
+  width: 100%;
   height: 100%;
 }
 
@@ -15385,4 +15393,18 @@ td.wrap-cell {
 .stock-flow-title {
   margin: 0;
   font-size: 16px;
+}
+
+/* A lot's own entries, under Stock Lot Detail. A cancelled bill, return or waste entry stays on
+   the list -- the stock did go out and come back -- so it is shown struck through rather than
+   dropped, which is how the quantities above it still add up. */
+.lot-history-heading {
+  display: block;
+  margin-top: 18px;
+}
+
+.lot-history-heading + .table-wrap tr.row-cancelled td,
+tr.row-cancelled td {
+  text-decoration: line-through;
+  color: var(--ink-muted);
 }

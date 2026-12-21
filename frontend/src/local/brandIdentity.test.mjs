@@ -188,22 +188,42 @@ test("the App's pre-load defaults carry THE PEP identity, not the old seeded wor
 });
 
 // A bill leaves the counter as a raster: html2canvas draws the invoice DOM and jsPDF embeds the
-// bitmap, which is what print, Save as PDF and Send on WhatsApp all go through. html2canvas does
-// not implement `object-fit`, so it stretches every image to fill its box. The screen hid this,
-// because there `contain` kept the mark's shape inside the 1.6:1 box; only the sent bill showed
-// the squashed "pep". The box is therefore sized by height alone on an invoice, and takes its
-// width from the picture, so box and picture have the same shape and the stretch is a no-op.
-test("the invoice's logo box takes its width from the picture, so a raster cannot squash it", async () => {
+// bitmap, which is what print, Save as PDF and Send on WhatsApp all go through. That rasteriser
+// does no layout -- it reads each element's style and paints it -- so `object-fit`, `width: auto`
+// against an intrinsic ratio and a percentage height resolved from a content-sized parent are all
+// beyond it. It squashed the mark while the box was a fixed 1.6:1, and then, once the box was
+// sized by height alone, painted it at the picture's own size: several times too big and clipped.
+// The box is therefore given a width in whole pixels by `local/rasterLogoSize.js` and the picture
+// simply fills it. Both halves are pinned here, because either alone brings the bug back.
+test("the invoice's logo box is sized in pixels and the picture fills it", async () => {
   const { readFileSync } = await import("node:fs");
   const css = readFileSync(new URL("../App.css", import.meta.url), "utf8");
   const box = css.match(/\.brand-lockup-invoice \.brand-monogram \{([^}]*)\}/);
   assert.ok(box, "the invoice sizes the logo box in its own rule");
-  assert.match(box[1], /width:\s*auto/, "the box's width follows the picture");
-  assert.match(box[1], /aspect-ratio:\s*auto/, "and no fixed shape is imposed on it");
+  assert.match(box[1], /aspect-ratio:\s*auto/, "no fixed shape is imposed on it");
   const picture = css.match(/\.brand-lockup-invoice \.brand-monogram img \{([^}]*)\}/);
   assert.ok(picture, "the invoice sizes the picture itself");
-  assert.match(picture[1], /width:\s*auto/);
+  assert.match(picture[1], /width:\s*100%/, "the picture fills the box the pixels gave it");
   assert.match(picture[1], /height:\s*100%/);
-  // The screen keeps its fixed box; only the invoice is exempt.
+  // The screen keeps its fixed box; only the invoice is exempt...
   assert.match(css, /\.brand-monogram\.brand-monogram-wide \{\s*aspect-ratio: 1\.6 \/ 1;/);
+  // ...and the exemption has to outscore it. `.brand-monogram.brand-monogram-wide` scores the
+  // same as `.brand-lockup-invoice .brand-monogram` and comes later in the file, so without this
+  // two-class rule the invoice box kept the screen's 1.6:1 shape and the fix did nothing.
+  assert.match(
+    css,
+    /\.brand-lockup-invoice \.brand-monogram\.brand-monogram-wide \{[^}]*aspect-ratio:\s*auto/,
+    "the invoice's exemption outscores the screen's wide box",
+  );
+});
+
+// The pixels only exist because the picture's own proportions are known, and a picture with no
+// width or height on it has none that the rasteriser can read.
+test("the bill's logo is sized from the picture, and React asks for that as soon as it loads", async () => {
+  const { readFileSync } = await import("node:fs");
+  const source = readFileSync(new URL("../App.jsx", import.meta.url), "utf8");
+  assert.match(source, /rasterLogoWidth\(\{/, "the width comes from local/rasterLogoSize.js");
+  assert.match(source, /naturalWidth: picture\?\.naturalWidth/, "and from the picture's own size");
+  assert.match(source, /picture\.addEventListener\("load", sizeInvoiceLogoBox\)/, "measured once it has loaded");
+  assert.match(source, /if \(picture\.complete\) sizeInvoiceLogoBox\(\)/, "and straight away when it already has");
 });
