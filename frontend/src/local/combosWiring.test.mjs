@@ -41,7 +41,9 @@ test("a combo bill is refused for edit before the form opens and again at save",
   assert.equal((load.match(/if \(saleHasCombos\([^)]*\)\) \{\s*setSaleEditError\(COMBO_EDIT_REFUSAL\);/g) || []).length, 2);
   const save = slice("const saveChange = async () => {", "const composed = composeSaleChangeReason(");
   assert.match(save, /if \(saleHasCombos\(invoice\)\) \{\s*setChangeError\(COMBO_EDIT_REFUSAL\);\s*return;/);
-  assert.match(app, /canEdit=\{canEditSales && selectedInvoice\.sale_status !== "CANCELLED" && !saleHasCombos\(selectedInvoice\)\}/);
+  // Also withheld on a bill read from this computer because the server could not be reached
+  // (21 Dec 2026, local/offlineBillAccess.js): offline is view and print only.
+  assert.match(app, /canEdit=\{canEditSales && selectedInvoice\.sale_status !== "CANCELLED" && !saleHasCombos\(selectedInvoice\) && !selectedInvoiceLocalNote\}/);
   assert.match(app, /\{!canEdit && editRefusal && <span className="form-note invoice-edit-refusal" role="note">\{editRefusal\}<\/span>\}/);
 });
 

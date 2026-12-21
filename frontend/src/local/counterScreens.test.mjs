@@ -10,7 +10,10 @@ import {
   counterQuantity,
   counterQuantityWithUnit,
   invoiceCloseLabel,
+  LOT_AGE_TONE,
   lotAgeNote,
+  lotArrivalChip,
+  lotAgeTone,
   lotShortMessage,
   orderSavedText,
   ordersNeedCheckingText,
@@ -216,4 +219,43 @@ test("only the oldest lot is marked to sell first, and never on a list of one", 
   assert.equal(sellFirstMark({ index: 1, total: 3 }), "");
   assert.equal(sellFirstMark({ index: 0, total: 1 }), "");
   assert.equal(sellFirstMark(), "");
+});
+
+test("a lot's date is coloured by its age, and an undated lot is never coloured fresh", () => {
+  const today = "2026-12-21";
+  assert.equal(lotAgeTone("2026-12-21", today), LOT_AGE_TONE.FRESH);
+  assert.equal(lotAgeTone("2026-12-19", today), LOT_AGE_TONE.FRESH, "two days is still fresh");
+  assert.equal(lotAgeTone("2026-12-18", today), LOT_AGE_TONE.AGEING);
+  assert.equal(lotAgeTone("2026-12-15", today), LOT_AGE_TONE.AGEING, "six days");
+  assert.equal(lotAgeTone("2026-12-14", today), LOT_AGE_TONE.OLD, "a week");
+  assert.equal(lotAgeTone("", today), LOT_AGE_TONE.UNKNOWN);
+  assert.equal(lotAgeTone("2026-12-25", today), LOT_AGE_TONE.UNKNOWN, "dated ahead is not fresh");
+});
+
+test("the date chip carries the date, the age, the tone and a hover that says both", () => {
+  const chip = lotArrivalChip("2026-12-18", "2026-12-21", { formatDate: () => "18 Dec 2026" });
+  assert.equal(chip.dated, true);
+  assert.equal(chip.label, "18 Dec 2026");
+  assert.equal(chip.age, "3 days old");
+  assert.equal(chip.tone, LOT_AGE_TONE.AGEING);
+  assert.equal(chip.title, "Came in 18 Dec 2026 · 3 days old");
+});
+
+test("a lot with no date says so on the chip instead of going blank", () => {
+  const chip = lotArrivalChip("", "2026-12-21");
+  assert.equal(chip.dated, false);
+  assert.equal(chip.label, "Date not known");
+  assert.equal(chip.age, "");
+  assert.equal(chip.tone, LOT_AGE_TONE.UNKNOWN);
+  assert.match(chip.title, /no arrival date/);
+});
+
+test("POS and Stock Inventory both show the highlighted date chip and agree on the old crate", () => {
+  const source = readFileSync(new URL("../App.jsx", import.meta.url), "utf8");
+  const chips = source.match(/lot-date-chip lot-date-\$\{/g) || [];
+  // The cart line, the POS lot picker, both Stock Inventory lot tables, and the lot detail panel.
+  assert.ok(chips.length >= 5, `the date chip is drawn in every lot view, found ${chips.length}`);
+  assert.match(source, /cartLotArrivalChip\(/, "the cart line's lot carries it");
+  assert.match(source, /sellFirstLotIds\(lots/, "Stock Inventory works out the lot to sell first");
+  assert.match(source, /sellFirstIds\.has\(canonicalInventoryId\(lot\.id\)\)/, "and marks that row");
 });

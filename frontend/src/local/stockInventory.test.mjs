@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import test from "node:test";
-import { withProductUnits } from "./stockInventory.js";
+import { sellFirstLotIds, withProductUnits } from "./stockInventory.js";
 import {
   InventoryResponseContractError,
   STOCK_FILTER_DEFAULTS,
@@ -400,4 +400,26 @@ test("App.css: the stock filter panel's own rules do not fight each other", asyn
   for (const dead of ["padding:", "border-radius:", "background:", "backdrop-filter:", "align-items:"]) {
     assert.ok(!stickyBlock.includes(dead), `.sticky-report-filters should not set ${dead}`);
   }
+});
+
+test("Stock Inventory marks the oldest lot with stock of each product, and nothing else", () => {
+  const lots = [
+    { id: "1", product_id: "p1", purchase_date: "2026-12-18", remaining_qty: 5 },
+    { id: "2", product_id: "p1", purchase_date: "2026-12-14", remaining_qty: 3 },
+    { id: "3", product_id: "p1", purchase_date: "2026-12-10", remaining_qty: 0 },
+    { id: "4", product_id: "p2", purchase_date: "2026-12-01", remaining_qty: 9 },
+    { id: "5", product_id: "p3", purchase_date: "", remaining_qty: 4 },
+    { id: "6", product_id: "p3", purchase_date: "2026-12-20", remaining_qty: 4 },
+  ];
+  const ids = sellFirstLotIds(lots, { balanceOf: (lot) => lot.remaining_qty, dateOf: (lot) => lot.purchase_date });
+  assert.deepEqual([...ids].sort(), ["2"]);
+});
+
+test("an undated lot is never the one to sell first", () => {
+  const lots = [
+    { id: "a", product_id: "p1", purchase_date: "", remaining_qty: 5 },
+    { id: "b", product_id: "p1", purchase_date: "", remaining_qty: 5 },
+  ];
+  assert.equal(sellFirstLotIds(lots, { balanceOf: (lot) => lot.remaining_qty, dateOf: (lot) => lot.purchase_date }).size, 0);
+  assert.equal(sellFirstLotIds([]).size, 0);
 });

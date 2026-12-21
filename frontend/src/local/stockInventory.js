@@ -471,3 +471,42 @@ export const lotQuantityBillNote = (lot) => {
 export const CORRECT_COUNT_NOTE =
   "For stock the shop typed in itself. A lot that came in on a bill is corrected on the bill, or"
   + " written off as waste.";
+
+/**
+ * The lots that should leave the shelf first, by their id.
+ *
+ * 21 Dec 2026, Dhiraj: "stock inventory k andr aur proper tarike se fix kro". The POS picker got
+ * the "Sell this first" mark and the arrival dates; Stock Inventory shows the same lots and said
+ * nothing, so the two screens disagreed about which crate is the old one.
+ *
+ * One lot per product: the earliest arrival among the lots of that product that still have stock.
+ * A product with one such lot gets no mark -- there is nothing to choose between. A lot with no
+ * date cannot win: unknown age must never be presented as the oldest, which would send the wrong
+ * crate out, and it cannot be ranked against dates either.
+ *
+ * `balanceOf` and `dateOf` are passed in because the balance and the arrival date are each read
+ * from several aliases on a lot, and that mapping lives with the screen.
+ */
+export const sellFirstLotIds = (lots = [], { balanceOf = (lot) => Number(lot?.remaining_qty || 0), dateOf = (lot) => String(lot?.purchase_date || "") } = {}) => {
+  const byProduct = new Map();
+  for (const lot of Array.isArray(lots) ? lots : []) {
+    if (!lot) continue;
+    if (!(Number(balanceOf(lot)) > 0)) continue;
+    const date = String(dateOf(lot) || "").slice(0, 10);
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) continue;
+    const key = canonicalInventoryId(lot.product_id ?? lot.productId ?? lot.product_name);
+    if (!key) continue;
+    const seen = byProduct.get(key) || { count: 0, oldest: null, oldestDate: "" };
+    seen.count += 1;
+    if (!seen.oldest || date < seen.oldestDate) {
+      seen.oldest = canonicalInventoryId(lot.id);
+      seen.oldestDate = date;
+    }
+    byProduct.set(key, seen);
+  }
+  const ids = new Set();
+  for (const seen of byProduct.values()) {
+    if (seen.count > 1 && seen.oldest) ids.add(seen.oldest);
+  }
+  return ids;
+};
