@@ -142,9 +142,37 @@ ${inner}
 `;
 }
 
+/**
+ * An intrinsic size on the root `<svg>`, taken from its own viewBox.
+ *
+ * A bill, and every report PDF, leaves the counter as a raster: html2canvas draws the DOM and
+ * jsPDF embeds the bitmap. html2canvas does not lay the page out again -- it reads each image and
+ * paints it -- and for an `<svg>` carrying a viewBox and nothing else it paints at the viewBox's
+ * own units, which for the mark is 2504x1313. On screen the browser scales that into the logo's
+ * box; on the sent bill it came out several times too big and clipped to the box, which is the
+ * "logo thepep ka proper nhi aa rha" of 18 and 21 Dec 2026. Measured with the shipped art and the
+ * real CSS in headless Chromium, capturing the same element twice (Playwright's own screenshot and
+ * `html2canvas(...).toDataURL()`): with `width`/`height` on the root the two agree, without them
+ * they do not. `tools/build-brand-rasters.mjs` has had to add the same attributes before handing a
+ * file to a canvas since the rebrand -- that was the hint, and the fix belongs in the art.
+ *
+ * The attributes do not change how the SVG scales anywhere: with a viewBox the ratio still rules
+ * and CSS still sizes the box.
+ */
+function sized(svg) {
+  const root = svg.match(/<svg\b[^>]*>/);
+  if (!root) throw new Error("generated svg has no root element");
+  if (/\bwidth="/.test(root[0])) return svg;
+  const viewBox = root[0].match(/viewBox="([^"]+)"/);
+  if (!viewBox) throw new Error("generated svg root has no viewBox to size it by");
+  const [, , width, height] = viewBox[1].trim().split(/\s+/);
+  if (!width || !height) throw new Error(`generated svg has an unreadable viewBox: ${viewBox[1]}`);
+  return svg.replace(/<svg\b/, `<svg width="${width}" height="${height}"`);
+}
+
 const written = [];
 function write(path, body) {
-  writeFileSync(path, body);
+  writeFileSync(path, sized(body));
   written.push(path.slice(repoRoot.length + 1));
 }
 

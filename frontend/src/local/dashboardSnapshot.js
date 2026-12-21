@@ -1,4 +1,4 @@
-import { isProvisionalLot, provisionalStockNote, summariseLotCostStatus } from "./provisionalLotCost.js";
+import { LOT_COST_STATUS, isProvisionalLot, lotCostStatus, provisionalStockNote, summariseLotCostStatus } from "./provisionalLotCost.js";
 import { canonicalInventoryId } from "./stockInventory.js";
 
 const numberValue = (value) => Number(value || 0);
@@ -68,10 +68,51 @@ export const LOCAL_UNCOMPUTED_METRICS = Object.freeze([
   "todaySupplierPayments",
 ]);
 
-const profitNoteFor = ({ units, lines }) => {
+const profitNoteFor = ({ units, lines, bills = 0 }) => {
   if (!lines) return "";
   return `${units.toFixed(3)} units on ${lines} sale line${lines === 1 ? "" : "s"} came from stock with no `
-    + "known cost (awaiting a supplier bill, or a lot this device does not hold) and are not included in this profit.";
+    + "known cost (awaiting a supplier bill, or a lot this device does not hold), so "
+    + `${bills} bill${bills === 1 ? "" : "s"} ${bills === 1 ? "is" : "are"} left out of this profit entirely.`;
+};
+
+/**
+ * One bill's profit, by the same rule the cloud uses when it prices the bill
+ * (`buildSalePayload`: `profit = netBeforeCharges - totalCost`).
+ *
+ * Two things matter here, and both were wrong before.
+ *
+ * **The money is the bill's, not the lines'.** Adding the lines up gives the total before the bill
+ * discount and before Mandi Tax, while Today's Sales is the bill's net. A bill carrying a discount
+ * therefore showed a profit larger than the cloud's figure for the same bill, and on a day whose
+ * fruit had little or no recorded cost that pushed the Dashboard's profit above its own sales --
+ * "total profit, total sales se zyada kese ho skta he" (21 Dec 2026). A crate or delivery charge
+ * is money kept but not margin, so it comes off, exactly as the cloud takes it off.
+ *
+ * **A bill is priced or it is not.** Leaving out only the lines whose cost is unknown kept their
+ * revenue out too but kept the bill's discount and tax in, which is not a figure for anything. A
+ * bill with one unpriced line is reported as unpriced, counted in the note, and left out whole.
+ *
+ * @returns {{known: boolean, profit: number, unpricedUnits: number, unpricedLines: number}}
+ */
+export const billProfit = (sale = {}, lotCosts = new Map()) => {
+  const items = Array.isArray(sale.items) ? sale.items : [];
+  let cost = 0;
+  let unpricedUnits = 0;
+  let unpricedLines = 0;
+  for (const item of items) {
+    const quantity = numberValue(item.quantity);
+    const lotCost = lotCosts.get(canonicalInventoryId(item.lot_id || item.inventory_batch_id));
+    if (!lotCost || !lotCost.known) {
+      unpricedUnits += quantity;
+      unpricedLines += 1;
+      continue;
+    }
+    cost += lotCost.cost * quantity;
+  }
+  if (unpricedLines) return { known: false, profit: 0, unpricedUnits, unpricedLines };
+  const net = numberValue(sale.total_amount ?? sale.net_total ?? sale.amount);
+  const charges = numberValue(sale.other_charges_amount ?? sale.other_charges ?? 0);
+  return { known: true, profit: net - charges - cost, unpricedUnits: 0, unpricedLines: 0 };
 };
 
 /**
@@ -134,10 +175,14 @@ export function buildLocalDashboardSnapshot({
   // Every lot's cost, cancelled ones included: a sale made before a cancellation still had a cost.
   const lotCosts = new Map();
   for (const lot of Array.isArray(inventoryLots) ? inventoryLots : []) {
-    lotCosts.set(canonicalInventoryId(lot.id), {
-      cost: numberValue(lot.effective_cost_per_unit ?? lot.purchase_rate ?? lot.cost_rate),
-      provisional: isProvisionalLot(lot),
-    });
+    const cost = numberValue(lot.effective_cost_per_unit ?? lot.purchase_rate ?? lot.cost_rate);
+    // "This lot cost nothing" and "we have not been told what it cost" are different answers, and
+    // a zero is only the first of them when the supplier's bill is in and says so
+    // (`lotCostStatus`). A lot this device was never told about (status UNKNOWN, every lot cached
+    // before migration 019) carrying a bare 0 is the second, and counting it as free books the
+    // whole line as margin -- which is how a day's profit came out larger than the day's sales.
+    const known = !isProvisionalLot(lot) && (cost > 0 || lotCostStatus(lot) === LOT_COST_STATUS.FINAL);
+    lotCosts.set(canonicalInventoryId(lot.id), { cost, known });
   }
   let stockValue = 0;
   // Stock awaiting a supplier bill has no real cost yet, and multiplying its placeholder zero into
@@ -165,23 +210,20 @@ export function buildLocalDashboardSnapshot({
     });
   }
 
-  // Profit of one sale from the lines whose cost is known; see the function comment.
-  const unpricedToday = { units: 0, lines: 0 };
-  const unpricedRange = { units: 0, lines: 0 };
+  // Profit of one bill, by the cloud's own rule; see `billProfit` and the function comment.
+  const unpricedToday = { units: 0, lines: 0, bills: 0 };
+  const unpricedRange = { units: 0, lines: 0, bills: 0 };
   const saleProfit = (sale, unpriced) => {
     const stated = numberValue(sale.profit);
     if (stated || !Array.isArray(sale.items)) return stated;
-    return sale.items.reduce((sum, item) => {
-      const quantity = numberValue(item.quantity);
-      const revenue = numberValue(item.net_amount ?? item.amount ?? (numberValue(item.rate ?? item.selling_rate) * quantity));
-      const lotCost = lotCosts.get(canonicalInventoryId(item.lot_id || item.inventory_batch_id));
-      if (!lotCost || lotCost.provisional) {
-        unpriced.units += quantity;
-        unpriced.lines += 1;
-        return sum;
-      }
-      return sum + revenue - (lotCost.cost * quantity);
-    }, 0);
+    const priced = billProfit(sale, lotCosts);
+    if (!priced.known) {
+      unpriced.units += priced.unpricedUnits;
+      unpriced.lines += priced.unpricedLines;
+      unpriced.bills += 1;
+      return 0;
+    }
+    return priced.profit;
   };
 
   const daily = new Map();

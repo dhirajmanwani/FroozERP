@@ -129,7 +129,7 @@ import { WHATSAPP_OPENED, WHATSAPP_ROUTE, chooseWhatsappRoute, describeChatHando
 import { SALE_EDIT_CATALOG_SOURCE, buildSaleEditCatalog, failedSaleEditCatalog, saleEditLotChoices, saleEditLotLabel } from "./local/saleEditCatalog";
 import { RETURN_INVOICE_DEFAULT_DAYS, buildSaleReturnDraft, filterReturnInvoices, refundPerUnit, returnInvoiceListParams, saleReturnFingerprint, saleReturnPayload } from "./local/saleReturnDraft";
 import { CHECKOUT_GATE, cartEntryFits, cartLineProblem, chargeRefusalProblem, checkoutDateReasonDialog, checkoutGateDialog, checkoutGateRefusal, describeMandiTaxPanel, describeSavedBillRefreshFailure, editLineAmount, editedBillDateTime, lotLeftAfterCart, lotTapQuantity, resolveDateOverrideReason, resolvePosBillDateTime, saleEditTotals } from "./local/posCheckout";
-import { billDateHint, counterQuantityWithUnit, invoiceCloseLabel, lotShortMessage, orderSavedText, ordersNeedCheckingText, posRateLabel, posTileStockLine, returnInvoiceOptionLabel, returnItemsText, shouldShowLotFilters } from "./local/counterScreens";
+import { billDateHint, counterQuantityWithUnit, invoiceCloseLabel, lotAgeNote, lotShortMessage, orderSavedText, ordersNeedCheckingText, posRateLabel, posTileStockLine, returnInvoiceOptionLabel, returnItemsText, sellFirstMark, shouldShowLotFilters } from "./local/counterScreens";
 import { billStockDateFloorMessage, resolveBillStockDateFloor } from "./local/billStockDateFloor";
 import { ASK_FOR_PRINTER_HINT, ASK_FOR_PRINTER_LABEL, ASK_FOR_PRINTER_STORAGE_KEY, AUTO_PRINT_CLOSE_DELAY_MS, PDF_VIEWER_PRINT_NOTE, pdfViewerPrintNote, printRoute } from "./local/silentPrinting";
 import { offlineWorkMessage, summariseOfflineWork } from "./local/offlineBillLedger";
@@ -269,6 +269,8 @@ import { errorNotice, successNotice, warningNotice } from "./local/feedback";
 import { errorOrDash, formatFileSize, isNegativeFigure, isZeroFigure, reportDraftPending, reportHasContent, reportResultsHeading, scopeChangeDialog, settingsSavedNotice, tidyStoredDecimal } from "./local/backOfficeScreens";
 import { completedBillOwedNote, paidNowDefault, paidNowShortfall, paidNowShortfallQuestion, costPerUnitSummary, distributionLotOptions, distributionStatusClass, formatQuantityWithUnit, isPendingBillCompletion, purchaseEntryHeadings, purchaseSavedMessage, stockLotName, wasteProductOptionLabel } from "./local/stockScreens";
 import { CLOUD_HEALTH_CLIENT_TIMEOUT_MS } from "./local/cloudProbeTimeouts";
+import { rasterLogoWidth } from "./local/rasterLogoSize";
+import { LOT_HISTORY_STATE, lotHistoryPresentation } from "./local/lotHistoryView";
 import { buildReportPdfModel, renderReportPdf, reportPdfHasContent } from "./local/reportPdf";
 import { adminWritePayload } from "./local/adminWritePayload";
 import { checkProductPhoto, imageFromTransfer, indexProductPhotos, photoForProduct, readCachedProductPhotos, shrinkProductPhoto, withProductPhoto, writeCachedProductPhotos } from "./local/productPhotos";
@@ -2255,6 +2257,36 @@ const getServerBrandIdentity = () => DEFAULT_BRAND_IDENTITY;
 function BrandLogo({ compact = false, invoice = false, splash = false, identity: identityOverride = null }) {
   const storedIdentity = useSyncExternalStore(brandIdentityStore.subscribe, brandIdentityStore.getSnapshot, getServerBrandIdentity);
   const identity = identityOverride || storedIdentity;
+  // On an invoice the logo's box is given a width in whole pixels, worked out from the picture's
+  // own proportions, because the bill is rasterised before it is printed or sent and the
+  // rasteriser cannot resolve `auto` or a percentage. The whole reason is in local/rasterLogoSize.js.
+  const monogramRef = useRef(null);
+  const sizeInvoiceLogoBox = useCallback(() => {
+    const box = monogramRef.current;
+    if (!box) return;
+    const picture = box.querySelector("img");
+    const width = rasterLogoWidth({
+      naturalWidth: picture?.naturalWidth,
+      naturalHeight: picture?.naturalHeight,
+      // The height is CSS's (68px on a bill, 44 in a bill head, 30 on a thermal receipt), read
+      // back rather than repeated here, so a change to the stylesheet needs no change here.
+      boxHeight: box.getBoundingClientRect().height,
+    });
+    // No width at all rather than a guessed one: the screen's own CSS is right, and a zero would
+    // take the logo off the bill altogether.
+    if (width === null) return;
+    box.style.width = `${width}px`;
+  }, []);
+  // `load` does not bubble, so the listener goes on the picture itself; one that is already
+  // decoded (a cached mark, a data-URL logo) never fires it and is measured straight away.
+  useEffect(() => {
+    if (!invoice) return undefined;
+    const picture = monogramRef.current?.querySelector("img");
+    if (!picture) return undefined;
+    if (picture.complete) sizeInvoiceLogoBox();
+    picture.addEventListener("load", sizeInvoiceLogoBox);
+    return () => picture.removeEventListener("load", sizeInvoiceLogoBox);
+  }, [invoice, identity.logo, sizeInvoiceLogoBox]);
   const assetBase = import.meta.env.BASE_URL || "/";
   const assetPath = (path) => `${assetBase}${path}`.replace(/([^:]\/)\/+/g, "$1");
   // The mark is the "pép" letters and leaf cropped from THE PEP lockup, about twice as wide as
@@ -2278,7 +2310,12 @@ function BrandLogo({ compact = false, invoice = false, splash = false, identity:
         of the accessibility tree, and a name attached to whichever image happened to be hidden
         would disappear in one theme.
       */}
-      <span aria-label={alt} className={identity.logo ? "brand-monogram" : "brand-monogram brand-monogram-wide"} role="img">
+      <span
+        aria-label={alt}
+        className={identity.logo ? "brand-monogram" : "brand-monogram brand-monogram-wide"}
+        ref={invoice ? monogramRef : undefined}
+        role="img"
+      >
         {identity.logo ? (
           // The owner's own logo: one picture, drawn as it is on every ground.
           <img alt="" aria-hidden="true" className="brand-custom-logo" src={identity.logo} />
@@ -23453,6 +23490,10 @@ export function StockInventoryReport({ auditEndpoint, auditUnavailableMessage = 
   const [auditError, setAuditError] = useState("");
   const [auditFocus, setAuditFocus] = useState(null);
   const [selectedLotDetail, setSelectedLotDetail] = useState(null);
+  // A lot's own entries (21 Dec 2026: "vo kab liya gaya aur kab kab bika"). Asked of the cloud
+  // when the panel opens, because the bills that took from a lot are the cloud's, not this
+  // device's. A failed read says so; it never renders as a lot nothing happened to.
+  const [lotHistory, setLotHistory] = useState({ state: LOT_HISTORY_STATE.IDLE, history: null, error: "" });
   const money = (value) => currency.format(Number(value || 0));
   // Quantities carry three decimals everywhere else in the app; this screen showed "71.5".
   const qty = (value) => Number(value || 0).toLocaleString("en-IN", { minimumFractionDigits: 3, maximumFractionDigits: 3 });
@@ -23757,6 +23798,24 @@ export function StockInventoryReport({ auditEndpoint, auditUnavailableMessage = 
     );
   };
   const openLotDetail = (lot) => setSelectedLotDetail(lot);
+  useEffect(() => {
+    const lotId = selectedLotDetail?.id;
+    if (!lotId) {
+      setLotHistory({ state: LOT_HISTORY_STATE.IDLE, history: null, error: "" });
+      return undefined;
+    }
+    let live = true;
+    setLotHistory({ state: LOT_HISTORY_STATE.LOADING, history: null, error: "" });
+    axios.get(`${API_URL}/reports/lot-history`, { params: { lot_id: lotId } })
+      .then((response) => {
+        if (live) setLotHistory({ state: LOT_HISTORY_STATE.LOADED, history: response.data, error: "" });
+      })
+      .catch((error) => {
+        if (live) setLotHistory({ state: LOT_HISTORY_STATE.FAILED, history: null, error: productSaveErrorMessage(error, "This lot's entries could not be loaded. They are on the cloud, so this needs the internet.") });
+      });
+    return () => { live = false; };
+  }, [selectedLotDetail?.id]);
+  const lotHistoryView = lotHistoryPresentation({ ...lotHistory, formatQuantity: qty });
   const renderLotRows = (rows) => rows.map((lot) => {
     const status = lotStatus(lot);
     return (
@@ -24092,6 +24151,35 @@ export function StockInventoryReport({ auditEndpoint, auditUnavailableMessage = 
                 <tr><td>Opening Date</td><td>{formatDisplayDate(selectedLotDetail.purchase_date || selectedLotDetail.created_at)}</td></tr>
                 <tr><td>Remarks</td><td>{selectedLotDetail.remarks || MISSING_VALUE}</td></tr>
               </DataTable>
+              {/* Where this lot's stock actually went: every bill, return, waste entry and
+                  adjustment that touched it, from the cloud's own trail. */}
+              <span className="eyebrow lot-history-heading">Lot entries</span>
+              {lotHistoryView.message
+                ? <p className={lotHistoryView.state === LOT_HISTORY_STATE.FAILED ? "warning-note" : "cart-empty"} role="status">{lotHistoryView.message}</p>
+                : (
+                  <>
+                    <DataTable headers={markNumericColumns(["Date", "What happened", "Bill / Reference", "Who", "Quantity", "Rate", "Amount"])}>
+                      {lotHistoryView.rows.map((row) => (
+                        <tr className={row.counted ? "" : "row-cancelled"} key={row.key}>
+                          <td>{formatDisplayDate(row.date)}</td>
+                          <td className="primary-cell">{row.label}{row.note ? <small className="cell-note">{row.note}</small> : null}</td>
+                          <td>{row.reference || MISSING_VALUE}</td>
+                          <td>{row.party || row.by || MISSING_VALUE}</td>
+                          <td className={row.direction === "OUT" ? "amount-cell stock-low" : "amount-cell stock-ok"}>
+                            {`${row.direction === "OUT" ? "-" : "+"}${qty(row.quantity)}`}
+                          </td>
+                          <td className="amount-cell">{row.rate === null ? MISSING_VALUE : money(row.rate)}</td>
+                          <td className="amount-cell">{row.amount === null ? MISSING_VALUE : money(row.amount)}</td>
+                        </tr>
+                      ))}
+                    </DataTable>
+                    {lotHistoryView.balance && (
+                      <p className={lotHistoryView.balance.settled ? "form-note" : "warning-note"} role="status">
+                        {lotHistoryView.balance.text}
+                      </p>
+                    )}
+                  </>
+                )}
               <div className="detail-action-bar no-print">
                 {renderLotActions(selectedLotDetail)}
               </div>
@@ -35241,6 +35329,13 @@ function PosBilling({ onOpenOrders = null, productPhotoIndex = null, canManualRa
     [inventory]
   );
 
+  // The lot behind a cart line, for the line's "came in" note. Canonical ids, because a cart line
+  // may carry the cloud's id while the snapshot holds this device's (`stockInventory.js`).
+  const lotsById = useMemo(
+    () => new Map(inventory.map((batch) => [canonicalInventoryId(batch.id), batch])),
+    [inventory]
+  );
+
   const costByProduct = useMemo(
     () => inventory.reduce((costs, batch) => {
       const current = costs.get(batch.product_id);
@@ -36925,6 +37020,15 @@ function PosBilling({ onOpenOrders = null, productPhotoIndex = null, canManualRa
     return `${counterQuantityWithUnit(left, item.unit)} left in this lot`;
   };
 
+  /** "Came in 18 Dec · 3 days old" for a cart line, or "" when the lot's date is not known here. */
+  const cartLotArrivalNote = (item) => {
+    const lot = lotsById.get(canonicalInventoryId(item?.inventory_batch_id));
+    const date = lot ? lotDateKey(lot) : "";
+    if (!date) return "";
+    const age = lotAgeNote(date, billDateKey);
+    return `Came in ${formatDisplayDate(date)}${age ? ` · ${age}` : ""}`;
+  };
+
   const renderCartRow = (item) => {
     if (isComboLine(item)) return renderComboItemRow(item);
     return (
@@ -36940,7 +37044,12 @@ function PosBilling({ onOpenOrders = null, productPhotoIndex = null, canManualRa
             <small className="cell-note">{reservedNote(reservedIndex, item.product_id, cartUnitName(item.unit))}</small>
           )}
         </td>
-        <td><span className="batch-id" title={[item.lot_name, item.lot_size].filter(Boolean).join(" / ") || "Oldest lot first"}>{[item.lot_name, item.lot_size].filter(Boolean).join(" / ") || "Oldest lot first"}</span></td>
+        <td>
+          <span className="batch-id" title={[item.lot_name, item.lot_size].filter(Boolean).join(" / ") || "Oldest lot first"}>{[item.lot_name, item.lot_size].filter(Boolean).join(" / ") || "Oldest lot first"}</span>
+          {/* Which crate this line is taking from, in the one place the cashier is already
+              looking (21 Dec 2026: "koi sa b lot uth jaa rha he"). */}
+          {cartLotArrivalNote(item) && <small className="cell-note">{cartLotArrivalNote(item)}</small>}
+        </td>
         <td>
           <input
             className="table-input"
@@ -37621,29 +37730,39 @@ function PosBilling({ onOpenOrders = null, productPhotoIndex = null, canManualRa
                 <thead>
                   <tr>
                     <th>Lot</th>
+                    <th>Came in</th>
+                    <th>Supplier</th>
                     <th>Size / Grade</th>
                     <th className="amount-cell">In stock</th>
                     <th className="amount-cell">Rate</th>
                     <th>Discount</th>
-                    <th>Date</th>
                     <th><span className="pm-sr-only">Select</span></th>
                   </tr>
                 </thead>
                 <tbody>
-                  {lotSelectorLots.map((lot) => {
+                  {lotSelectorLots.map((lot, lotIndex) => {
                     const rate = lotSaleRateValue(lot, lotSelectorProduct);
                     const activeDiscount = lotDiscountFor(lot.id);
                     const selectable = isSelectableLot(lot);
+                    // The list is already oldest first; this says so in words, because a sort
+                    // order is not a sentence and every row looked alike (21 Dec 2026).
+                    const sellFirst = sellFirstMark({ index: lotIndex, total: lotSelectorLots.length });
+                    const age = lotAgeNote(lotDateKey(lot), billDateKey);
                     return (
                       <tr key={lot.id} className={selectable ? "lot-selector-row" : "lot-selector-row lot-selector-row-disabled"} onDoubleClick={() => selectable && addProduct(lotSelectorProduct, lot)}>
                         <td>
                           <strong title={lotStableName(lot)}>{getCompactLotName(lot)}</strong>
+                          {sellFirst ? <small className="cell-note lot-sell-first">{sellFirst}</small> : null}
                         </td>
+                        <td>
+                          {formatDisplayDate(lotDateKey(lot)) || MISSING_VALUE}
+                          {age ? <small className="cell-note">{age}</small> : null}
+                        </td>
+                        <td>{lot.supplier_name || MISSING_VALUE}</td>
                         <td>{lot.lot_size || lot.size_grade || "Standard"}</td>
                         <td className={lotBalance(lot) <= 5 ? "amount-cell stock-low" : "amount-cell stock-ok"}>{counterQuantityWithUnit(lotBalance(lot), lot.unit || lotSelectorProduct.unit)}</td>
                         <td className="amount-cell">{currency.format(rate)}<small>{`per ${unitDisplayName(lot.unit || lotSelectorProduct.unit).toLowerCase()}`}</small></td>
                         <td>{activeDiscount ? <span className="status-badge status-active">Discounted</span> : <span className="status-badge">None</span>}</td>
-                        <td>{formatDisplayDate(lotDateKey(lot))}</td>
                         <td>
                           <button className="primary-button select-lot-button" disabled={!selectable} onClick={() => addProduct(lotSelectorProduct, lot)}>
                             Select
@@ -37653,7 +37772,7 @@ function PosBilling({ onOpenOrders = null, productPhotoIndex = null, canManualRa
                     );
                   })}
                   {lotSelectorLots.length === 0 && (
-                    <tr><td className="empty-cell" colSpan={7}>No lot matches. Clear the search to see every lot.</td></tr>
+                    <tr><td className="empty-cell" colSpan={8}>No lot matches. Clear the search to see every lot.</td></tr>
                   )}
                 </tbody>
               </table>

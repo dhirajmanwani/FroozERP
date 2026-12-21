@@ -146,6 +146,7 @@ const {
   reverseWasteEntry,
 } = require("./ledgerDocumentPosting");
 const inventoryReconciliation = require("./inventoryReconciliation");
+const lotHistory = require("./lotHistory");
 const ledgerChart = require("./ledgerChart");
 const ledgerStatements = require("./ledgerStatements");
 const purchaseBillJoin = require("./purchaseBillJoin");
@@ -24352,6 +24353,48 @@ app.get("/reports/inventory-reconciliation", async (req, res) => {
   } catch (error) {
     console.error(error);
     return res.status(500).json({ message: "Error Loading Inventory Reconciliation" });
+  }
+});
+
+/**
+ * One lot's whole life: when it came in, and every bill, return, waste entry and adjustment that
+ * touched it since (21 Dec 2026, "vo kab liya gaya aur kab kab bika toh uski entry kaha he").
+ *
+ * Read-only, and gated on the reports permission like every other report: it shows a lot's cost
+ * and the customers who bought from it, which is not a counter screen.
+ */
+app.get("/reports/lot-history", async (req, res) => {
+  try {
+    if (await denyWithoutReportsPermission(req, res)) return;
+    const lotId = parsePositiveInteger(req.query.lot_id ?? req.query.inventory_batch_id);
+    if (!lotId) {
+      return res.status(400).json({ code: "LOT_HISTORY_NO_LOT", message: "Choose a lot to see its history." });
+    }
+    const branchId = req.auth.branchId || null;
+    const companyId = req.auth.companyId || null;
+    const lotResult = await pool.query(lotHistory.lotSql, [lotId, branchId, companyId]);
+    const lot = lotResult.rows[0];
+    if (!lot) {
+      return res.status(404).json({ code: "LOT_HISTORY_NOT_FOUND", message: "That lot is not on this branch's shelf." });
+    }
+    const [sales, returns, waste, adjustments, untrailed] = await Promise.all([
+      pool.query(lotHistory.salesSql, [lotId]),
+      pool.query(lotHistory.returnsSql, [String(lotId)]),
+      pool.query(lotHistory.wasteSql, [String(lotId)]),
+      pool.query(lotHistory.adjustmentsSql, [lotId]),
+      pool.query(lotHistory.untrailedRowsSql, [lot.product_id]),
+    ]);
+    return res.json(lotHistory.buildLotHistory({
+      lot,
+      sales: sales.rows,
+      returns: returns.rows,
+      waste: waste.rows,
+      adjustments: adjustments.rows,
+      untrailed: untrailed.rows[0] || {},
+    }));
+  } catch (error) {
+    console.error(error);
+    return res.status(500).json({ message: "Error Loading Lot History" });
   }
 });
 

@@ -122,3 +122,36 @@ export const billDateHint = ({ canChange = false, edited = false } = {}) => {
   if (edited) return "This bill will carry the date and time above, not now.";
   return "";
 };
+
+/**
+ * How old a lot is, in the words a cashier can act on.
+ *
+ * 21 Dec 2026, Dhiraj: "koi sa b lot uth jaa rha he, smjh nhi aa rha he dang se ki konsa lot kab
+ * liya hua he, clarity nhi he." The lot picker named a lot and gave its date, and a date alone
+ * does not tell anybody which crate is the old one at a glance -- on a fruit counter the age is
+ * the whole decision.
+ *
+ * `""` when the lot carries no date at all: a lot of unknown age must not read as "today", which
+ * is the one answer that would send the wrong crate out.
+ */
+export const lotAgeNote = (date, today = new Date()) => {
+  const key = text(date).slice(0, 10);
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(key)) return "";
+  const todayKey = typeof today === "string" ? text(today).slice(0, 10) : today.toISOString().slice(0, 10);
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(todayKey)) return "";
+  const days = Math.round((Date.parse(`${todayKey}T00:00:00Z`) - Date.parse(`${key}T00:00:00Z`)) / 86400000);
+  if (!Number.isFinite(days)) return "";
+  if (days < 0) return "dated ahead";
+  if (days === 0) return "came in today";
+  if (days === 1) return "1 day old";
+  return `${days} days old`;
+};
+
+/**
+ * The mark on the lot that should leave the shelf first.
+ *
+ * The picker already sorts oldest first, but a sort order is not a sentence, and the top row
+ * looked like every other row. Only the oldest row gets it, and only when there is more than one
+ * lot to choose between -- a mark on a list of one says nothing.
+ */
+export const sellFirstMark = ({ index = 0, total = 0 } = {}) => (index === 0 && total > 1 ? "Sell this first" : "");
