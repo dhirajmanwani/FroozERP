@@ -155,3 +155,55 @@ export const lotAgeNote = (date, today = new Date()) => {
  * lot to choose between -- a mark on a list of one says nothing.
  */
 export const sellFirstMark = ({ index = 0, total = 0 } = {}) => (index === 0 && total > 1 ? "Sell this first" : "");
+
+/** How a lot's age is coloured. */
+export const LOT_AGE_TONE = Object.freeze({
+  UNKNOWN: "unknown",
+  FRESH: "fresh",
+  AGEING: "ageing",
+  OLD: "old",
+});
+
+/**
+ * The tone for a lot's arrival date, so the date itself carries the answer.
+ *
+ * 21 Dec 2026, Dhiraj: "pos bill me lot k andr date highlight kro - aur is tarike se banao ki
+ * clarity ho." A date in small grey type under a lot name is read by nobody at a counter with a
+ * customer waiting. The date is shown as a chip, and the chip's colour is the age: up to two days
+ * fresh, three to six ageing, a week or more old.
+ *
+ * UNKNOWN covers both a lot with no date and one dated ahead -- neither may be coloured as fresh,
+ * because that is the reading that sends the wrong crate out.
+ */
+export const lotAgeTone = (date, today = new Date()) => {
+  const key = text(date).slice(0, 10);
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(key)) return LOT_AGE_TONE.UNKNOWN;
+  const todayKey = typeof today === "string" ? text(today).slice(0, 10) : today.toISOString().slice(0, 10);
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(todayKey)) return LOT_AGE_TONE.UNKNOWN;
+  const days = Math.round((Date.parse(`${todayKey}T00:00:00Z`) - Date.parse(`${key}T00:00:00Z`)) / 86400000);
+  if (!Number.isFinite(days) || days < 0) return LOT_AGE_TONE.UNKNOWN;
+  if (days <= 2) return LOT_AGE_TONE.FRESH;
+  if (days <= 6) return LOT_AGE_TONE.AGEING;
+  return LOT_AGE_TONE.OLD;
+};
+
+/**
+ * Everything one lot's date chip needs: the date to print, the age in words, the tone, and the
+ * title a hover shows. `shown` is false only when this device does not know the lot's date, and
+ * then the chip says so instead of being left blank.
+ */
+export const lotArrivalChip = (date, today = new Date(), { formatDate = (value) => value } = {}) => {
+  const key = text(date).slice(0, 10);
+  const dated = /^\d{4}-\d{2}-\d{2}$/.test(key);
+  const age = lotAgeNote(key, today);
+  const tone = lotAgeTone(key, today);
+  const label = dated ? text(formatDate(key)) || key : "Date not known";
+  return {
+    shown: true,
+    dated,
+    label,
+    age,
+    tone,
+    title: dated ? `Came in ${label}${age ? ` · ${age}` : ""}` : "This lot carries no arrival date on this computer.",
+  };
+};

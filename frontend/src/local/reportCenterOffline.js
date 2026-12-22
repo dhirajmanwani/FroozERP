@@ -28,7 +28,7 @@ const STATEMENT_KEYS = new Set(["balanceSheet", "profitLoss", "cashBookReport"])
 // Load bookkeeping that is not a report and is set explicitly by the caller.
 const BOOKKEEPING_KEYS = new Set([
   "inventoryLoadState", "inventoryLoadError", "dateFrom", "dateTo",
-  "offlineUnavailable", "salesHistoryLoadError", "serverReportsError", "cashBookLoadError",
+  "offlineUnavailable", "salesHistoryLoadError", "salesHistoryLocalNote", "serverReportsError", "cashBookLoadError",
 ]);
 
 /**
@@ -57,6 +57,9 @@ export const buildLocalOnlyReportsData = (current = {}, {
     profitLoss: {},
     salesHistoryReport: salesError ? [] : (Array.isArray(salesRows) ? salesRows : []),
     salesHistoryLoadError: String(salesError || ""),
+    // Offline by mode: the screen already says so for every report. The note that names this
+    // computer as the source belongs to the Auto-mode fallback alone (local/offlineBillAccess.js).
+    salesHistoryLocalNote: "",
     stockReport,
     stockLotReport,
     inventoryLoadState: "ready",

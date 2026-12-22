@@ -129,7 +129,7 @@ import { WHATSAPP_OPENED, WHATSAPP_ROUTE, chooseWhatsappRoute, describeChatHando
 import { SALE_EDIT_CATALOG_SOURCE, buildSaleEditCatalog, failedSaleEditCatalog, saleEditLotChoices, saleEditLotLabel } from "./local/saleEditCatalog";
 import { RETURN_INVOICE_DEFAULT_DAYS, buildSaleReturnDraft, filterReturnInvoices, refundPerUnit, returnInvoiceListParams, saleReturnFingerprint, saleReturnPayload } from "./local/saleReturnDraft";
 import { CHECKOUT_GATE, cartEntryFits, cartLineProblem, chargeRefusalProblem, checkoutDateReasonDialog, checkoutGateDialog, checkoutGateRefusal, describeMandiTaxPanel, describeSavedBillRefreshFailure, editLineAmount, editedBillDateTime, lotLeftAfterCart, lotTapQuantity, resolveDateOverrideReason, resolvePosBillDateTime, saleEditTotals } from "./local/posCheckout";
-import { billDateHint, counterQuantityWithUnit, invoiceCloseLabel, lotAgeNote, lotShortMessage, orderSavedText, ordersNeedCheckingText, posRateLabel, posTileStockLine, returnInvoiceOptionLabel, returnItemsText, sellFirstMark, shouldShowLotFilters } from "./local/counterScreens";
+import { billDateHint, counterQuantityWithUnit, invoiceCloseLabel, lotArrivalChip, lotShortMessage, orderSavedText, ordersNeedCheckingText, posRateLabel, posTileStockLine, returnInvoiceOptionLabel, returnItemsText, sellFirstMark, shouldShowLotFilters } from "./local/counterScreens";
 import { billStockDateFloorMessage, resolveBillStockDateFloor } from "./local/billStockDateFloor";
 import { ASK_FOR_PRINTER_HINT, ASK_FOR_PRINTER_LABEL, ASK_FOR_PRINTER_STORAGE_KEY, AUTO_PRINT_CLOSE_DELAY_MS, PDF_VIEWER_PRINT_NOTE, pdfViewerPrintNote, printRoute } from "./local/silentPrinting";
 import { offlineWorkMessage, summariseOfflineWork } from "./local/offlineBillLedger";
@@ -139,7 +139,7 @@ import { DEFAULT_REMINDER_TIME, REMINDER_LAST_SHOWN_KEY, pendingRateMessage, rea
 const PENDING_RATE_NOTICE_KEY = "purchases-awaiting-rate";
 import { NEW_SUPPLIER_CHOICE, NEW_SUPPLIER_HINT, canNameNewSupplier, newSupplierNotice, resolvePurchaseSupplier } from "./local/offlineSupplier";
 import { MANDI_TAX_EXEMPT_HINT, MANDI_TAX_EXEMPT_LABEL, mandiTaxApplies, mandiTaxExemptNote, offerMandiTaxChoice } from "./local/mandiTaxChoice";
-import { withProductUnits } from "./local/stockInventory";
+import { sellFirstLotIds, withProductUnits } from "./local/stockInventory";
 import { salesListParams } from "./local/salesListWindow";
 import { POS_LEAVE_PROMPT, shouldConfirmLeavingPos } from "./local/posLeaveGuard";
 import { POS_TAB_LIMIT, canOpenPosTab, closePosTab, emptyPosBillDraft, finishPosTab, openPosTab, parkPosTabs, parkedPosLineCount, posTabCloseQuestion, posTabLabel, posTabsLineCount, resumePosTabs, switchPosTab } from "./local/posTabs";
@@ -464,6 +464,7 @@ import { findPurchaseSupplier, findSaleCustomer, overpaymentWarning, paymentBala
 import { describeWasteLots, productStockKeyResolver, wasteEntryProductId, wasteLotChoices, wasteQuantityRefusal, wasteStockAvailable } from "./local/wasteStock";
 import { UNDRAWN_TRANSFER_ACTION_NOTE, crateAllocationsForApproval, drawableTransferActions, transferActionId, transferItemsForSend } from "./local/distributionWrites";
 import { buildLocalOnlyReportsData, reportFlagsAfterServerLoad, resolveReportAvailability, shouldReloadReportsOnReconnect } from "./local/reportCenterOffline";
+import { LOCAL_BILL_COPY_NOTE, LOCAL_SALES_HISTORY_NOTE, billOpenFailureMessage, shouldFallBackToLocalSalesHistory, shouldFallBackToThisComputer, shouldReadBillFromThisComputer } from "./local/offlineBillAccess";
 import { UNKNOWN_FIGURE, briefingCardFigure, customerDueCard, formatKnownFigure, insightCardValue, formatChartRupees, pickDashboardMetric, presentSignedFigure, unavailableBriefingNote } from "./local/figurePresentation";
 import { UPI_BANK_PAYMENT_MODES, dayBookVoucherLabel, lotWiseSalesGroups, paymentModeInOut, paymentReportTotals, reportExpensesOrUnknown, reportWasteCostOrUnknown, saleGrossAmount, salePaymentAmountIn, salesCashAfterExpenses, salesHistoryMoneyTotals } from "./local/salesReportTotals";
 import { checkoutFingerprint, heldApprovalFor, resolveCheckoutRef } from "./local/checkoutRetry";
@@ -3221,6 +3222,8 @@ function App() {
   const [amendmentSupplierId, setAmendmentSupplierId] = useState("");
   const [selectedInvoice, setSelectedInvoice] = useState(null);
   const [selectedInvoicePrintMode, setSelectedInvoicePrintMode] = useState(null);
+  // Set when the bill on show was read from this computer because the server could not be reached.
+  const [selectedInvoiceLocalNote, setSelectedInvoiceLocalNote] = useState("");
   const [cancelDraft, setCancelDraft] = useState(null);
   /**
    * What the two components that hold their own work are doing.
@@ -7889,6 +7892,22 @@ function App() {
       forgetFailedRange();
     }
     const summaryFailed = failures.some((failure) => failure.key === "summary");
+    // With the internet down, Sales History is read from this computer, so the day's bills can
+    // still be opened and printed (local/offlineBillAccess.js). Only when the server was not
+    // reached at all: a server that answered and refused is left to stand, and the figures are
+    // this computer's own bills, which the screen says above the table.
+    let localSalesHistory = null;
+    let localSalesHistoryError = "";
+    const summaryFailure = failures.find((failure) => failure.key === "summary") || null;
+    if (shouldFallBackToLocalSalesHistory({ tauriRuntime, summaryFailure })) {
+      try {
+        const localRows = await listLocalPosSalesBetween(normalizedParams.date_from, normalizedParams.date_to);
+        localSalesHistory = filterRowsForReportRange((Array.isArray(localRows) ? localRows : []).map(localSnapshotToInvoice), normalizedParams);
+      } catch (error) {
+        localSalesHistoryError = getErrorMessage(error, error?.message || "the local sales could not be read");
+        writeDiagnosticLog("ERROR", "local-sales-history-fallback-failed", { message: localSalesHistoryError });
+      }
+    }
     setReportsData((current) => ({
       ...current,
       ...(summaryFailed ? {} : (values.summary || {})),
@@ -7898,7 +7917,8 @@ function App() {
         summaryFailed,
         summaryError: failures.find((failure) => failure.key === "summary")?.message,
       }),
-      salesHistoryLoadError: "",
+      salesHistoryLoadError: localSalesHistoryError,
+      ...(localSalesHistory ? { salesHistoryReport: localSalesHistory, salesHistoryLocalNote: LOCAL_SALES_HISTORY_NOTE } : { salesHistoryLocalNote: "" }),
       stockReport: inventoryFailure ? current.stockReport : nextStockReport,
       stockLotReport: inventoryFailure ? current.stockLotReport : nextStockLots,
       inventoryLoadState: inventoryFailure ? "error" : "ready",
@@ -7909,7 +7929,7 @@ function App() {
       cashBookLoadError: failures.find((failure) => failure.key === "cashBook")?.message || "",
       // The period printed on P&L describes the figures shown. When the summary failed the figures
       // shown are the previous ones, so the previous period stays with them.
-      ...(summaryFailed ? {} : { dateFrom: normalizedParams.date_from, dateTo: normalizedParams.date_to }),
+      ...(summaryFailed && !localSalesHistory ? {} : { dateFrom: normalizedParams.date_from, dateTo: normalizedParams.date_to }),
     }));
     return { params: normalizedParams, source: "HYBRID_LOCAL", failures: effectiveFailures };
   };
@@ -10285,18 +10305,44 @@ function App() {
     }
   };
 
+  // Viewing and printing a saved bill. With the internet down this computer answers for both: a
+  // bill opened from Sales History carries the cloud's id, which this device also holds, and
+  // without the fallback below a bill sitting on the machine said "could not be opened"
+  // (local/offlineBillAccess.js). Editing and cancelling are not part of that and still need the
+  // server -- the bill window withholds both on a copy read from here.
   const loadInvoice = async (saleId, options = {}) => {
+    const showBill = (invoice, localNote = "") => {
+      setSelectedInvoice(invoice);
+      setSelectedInvoiceLocalNote(localNote);
+      setSelectedInvoicePrintMode(options.print ? (options.printMode || "THERMAL") : null);
+    };
+    const tauriRuntime = isTauriRuntime();
     try {
-      if (isTauriRuntime() && (offlineMode || String(saleId || "").startsWith("invoice-") || String(saleId || "").startsWith("pos-invoice-"))) {
+      if (shouldReadBillFromThisComputer({ tauriRuntime, offlineMode, saleId })) {
         const snapshot = await loadLocalPosSale(saleId);
-        setSelectedInvoice(localSnapshotToInvoice(snapshot));
-        setSelectedInvoicePrintMode(options.print ? (options.printMode || "THERMAL") : null);
+        showBill(localSnapshotToInvoice(snapshot));
         return;
       }
       const response = await axios.get(`${API_URL}/sales/${saleId}`);
-      setSelectedInvoice(response.data);
-      setSelectedInvoicePrintMode(options.print ? (options.printMode || "THERMAL") : null);
+      showBill(response.data);
     } catch (error) {
+      if (shouldFallBackToThisComputer({ tauriRuntime, error })) {
+        try {
+          const snapshot = await loadLocalPosSale(saleId);
+          showBill(localSnapshotToInvoice(snapshot), LOCAL_BILL_COPY_NOTE);
+          writeDiagnosticLog("WARN", "bill-read-from-this-computer", { saleId: String(saleId || "") });
+          return;
+        } catch (localError) {
+          setSaleActionProblem({
+            title: "This bill could not be opened",
+            message: billOpenFailureMessage({
+              cloudMessage: getErrorMessage(error, "The bill could not be loaded. Nothing was changed; try again."),
+              localMessage: getErrorMessage(localError, localError?.message || ""),
+            }),
+          });
+          return;
+        }
+      }
       setSaleActionProblem({ title: "This bill could not be opened", message: getErrorMessage(error, "The bill could not be loaded. Nothing was changed; try again.") });
     }
   };
@@ -13612,12 +13658,13 @@ function App() {
       {selectedInvoice && (
         <InvoiceModal
           autoPrintMode={selectedInvoicePrintMode}
-          canCancel={canCancelSales && selectedInvoice.sale_status !== "CANCELLED"}
-          canEdit={canEditSales && selectedInvoice.sale_status !== "CANCELLED" && !saleHasCombos(selectedInvoice)}
+          canCancel={canCancelSales && selectedInvoice.sale_status !== "CANCELLED" && !selectedInvoiceLocalNote}
+          canEdit={canEditSales && selectedInvoice.sale_status !== "CANCELLED" && !saleHasCombos(selectedInvoice) && !selectedInvoiceLocalNote}
           editRefusal={canEditSales && selectedInvoice.sale_status !== "CANCELLED" && saleHasCombos(selectedInvoice) ? COMBO_EDIT_REFUSAL : null}
           canWhatsappSend={canWhatsappSend}
           closeLabel={invoiceCloseLabel({ fromPos: activeView === "sales" })}
           invoice={selectedInvoice}
+          localCopyNote={selectedInvoiceLocalNote}
           onCancel={async () => {
             const invoice = selectedInvoice;
             const cancelled = await cancelSale(invoice);
@@ -13628,6 +13675,7 @@ function App() {
           }}
           onClose={() => {
             setSelectedInvoice(null);
+            setSelectedInvoiceLocalNote("");
             setSelectedInvoicePrintMode(null);
           }}
           onEdit={() => {
@@ -23364,6 +23412,11 @@ function ReportsModule({ accounts = [], loadPackingStock = null, canCancelSales,
               {/* A ledger statement says its own state before anything else. A failed load drawn as
                   an empty statement would read as "the shop did no business", which is a different
                   and much worse claim (local/ledgerStatementViews.js). */}
+              {/* Sales History read from this computer because the server could not be reached:
+                  said above the table, because these are this computer's own bills only. */}
+              {selectedReport === "salesHistory" && data.salesHistoryLocalNote ? (
+                <div className="warning-note" role="status" data-report-note="">{data.salesHistoryLocalNote}</div>
+              ) : null}
               {isLedgerReport(selectedReport) && ledgerState.state !== "ready" ? (
                 <div className={ledgerState.state === "error" ? "error-banner" : "warning-note"} role={ledgerState.state === "error" ? "alert" : "status"} data-report-note="">
                   {ledgerState.message}
@@ -23498,6 +23551,17 @@ export function StockInventoryReport({ auditEndpoint, auditUnavailableMessage = 
   // Quantities carry three decimals everywhere else in the app; this screen showed "71.5".
   const qty = (value) => Number(value || 0).toLocaleString("en-IN", { minimumFractionDigits: 3, maximumFractionDigits: 3 });
   const lotBalance = (lot) => Number(lot.balance_qty ?? lot.remaining_qty ?? 0);
+  // Which lot of each product should go out first, so this screen and the POS picker agree about
+  // the old crate (local/stockInventory.js, 21 Dec 2026).
+  const sellFirstIds = useMemo(
+    () => sellFirstLotIds(lots, {
+      balanceOf: (lot) => Number(lot.balance_qty ?? lot.remaining_qty ?? 0),
+      dateOf: (lot) => toDateKey(lot.purchase_date || lot.created_at),
+    }),
+    [lots],
+  );
+  // The arrival chip a lot row shows: the date highlighted, coloured by the lot's age.
+  const lotArrival = (lot) => lotArrivalChip(toDateKey(lot.purchase_date || lot.created_at), new Date(), { formatDate: formatDisplayDate });
   const lotOpening = (lot) => Number(lot.purchase_qty || 0);
   const lotUsed = (lot) => Number(lot.sold_qty ?? Math.max(lotOpening(lot) - Number(lot.remaining_qty || 0), 0));
   const lotCost = (lot) => Number(lot.effective_cost_per_unit || lot.purchase_rate || 0);
@@ -23823,9 +23887,17 @@ export function StockInventoryReport({ auditEndpoint, auditUnavailableMessage = 
         <td className="primary-cell">{lot.product_name}<small className="cell-note">{labelFor("unit", lot.unit)}</small></td>
         <td>{lot.category || "Fruit"}</td>
         <td>{lot.supplier_name || MISSING_VALUE}</td>
-        <td className="primary-cell">{lot.lot_name || lot.batch_no || `Lot #${lot.id}`}</td>
+        <td className="primary-cell">
+          {lot.lot_name || lot.batch_no || `Lot #${lot.id}`}
+          {sellFirstIds.has(canonicalInventoryId(lot.id)) ? <small className="cell-note lot-sell-first">Sell this first</small> : null}
+        </td>
         <td>{lot.lot_size || MISSING_VALUE}</td>
-        <td>{formatDisplayDate(lot.purchase_date || lot.created_at)}</td>
+        <td>
+          <span className={`lot-date-chip lot-date-${lotArrival(lot).tone}`} title={lotArrival(lot).title}>
+            <strong>{lotArrival(lot).label}</strong>
+            {lotArrival(lot).age ? <em>{lotArrival(lot).age}</em> : null}
+          </span>
+        </td>
         <td>{qty(lotOpening(lot))}</td>
         <td>{qty(lotUsed(lot))}</td>
         <td>{qty(lot.adjusted_qty)}</td>
@@ -23846,11 +23918,20 @@ export function StockInventoryReport({ auditEndpoint, auditUnavailableMessage = 
     return (
       <tr className="report-row-clickable" data-inventory-lot-row={String(lot.id)} key={lot.id} onClick={() => openLotDetail(lot)} tabIndex={0} onKeyDown={activateOnEnter(() => openLotDetail(lot))}>
         <td className="primary-cell">{lot.product_name}<small className="cell-note">{lot.category || ""}</small></td>
-        <td className="primary-cell">{stockLotName(lot, formatDisplayDate)}<small className="cell-note">{lot.lot_size || ""}</small></td>
+        <td className="primary-cell">
+          {stockLotName(lot, formatDisplayDate)}
+          <small className="cell-note">{lot.lot_size || ""}</small>
+          {sellFirstIds.has(canonicalInventoryId(lot.id)) ? <small className="cell-note lot-sell-first">Sell this first</small> : null}
+        </td>
         <td>{lot.supplier_name || MISSING_VALUE}</td>
         <td><span className={lotBalance(lot) <= 0 ? "origin-rate" : "stock-ok"}>{qty(lotBalance(lot))}</span></td>
         <td>{unitDisplayName(normalizeUnit(lot.unit))}</td>
-        <td>{formatDisplayDate(lot.purchase_date || lot.created_at)}</td>
+        <td>
+          <span className={`lot-date-chip lot-date-${lotArrival(lot).tone}`} title={lotArrival(lot).title}>
+            <strong>{lotArrival(lot).label}</strong>
+            {lotArrival(lot).age ? <em>{lotArrival(lot).age}</em> : null}
+          </span>
+        </td>
         {canManageStock && <td>{money(lotCost(lot))}</td>}
         <td>{money(lotSaleRate(lot))}</td>
         {canManageStock && <td>{money(lotBalance(lot) * lotCost(lot))}</td>}
@@ -24148,7 +24229,15 @@ export function StockInventoryReport({ auditEndpoint, auditUnavailableMessage = 
                 <tr><td>Lot / Size</td><td>{[selectedLotDetail.lot_name || selectedLotDetail.batch_no || `Lot #${selectedLotDetail.id}`, selectedLotDetail.lot_size].filter(Boolean).join(" / ")}</td></tr>
                 <tr><td>Opening / Sold / Adjusted</td><td>{qty(lotOpening(selectedLotDetail))} / {qty(lotUsed(selectedLotDetail))} / {qty(selectedLotDetail.adjusted_qty)}</td></tr>
                 <tr><td>Cost / Sale Rate</td><td>{money(lotCost(selectedLotDetail))} / {money(lotSaleRate(selectedLotDetail))}</td></tr>
-                <tr><td>Opening Date</td><td>{formatDisplayDate(selectedLotDetail.purchase_date || selectedLotDetail.created_at)}</td></tr>
+                <tr>
+                  <td>Opening Date</td>
+                  <td>
+                    <span className={`lot-date-chip lot-date-${lotArrival(selectedLotDetail).tone}`} title={lotArrival(selectedLotDetail).title}>
+                      <strong>{lotArrival(selectedLotDetail).label}</strong>
+                      {lotArrival(selectedLotDetail).age ? <em>{lotArrival(selectedLotDetail).age}</em> : null}
+                    </span>
+                  </td>
+                </tr>
                 <tr><td>Remarks</td><td>{selectedLotDetail.remarks || MISSING_VALUE}</td></tr>
               </DataTable>
               {/* Where this lot's stock actually went: every bill, return, waste entry and
@@ -37020,13 +37109,17 @@ function PosBilling({ onOpenOrders = null, productPhotoIndex = null, canManualRa
     return `${counterQuantityWithUnit(left, item.unit)} left in this lot`;
   };
 
-  /** "Came in 18 Dec · 3 days old" for a cart line, or "" when the lot's date is not known here. */
-  const cartLotArrivalNote = (item) => {
+  /**
+   * The arrival-date chip for a cart line's lot: the date itself, coloured by the lot's age.
+   *
+   * 21 Dec 2026: "pos bill me lot k andr date highlight kro". It was a grey line of small text
+   * under the lot name, which nobody reads with a customer waiting. A line whose lot this device
+   * does not hold gets no chip at all -- an invented date is worse than none.
+   */
+  const cartLotArrivalChip = (item) => {
     const lot = lotsById.get(canonicalInventoryId(item?.inventory_batch_id));
-    const date = lot ? lotDateKey(lot) : "";
-    if (!date) return "";
-    const age = lotAgeNote(date, billDateKey);
-    return `Came in ${formatDisplayDate(date)}${age ? ` · ${age}` : ""}`;
+    if (!lot) return null;
+    return lotArrivalChip(lotDateKey(lot), billDateKey, { formatDate: formatDisplayDate });
   };
 
   const renderCartRow = (item) => {
@@ -37047,8 +37140,19 @@ function PosBilling({ onOpenOrders = null, productPhotoIndex = null, canManualRa
         <td>
           <span className="batch-id" title={[item.lot_name, item.lot_size].filter(Boolean).join(" / ") || "Oldest lot first"}>{[item.lot_name, item.lot_size].filter(Boolean).join(" / ") || "Oldest lot first"}</span>
           {/* Which crate this line is taking from, in the one place the cashier is already
-              looking (21 Dec 2026: "koi sa b lot uth jaa rha he"). */}
-          {cartLotArrivalNote(item) && <small className="cell-note">{cartLotArrivalNote(item)}</small>}
+              looking (21 Dec 2026: "koi sa b lot uth jaa rha he"), with the date highlighted and
+              coloured by age ("pos bill me lot k andr date highlight kro"). */}
+          {(() => {
+            const chip = cartLotArrivalChip(item);
+            if (!chip) return null;
+            return (
+              <span className={`lot-date-chip lot-date-${chip.tone}`} title={chip.title}>
+                <span className="lot-date-chip-label">Came in</span>
+                <strong>{chip.label}</strong>
+                {chip.age ? <em>{chip.age}</em> : null}
+              </span>
+            );
+          })()}
         </td>
         <td>
           <input
@@ -37747,7 +37851,7 @@ function PosBilling({ onOpenOrders = null, productPhotoIndex = null, canManualRa
                     // The list is already oldest first; this says so in words, because a sort
                     // order is not a sentence and every row looked alike (21 Dec 2026).
                     const sellFirst = sellFirstMark({ index: lotIndex, total: lotSelectorLots.length });
-                    const age = lotAgeNote(lotDateKey(lot), billDateKey);
+                    const arrival = lotArrivalChip(lotDateKey(lot), billDateKey, { formatDate: formatDisplayDate });
                     return (
                       <tr key={lot.id} className={selectable ? "lot-selector-row" : "lot-selector-row lot-selector-row-disabled"} onDoubleClick={() => selectable && addProduct(lotSelectorProduct, lot)}>
                         <td>
@@ -37755,8 +37859,10 @@ function PosBilling({ onOpenOrders = null, productPhotoIndex = null, canManualRa
                           {sellFirst ? <small className="cell-note lot-sell-first">{sellFirst}</small> : null}
                         </td>
                         <td>
-                          {formatDisplayDate(lotDateKey(lot)) || MISSING_VALUE}
-                          {age ? <small className="cell-note">{age}</small> : null}
+                          <span className={`lot-date-chip lot-date-${arrival.tone}`} title={arrival.title}>
+                            <strong>{arrival.label}</strong>
+                            {arrival.age ? <em>{arrival.age}</em> : null}
+                          </span>
                         </td>
                         <td>{lot.supplier_name || MISSING_VALUE}</td>
                         <td>{lot.lot_size || lot.size_grade || "Standard"}</td>
@@ -39136,7 +39242,7 @@ function InvoiceBill({ layout, stacked = false, upi = null }) {
   );
 }
 
-function InvoiceModal({ autoPrintMode = null, canCancel = false, canEdit = false, canWhatsappSend = false, closeLabel = "Close", editRefusal = null, invoice, onCancel, onClose, onEdit, paymentSettings = {}, printSettings = {}, user }) {
+function InvoiceModal({ autoPrintMode = null, canCancel = false, canEdit = false, canWhatsappSend = false, closeLabel = "Close", editRefusal = null, invoice, localCopyNote = "", onCancel, onClose, onEdit, paymentSettings = {}, printSettings = {}, user }) {
   const storedInvoiceProfile = readStoredPrintProfile("invoice");
   const [printMode, setPrintMode] = useState(storedInvoiceProfile === "A4_INVOICE" ? "A4" : storedInvoiceProfile === "THERMAL_RECEIPT" ? "THERMAL" : printSettings.default_invoice_print === "A4_INVOICE" || printSettings.default_printer_type === "A4" ? "A4" : "THERMAL");
   const [upiQrDataUrl, setUpiQrDataUrl] = useState("");
@@ -39376,6 +39482,10 @@ function InvoiceModal({ autoPrintMode = null, canCancel = false, canEdit = false
             <span>{ASK_FOR_PRINTER_LABEL}</span>
           </label>
           <p className="form-note invoice-ask-printer-hint">{ASK_FOR_PRINTER_HINT}</p>
+          {/* Screen only (the toolbar is outside the printed element): where this copy came from.
+              Printing a bill offline is the point; it must still be plain that the figures are
+              this computer's copy and that changing the bill needs the internet. */}
+          {localCopyNote && <div className="form-note invoice-local-copy-note" role="status">{localCopyNote}</div>}
           {pdfError && <div className="error-banner invoice-pdf-error" role="alert">{pdfError}</div>}
           {pdfViewerNote && <div className="form-note invoice-pdf-note" role="status">{pdfViewerNote}</div>}
         </div>

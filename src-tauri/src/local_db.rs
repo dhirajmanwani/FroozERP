@@ -1642,7 +1642,63 @@ pub fn load_local_pos_sale(app: &AppHandle, invoice_id: &str) -> Result<serde_js
     let path = database_path(app)?;
     initialize_at(&path)?;
     let conn = Connection::open(path).map_err(to_error)?;
-    load_invoice_snapshot(&conn, invoice_id)
+    let held_as = resolve_local_invoice_id(&conn, invoice_id)?;
+    load_invoice_snapshot(&conn, &held_as)
+}
+
+/// The id this computer holds a bill under, from whatever id the caller has.
+///
+/// 21 Dec 2026: "agar offline ho jata he app, tb b sale history ko view krk print kr ske". Looking
+/// a bill up by its id alone was enough while only the counter's own bills were opened offline --
+/// those carry a local `invoice-<uuid>`. A bill opened from Sales History carries the **cloud's**
+/// id (a number), and this device holds that same bill under an id of its own, with the cloud's
+/// number in `server_sale_id`. So the bill was on the machine and could not be found on it.
+///
+/// Three ways, in this order:
+/// 1. the id as given -- the counter's own bill, and the common case;
+/// 2. a bill held under its own id whose `server_sale_id` is this number. Preferred over the
+///    sign-in cache's copy, because it is the bill itself: it carries the lines, the payments and
+///    this device's sync state, where the cache's copy is a summary;
+/// 3. `cloud-sale-<id>`, the sign-in cache's copy, when that is all this device has.
+///
+/// A bill this device genuinely does not hold still fails, and says so.
+fn resolve_local_invoice_id(conn: &Connection, invoice_id: &str) -> Result<String, String> {
+    let wanted = invoice_id.trim();
+    if wanted.is_empty() {
+        return Err("Local invoice not found".to_string());
+    }
+    let exists = |candidate: &str| -> Result<bool, String> {
+        conn.query_row(
+            "SELECT 1 FROM local_pos_invoices WHERE id = ?1",
+            [candidate],
+            |_| Ok(()),
+        )
+        .optional()
+        .map_err(to_error)
+        .map(|found| found.is_some())
+    };
+    if exists(wanted)? {
+        return Ok(wanted.to_string());
+    }
+    let by_server_id: Option<String> = conn
+        .query_row(
+            "SELECT id FROM local_pos_invoices
+             WHERE server_sale_id = ?1
+             ORDER BY CASE WHEN id LIKE 'cloud-sale-%' THEN 1 ELSE 0 END, created_at
+             LIMIT 1",
+            [wanted],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()
+        .map_err(to_error)?;
+    if let Some(id) = by_server_id {
+        return Ok(id);
+    }
+    let cached = format!("cloud-sale-{wanted}");
+    if exists(&cached)? {
+        return Ok(cached);
+    }
+    Err("Local invoice not found".to_string())
 }
 
 pub fn list_local_pos_sales(app: &AppHandle) -> Result<Vec<serde_json::Value>, String> {
@@ -21845,6 +21901,52 @@ mod tests {
         conn.execute_batch(MIGRATION_030).expect("030 is idempotent on its own");
         let after: i64 = conn.query_row("SELECT COUNT(*) FROM local_pos_invoices", [], |row| row.get(0)).unwrap();
         assert_eq!(after, 7);
+        drop(conn);
+        let _ = fs::remove_file(&path);
+    }
+
+    /// 21 Dec 2026: a bill opened from Sales History carries the CLOUD's id, and this computer
+    /// holds the same bill under an id of its own. Offline, looking it up by the given id alone
+    /// found nothing, so a bill sitting on the machine could not be viewed or printed.
+    #[test]
+    fn a_bill_is_found_by_whatever_id_the_caller_has() {
+        let path = polish_path("resolve-invoice-id");
+        let _ = fs::remove_file(&path);
+        initialize_at(&path).expect("fresh profile");
+        let conn = Connection::open(&path).unwrap();
+        let bill = |id: &str, server_sale_id: Option<&str>| {
+            conn.execute(
+                "INSERT INTO local_pos_invoices (id, offline_invoice_ref, branch_id, device_id, bill_date, bill_datetime, payment_mode, net_total, server_sale_id)
+                 VALUES (?1, ?2, '1', 'device-test', '2026-12-21', '2026-12-21T10:00', 'CASH', 20, ?3)",
+                params![id, format!("REF-{id}"), server_sale_id],
+            )
+            .unwrap();
+        };
+        bill("invoice-own-1", Some("9"));
+        bill("cloud-sale-9", Some("9"));
+        bill("cloud-sale-77", None);
+
+        assert_eq!(
+            resolve_local_invoice_id(&conn, "invoice-own-1").unwrap(),
+            "invoice-own-1",
+            "the counter's own id resolves to itself"
+        );
+        assert_eq!(
+            resolve_local_invoice_id(&conn, "9").unwrap(),
+            "invoice-own-1",
+            "the cloud's id finds the bill itself, never the sign-in cache's summary copy"
+        );
+        assert_eq!(
+            resolve_local_invoice_id(&conn, "77").unwrap(),
+            "cloud-sale-77",
+            "the cache's copy is used when that is all this computer holds"
+        );
+        assert_eq!(
+            resolve_local_invoice_id(&conn, "404").unwrap_err(),
+            "Local invoice not found",
+            "a bill this computer does not hold still says so"
+        );
+        assert_eq!(resolve_local_invoice_id(&conn, "  ").unwrap_err(), "Local invoice not found");
         drop(conn);
         let _ = fs::remove_file(&path);
     }

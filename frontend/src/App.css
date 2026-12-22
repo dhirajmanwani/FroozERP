@@ -15408,3 +15408,80 @@ tr.row-cancelled td {
   text-decoration: line-through;
   color: var(--ink-muted);
 }
+
+/* A lot's arrival date, highlighted (21 Dec 2026: "pos bill me lot k andr date highlight kro").
+   The date is the decision on a fruit counter, and it was small grey text under a lot name that
+   nobody read with a customer waiting. The chip's colour IS the age: fresh up to two days, ageing
+   three to six, old a week or more. A lot whose date this computer does not hold is neutral and
+   says "Date not known" -- never coloured fresh (local/counterScreens.js, lotAgeTone). */
+.lot-date-chip {
+  display: inline-flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 1px;
+  padding: 3px 8px;
+  border: 1px solid var(--line-soft);
+  border-radius: 8px;
+  background: var(--fill-subtle);
+  line-height: 1.25;
+}
+
+.lot-date-chip strong {
+  font-size: 0.95em;
+  font-weight: 700;
+  letter-spacing: 0.01em;
+}
+
+.lot-date-chip em {
+  font-style: normal;
+  font-size: 0.82em;
+  opacity: 0.9;
+}
+
+.lot-date-chip-label {
+  font-size: 0.72em;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  opacity: 0.75;
+}
+
+.lot-date-fresh {
+  border-color: var(--success-line);
+  background: var(--success-soft);
+  color: var(--success-ink);
+}
+
+.lot-date-ageing {
+  border-color: var(--warning-line);
+  background: var(--warning-soft);
+  color: var(--warning-ink);
+}
+
+.lot-date-old {
+  border-color: var(--danger-line);
+  background: var(--danger-soft);
+  color: var(--danger-ink);
+}
+
+.lot-date-unknown {
+  border-color: var(--line-strong);
+  background: var(--fill);
+  color: var(--ink-muted);
+}
+
+/* The one lot that should leave the shelf first, in POS and in Stock Inventory alike. */
+.lot-sell-first {
+  display: inline-block;
+  margin-top: 2px;
+  padding: 1px 6px;
+  border-radius: 6px;
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-weight: 700;
+}
+
+/* The bill on show was read from this computer because the server could not be reached. Screen
+   only: the toolbar is outside the printed element (local/offlineBillAccess.js). */
+.invoice-local-copy-note {
+  margin-top: 6px;
+}
