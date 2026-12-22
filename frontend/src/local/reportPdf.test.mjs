@@ -240,8 +240,16 @@ test("a total row that spans columns is drawn without losing a page or a figure"
   assert.equal(doc.internal.getNumberOfPages(), 1);
 });
 
-test("the screen-only 'N item lines' note under a sale stays out of the PDF", async () => {
+test("what sits under a sale's items is screen-only, and the clamp is lifted on paper", async () => {
+  // PR #68 made the "N item lines" note screen-only. On 22 Dec 2026 that note became a button that
+  // opens the items with their lots (it counted them and nothing could open them), so the pin
+  // follows the button -- it must carry `no-print` too, and the "No item lines" note with it.
   const { readFileSync } = await import("node:fs");
   const app = readFileSync(new URL("../App.jsx", import.meta.url), "utf8");
-  assert.match(app, /<small className="cell-note no-print">\{row\.item_rows\?\.length \|\| 0\} item line/);
+  assert.match(app, /className="table-link-button sales-items-toggle no-print"/);
+  assert.match(app, /<small className="cell-note no-print">No item lines<\/small>/);
+  // The summary itself is clamped to two lines on screen; on paper nothing may be hidden.
+  const css = readFileSync(new URL("../App.css", import.meta.url), "utf8");
+  const print = css.slice(css.indexOf("@media print"));
+  assert.match(print, /\.sales-items-summary\b/, "the clamp is lifted for printing");
 });
