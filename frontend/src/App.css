@@ -15485,3 +15485,50 @@ tr.row-cancelled td {
 .invoice-local-copy-note {
   margin-top: 6px;
 }
+
+/* A tile whose value is a list of units ("14 BOX • 96.267 KG • 12 PIECE"), not one figure. The
+   one-line rules (`metric-long`, nowrap, shrink-to-fit) are for a number; a list has nothing to
+   shrink to, so it ran out of its tile and over the next one (22 Dec 2026). It grows downwards
+   instead, which a grid row allows. */
+.summary-metric strong.metric-value-list {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  font-size: calc(13px * var(--font-scale));
+  line-height: 1.3;
+  white-space: normal;
+}
+
+.summary-metric strong.metric-value-list .metric-value-part {
+  display: block;
+  overflow-wrap: anywhere;
+}
+
+/* Sales History's Products cell. The whole bill's items in one cell became unreadable at four or
+   five fruits, so the summary is clamped to two lines and the items themselves -- each with its
+   lot -- open underneath (22 Dec 2026). */
+.sales-items-summary {
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  overflow-wrap: anywhere;
+}
+
+.sales-items-toggle {
+  margin-top: 4px;
+  font-size: 0.85em;
+  font-weight: 700;
+}
+
+@media print {
+  /* On screen a bill's items are clamped to two lines with the rest behind a button; on paper
+     there is no button, so nothing may be hidden (22 Dec 2026). */
+  .sales-items-summary {
+    display: block;
+    -webkit-line-clamp: none;
+    line-clamp: none;
+    overflow: visible;
+  }
+}

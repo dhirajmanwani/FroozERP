@@ -465,6 +465,9 @@ import { describeWasteLots, productStockKeyResolver, wasteEntryProductId, wasteL
 import { UNDRAWN_TRANSFER_ACTION_NOTE, crateAllocationsForApproval, drawableTransferActions, transferActionId, transferItemsForSend } from "./local/distributionWrites";
 import { buildLocalOnlyReportsData, reportFlagsAfterServerLoad, resolveReportAvailability, shouldReloadReportsOnReconnect } from "./local/reportCenterOffline";
 import { LOCAL_BILL_COPY_NOTE, LOCAL_SALES_HISTORY_NOTE, billOpenFailureMessage, shouldFallBackToLocalSalesHistory, shouldFallBackToThisComputer, shouldReadBillFromThisComputer } from "./local/offlineBillAccess";
+import { matchTerminalPayments, readTerminalReport, terminalMatchSummary } from "./local/terminalReportMatch";
+import { metricValueParts } from "./local/summaryMetricValue";
+import { CONTRA_TYPES, contraDraftRefusal, contraRows, contraSavePayload, contraTotals } from "./local/contraEntryView";
 import { UNKNOWN_FIGURE, briefingCardFigure, customerDueCard, formatKnownFigure, insightCardValue, formatChartRupees, pickDashboardMetric, presentSignedFigure, unavailableBriefingNote } from "./local/figurePresentation";
 import { UPI_BANK_PAYMENT_MODES, dayBookVoucherLabel, lotWiseSalesGroups, paymentModeInOut, paymentReportTotals, reportExpensesOrUnknown, reportWasteCostOrUnknown, saleGrossAmount, salePaymentAmountIn, salesCashAfterExpenses, salesHistoryMoneyTotals } from "./local/salesReportTotals";
 import { checkoutFingerprint, heldApprovalFor, resolveCheckoutRef } from "./local/checkoutRetry";
@@ -21919,8 +21922,26 @@ function ReportsModule({ accounts = [], loadPackingStock = null, canCancelSales,
                   {row.customer_mobile && <small className="cell-note">{row.customer_mobile}</small>}
                 </td>
                 <td className="primary-cell purchase-items-cell sales-items-cell">
-                  <span>{salesNarrationDisplay(row)}</span>
-                  <small className="cell-note no-print">{row.item_rows?.length || 0} item line{(row.item_rows?.length || 0) === 1 ? "" : "s"}</small>
+                  {/* The whole bill in one cell was unreadable once it held four or five fruits
+                      (22 Dec 2026: "item summary bht congested he"). It is clamped to two lines,
+                      and the line under it OPENS the items -- with each one's lot -- instead of
+                      only counting them. The drill-down was already written and nothing could
+                      reach it: `expandedSalesRows` was never set. */}
+                  <span className="sales-items-summary">{salesNarrationDisplay(row)}</span>
+                  {(row.item_rows?.length || 0) > 0 && (
+                    <button
+                      aria-expanded={expanded}
+                      className="table-link-button sales-items-toggle no-print"
+                      type="button"
+                      onClick={(event) => {
+                        event.stopPropagation();
+                        setExpandedSalesRows((current) => ({ ...current, [row.display_key]: !current[row.display_key] }));
+                      }}
+                    >
+                      {expanded ? "Hide items" : `Show ${row.item_rows.length} item${row.item_rows.length === 1 ? "" : "s"} with lots`}
+                    </button>
+                  )}
+                  {(row.item_rows?.length || 0) === 0 && <small className="cell-note no-print">No item lines</small>}
                 </td>
                 <td className="status-cell">{row.quantity_summary || MISSING_VALUE}</td>
                 <td className="amount-cell">{money(row.gross_total)}</td>
@@ -21937,7 +21958,12 @@ function ReportsModule({ accounts = [], loadPackingStock = null, canCancelSales,
                       {(row.item_rows || []).map((item) => (
                         <tr className="report-row-clickable" key={item.display_key} onClick={openInvoice} tabIndex={0} onKeyDown={activateOnEnter(openInvoice)}>
                           <td className="primary-cell">{item.item_name}</td>
-                          <td>{item.lot_name || "No Lot Number"}</td>
+                          {/* Which crate this line came out of, named the way the lot picker and
+                              Stock Inventory name it, with its size when the lot carries one. */}
+                          <td className="primary-cell">
+                            {item.lot_name || "No Lot Number"}
+                            {item.lot_size ? <small className="cell-note">{item.lot_size}</small> : null}
+                          </td>
                           <td>{number(item.quantity)}</td>
                           <td>{labelFor("unit", item.unit)}</td>
                           <td>{money(item.rate)}</td>
@@ -25397,6 +25423,309 @@ function BankReconciliationCard({ payload = null, loadState = { status: "idle", 
  * ever shown as "₹0.00 expected" -- a person counting against a zero would record the whole day's
  * takings as missing.
  */
+/*
+ * The card machine's day against the app's day (22 Dec 2026).
+ *
+ * The shop's HDFC machine is a Mosambee SR600Mini, which does not talk to FroozERP. So the owner
+ * brings the machine's own list of the day -- out of the bank's app, as a CSV -- and this card
+ * ticks it off against the UPI and card payments the app recorded. Logic, including every way a
+ * report can be written, is in local/terminalReportMatch.js.
+ *
+ * It changes nothing. It answers one question: does the machine's day agree with ours, and where
+ * does it not?
+ */
+/*
+ * Cash <-> bank (22 Dec 2026).
+ *
+ * Dhiraj: "bank entry ka kuch dikh nhi rha option. Ab smjh cash agar bank me jama kraya..."
+ * `GET/POST /contra-entries` and the ledger posting behind them have existed since the books went
+ * in; nothing on any screen called them, so a deposit could not be recorded at all. This is that
+ * screen. Refusals and shaping live in local/contraEntryView.js.
+ *
+ * A deposit is ONE entry with a direction, not a payment plus a receipt: no money enters or leaves
+ * the business, it only changes pocket, and booking it twice would double the day's money in and
+ * money out.
+ */
+function CashBankTransferCard() {
+  const today = toDateKey(new Date());
+  const emptyDraft = { contra_date: today, contra_type: "CASH_TO_BANK", amount: "", bank_account: "", reference_number: "", remarks: "" };
+  const [draft, setDraft] = useState(emptyDraft);
+  const [entries, setEntries] = useState(null);
+  const [loadState, setLoadState] = useState({ status: "idle", message: "" });
+  const [saveState, setSaveState] = useState({ status: "idle", message: "" });
+  const refusal = contraDraftRefusal(draft);
+  const money = (value) => currency.format(Number(value || 0));
+
+  const loadEntries = async () => {
+    setLoadState({ status: "loading", message: "" });
+    try {
+      const response = await axios.get(`${API_URL}/contra-entries`);
+      setEntries(Array.isArray(response.data) ? response.data : response.data?.entries || []);
+      setLoadState({ status: "ready", message: "" });
+    } catch (error) {
+      // A failed read is not an empty book. `null` keeps the totals away entirely.
+      setEntries(null);
+      setLoadState({ status: "failed", message: getErrorMessage(error, "The cash and bank transfers could not be read. This needs the internet.") });
+    }
+  };
+
+  useEffect(() => {
+    loadEntries();
+  }, []);
+
+  const save = async () => {
+    if (refusal) {
+      setSaveState({ status: "failed", message: refusal.message });
+      return;
+    }
+    setSaveState({ status: "saving", message: "" });
+    try {
+      await axios.post(`${API_URL}/contra-entries`, contraSavePayload(draft));
+      setSaveState({ status: "saved", message: "Saved, and posted to the books." });
+      setDraft({ ...emptyDraft, contra_date: draft.contra_date, contra_type: draft.contra_type });
+      await loadEntries();
+    } catch (error) {
+      setSaveState({ status: "failed", message: getErrorMessage(error, "This transfer could not be saved.") });
+    }
+  };
+
+  const rows = entries ? contraRows(entries) : [];
+  const totals = contraTotals(entries, { failed: loadState.status === "failed" });
+
+  return (
+    <ModuleCard
+      eyebrow="Cash and bank"
+      title="Money moved between the drawer and the bank"
+      subtitle="Cash deposited in the bank, or taken out of it. One entry, posted to the books -- it is not a sale, an expense or a payment to anyone."
+      actions={<button className="secondary-button" type="button" onClick={loadEntries}>Refresh</button>}
+    >
+      <div className="filter-row">
+        <Field label="Date">
+          <input data-field="contra-date" type="date" value={draft.contra_date} onChange={(event) => setDraft({ ...draft, contra_date: event.target.value })} />
+        </Field>
+        <Field label="What happened">
+          <select data-field="contra-type" value={draft.contra_type} onChange={(event) => setDraft({ ...draft, contra_type: event.target.value })}>
+            {CONTRA_TYPES.map((type) => <option key={type.value} value={type.value}>{type.label}</option>)}
+          </select>
+        </Field>
+        <Field label="Amount">
+          <input data-field="contra-amount" inputMode="decimal" type="number" value={draft.amount} onChange={(event) => setDraft({ ...draft, amount: event.target.value })} />
+        </Field>
+        <Field label="Bank (optional)">
+          <input placeholder="HDFC" type="text" value={draft.bank_account} onChange={(event) => setDraft({ ...draft, bank_account: event.target.value })} />
+        </Field>
+        <Field label="Slip / reference (optional)">
+          <input type="text" value={draft.reference_number} onChange={(event) => setDraft({ ...draft, reference_number: event.target.value })} />
+        </Field>
+      </div>
+      <Field label="Note (optional)">
+        <input type="text" value={draft.remarks} onChange={(event) => setDraft({ ...draft, remarks: event.target.value })} />
+      </Field>
+      <div className="table-actions">
+        <button className="primary-button" disabled={saveState.status === "saving"} type="button" onClick={save}>
+          {saveState.status === "saving" ? "Saving…" : "Save this transfer"}
+        </button>
+        {refusal && <span className="form-note">{refusal.message}</span>}
+      </div>
+      {saveState.status === "failed" && <div className="error-banner" role="alert">{saveState.message}</div>}
+      {saveState.status === "saved" && <p className="form-note" role="status">{saveState.message}</p>}
+
+      {/* Paying someone online is NOT this: that is a supplier or expense payment with the mode set
+          to bank, and it belongs on those screens, which already post it. */}
+      <p className="form-note">Paying a supplier or an expense online is recorded on its own screen, not here — here is only money moving between your own drawer and your own bank.</p>
+
+      {loadState.status === "failed" && <div className="error-banner" role="alert">{loadState.message}</div>}
+      {loadState.status === "loading" && <p className="form-note">Reading the transfers…</p>}
+      {totals && (
+        <div className="purchase-summary-grid supplier-payment-preview">
+          <SummaryMetric label="Put into the bank" value={money(totals.toBank)} />
+          <SummaryMetric label="Taken out of the bank" value={money(totals.toCash)} />
+          <SummaryMetric featured label="Net into the bank" value={money(totals.net)} />
+          <SummaryMetric label="Entries" value={totals.count} />
+        </div>
+      )}
+      {rows.length > 0 && (
+        <div className="table-wrap">
+          <table>
+            <thead><tr><th>Date</th><th>What happened</th><th>Bank</th><th>Slip / reference</th><th className="amount-cell">Amount</th></tr></thead>
+            <tbody>
+              {rows.map((row) => (
+                <tr key={row.id}>
+                  <td>{formatDisplayDate(row.date)}</td>
+                  <td className="primary-cell">{row.label}{row.remarks ? <small className="cell-note">{row.remarks}</small> : null}</td>
+                  <td>{row.bankAccount}</td>
+                  <td>{row.reference || MISSING_VALUE}</td>
+                  <td className="amount-cell">{money(row.amount)}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
+      {loadState.status === "ready" && rows.length === 0 && <p className="form-note">No cash has been moved between the drawer and the bank yet.</p>}
+    </ModuleCard>
+  );
+}
+
+function MachineMatchCard() {
+  const [day, setDay] = useState(() => toDateKey(new Date()));
+  const [reportText, setReportText] = useState("");
+  const [fileName, setFileName] = useState("");
+  const [fileProblem, setFileProblem] = useState("");
+  const [payments, setPayments] = useState(null);
+  const [loadState, setLoadState] = useState({ status: "idle", message: "" });
+  const fileRef = useRef(null);
+
+  const loadPayments = async (forDay) => {
+    setLoadState({ status: "loading", message: "" });
+    try {
+      const response = await axios.get(`${API_URL}/reports/terminal-payments`, {
+        params: { date_from: forDay, date_to: forDay },
+      });
+      setPayments(response.data);
+      setLoadState({ status: "ready", message: "" });
+    } catch (error) {
+      // Never an empty list on a failed read: that would show the machine's whole day as money
+      // this shop never took.
+      setPayments(null);
+      setLoadState({ status: "failed", message: getErrorMessage(error, "The day's UPI and card payments could not be read. This needs the internet.") });
+    }
+  };
+
+  const chooseFile = (file) => {
+    setFileProblem("");
+    if (!file) return;
+    const reader = new FileReader();
+    reader.onload = () => {
+      setFileName(file.name);
+      setReportText(String(reader.result || ""));
+    };
+    reader.onerror = () => setFileProblem(`${file.name} could not be read. Save it again as CSV and try once more.`);
+    reader.readAsText(file);
+  };
+
+  const read = useMemo(() => (reportText.trim() ? readTerminalReport(reportText, { fallbackDate: day }) : null), [reportText, day]);
+  const result = useMemo(() => {
+    if (!read?.ok || !payments) return null;
+    return matchTerminalPayments({ reportRows: read.rows, appPayments: payments.payments || [] });
+  }, [read, payments]);
+
+  const money = (value) => currency.format(Number(value || 0));
+
+  return (
+    <ModuleCard
+      eyebrow="Machine milan"
+      title="Card machine vs this app"
+      subtitle="Bring the machine's own list of the day and tick it off against the UPI and card payments here. Nothing is changed by this."
+      actions={<button className="secondary-button" type="button" onClick={() => loadPayments(day)}>Read this day</button>}
+    >
+      <div className="filter-row">
+        <Field label="Day">
+          <input type="date" value={day} onChange={(event) => { setDay(event.target.value); setPayments(null); setLoadState({ status: "idle", message: "" }); }} />
+        </Field>
+        <Field label="Machine's list (CSV)">
+          <input accept=".csv,.tsv,.txt" ref={fileRef} type="file" onChange={(event) => chooseFile(event.target.files?.[0])} />
+        </Field>
+        {fileName && <p className="form-note">Reading {fileName}.</p>}
+      </div>
+      <Field label="Or paste the list here (first line must be the headings)">
+        <textarea
+          className="table-input"
+          placeholder={"Date,Time,Amount,RRN,Status\n22/12/2026,10:05,500.00,AB12345678,SUCCESS"}
+          rows={4}
+          value={reportText}
+          onChange={(event) => { setReportText(event.target.value); setFileName(""); }}
+        />
+      </Field>
+      {fileProblem && <div className="error-banner" role="alert">{fileProblem}</div>}
+      {read && !read.ok && <div className="error-banner" role="alert">{read.problem}</div>}
+      {loadState.status === "failed" && <div className="error-banner" role="alert">{loadState.message}</div>}
+      {loadState.status === "loading" && <p className="form-note">Reading this day&apos;s payments…</p>}
+      {loadState.status === "idle" && <p className="form-note">Press &quot;Read this day&quot; to fetch this app&apos;s UPI and card payments for the chosen day.</p>}
+
+      {payments && (
+        <div className="purchase-summary-grid supplier-payment-preview">
+          <SummaryMetric label="This app, UPI" value={money(payments.totals?.upi)} />
+          <SummaryMetric label="This app, card" value={money(payments.totals?.card)} />
+          <SummaryMetric label="Machine's list" value={read?.ok ? money(result ? result.totals.machine : 0) : MISSING_VALUE} />
+          <SummaryMetric
+            featured
+            label="Difference"
+            value={result ? money(result.totals.machine - (result.totals.matched + result.totals.onlyInApp)) : MISSING_VALUE}
+          />
+        </div>
+      )}
+
+      {result && (
+        <>
+          <p className="form-note" role="status">{terminalMatchSummary(result, { unreadable: read.unreadable })}</p>
+          {result.onlyInMachine.length > 0 && (
+            <>
+              <strong className="lot-history-heading">On the machine, no bill here</strong>
+              <div className="table-wrap">
+                <table>
+                  <thead><tr><th>Time</th><th>Reference</th><th>Mode</th><th className="amount-cell">Amount</th></tr></thead>
+                  <tbody>
+                    {result.onlyInMachine.map((row) => (
+                      <tr key={`m-${row.line}-${row.reference || row.amount}`}>
+                        <td>{row.minute === null ? MISSING_VALUE : `${String(Math.floor(row.minute / 60)).padStart(2, "0")}:${String(row.minute % 60).padStart(2, "0")}`}</td>
+                        <td>{row.reference || MISSING_VALUE}</td>
+                        <td>{row.mode || MISSING_VALUE}</td>
+                        <td className="amount-cell">{money(row.amount)}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </>
+          )}
+          {result.onlyInApp.length > 0 && (
+            <>
+              <strong className="lot-history-heading">Billed here, not on the machine&apos;s list</strong>
+              <div className="table-wrap">
+                <table>
+                  <thead><tr><th>Bill</th><th>Time</th><th>Mode</th><th>Reference</th><th className="amount-cell">Amount</th></tr></thead>
+                  <tbody>
+                    {result.onlyInApp.map((payment) => (
+                      <tr className={payment.cancelled ? "row-cancelled" : ""} key={`a-${payment.id}`}>
+                        <td>{payment.billNo || MISSING_VALUE}{payment.cancelled ? " (cancelled bill)" : ""}</td>
+                        <td>{payment.paidAt || MISSING_VALUE}</td>
+                        <td>{payment.mode}</td>
+                        <td>{payment.reference || MISSING_VALUE}</td>
+                        <td className="amount-cell">{money(payment.amount)}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </>
+          )}
+          {result.matched.length > 0 && (
+            <>
+              <strong className="lot-history-heading">Matched</strong>
+              <div className="table-wrap">
+                <table>
+                  <thead><tr><th>Bill</th><th>Matched by</th><th>Reference</th><th className="amount-cell">Amount</th></tr></thead>
+                  <tbody>
+                    {result.matched.map((entry) => (
+                      <tr key={`p-${entry.app.id}-${entry.machine.line || entry.machine.amount}`}>
+                        <td>{entry.app.billNo || MISSING_VALUE}</td>
+                        <td>{entry.how === "reference" ? "Reference" : "Amount and time"}</td>
+                        <td>{entry.machine.reference || entry.app.reference || MISSING_VALUE}</td>
+                        <td className="amount-cell">{money(entry.app.amount)}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </>
+          )}
+        </>
+      )}
+    </ModuleCard>
+  );
+}
+
 function CashDrawerModule({ payload = null, loadState = { status: "idle", message: "" }, onReload, settlements = null, settlementsLoad = { status: "idle", message: "" }, onReloadSettlements, bankRecon = null, bankReconLoad = { status: "idle", message: "" }, onReloadBankRecon, user }) {
   const state = cashDayState({ loadState, payload });
   const session = payload?.session || null;
@@ -25682,6 +26011,14 @@ function CashDrawerModule({ payload = null, loadState = { status: "idle", messag
         payload={bankRecon}
         user={user}
       />
+
+      {/* The card machine keeps its own list of the day; until it talks to FroozERP by itself,
+          this is how the two are known to agree (local/terminalReportMatch.js). */}
+      <MachineMatchCard />
+
+      {/* And the movement between the two: cash walked to the bank, or taken back out of it.
+          Until 22 Dec 2026 there was no screen for it at all. */}
+      <CashBankTransferCard />
     </section>
   );
 }
@@ -40432,10 +40769,20 @@ function SummaryMetric({ featured = false, label, positive = false, value }) {
   const signed = presentSignedFigure(displayValue);
   // A zero is plain, not a green "₹0.00".
   const gain = positive && !isZeroFigure(displayValue);
+  // "14 BOX • 96.267 KG • 12 PIECE" is a list, not a figure, and the one-line rules below would
+  // run it out of its tile and over the next one (local/summaryMetricValue.js, 22 Dec 2026).
+  const parts = metricValueParts(signed.text);
+  const tone = signed.negative ? "metric-value metric-negative" : gain ? "metric-value profit-cell" : "metric-value";
   return (
     <div className={featured ? "summary-metric summary-metric-featured" : "summary-metric"} title={`${label}: ${displayValue}`}>
       <span>{label}</span>
-      <strong className={`${signed.negative ? "metric-value metric-negative" : gain ? "metric-value profit-cell" : "metric-value"}${String(signed.text).length > 11 ? " metric-long" : ""}`}>{signed.text}</strong>
+      {parts.list ? (
+        <strong className={`${tone} metric-value-list`}>
+          {parts.parts.map((part) => <span className="metric-value-part" key={part}>{part}</span>)}
+        </strong>
+      ) : (
+        <strong className={`${tone}${String(signed.text).length > 11 ? " metric-long" : ""}`}>{signed.text}</strong>
+      )}
     </div>
   );
 }
