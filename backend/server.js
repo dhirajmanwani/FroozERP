@@ -147,6 +147,7 @@ const {
 } = require("./ledgerDocumentPosting");
 const inventoryReconciliation = require("./inventoryReconciliation");
 const lotHistory = require("./lotHistory");
+const terminalPayments = require("./terminalPayments");
 const ledgerChart = require("./ledgerChart");
 const ledgerStatements = require("./ledgerStatements");
 const purchaseBillJoin = require("./purchaseBillJoin");
@@ -24969,6 +24970,35 @@ const readSettlementsHandler = async (req, res) => {
   }
 };
 app.get("/payment-settlements", readSettlementsHandler);
+
+/*
+ * The day's UPI and card payments, for ticking off against the card machine's own list
+ * (22 Dec 2026). Read-only, reports-gated, and per payment rather than per bill -- see
+ * backend/terminalPayments.js. Deliberately NOT inside the /reports block: nothing here is
+ * worked out, it is simply the list the comparison needs.
+ */
+app.get("/reports/terminal-payments", async (req, res) => {
+  try {
+    if (await denyWithoutReportsPermission(req, res)) return;
+    const dateFrom = String(req.query.date_from || "").slice(0, 10);
+    const dateTo = String(req.query.date_to || dateFrom).slice(0, 10);
+    const isDate = (value) => /^\d{4}-\d{2}-\d{2}$/.test(value);
+    if (!isDate(dateFrom) || !isDate(dateTo)) {
+      return res.status(400).json({ code: "TERMINAL_PAYMENTS_NO_DATE", message: "Choose the day whose machine list you are checking." });
+    }
+    const payload = await terminalPayments.readTerminalPayments(pool, {
+      dateFrom,
+      dateTo,
+      branchId: req.auth.branchId || null,
+    });
+    return res.json(payload);
+  } catch (error) {
+    console.error(error);
+    // Never an empty list on a failed read: that would show the machine's whole day as money the
+    // shop never took.
+    return res.status(500).json({ code: "TERMINAL_PAYMENTS_FAILED", message: "Error Loading the day's UPI and card payments" });
+  }
+});
 
 const createSettlementHandler = async (req, res) => {
   const client = await pool.connect();

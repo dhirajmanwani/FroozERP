@@ -465,6 +465,7 @@ import { describeWasteLots, productStockKeyResolver, wasteEntryProductId, wasteL
 import { UNDRAWN_TRANSFER_ACTION_NOTE, crateAllocationsForApproval, drawableTransferActions, transferActionId, transferItemsForSend } from "./local/distributionWrites";
 import { buildLocalOnlyReportsData, reportFlagsAfterServerLoad, resolveReportAvailability, shouldReloadReportsOnReconnect } from "./local/reportCenterOffline";
 import { LOCAL_BILL_COPY_NOTE, LOCAL_SALES_HISTORY_NOTE, billOpenFailureMessage, shouldFallBackToLocalSalesHistory, shouldFallBackToThisComputer, shouldReadBillFromThisComputer } from "./local/offlineBillAccess";
+import { matchTerminalPayments, readTerminalReport, terminalMatchSummary } from "./local/terminalReportMatch";
 import { UNKNOWN_FIGURE, briefingCardFigure, customerDueCard, formatKnownFigure, insightCardValue, formatChartRupees, pickDashboardMetric, presentSignedFigure, unavailableBriefingNote } from "./local/figurePresentation";
 import { UPI_BANK_PAYMENT_MODES, dayBookVoucherLabel, lotWiseSalesGroups, paymentModeInOut, paymentReportTotals, reportExpensesOrUnknown, reportWasteCostOrUnknown, saleGrossAmount, salePaymentAmountIn, salesCashAfterExpenses, salesHistoryMoneyTotals } from "./local/salesReportTotals";
 import { checkoutFingerprint, heldApprovalFor, resolveCheckoutRef } from "./local/checkoutRetry";
@@ -25397,6 +25398,176 @@ function BankReconciliationCard({ payload = null, loadState = { status: "idle", 
  * ever shown as "₹0.00 expected" -- a person counting against a zero would record the whole day's
  * takings as missing.
  */
+/*
+ * The card machine's day against the app's day (22 Dec 2026).
+ *
+ * The shop's HDFC machine is a Mosambee SR600Mini, which does not talk to FroozERP. So the owner
+ * brings the machine's own list of the day -- out of the bank's app, as a CSV -- and this card
+ * ticks it off against the UPI and card payments the app recorded. Logic, including every way a
+ * report can be written, is in local/terminalReportMatch.js.
+ *
+ * It changes nothing. It answers one question: does the machine's day agree with ours, and where
+ * does it not?
+ */
+function MachineMatchCard() {
+  const [day, setDay] = useState(() => toDateKey(new Date()));
+  const [reportText, setReportText] = useState("");
+  const [fileName, setFileName] = useState("");
+  const [fileProblem, setFileProblem] = useState("");
+  const [payments, setPayments] = useState(null);
+  const [loadState, setLoadState] = useState({ status: "idle", message: "" });
+  const fileRef = useRef(null);
+
+  const loadPayments = async (forDay) => {
+    setLoadState({ status: "loading", message: "" });
+    try {
+      const response = await axios.get(`${API_URL}/reports/terminal-payments`, {
+        params: { date_from: forDay, date_to: forDay },
+      });
+      setPayments(response.data);
+      setLoadState({ status: "ready", message: "" });
+    } catch (error) {
+      // Never an empty list on a failed read: that would show the machine's whole day as money
+      // this shop never took.
+      setPayments(null);
+      setLoadState({ status: "failed", message: getErrorMessage(error, "The day's UPI and card payments could not be read. This needs the internet.") });
+    }
+  };
+
+  const chooseFile = (file) => {
+    setFileProblem("");
+    if (!file) return;
+    const reader = new FileReader();
+    reader.onload = () => {
+      setFileName(file.name);
+      setReportText(String(reader.result || ""));
+    };
+    reader.onerror = () => setFileProblem(`${file.name} could not be read. Save it again as CSV and try once more.`);
+    reader.readAsText(file);
+  };
+
+  const read = useMemo(() => (reportText.trim() ? readTerminalReport(reportText, { fallbackDate: day }) : null), [reportText, day]);
+  const result = useMemo(() => {
+    if (!read?.ok || !payments) return null;
+    return matchTerminalPayments({ reportRows: read.rows, appPayments: payments.payments || [] });
+  }, [read, payments]);
+
+  const money = (value) => currency.format(Number(value || 0));
+
+  return (
+    <ModuleCard
+      eyebrow="Machine milan"
+      title="Card machine vs this app"
+      subtitle="Bring the machine's own list of the day and tick it off against the UPI and card payments here. Nothing is changed by this."
+      actions={<button className="secondary-button" type="button" onClick={() => loadPayments(day)}>Read this day</button>}
+    >
+      <div className="filter-row">
+        <Field label="Day">
+          <input type="date" value={day} onChange={(event) => { setDay(event.target.value); setPayments(null); setLoadState({ status: "idle", message: "" }); }} />
+        </Field>
+        <Field label="Machine's list (CSV)">
+          <input accept=".csv,.tsv,.txt" ref={fileRef} type="file" onChange={(event) => chooseFile(event.target.files?.[0])} />
+        </Field>
+        {fileName && <p className="form-note">Reading {fileName}.</p>}
+      </div>
+      <Field label="Or paste the list here (first line must be the headings)">
+        <textarea
+          className="table-input"
+          placeholder={"Date,Time,Amount,RRN,Status\n22/12/2026,10:05,500.00,AB12345678,SUCCESS"}
+          rows={4}
+          value={reportText}
+          onChange={(event) => { setReportText(event.target.value); setFileName(""); }}
+        />
+      </Field>
+      {fileProblem && <div className="error-banner" role="alert">{fileProblem}</div>}
+      {read && !read.ok && <div className="error-banner" role="alert">{read.problem}</div>}
+      {loadState.status === "failed" && <div className="error-banner" role="alert">{loadState.message}</div>}
+      {loadState.status === "loading" && <p className="form-note">Reading this day&apos;s payments…</p>}
+      {loadState.status === "idle" && <p className="form-note">Press &quot;Read this day&quot; to fetch this app&apos;s UPI and card payments for the chosen day.</p>}
+
+      {payments && (
+        <div className="purchase-summary-grid supplier-payment-preview">
+          <SummaryMetric label="This app, UPI" value={money(payments.totals?.upi)} />
+          <SummaryMetric label="This app, card" value={money(payments.totals?.card)} />
+          <SummaryMetric label="Machine's list" value={read?.ok ? money(result ? result.totals.machine : 0) : MISSING_VALUE} />
+          <SummaryMetric
+            featured
+            label="Difference"
+            value={result ? money(result.totals.machine - (result.totals.matched + result.totals.onlyInApp)) : MISSING_VALUE}
+          />
+        </div>
+      )}
+
+      {result && (
+        <>
+          <p className="form-note" role="status">{terminalMatchSummary(result, { unreadable: read.unreadable })}</p>
+          {result.onlyInMachine.length > 0 && (
+            <>
+              <strong className="lot-history-heading">On the machine, no bill here</strong>
+              <div className="table-wrap">
+                <table>
+                  <thead><tr><th>Time</th><th>Reference</th><th>Mode</th><th className="amount-cell">Amount</th></tr></thead>
+                  <tbody>
+                    {result.onlyInMachine.map((row) => (
+                      <tr key={`m-${row.line}-${row.reference || row.amount}`}>
+                        <td>{row.minute === null ? MISSING_VALUE : `${String(Math.floor(row.minute / 60)).padStart(2, "0")}:${String(row.minute % 60).padStart(2, "0")}`}</td>
+                        <td>{row.reference || MISSING_VALUE}</td>
+                        <td>{row.mode || MISSING_VALUE}</td>
+                        <td className="amount-cell">{money(row.amount)}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </>
+          )}
+          {result.onlyInApp.length > 0 && (
+            <>
+              <strong className="lot-history-heading">Billed here, not on the machine&apos;s list</strong>
+              <div className="table-wrap">
+                <table>
+                  <thead><tr><th>Bill</th><th>Time</th><th>Mode</th><th>Reference</th><th className="amount-cell">Amount</th></tr></thead>
+                  <tbody>
+                    {result.onlyInApp.map((payment) => (
+                      <tr className={payment.cancelled ? "row-cancelled" : ""} key={`a-${payment.id}`}>
+                        <td>{payment.billNo || MISSING_VALUE}{payment.cancelled ? " (cancelled bill)" : ""}</td>
+                        <td>{payment.paidAt || MISSING_VALUE}</td>
+                        <td>{payment.mode}</td>
+                        <td>{payment.reference || MISSING_VALUE}</td>
+                        <td className="amount-cell">{money(payment.amount)}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </>
+          )}
+          {result.matched.length > 0 && (
+            <>
+              <strong className="lot-history-heading">Matched</strong>
+              <div className="table-wrap">
+                <table>
+                  <thead><tr><th>Bill</th><th>Matched by</th><th>Reference</th><th className="amount-cell">Amount</th></tr></thead>
+                  <tbody>
+                    {result.matched.map((entry) => (
+                      <tr key={`p-${entry.app.id}-${entry.machine.line || entry.machine.amount}`}>
+                        <td>{entry.app.billNo || MISSING_VALUE}</td>
+                        <td>{entry.how === "reference" ? "Reference" : "Amount and time"}</td>
+                        <td>{entry.machine.reference || entry.app.reference || MISSING_VALUE}</td>
+                        <td className="amount-cell">{money(entry.app.amount)}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </>
+          )}
+        </>
+      )}
+    </ModuleCard>
+  );
+}
+
 function CashDrawerModule({ payload = null, loadState = { status: "idle", message: "" }, onReload, settlements = null, settlementsLoad = { status: "idle", message: "" }, onReloadSettlements, bankRecon = null, bankReconLoad = { status: "idle", message: "" }, onReloadBankRecon, user }) {
   const state = cashDayState({ loadState, payload });
   const session = payload?.session || null;
@@ -25682,6 +25853,10 @@ function CashDrawerModule({ payload = null, loadState = { status: "idle", messag
         payload={bankRecon}
         user={user}
       />
+
+      {/* The card machine keeps its own list of the day; until it talks to FroozERP by itself,
+          this is how the two are known to agree (local/terminalReportMatch.js). */}
+      <MachineMatchCard />
     </section>
   );
 }
