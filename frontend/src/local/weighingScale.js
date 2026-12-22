@@ -386,6 +386,23 @@ export const findScalePort = async ({ ports, connect, readStatus, disconnect, wa
   };
 };
 
+/**
+ * The port this computer should remember, or `null` to leave the saved one alone.
+ *
+ * 22 Dec 2026: the reader moves itself to another port when the saved one stops opening and
+ * something else on this computer is sending weights (Windows renumbers a Bluetooth SPP device
+ * after a re-pair). The move has to outlive the app, or every restart goes back to the dead port.
+ * Only a port that is actually ANSWERING is remembered -- a port the reader is merely trying is
+ * not yet known to be the scale.
+ */
+export const portToRemember = (status, savedPort) => {
+  if (!status || typeof status !== "object") return null;
+  if (status.status !== "reading") return null;
+  const port = typeof status.port_name === "string" ? status.port_name.trim() : "";
+  if (!port) return null;
+  return port === String(savedPort || "").trim() ? null : port;
+};
+
 export const readSavedScalePort = (storage) => {
   try {
     const value = storage?.getItem(SCALE_PORT_STORAGE_KEY);

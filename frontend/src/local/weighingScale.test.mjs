@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { readFileSync } from "node:fs";
 import {
   addScaleWeight,
   addedWeightMessage,
@@ -16,6 +17,7 @@ import {
   orderPortsForSearch,
   parseScaleText,
   plainScaleError,
+  portToRemember,
   readSavedScalePort,
   saveScalePort,
   scaleLineQuantity,
@@ -266,4 +268,26 @@ test("one pan topped up is still replaced, and F8 always adds", () => {
   assert.equal(scaleLineAfterWeight({ existing: 5, base: 7, kg: 2 }).quantity, 2, "a base bigger than the typed line is dropped");
   assert.equal(scaleLineAfterWeight({ existing: 0, base: 0, kg: 8, newCrate: true }).quantity, 8, "a new line just takes the weight");
   assert.equal(scaleLineAfterWeight({ existing: 0.1, base: 0, kg: 0.2, add: true }).quantity, 0.3);
+});
+
+test("a port the reader moved to is remembered, a port it is only trying is not", () => {
+  // 22 Dec 2026: the scale kept "disconnecting". A Bluetooth SPP device gets a new outgoing COM
+  // port after a re-pair, and the saved one then never opens again; the reader now sweeps the
+  // other ports and moves. The move must outlive the app or every restart returns to the dead one.
+  assert.equal(portToRemember({ status: "reading", port_name: "COM14" }, "COM12"), "COM14");
+  assert.equal(portToRemember({ status: "reading", port_name: "COM12" }, "COM12"), null, "nothing moved");
+  assert.equal(portToRemember({ status: "connecting", port_name: "COM14" }, "COM12"), null, "not answering yet");
+  assert.equal(portToRemember({ status: "failed", port_name: "COM14" }, "COM12"), null);
+  assert.equal(portToRemember({ status: "reading", port_name: "" }, "COM12"), null);
+  assert.equal(portToRemember(null, "COM12"), null);
+  assert.equal(portToRemember({ status: "reading", port_name: "COM14" }, ""), "COM14", "nothing saved yet");
+});
+
+test("the reader itself is what sweeps for a moved port, and the app saves where it landed", () => {
+  const rust = readFileSync(new URL("../../../src-tauri/src/weighing_scale.rs", import.meta.url), "utf8");
+  assert.match(rust, /SWEEP_AFTER_FAILURES/);
+  assert.match(rust, /fn find_speaking_port\(/);
+  assert.match(rust, /fn sounds_like_a_scale\(/);
+  const app = readFileSync(new URL("../App.jsx", import.meta.url), "utf8");
+  assert.match(app, /portToRemember\(status, readSavedScalePort\(scaleStorage\(\)\)\)/);
 });

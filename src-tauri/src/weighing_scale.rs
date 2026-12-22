@@ -41,6 +41,15 @@ const SILENCE_REOPEN: Duration = Duration::from_secs(6);
 const FIRST_RETRY_AFTER_DROP: Duration = Duration::from_millis(800);
 /// After this many failures in a row, only every tenth one is logged.
 const LOG_EVERY_FAILURE_UNTIL: u32 = 3;
+/// After this many failures in a row on the saved port, the other ports are tried once (22 Dec
+/// 2026). Windows gives a paired Bluetooth device a NEW outgoing COM port after a re-pair, a
+/// Bluetooth stack reset or a dock change, and the saved one then never opens again -- the reader
+/// retried it for ever and the counter had to go to Settings and press Find scale. Four failures
+/// is about twelve seconds, long enough that an ordinary wake-up is not mistaken for a moved port.
+const SWEEP_AFTER_FAILURES: u32 = 4;
+/// How long each candidate port is listened to while sweeping. The scale sends several readings a
+/// second, so a port that says nothing in this long is not the scale.
+const SWEEP_LISTEN: Duration = Duration::from_millis(1_500);
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
 pub struct ScalePort {
@@ -185,6 +194,77 @@ pub fn list_ports() -> Result<Vec<ScalePort>, String> {
     Ok(ports)
 }
 
+/// A coarse check that what a port sent is a scale's weight, used only while sweeping for a port
+/// that moved. The real reading is parsed in `frontend/src/local/weighingScale.js`; this only has
+/// to tell the scale apart from a printer, a modem or silence, so it asks for digits AND either a
+/// decimal point or a unit. A port that sends nothing at all never gets here.
+pub(crate) fn sounds_like_a_scale(text: &str) -> bool {
+    let digits = text.chars().filter(|ch| ch.is_ascii_digit()).count();
+    if digits < 3 {
+        return false;
+    }
+    text.contains('.') || text.to_ascii_lowercase().contains("kg")
+}
+
+/// Listen to one port for `listen` and return what it said. Used by the sweep only.
+fn listen_to_port(port_name: &str, listen: Duration, generation: u64) -> String {
+    let opened = serialport::new(port_name, BAUD_RATE)
+        .data_bits(serialport::DataBits::Eight)
+        .parity(serialport::Parity::None)
+        .stop_bits(serialport::StopBits::One)
+        .flow_control(serialport::FlowControl::None)
+        .timeout(READ_TIMEOUT)
+        .open();
+    let mut port = match opened {
+        Ok(port) => port,
+        Err(_) => return String::new(),
+    };
+    let mut heard = String::new();
+    let mut buffer = [0u8; 256];
+    let started = Instant::now();
+    while started.elapsed() < listen {
+        if !is_current(generation) {
+            break;
+        }
+        match port.read(&mut buffer) {
+            Ok(0) => {}
+            Ok(read) => append_tail(&mut heard, &buffer[..read], TEXT_TAIL),
+            Err(error) if error.kind() == ErrorKind::TimedOut || error.kind() == ErrorKind::Interrupted => {}
+            Err(_) => break,
+        }
+        if sounds_like_a_scale(&heard) {
+            break;
+        }
+    }
+    heard
+}
+
+/// The scale's port moved: try every other port on this computer once and return the first that
+/// sends something weight-shaped. `None` means nothing else spoke, so the saved port is kept and
+/// tried again -- a scale that is merely switched off must not make the reader wander.
+fn find_speaking_port(current: &str, generation: u64) -> Option<String> {
+    let ports = match list_ports() {
+        Ok(ports) => ports,
+        Err(error) => {
+            log("WARN", &format!("the ports could not be listed while looking for the scale: {error}"));
+            return None;
+        }
+    };
+    for port in ports {
+        if !is_current(generation) {
+            return None;
+        }
+        if port.port_name == current {
+            continue;
+        }
+        let heard = listen_to_port(&port.port_name, SWEEP_LISTEN, generation);
+        if sounds_like_a_scale(&heard) {
+            return Some(port.port_name);
+        }
+    }
+    None
+}
+
 pub fn status() -> ScaleStatus {
     let mut snapshot = match status_cell().lock() {
         Ok(guard) => guard.clone(),
@@ -241,6 +321,7 @@ fn read_port(port_name: String, generation: u64) {
 }
 
 fn read_port_with(port_name: String, generation: u64, retry_delay: Duration) {
+    let mut port_name = port_name;
     let mut failures: u32 = 0;
     loop {
         if !is_current(generation) {
@@ -269,6 +350,21 @@ fn read_port_with(port_name: String, generation: u64, retry_delay: Duration) {
                 });
                 if !current || !wait_while_current(generation, retry_delay) {
                     return;
+                }
+                // The saved port may no longer be the scale's (Windows renumbers an SPP device
+                // after a re-pair). Every few failures, ask the other ports whether one of them is
+                // the scale, and move to it rather than retrying a dead port for ever.
+                if failures % SWEEP_AFTER_FAILURES == 0 {
+                    if let Some(found) = find_speaking_port(&port_name, generation) {
+                        log("INFO", &format!("the scale answers on {found} now, not on {port_name}"));
+                        port_name = found.clone();
+                        if !update_if_current(generation, |status| {
+                            status.port_name = Some(found);
+                        }) {
+                            return;
+                        }
+                        failures = 0;
+                    }
                 }
                 if !update_if_current(generation, |status| {
                     status.status = "connecting".to_string();
@@ -375,6 +471,19 @@ mod tests {
         // A clock that reads earlier than the last byte is not silence.
         assert!(!went_quiet(start + Duration::from_secs(1), start, SILENCE_REOPEN));
         assert!(SILENCE_REOPEN > READ_TIMEOUT * 4, "several reads fit in the window before it gives up");
+    }
+
+    #[test]
+    fn a_port_is_the_scale_only_if_it_sends_something_weight_shaped() {
+        assert!(sounds_like_a_scale("+001.250 kg\r\n"));
+        assert!(sounds_like_a_scale("001.250"));
+        assert!(sounds_like_a_scale("12.5KG"));
+        // Silence, a greeting and a port that counts without ever giving a weight are not the scale.
+        assert!(!sounds_like_a_scale(""));
+        assert!(!sounds_like_a_scale("OK\r\n"));
+        assert!(!sounds_like_a_scale("AT+VERSION"));
+        assert!(sounds_like_a_scale("12.5"), "three digits and a point is a plausible reading");
+        assert!(!sounds_like_a_scale("1234567890"), "digits with no point and no unit could be anything");
     }
 
     #[test]

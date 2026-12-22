@@ -476,7 +476,7 @@ import { POS_DISCOUNT_REFRESH_MS, keepDiscountListIfSame, shouldRefreshPosDiscou
 import { salesMandiTaxInEffect, taxableBillFigures } from "./local/salesMandiTax";
 import { lineAddQuantity, lineAddStart } from "./local/cartLineAdd";
 import { EMPTY_PRODUCT_SLAB_DRAFT, bestLineAutoPrice, buildProductSlabPayload, describeLineProductSlab, describeProductSlab, describeProductSlabOffer, describeProductSlabRange, findProductSlabOverlap, groupProductSlabs, lineOwnDiscount, matchProductSlab, productSlabClaim, productSlabDraftFrom, reconcileCartProductSlabs, repriceLineQuantity, validateProductSlabDraft } from "./local/productSlabs";
-import { SCALE_STATES, addScaleWeight, addedWeightMessage, createSteadiness, panEmptiedSince, scaleLineAfterWeight, describeScale, findScalePort, formatKg, isWeighedUnit, nextSteadiness, readSavedScalePort, saveScalePort, scaleLineQuantity, scaleQuantityFor, scaleTargetLine } from "./local/weighingScale";
+import { SCALE_STATES, addScaleWeight, addedWeightMessage, createSteadiness, panEmptiedSince, scaleLineAfterWeight, describeScale, findScalePort, formatKg, isWeighedUnit, nextSteadiness, portToRemember, readSavedScalePort, saveScalePort, scaleLineQuantity, scaleQuantityFor, scaleTargetLine } from "./local/weighingScale";
 
 const isDesktopShell = () => Boolean(window.__TAURI_INTERNALS__ || window.__TAURI__);
 // The phone app is a Tauri runtime too, so `isDesktopShell()` is true there as well. What differs on
@@ -30853,6 +30853,10 @@ function useWeighingScale(active, { autoConnect = true } = {}) {
           if (stopped) return;
         }
       }
+      // The reader can move itself to another port when the saved one dies (local/weighingScale.js).
+      // Remember where it actually answered, or the next launch goes back to the dead port.
+      const moved = portToRemember(status, readSavedScalePort(scaleStorage()));
+      if (moved) saveScalePort(scaleStorage(), moved);
       steadyRef.current = nextSteadiness(steadyRef.current, status);
       const next = describeScale(status, steadyRef.current);
       setView((current) => (sameScaleView(current, next) ? current : next));
