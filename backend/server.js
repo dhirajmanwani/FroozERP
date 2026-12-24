@@ -26353,7 +26353,13 @@ const supplierLedgerEntriesSql = ({ onDate, branchParam }) => `
             COALESCE(
               STRING_AGG(pr.product_name || ' ' || TRIM(TRAILING '.' FROM TRIM(TRAILING '0' FROM pi.quantity::TEXT)) || COALESCE(pr.unit, '') || ' @ ' || pi.purchase_rate || ' = ' || pi.basic_amount, E'\n' ORDER BY pi.id),
               COALESCE(p.remarks, 'Purchase #' || p.id)
-            ) AS narration
+            ) AS narration,
+            -- What came in on this bill, one fruit a line, so the ledger says what the money was
+            -- for and not only how much (24 Dec 2026). NULL, never an empty string, when the bill
+            -- has no item rows at all -- a bill with nothing on it must not read as one with items.
+            STRING_AGG(pr.product_name || ' ' || TRIM(TRAILING '.' FROM TRIM(TRAILING '0' FROM pi.quantity::TEXT)) || COALESCE(pr.unit, '') || ' @ ' || pi.purchase_rate || ' = ' || pi.basic_amount, E'\n' ORDER BY pi.id) AS item_detail,
+            'PURCHASE'::TEXT AS source_type,
+            p.id::INT AS source_id
           FROM purchases p
           LEFT JOIN purchase_items pi ON pi.purchase_id = p.id
           LEFT JOIN products pr ON pr.id = pi.product_id
@@ -26373,7 +26379,10 @@ const supplierLedgerEntriesSql = ({ onDate, branchParam }) => `
             0::NUMERIC AS credit,
             COALESCE(p.payment_status, '') AS status,
             COALESCE(p.remarks, 'Supplier rebate') AS remarks,
-            'Rebate received against ' || COALESCE(p.bill_number, 'Purchase #' || p.id) AS narration
+            'Rebate received against ' || COALESCE(p.bill_number, 'Purchase #' || p.id) AS narration,
+            NULL::TEXT AS item_detail,
+            'PURCHASE'::TEXT AS source_type,
+            p.id::INT AS source_id
           FROM purchases p
           WHERE ${onDate("p.purchase_date")} AND p.branch_id = ${branchParam}
             AND COALESCE(p.purchase_status, 'ACTIVE') <> 'CANCELLED'
@@ -26394,7 +26403,10 @@ const supplierLedgerEntriesSql = ({ onDate, branchParam }) => `
             0::NUMERIC AS credit,
             COALESCE(p.payment_status, '') AS status,
             'Paid against ' || COALESCE(p.bill_number, 'Purchase #' || p.id) AS remarks,
-            'Paid against ' || COALESCE(p.bill_number, 'Purchase #' || p.id) AS narration
+            'Paid against ' || COALESCE(p.bill_number, 'Purchase #' || p.id) AS narration,
+            NULL::TEXT AS item_detail,
+            'PURCHASE'::TEXT AS source_type,
+            p.id::INT AS source_id
           FROM purchases p
           WHERE ${onDate("GREATEST(COALESCE(p.payment_date, p.purchase_date), p.purchase_date)")} AND p.branch_id = ${branchParam}
             AND COALESCE(p.purchase_status, 'ACTIVE') <> 'CANCELLED'
@@ -26415,7 +26427,10 @@ const supplierLedgerEntriesSql = ({ onDate, branchParam }) => `
             0::NUMERIC AS credit,
             CASE WHEN sp.cancelled THEN 'CANCELLED' ELSE 'ACTIVE' END AS status,
             COALESCE(sp.remarks, sp.reference_number, 'Supplier payment') AS remarks,
-            COALESCE(sp.remarks, 'Supplier payment') || CASE WHEN COALESCE(sp.rebate_amount, 0) > 0 THEN ' | Rebate ' || sp.rebate_amount ELSE '' END AS narration
+            COALESCE(sp.remarks, 'Supplier payment') || CASE WHEN COALESCE(sp.rebate_amount, 0) > 0 THEN ' | Rebate ' || sp.rebate_amount ELSE '' END AS narration,
+            NULL::TEXT AS item_detail,
+            'SUPPLIER_PAYMENT'::TEXT AS source_type,
+            sp.id::INT AS source_id
           FROM supplier_payments sp
           JOIN suppliers s ON s.id = sp.supplier_id
           WHERE ${onDate("sp.payment_date")} AND sp.branch_id = ${branchParam}
@@ -26470,6 +26485,9 @@ const getSupplierLedgerOpeningBalances = async ({ dateFrom, branchId }) => {
       status: "ACTIVE",
       remarks: "Opening balance b/f",
       narration: "Opening balance b/f",
+      item_detail: null,
+      source_type: null,
+      source_id: null,
     };
   });
 };
@@ -26941,7 +26959,11 @@ app.get("/reports/summary", async (req, res) => {
             COALESCE(
               STRING_AGG(pr.product_name || ' ' || TRIM(TRAILING '.' FROM TRIM(TRAILING '0' FROM si.quantity::TEXT)) || COALESCE(pr.unit, '') || ' @ ' || si.selling_rate || ' = ' || si.amount, E'\n' ORDER BY si.id),
               COALESCE(s.invoice_no, 'Sale #' || s.id)
-            ) AS narration
+            ) AS narration,
+            -- What the customer took on this bill, one line a fruit (24 Dec 2026).
+            STRING_AGG(pr.product_name || ' ' || TRIM(TRAILING '.' FROM TRIM(TRAILING '0' FROM si.quantity::TEXT)) || COALESCE(pr.unit, '') || ' @ ' || si.selling_rate || ' = ' || si.amount, E'\n' ORDER BY si.id) AS item_detail,
+            'SALE'::TEXT AS source_type,
+            s.id::INT AS source_id
           FROM sales s
           LEFT JOIN customers c ON c.id = s.customer_id
           LEFT JOIN (SELECT sale_id, SUM(amount) AS total_paid FROM sale_payments WHERE payment_mode IS DISTINCT FROM 'CREDIT' GROUP BY sale_id) pay ON pay.sale_id = s.id
@@ -26962,7 +26984,10 @@ app.get("/reports/summary", async (req, res) => {
             cp.payment_amount AS credit,
             CASE WHEN cp.cancelled THEN 'CANCELLED' ELSE 'ACTIVE' END AS status,
             COALESCE(cp.remarks, cp.reference_number, 'Customer payment') AS remarks,
-            COALESCE(cp.remarks, 'Customer payment received') AS narration
+            COALESCE(cp.remarks, 'Customer payment received') AS narration,
+            NULL::TEXT AS item_detail,
+            'CUSTOMER_PAYMENT'::TEXT AS source_type,
+            cp.id::INT AS source_id
           FROM customer_payments cp
           JOIN customers c ON c.id = cp.customer_id
           WHERE cp.payment_date BETWEEN $1 AND $2 AND cp.branch_id = $3
@@ -26979,7 +27004,10 @@ app.get("/reports/summary", async (req, res) => {
             0::NUMERIC AS credit,
             COALESCE(e.status, CASE WHEN e.active IS DISTINCT FROM FALSE THEN 'ACTIVE' ELSE 'CANCELLED' END) AS status,
             COALESCE(e.remarks, e.category) AS remarks,
-            e.category || CASE WHEN COALESCE(e.paid_to, e.vendor_name, '') <> '' THEN ' paid to ' || COALESCE(e.paid_to, e.vendor_name) ELSE '' END AS narration
+            e.category || CASE WHEN COALESCE(e.paid_to, e.vendor_name, '') <> '' THEN ' paid to ' || COALESCE(e.paid_to, e.vendor_name) ELSE '' END AS narration,
+            NULL::TEXT AS item_detail,
+            'EXPENSE'::TEXT AS source_type,
+            e.id::INT AS source_id
           FROM expenses e
           WHERE e.expense_date BETWEEN $1 AND $2 AND e.branch_id = $3
             AND e.active IS DISTINCT FROM FALSE
@@ -27001,14 +27029,21 @@ app.get("/reports/summary", async (req, res) => {
             COALESCE(
               STRING_AGG(pr.product_name || ' ' || TRIM(TRAILING '.' FROM TRIM(TRAILING '0' FROM sri.return_quantity::TEXT)) || COALESCE(pr.unit, '') || ' @ ' || sri.selling_rate || ' = ' || sri.return_amount, E'\n' ORDER BY sri.id),
               COALESCE(sr.return_reason, 'Sale return')
-            ) AS narration
+            ) AS narration,
+            -- What came back, one line a fruit (24 Dec 2026).
+            STRING_AGG(pr.product_name || ' ' || TRIM(TRAILING '.' FROM TRIM(TRAILING '0' FROM sri.return_quantity::TEXT)) || COALESCE(pr.unit, '') || ' @ ' || sri.selling_rate || ' = ' || sri.return_amount, E'\n' ORDER BY sri.id) AS item_detail,
+            -- A return opens the bill it was made against, which is the screen the shop knows it
+            -- by. A return whose sale is gone has no bill to open, so it carries no source at all
+            -- rather than an id that opens nothing.
+            CASE WHEN s.id IS NULL THEN NULL ELSE 'SALE' END::TEXT AS source_type,
+            s.id::INT AS source_id
           FROM sale_returns sr
           LEFT JOIN sales s ON s.id = sr.sale_id
           LEFT JOIN sale_return_items sri ON sri.sale_return_id = sr.id
           LEFT JOIN products pr ON pr.id = sri.product_id
           WHERE sr.return_date BETWEEN $1 AND $2 AND sr.branch_id = $3
             AND COALESCE(sr.return_status, 'ACTIVE') <> 'CANCELLED'
-          GROUP BY sr.id, s.customer_id
+          GROUP BY sr.id, s.id, s.customer_id
           UNION ALL
           SELECT we.waste_date AS date, 'Waste' AS transaction_type,
             p.product_name AS party_name,
@@ -27021,7 +27056,10 @@ app.get("/reports/summary", async (req, res) => {
             0::NUMERIC AS credit,
             'ACTIVE' AS status,
             COALESCE(we.remarks, we.waste_type) AS remarks,
-            p.product_name || ' ' || TRIM(TRAILING '.' FROM TRIM(TRAILING '0' FROM we.quantity::TEXT)) || COALESCE(p.unit, '') || ' wasted: ' || we.waste_type AS narration
+            p.product_name || ' ' || TRIM(TRAILING '.' FROM TRIM(TRAILING '0' FROM we.quantity::TEXT)) || COALESCE(p.unit, '') || ' wasted: ' || we.waste_type AS narration,
+            NULL::TEXT AS item_detail,
+            NULL::TEXT AS source_type,
+            NULL::INT AS source_id
           FROM waste_entries we
           JOIN products p ON p.id = we.product_id
           WHERE we.waste_date BETWEEN $1 AND $2 AND we.branch_id = $3 AND COALESCE(we.waste_status, 'ACTIVE') <> 'CANCELLED'

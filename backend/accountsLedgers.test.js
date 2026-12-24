@@ -439,6 +439,8 @@ const SUPPLIER_LEDGER_SEED = `
     (302, 40, 'Mandi Traders', '2026-09-03', NULL, NULL, 0, 'ACTIVE', 'BILL_PENDING', 1, 500, 500, 500, 0, 'MT-302', 'CREDIT');
   INSERT INTO supplier_payments (supplier_id, payment_date, payment_amount, rebate_amount, payment_mode, cancelled, branch_id) VALUES
     (40, '2026-09-04', 150, 50, 'CASH', FALSE, 1), (40, '2026-09-04', 999, 0, 'CASH', TRUE, 1);
+  INSERT INTO purchase_items (id, purchase_id, product_id, quantity, purchase_rate, basic_amount) VALUES
+    (3010, 301, 10, 20, 50, 1000);
 `;
 
 const supplierLedger = (report) => report.ledgerReport.filter((row) => row.account_key === "SUPPLIER-40");
@@ -485,6 +487,40 @@ test("supplier ledger: a period opens with the balance brought forward, and runs
 
     const sheet = await get("/reports/balance-sheet?date_to=2026-09-12");
     assert.equal(sheet.supplierPayable, 1600, "the balance sheet's payable is where the ledger ends");
+  });
+});
+
+// The owner, 24 Dec 2026: a ledger row must say what the goods were, and opening the row must take
+// him to the bill it came from -- the purchase entry for a supplier, the POS bill for a customer.
+test("ledger rows carry their items and the bill they belong to", async () => {
+  await withDatabase(async ({ db }) => {
+    await db.exec(LEDGER_COLUMNS + SUPPLIER_LEDGER_SEED);
+    const month = await get("/reports/summary?date_from=2026-09-01&date_to=2026-09-30");
+
+    const bill = month.ledgerReport.find((row) => row.voucher_no === "MT-301" && row.transaction_type === "Supplier Purchase");
+    assert.match(bill.item_detail, /Apple 20KG @ 50/, "the fruit, how much of it, and at what rate");
+    assert.equal(bill.source_type, "PURCHASE");
+    assert.equal(Number(bill.source_id), 301, "opens the purchase entry it was made on");
+    const paid = month.ledgerReport.find((row) => row.transaction_type === "Supplier Payment" && row.voucher_no === "MT-301");
+    assert.equal(paid.item_detail, null, "money paid is not goods: no item lines, and not an empty string");
+    assert.equal(Number(paid.source_id), 301);
+
+    const sale = month.ledgerReport.find((row) => row.voucher_no === "FZ-200");
+    assert.match(sale.item_detail, /Apple 10KG @ 100/);
+    assert.equal(sale.source_type, "SALE");
+    assert.equal(Number(sale.source_id), 200, "opens the bill as POS made it");
+    // A bill with no item rows saved has nothing to list, and says so with NULL.
+    const noItems = month.ledgerReport.find((row) => row.voucher_no === "FZ-203");
+    assert.equal(noItems.item_detail, null);
+
+    // A return opens the bill it was made against.
+    const credited = month.ledgerReport.find((row) => row.voucher_no === "RET-1");
+    assert.equal(credited.source_type, "SALE");
+    assert.equal(Number(credited.source_id), 200);
+
+    // A supplier payment of its own opens no bill, because it belongs to none.
+    const payment = month.ledgerReport.find((row) => row.transaction_type === "Supplier Payment" && Number(row.debit) === 200 && row.voucher_no !== "MT-301");
+    if (payment) assert.equal(payment.source_type, "SUPPLIER_PAYMENT");
   });
 });
 
