@@ -204,6 +204,7 @@ import { applyChargesToTotals, buildChargesForBill } from "./local/otherCharges"
 import { decideManualBillRebate, decidePaidNowRebate, paidNowAmountDue, readManualRebate, rebateExplanation, settleBillManualRebate, settleBillRebate } from "./local/purchaseRebate";
 import { dayBillChoices, dayOfChoice, dayPaymentFields, dayPaymentReceipt, describeDayPreview, describeJoinResult, isDayChoice, joinableDayGroups, readRebateBox } from "./local/supplierDayPay";
 import { rebateFormulaPreview } from "./local/rebateFormula";
+import { ledgerDocumentLink, ledgerItemLines, mergeLedgerSources } from "./local/ledgerRowDetail";
 import { purchaseBillView, purchaseEntryPaymentStatus, purchaseEntrySummary } from "./local/purchaseBillView";
 import { showSignInExitButton } from "./local/exitControls";
 import { purchaseChargeSelections, purchaseChargesPayload, purchaseChargesProblem, typedOtherCharges } from "./local/purchaseCharges";
@@ -3225,6 +3226,9 @@ function App() {
   const [amendmentSupplierId, setAmendmentSupplierId] = useState("");
   const [selectedInvoice, setSelectedInvoice] = useState(null);
   const [selectedInvoicePrintMode, setSelectedInvoicePrintMode] = useState(null);
+  // The purchase bill a Supplier Ledger row was opened on (24 Dec 2026): "loading" while it is
+  // being read, so a slow read is never a screen that did nothing.
+  const [ledgerPurchaseBill, setLedgerPurchaseBill] = useState({ status: "idle", bill: null });
   // Set when the bill on show was read from this computer because the server could not be reached.
   const [selectedInvoiceLocalNote, setSelectedInvoiceLocalNote] = useState("");
   const [cancelDraft, setCancelDraft] = useState(null);
@@ -10785,6 +10789,44 @@ function App() {
     if (activeView !== "purchase") navigate("purchase");
   };
 
+  /**
+   * The purchase bill behind a Supplier Ledger row, shown as the bill it was entered as (24 Dec
+   * 2026). The bill is taken from the purchases already loaded when it is there, and read from the
+   * server by its own number when it is not. A bill that cannot be read says so: a ledger row that
+   * opened an empty sheet would read as a bill with nothing on it.
+   */
+  const openPurchaseBillFromLedger = async (purchaseId) => {
+    const billOf = (rows) => {
+      const mine = (Array.isArray(rows) ? rows : []).filter((row) => inventoryIdsEqual(row.id, purchaseId));
+      return mine.length ? groupPurchaseBills(mine)[0] || null : null;
+    };
+    const loaded = billOf(purchases);
+    if (loaded) {
+      setLedgerPurchaseBill({ status: "ready", bill: loaded });
+      return;
+    }
+    setLedgerPurchaseBill({ status: "loading", bill: null });
+    try {
+      const response = await axios.get(`${API_URL}/purchases`, { params: { search: `#${purchaseId}` } });
+      const bill = billOf(response.data);
+      if (!bill) {
+        setLedgerPurchaseBill({ status: "idle", bill: null });
+        setSaleActionProblem({
+          title: "This purchase bill could not be opened",
+          message: `Purchase #${purchaseId} was not found. Nothing was changed; look for it on Purchases.`,
+        });
+        return;
+      }
+      setLedgerPurchaseBill({ status: "ready", bill });
+    } catch (error) {
+      setLedgerPurchaseBill({ status: "idle", bill: null });
+      setSaleActionProblem({
+        title: "This purchase bill could not be opened",
+        message: getErrorMessage(error, "The bill could not be read. Nothing was changed; try again."),
+      });
+    }
+  };
+
   const openBlankPurchaseAmendment = () => {
     setPurchaseAmendmentMode(true);
     setEditingPurchaseId(null);
@@ -13544,6 +13586,7 @@ function App() {
               onOpenCustomerLedger={openCustomerLedgerFromReport}
               onOpenBlankPurchaseAmendment={openBlankPurchaseAmendment}
               onOpenPurchaseAmendment={openPurchaseAmendment}
+              onOpenPurchaseBill={openPurchaseBillFromLedger}
               onOpenSaleForEdit={openSaleForEditFromReport}
               onOpenSaleView={loadInvoice}
               onPrintSale={printSaleInvoice}
@@ -13690,6 +13733,20 @@ function App() {
           paymentSettings={settingsData.paymentSettings}
           printSettings={settingsData.businessSettings}
           user={user}
+        />
+      )}
+      {ledgerPurchaseBill.status === "loading" && (
+        <div className="modal-backdrop">
+          <section className="invoice-modal change-history-modal">
+            <div className="cart-empty">Opening the purchase bill...</div>
+          </section>
+        </div>
+      )}
+      {ledgerPurchaseBill.status === "ready" && ledgerPurchaseBill.bill && (
+        <PurchaseBillDialog
+          bill={ledgerPurchaseBill.bill}
+          businessName={(brandIdentityStore.getSnapshot() || DEFAULT_BRAND_IDENTITY).title || settingsData.businessSettings?.business_name || ""}
+          onClose={() => setLedgerPurchaseBill({ status: "idle", bill: null })}
         />
       )}
       {saleEditLoading && (
@@ -20625,7 +20682,7 @@ const REPORT_RANGE_LABELS = Object.freeze({
   custom: "custom dates",
 });
 
-function ReportsModule({ accounts = [], loadPackingStock = null, canCancelSales, canEditSales, canManageStock, canWhatsappSend = false, connectivityMode = CONNECTIVITY_MODES.LOCAL_ONLY, customers = [], data = {}, focusSection = null, onFocusSectionHandled, orders: ordersState = {}, onCancelPurchase, onCompletePurchase, onEditPurchase, onOpenBlankPurchaseAmendment, onOpenCustomerLedger, onOpenLotAction, onOpenPurchaseAmendment, onOpenSaleForEdit, onOpenSaleView, onPrintSale, onCancelSale, onOpenSupplierLedger, onReload, appliedParams = null, suppliers = [], user }) {
+function ReportsModule({ accounts = [], loadPackingStock = null, canCancelSales, canEditSales, canManageStock, canWhatsappSend = false, connectivityMode = CONNECTIVITY_MODES.LOCAL_ONLY, customers = [], data = {}, focusSection = null, onFocusSectionHandled, orders: ordersState = {}, onCancelPurchase, onCompletePurchase, onEditPurchase, onOpenBlankPurchaseAmendment, onOpenCustomerLedger, onOpenLotAction, onOpenPurchaseAmendment, onOpenPurchaseBill, onOpenSaleForEdit, onOpenSaleView, onPrintSale, onCancelSale, onOpenSupplierLedger, onReload, appliedParams = null, suppliers = [], user }) {
   // Reopening Report Center shows the range it was last loaded with, not "Today" over a year's data.
   const openingRange = appliedParams?.range || "today";
   const openingCustomRange = openingRange === "custom" && appliedParams?.date_from && appliedParams?.date_to
@@ -21014,6 +21071,8 @@ function ReportsModule({ accounts = [], loadPackingStock = null, canCancelSales,
         credit: 0,
         narration: "",
         remarks: "",
+        item_detail: "",
+        source_links: [],
         transaction_count: 0,
       };
       current.debit += Number(row.debit || 0);
@@ -21021,6 +21080,10 @@ function ReportsModule({ accounts = [], loadPackingStock = null, canCancelSales,
       current.transaction_count += 1;
       current.narration = [current.narration, row.narration || row.remarks].filter(Boolean).join("\n");
       current.remarks = [current.remarks, row.remarks].filter(Boolean).join("; ");
+      // The goods of every document on the line, and the documents themselves: a clubbed line that
+      // covers one bill still opens it, one that covers several opens none (local/ledgerRowDetail.js).
+      current.item_detail = [current.item_detail, row.item_detail].filter(Boolean).join("\n");
+      current.source_links = mergeLedgerSources(current.source_links, row);
       current.narration_summary = `${voucherType} - ${current.transaction_count} ${current.transaction_count === 1 ? "entry" : "entries"}${row.payment_mode ? ` - ${row.payment_mode}` : ""}`;
       groups.set(key, current);
     }
@@ -21037,6 +21100,51 @@ function ReportsModule({ accounts = [], loadPackingStock = null, canCancelSales,
       .sort((left, right) => toDateKey(right.date).localeCompare(toDateKey(left.date)) || String(right.voucher_no || "").localeCompare(String(left.voucher_no || "")));
   };
   const ledgerNarration = (row) => ledgerPrintNarration || ledgerPrintNarrationRef.current ? row.narration || row.remarks || MISSING_VALUE : row.remarks || row.narration || MISSING_VALUE;
+  /**
+   * A ledger row's Details cell: the narration, whose account it is, and under it what goods the
+   * row was for -- one fruit a line, the owner's ask of 24 Dec 2026. A row that is money and not
+   * goods (a payment, a receipt, a balance brought forward) lists nothing.
+   */
+  const ledgerDetailsCell = (row, accountNote = null) => {
+    const itemLines = ledgerItemLines(row);
+    return (
+      <>
+        <span title={row.narration || row.remarks}>{ledgerNarration(row)}</span>
+        <small className="cell-note">{accountNote || row.party_name}</small>
+        {itemLines.length > 0 && (
+          <ul className="ledger-item-lines">
+            {itemLines.map((line, lineIndex) => <li key={`${line}-${lineIndex}`}>{line}</li>)}
+          </ul>
+        )}
+      </>
+    );
+  };
+  /**
+   * Opening a ledger row goes to the bill it was made on: a supplier's row to the purchase entry,
+   * a customer's to the bill as POS made it. A row with no bill behind it, or a clubbed line
+   * standing for several, is an ordinary row and opens nothing -- never the wrong bill.
+   */
+  const ledgerRowOpening = (row) => {
+    const link = ledgerDocumentLink(row);
+    const handler = link?.kind === "SALE" ? onOpenSaleView : link?.kind === "PURCHASE" ? onOpenPurchaseBill : null;
+    if (!link || !handler) return { link: null, props: {} };
+    const open = () => handler(link.id);
+    return {
+      link,
+      props: {
+        className: "ledger-openable-row",
+        onClick: open,
+        onKeyDown: (event) => {
+          if (event.key !== "Enter" && event.key !== " ") return;
+          event.preventDefault();
+          open();
+        },
+        role: "button",
+        tabIndex: 0,
+        title: link.label,
+      },
+    };
+  };
   const customerLedgerRows = withRunningBalance(clubRowsByDateAccount(filteredLedgerRows.filter((row) => row.account_type === "CUSTOMER")));
   // The Supplier Ledger runs on from the balance brought forward to the range's first day (UI-10);
   // when that could not be read its balances are unknown, not counted from 0.
@@ -22123,7 +22231,23 @@ function ReportsModule({ accounts = [], loadPackingStock = null, canCancelSales,
       // what it is (a customer's Dr balance is what they owe the shop).
       summary: (rows) => [["Sold on credit (Dr)", money(totalOf(rows, "debit")), true], ["Received & returns (Cr)", money(totalOf(rows, "credit"))], ["Entries", rows.length]],
       headers: ["Date", "Details", "Type", "Ref No.", "Sold on credit (Dr)", "Received & returns (Cr)", "Balance"],
-      render: (row, index) => <tr key={`${row.date}-${index}`}><td>{formatDisplayDate(row.date)}</td><td className="primary-cell purchase-items-cell"><span title={row.narration || row.remarks}>{ledgerNarration(row)}</span><small className="cell-note">{row.party_name}</small></td><td>{labelFor("transactionType", row.voucher_type || row.transaction_type)}</td><td>{row.voucher_no || MISSING_VALUE}</td><td>{money(row.debit)}</td><td>{money(row.credit)}</td><td className="balance-cell">{money(Math.abs(Number(row.running_balance || 0)))} {Number(row.running_balance || 0) >= 0 ? "Dr" : "Cr"}<small className="cell-note">{ledgerBalanceWords("customer", row.running_balance)}</small></td></tr>,
+      render: (row, index) => {
+        const opening = ledgerRowOpening(row);
+        return (
+          <tr key={`${row.date}-${index}`} {...opening.props}>
+            <td>{formatDisplayDate(row.date)}</td>
+            <td className="primary-cell purchase-items-cell">
+              {ledgerDetailsCell(row)}
+              {opening.link && <small className="cell-note ledger-open-hint no-print">{opening.link.label}</small>}
+            </td>
+            <td>{labelFor("transactionType", row.voucher_type || row.transaction_type)}</td>
+            <td>{row.voucher_no || MISSING_VALUE}</td>
+            <td>{money(row.debit)}</td>
+            <td>{money(row.credit)}</td>
+            <td className="balance-cell">{money(Math.abs(Number(row.running_balance || 0)))} {Number(row.running_balance || 0) >= 0 ? "Dr" : "Cr"}<small className="cell-note">{ledgerBalanceWords("customer", row.running_balance)}</small></td>
+          </tr>
+        );
+      },
     },
     supplierLedger: {
       title: "Supplier Ledger",
@@ -22133,14 +22257,35 @@ function ReportsModule({ accounts = [], loadPackingStock = null, canCancelSales,
         return [["Opening balance", supplierOpeningTile], ["Paid & rebates (Dr)", money(totalOf(periodRows, "debit")), true], ["Bought (Cr)", money(totalOf(periodRows, "credit"))], ["Entries", periodRows.length]];
       },
       headers: ["Date", "Details", "Type", "Ref No.", "Paid & rebates (Dr)", "Bought (Cr)", "Balance"],
-      render: (row, index) => <tr key={`${row.date}-${index}`}><td>{formatDisplayDate(row.date)}</td><td className="primary-cell purchase-items-cell"><span title={row.narration || row.remarks}>{ledgerNarration(row)}</span><small className="cell-note">{row.party_name}</small></td><td>{labelFor("transactionType", row.voucher_type || row.transaction_type)}</td><td>{row.voucher_no || MISSING_VALUE}</td><td>{money(row.debit)}</td><td>{money(row.credit)}</td><td className="balance-cell">{row.running_balance === null ? MISSING_VALUE : `${money(Math.abs(Number(row.running_balance || 0)))} ${Number(row.running_balance || 0) >= 0 ? "Cr" : "Dr"}`}{row.running_balance !== null && <small className="cell-note">{ledgerBalanceWords("supplier", row.running_balance)}</small>}</td></tr>,
+      render: (row, index) => {
+        const opening = ledgerRowOpening(row);
+        return (
+          <tr key={`${row.date}-${index}`} {...opening.props}>
+            <td>{formatDisplayDate(row.date)}</td>
+            <td className="primary-cell purchase-items-cell">
+              {ledgerDetailsCell(row)}
+              {opening.link && <small className="cell-note ledger-open-hint no-print">{opening.link.label}</small>}
+            </td>
+            <td>{labelFor("transactionType", row.voucher_type || row.transaction_type)}</td>
+            <td>{row.voucher_no || MISSING_VALUE}</td>
+            <td>{money(row.debit)}</td>
+            <td>{money(row.credit)}</td>
+            <td className="balance-cell">{row.running_balance === null ? MISSING_VALUE : `${money(Math.abs(Number(row.running_balance || 0)))} ${Number(row.running_balance || 0) >= 0 ? "Cr" : "Dr"}`}{row.running_balance !== null && <small className="cell-note">{ledgerBalanceWords("supplier", row.running_balance)}</small>}</td>
+          </tr>
+        );
+      },
     },
     accountStatement: {
       title: "Account Statement",
       rows: accountStatementRows,
       summary: (rows) => [["Debits", money(totalOf(rows, "debit")), true], ["Credits", money(totalOf(rows, "credit"))], ["Rows", rows.length]],
       headers: ["Date", "Particulars / Narration", "Voucher Type", "Voucher No.", "Debit", "Credit", "Balance"],
-      render: (row, index) => <tr key={`${row.date}-${index}`}><td>{formatDisplayDate(row.date)}</td><td className="primary-cell purchase-items-cell"><span title={row.narration || row.remarks}>{ledgerNarration(row)}</span><small className="cell-note">{row.party_name} - {labelFor("accountType", row.account_type)}</small></td><td>{labelFor("transactionType", row.voucher_type || row.transaction_type)}</td><td>{row.voucher_no || MISSING_VALUE}</td><td>{money(row.debit)}</td><td>{money(row.credit)}</td><td className="balance-cell">{money(Math.abs(Number(row.running_balance || 0)))} {Number(row.running_balance || 0) >= 0 ? "Dr" : "Cr"}</td></tr>,
+      render: (row, index) => {
+        const opening = ledgerRowOpening(row);
+        return (
+          <tr key={`${row.date}-${index}`} {...opening.props}><td>{formatDisplayDate(row.date)}</td><td className="primary-cell purchase-items-cell">{ledgerDetailsCell(row, <>{row.party_name} - {labelFor("accountType", row.account_type)}</>)}{opening.link && <small className="cell-note ledger-open-hint no-print">{opening.link.label}</small>}</td><td>{labelFor("transactionType", row.voucher_type || row.transaction_type)}</td><td>{row.voucher_no || MISSING_VALUE}</td><td>{money(row.debit)}</td><td>{money(row.credit)}</td><td className="balance-cell">{money(Math.abs(Number(row.running_balance || 0)))} {Number(row.running_balance || 0) >= 0 ? "Dr" : "Cr"}</td></tr>
+        );
+      },
     },
     paymentReport: {
       title: "Payment Report",

@@ -5404,7 +5404,7 @@ tbody tr:has(> .empty-cell):hover {
 
 .bill-title {
   margin-top: 8px;
-  color: var(--accent-deep);
+  color: var(--accent);
   font-size: 0.75em;
   font-weight: 700;
   letter-spacing: 0.24em;
@@ -11019,7 +11019,7 @@ td .field-hint {
   border: 1px solid var(--line);
   border-radius: 10px;
   background: var(--card-veil-soft);
-  color: var(--accent-deep);
+  color: var(--accent);
 }
 
 .device-identity-text {
@@ -11160,7 +11160,7 @@ td .field-hint {
 
 .device-old-ids summary {
   cursor: pointer;
-  color: var(--accent-deep);
+  color: var(--accent);
   font-size: 12px;
   font-weight: 650;
 }
@@ -15531,4 +15531,43 @@ tr.row-cancelled td {
     line-clamp: none;
     overflow: visible;
   }
+}
+
+/* A ledger row's goods, one fruit a line, under the narration (24 Dec 2026): what came in from a
+   supplier or went out to a customer, so a row says what the money was for. */
+.ledger-item-lines {
+  margin: 4px 0 0;
+  padding: 0;
+  list-style: none;
+  display: grid;
+  gap: 2px;
+  color: var(--ink-muted);
+  font-size: 0.86em;
+  line-height: 1.3;
+}
+
+.ledger-item-lines li {
+  overflow-wrap: break-word;
+}
+
+/* A row that can be opened: the bill it was made on. Rows that open nothing look unchanged. */
+tr.ledger-openable-row {
+  cursor: pointer;
+}
+
+tr.ledger-openable-row:hover > td,
+tr.ledger-openable-row:focus-visible > td {
+  background: var(--veil-subtle);
+}
+
+tr.ledger-openable-row:focus-visible {
+  outline: 2px solid var(--accent-line-strong);
+  outline-offset: -2px;
+}
+
+.ledger-open-hint {
+  display: block;
+  margin-top: 4px;
+  color: var(--accent);
+  font-weight: 700;
 }
