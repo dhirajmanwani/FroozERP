@@ -47,6 +47,26 @@ const MIGRATION_034: &str = include_str!("../migrations/sqlite/034_offline_purch
 const MIGRATION_035: &str = include_str!("../migrations/sqlite/035_product_code.sql");
 const MIGRATION_036: &str = include_str!("../migrations/sqlite/036_dedupe_cached_sale_copies_again.sql");
 
+/// One queued change the cloud refused, with the reason it gave.
+///
+/// The count on its own is the failure that CLAUDE.md warns about in a different shape: the Sync
+/// screen said "Sync Failed, 1" and no screen in the app -- or on the cloud's own `/api/sync/status`
+/// -- could say which record or why. Diagnosing it meant reading SQLite off the machine. The
+/// reason is already here: a refused push writes the server's own words into `sync_outbox.last_error`.
+#[derive(Debug, Serialize, Clone)]
+pub struct FailedOperationDetail {
+    pub entity_type: String,
+    pub entity_id: String,
+    pub operation_type: String,
+    pub status: String,
+    /// The server's reason, verbatim. `None` means the row failed without one -- which is itself
+    /// worth showing, rather than rendering as an empty line that reads like no problem.
+    pub reason: Option<String>,
+    pub retry_count: i64,
+    pub created_at: Option<String>,
+    pub last_attempt_at: Option<String>,
+}
+
 #[derive(Debug, Serialize)]
 pub struct LocalDbStatus {
     pub initialized: bool,
@@ -55,6 +75,9 @@ pub struct LocalDbStatus {
     pub pending_operations: i64,
     pub failed_operations: i64,
     pub conflict_operations: i64,
+    /// The refused operations themselves, newest first, capped. Carried beside the counts so the
+    /// Sync screen can name what is stuck without a second round trip.
+    pub failed_operation_details: Vec<FailedOperationDetail>,
     /// Pulled changes this build could not apply and kept rather than dropped. Surfaced because
     /// the alternative is the failure that reports itself as health: sync green, cursor advanced,
     /// records gone.
@@ -245,6 +268,7 @@ pub fn status(app: &AppHandle) -> Result<LocalDbStatus, String> {
             pending_operations: 0,
             failed_operations: 0,
             conflict_operations: 0,
+            failed_operation_details: Vec::new(),
             unapplied_changes: 0,
             reference_rows: 0,
             last_successful_sync_at: None,
@@ -7039,6 +7063,7 @@ fn status_at(path: &Path) -> Result<LocalDbStatus, String> {
         pending_operations: count_outbox_status(&conn, &["pending", "syncing"])?,
         failed_operations: count_outbox_status(&conn, &["failed"])?,
         conflict_operations: count_outbox_status(&conn, &["conflict"])?,
+        failed_operation_details: read_failed_operation_details(&conn)?,
         unapplied_changes: conn
             .query_row("SELECT COUNT(*) FROM local_unapplied_changes", [], |row| row.get(0))
             .optional()
@@ -8906,6 +8931,7 @@ fn load_reference_snapshot_at(
         "pending_operations": pending_operations,
         "failed_operations": count_outbox_status(&conn, &["failed"])?,
         "conflict_operations": count_outbox_status(&conn, &["conflict"])?,
+        "failed_operation_details": read_failed_operation_details(&conn)?,
     }))
 }
 
@@ -8979,6 +9005,43 @@ fn pending_outbox_count_at(conn: &Connection) -> Result<i64, String> {
         |row| row.get(0),
     )
     .map_err(to_error)
+}
+
+/// The refused rows behind `failed_operations` and `conflict_operations`, newest attempt first.
+///
+/// Capped at ten. A device with more than ten stuck records has one cause, not ten, and a list
+/// long enough to scroll is a list nobody reads. `conflict` is included beside `failed` because
+/// both stop the queue and both carry the server's reason in the same column.
+fn read_failed_operation_details(conn: &Connection) -> Result<Vec<FailedOperationDetail>, String> {
+    let mut statement = conn
+        .prepare(
+            "SELECT entity_type, entity_id, operation_type, status, last_error, retry_count,
+                    created_at, last_attempt_at
+               FROM sync_outbox
+              WHERE LOWER(status) IN ('failed', 'conflict')
+              ORDER BY COALESCE(last_attempt_at, created_at) DESC
+              LIMIT 10",
+        )
+        .map_err(to_error)?;
+    let rows = statement
+        .query_map([], |row| {
+            Ok(FailedOperationDetail {
+                entity_type: row.get::<_, Option<String>>(0)?.unwrap_or_default(),
+                entity_id: row.get::<_, Option<String>>(1)?.unwrap_or_default(),
+                operation_type: row.get::<_, Option<String>>(2)?.unwrap_or_default(),
+                status: row.get::<_, Option<String>>(3)?.unwrap_or_default(),
+                reason: row.get::<_, Option<String>>(4)?,
+                retry_count: row.get::<_, Option<i64>>(5)?.unwrap_or(0),
+                created_at: row.get::<_, Option<String>>(6)?,
+                last_attempt_at: row.get::<_, Option<String>>(7)?,
+            })
+        })
+        .map_err(to_error)?;
+    let mut details = Vec::new();
+    for row in rows {
+        details.push(row.map_err(to_error)?);
+    }
+    Ok(details)
 }
 
 fn count_outbox_status(conn: &Connection, statuses: &[&str]) -> Result<i64, String> {

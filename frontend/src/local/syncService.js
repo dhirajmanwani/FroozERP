@@ -34,6 +34,7 @@ let lastStatus = {
   pendingOperations: 0,
   failedOperations: 0,
   conflictOperations: 0,
+  failedOperationDetails: [],
   apiUrl: "",
   backendUrl: "",
   lastFailureKind: "",
@@ -146,6 +147,7 @@ const normalizeLocalStatus = (status = {}) => ({
   pendingOperations: Number(status.pendingOperations || 0),
   failedOperations: Number(status.failedOperations || 0),
   conflictOperations: Number(status.conflictOperations || 0),
+  failedOperationDetails: Array.isArray(status.failedOperationDetails) ? status.failedOperationDetails : [],
   lastError: status.error || "",
   timeDiagnostics: getTimeDiagnostics(),
 });
