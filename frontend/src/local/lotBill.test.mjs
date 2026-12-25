@@ -12,8 +12,20 @@ test("a lot from a purchase bill is told apart from an opening-stock lot", () =>
   assert.equal(lotFromPurchaseBill(null), false);
 });
 
-test("a bill's lot sends only its sale price and notes; nothing the bill owns", () => {
-  assert.deepEqual(lotEditRequest(billLot, draft), { sale_rate: "60", remarks: "Front shelf", reason: "Lot sale price or notes edited" });
+test("a bill's lot sends only its sale price, notes and the lot's own facts", () => {
+  // 25 Dec 2026: a lot's quality and its "alag bechna hai" mark are facts about what the crates
+  // turned out to be when they were opened. They move no money, touch no supplier account and
+  // change no report, so unlike the grade, quantity or cost they are not sent back to the bill.
+  assert.deepEqual(lotEditRequest(billLot, draft), {
+    sale_rate: "60",
+    remarks: "Front shelf",
+    reason: "Lot sale price or notes edited",
+    quality_grade: "",
+    sell_separately: false,
+  });
+  assert.equal(lotEditRequest(billLot, { ...draft, quality_grade: "LIGHT" }).quality_grade, "LIGHT");
+  assert.equal(lotEditRequest(billLot, { ...draft, sell_separately: true }).sell_separately, true);
+  assert.equal(lotEditRequest({ id: 8, purchase_id: null }, { ...draft, quality_grade: "GOOD" }).quality_grade, "GOOD");
   assert.equal(lotEditRequest(billLot, { ...draft, reason: " New rate " }).reason, "New rate");
 });
 

@@ -154,6 +154,9 @@ const purchaseBillJoin = require("./purchaseBillJoin");
 const supplierDayPayment = require("./supplierDayPayment");
 const purchaseSearch = require("./purchaseSearch");
 const { billOwnedLotRefusal, billOwnedQuantityRefusal, lotHasPurchaseBill } = require("./purchaseLotEdit");
+const { readLotQualityGrade, lotQualityGradeSent } = require("./lotQuality");
+const { readSellSeparately, sellSeparatelySent } = require("./lotSellSeparately");
+const { looseLineSellingRate } = require("./looseSaleRate");
 const partyLinkRules = require("./partyLinks");
 const saleReturnRules = require("./saleReturns");
 const {
@@ -2455,6 +2458,16 @@ const initializeDatabase = async () => {
     ALTER TABLE inventory_batches ADD COLUMN IF NOT EXISTS temporary_sale_rate NUMERIC(14, 2) DEFAULT 0;
     ALTER TABLE inventory_batches ADD COLUMN IF NOT EXISTS lot_name VARCHAR(120);
     ALTER TABLE inventory_batches ADD COLUMN IF NOT EXISTS lot_size VARCHAR(120);
+    -- How good this lot is: GOOD, FAIR, LIGHT, or nothing at all (25 Dec 2026). Nullable with no
+    -- default on purpose -- a lot nobody graded must keep saying so rather than claiming to be
+    -- average. Both startup paths and migrations/cloud/049_lot_quality_grade.sql carry it.
+    ALTER TABLE inventory_batches ADD COLUMN IF NOT EXISTS quality_grade VARCHAR(20);
+    -- "Alag bechna hai" (25 Dec 2026): this lot is kept out of the mixed pile and sold at its own
+    -- rate, so no ordinary loose line may take its stock. NOT NULL DEFAULT FALSE because FALSE is
+    -- what every existing row *is* -- there was no mark and no screen for it, so every crate in the
+    -- shop has been sold as part of the pile. Both startup paths and
+    -- migrations/cloud/050_lot_sell_separately.sql carry it.
+    ALTER TABLE inventory_batches ADD COLUMN IF NOT EXISTS sell_separately BOOLEAN NOT NULL DEFAULT FALSE;
     ALTER TABLE inventory_batches ADD COLUMN IF NOT EXISTS stock_source VARCHAR(40) DEFAULT 'PURCHASE';
     ALTER TABLE inventory_batches ADD COLUMN IF NOT EXISTS remarks TEXT;
     ALTER TABLE inventory_batches ADD COLUMN IF NOT EXISTS unit VARCHAR(30);
@@ -8397,6 +8410,23 @@ const buildSalePayload = async (
     if (requestedItem.inventoryBatchId) {
       batchParams.push(requestedItem.inventoryBatchId);
       batchFilter = `AND id = $${batchParams.length}`;
+    } else {
+      /*
+       * A line of loose fruit off the mixed pile: no lot was named, because nobody at the counter
+       * can know which lot a kilo came from (25 Dec 2026). It may take any lot of this fruit
+       * *except* one marked "alag bechna hai" -- a crate kept aside and sold at its own rate, which
+       * has its own button and is billed only by naming it.
+       *
+       * The filter sits in the query rather than in the loop below on purpose: `availableStock` is
+       * summed from these same rows, so the "Available quantity" a refusal quotes counts only what
+       * this button may actually sell. Filtering later would leave a cashier told there are 40 kg
+       * and refused at 12 -- sent after fruit that is sitting on the shelf but is not theirs to sell
+       * on that button, which is worse than a plain "out of stock".
+       *
+       * The device skips the same lots in its own offline allocation. A cloud that did not would
+       * take stock the device did not, and the next pull would bring the wrong shelf down.
+       */
+      batchFilter = "AND COALESCE(sell_separately, FALSE) = FALSE";
     }
     const batchesResult = await client.query(
       `
@@ -8406,6 +8436,7 @@ const buildSalePayload = async (
         COALESCE(effective_cost_per_unit, purchase_rate) AS purchase_rate,
         COALESCE(purchase_bill_status, 'BILL_COMPLETED') AS purchase_bill_status,
         COALESCE(temporary_sale_rate, 0) AS temporary_sale_rate,
+        COALESCE(sell_separately, FALSE) AS sell_separately,
         lot_name,
         lot_size
       FROM inventory_batches
@@ -8437,10 +8468,26 @@ const buildSalePayload = async (
       };
     }
 
+    /*
+     * The rate before any override, discount, combo or zero-rate rule below touches it.
+     *
+     *   - a line that NAMES a lot bills at that lot's own `temporary_sale_rate`, exactly as it
+     *     always has -- marked or not, that is the rate the lot is kept aside at;
+     *   - a line with NO lot is a kilo off the mixed pile, and the pile sells at one rate. Which
+     *     rate that is lives in `backend/looseSaleRate.js` and nowhere else; today it is the newest
+     *     eligible lot's. The owner may well change that, so it is one small function with its own
+     *     tests, and `batchesResult.rows` -- oldest first, and already without any kept-aside lot --
+     *     is the only input it gets, so the rate can never come from a lot this line cannot take.
+     *
+     * Nothing downstream knows which branch answered: `defaultSellingRate` is compared against the
+     * billed rate to decide `manualRateOverride`, and that comparison is unchanged.
+     */
     const defaultSellingRate = Number(
-      requestedItem.inventoryBatchId && Number(batchesResult.rows[0]?.temporary_sale_rate || 0) > 0
-        ? batchesResult.rows[0].temporary_sale_rate
-        : product.selling_rate
+      requestedItem.inventoryBatchId
+        ? (Number(batchesResult.rows[0]?.temporary_sale_rate || 0) > 0
+          ? batchesResult.rows[0].temporary_sale_rate
+          : product.selling_rate)
+        : looseLineSellingRate(batchesResult.rows, product.selling_rate)
     );
     const hasRequestedRate = requestedItem.requestedRate !== null && requestedItem.requestedRate !== undefined;
     const sellingRate = hasRequestedRate ? Number(requestedItem.requestedRate) : defaultSellingRate;
@@ -18601,6 +18648,14 @@ const ensureProductEntrySchema = async (client = pool) => {
     ALTER TABLE inventory_batches ADD COLUMN IF NOT EXISTS temporary_sale_rate NUMERIC(14, 2) DEFAULT 0;
     ALTER TABLE inventory_batches ADD COLUMN IF NOT EXISTS lot_name VARCHAR(120);
     ALTER TABLE inventory_batches ADD COLUMN IF NOT EXISTS lot_size VARCHAR(120);
+    -- The second of the two startup paths. See the matching line in initializeDatabase for why a
+    -- lot's quality grade is nullable with no default; adding it to one path and not the other
+    -- makes the outcome depend on which path ran first.
+    ALTER TABLE inventory_batches ADD COLUMN IF NOT EXISTS quality_grade VARCHAR(20);
+    -- The second of the two startup paths. See the matching line in initializeDatabase for why the
+    -- "alag bechna hai" mark is NOT NULL DEFAULT FALSE; adding it to one path and not the other
+    -- makes the outcome depend on which path ran first.
+    ALTER TABLE inventory_batches ADD COLUMN IF NOT EXISTS sell_separately BOOLEAN NOT NULL DEFAULT FALSE;
     ALTER TABLE inventory_batches ADD COLUMN IF NOT EXISTS stock_source VARCHAR(40) DEFAULT 'PURCHASE';
     ALTER TABLE inventory_batches ADD COLUMN IF NOT EXISTS remarks TEXT;
     ALTER TABLE inventory_batches ADD COLUMN IF NOT EXISTS global_id VARCHAR(180);
@@ -19428,6 +19483,13 @@ const stockInventorySelectSql = `
     ib.batch_no,
     ib.lot_name,
     ib.lot_size,
+    -- How good this lot is (25 Dec 2026). NULL means nobody set it, and travels as NULL: the
+    -- screens show nothing rather than a dash that would read like a grade of its own.
+    ib.quality_grade,
+    -- "Alag bechna hai" (25 Dec 2026): TRUE when this lot is kept out of the mixed pile and sold at
+    -- its own rate. The stock screens are where the mark is set and cleared, so they must be able
+    -- to read back what is actually stored rather than what was last sent.
+    ib.sell_separately,
     ib.batch_status,
     ib.stock_source,
     ib.purchase_qty,
@@ -19540,7 +19602,21 @@ const updateInventoryLotHandler = async (req, res) => {
     const purchaseRate = parsePositiveNumber(req.body.purchase_rate || req.body.opening_cost);
     const saleRate = parsePositiveNumber(req.body.sale_rate);
     const reason = cleanText(req.body.reason || "Opening stock lot edited");
+    // Changing a lot's quality after it is on the shelf (25 Dec 2026). Whoever took the stock in
+    // tapped one of three words; this is how a wrong tap, or a crate that turned out lighter than
+    // it looked, is corrected without touching anything the bill owns. Read before the role gate so
+    // an unreadable grade is still refused as a 403 rather than a 400 for a caller who may not edit
+    // lots at all -- the permission answer comes first either way.
+    const qualityGrade = readLotQualityGrade(req.body.quality_grade);
+    const qualityGradeGiven = lotQualityGradeSent(req.body.quality_grade);
+    // Setting or clearing "alag bechna hai" on a lot already on the shelf (25 Dec 2026): the crate
+    // the owner decides mid-morning to keep aside and sell at its own rate, and the one he decides
+    // to tip back into the pile. Read beside the grade, before the role gate, for the same reason.
+    const sellSeparately = readSellSeparately(req.body.sell_separately);
+    const sellSeparatelyGiven = sellSeparatelySent(req.body.sell_separately);
     if (!manager) return res.status(403).json({ message: "Only Owner or Admin can edit opening stock lots" });
+    if (qualityGrade.error) return res.status(400).json(qualityGrade.error);
+    if (sellSeparately.error) return res.status(400).json(sellSeparately.error);
     if (!lotId) return res.status(400).json({ message: "Enter valid lot details and cost rate" });
     await client.query("BEGIN");
     const replay = await beginV3BusinessOperation(client, req, "inventory_lot");
@@ -19575,15 +19651,58 @@ const updateInventoryLotHandler = async (req, res) => {
     }
     let updateResult;
     let quantityDiff = 0;
-    if (lotHasPurchaseBill(lot)) {
-      // Only what is the lot's own: the sale price and the notes. The bill's figures stay as the
-      // bill wrote them.
+    // A mark and nothing else: "this lot turned out lighter than it looked", or "keep this crate
+    // aside and sell it at its own rate", from the stock screen, about a lot that is otherwise
+    // exactly as it was. Both marks, together, because the stock screen shows them side by side and
+    // a request may carry either or both.
+    //
+    // It needs its own branch because both branches below rewrite the lot from a full edit form.
+    // The opening-stock branch refuses a request with no cost rate and takes the notes from the
+    // body, so a request carrying only a grade would be answered "Enter valid lot details and cost
+    // rate" -- or, had the cost been sent, would silently clear the notes. Neither is an answer to
+    // what was asked. Written as "the body names nothing else this handler changes" rather than as
+    // a list of what it does name, so a field added to the edit form later cannot quietly start
+    // being ignored here.
+    const lotMarksOnly = (qualityGradeGiven || sellSeparatelyGiven) && [
+      "purchase_rate", "opening_cost", "sale_rate", "purchase_qty",
+      "supplier_id", "supplier_name", "lot_name", "lot_number",
+      "lot_size", "size_grade", "size", "opening_stock_date", "purchase_date", "remarks",
+    ].every((field) => req.body[field] === undefined);
+    if (lotMarksOnly) {
+      // Each mark written only if this request named it, so "keep it aside" from a screen that does
+      // not show quality cannot blank the grade, and a regrade cannot tip a kept-aside crate back
+      // into the pile.
       updateResult = await client.query(
         `UPDATE inventory_batches
-         SET temporary_sale_rate = COALESCE($1, temporary_sale_rate), remarks = $2
+         SET quality_grade = CASE WHEN $3::BOOLEAN THEN $1::VARCHAR ELSE quality_grade END,
+             sell_separately = CASE WHEN $4::BOOLEAN THEN $5::BOOLEAN ELSE sell_separately END
+         WHERE id = $2
+         RETURNING *`,
+        [qualityGrade.value, lotId, qualityGradeGiven, sellSeparatelyGiven, sellSeparately.value]
+      );
+    } else if (lotHasPurchaseBill(lot)) {
+      // Only what is the lot's own: the sale price, the notes and the quality. The bill's figures
+      // stay as the bill wrote them.
+      //
+      // The quality is the lot's own and not the bill's, deliberately -- unlike `lot_size`, which
+      // `billOwnedLotRefusal` sends back to the bill as "grade". `lot_size` is the size the
+      // supplier billed; the quality is what the crates turned out to be when they were opened, and
+      // nobody can see that on a bill. Changing it rewrites no money, no supplier account and no
+      // report, so there is nothing for an edit on the bill to keep in step with.
+      updateResult = await client.query(
+        `UPDATE inventory_batches
+         SET temporary_sale_rate = COALESCE($1, temporary_sale_rate), remarks = $2,
+             quality_grade = CASE WHEN $4::BOOLEAN THEN $5::VARCHAR ELSE quality_grade END,
+             -- The mark is the lot's own too, and on no bill: whether a crate is kept aside is a
+             -- decision about selling it, not a figure the supplier billed.
+             sell_separately = CASE WHEN $6::BOOLEAN THEN $7::BOOLEAN ELSE sell_separately END
          WHERE id = $3
          RETURNING *`,
-        [saleRate || null, req.body.remarks === undefined ? lot.remarks : nullableText(req.body.remarks), lotId]
+        [
+          saleRate || null, req.body.remarks === undefined ? lot.remarks : nullableText(req.body.remarks), lotId,
+          qualityGradeGiven, qualityGrade.value,
+          sellSeparatelyGiven, sellSeparately.value,
+        ]
       );
     } else {
       if (!purchaseRate) {
@@ -19621,6 +19740,8 @@ const updateInventoryLotHandler = async (req, res) => {
             gross_amount = $8, net_payable = $8,
             balance_amount = 0, temporary_sale_rate = COALESCE($9, temporary_sale_rate),
             purchase_date = $10, remarks = $11,
+            quality_grade = CASE WHEN $13::BOOLEAN THEN $14::VARCHAR ELSE quality_grade END,
+            sell_separately = CASE WHEN $15::BOOLEAN THEN $16::BOOLEAN ELSE sell_separately END,
             batch_status = CASE
               WHEN COALESCE(batch_status, 'ACTIVE') = 'CANCELLED' THEN batch_status
               WHEN $6::numeric > 0 THEN 'ACTIVE'
@@ -19632,7 +19753,8 @@ const updateInventoryLotHandler = async (req, res) => {
         [
           lotName, lotSize, supplierId || null, supplierName,
           requestedPurchaseQty, nextRemainingQty, purchaseRate, netPayable, saleRate || null,
-          purchaseDate, remarks, lotId,
+          purchaseDate, remarks, lotId, qualityGradeGiven, qualityGrade.value,
+          sellSeparatelyGiven, sellSeparately.value,
         ]
       );
       if (quantityDiff !== 0) {
@@ -20490,6 +20612,12 @@ app.get("/sale-rates", async (req, res) => {
         COALESCE(NULLIF(ib.temporary_sale_rate, 0), p.selling_rate) AS selling_rate,
         ib.lot_name,
         ib.lot_size,
+        -- The rate list names the lot it is repricing, and quality is half of why one lot is
+        -- priced differently from the next, so it is shown beside the rate.
+        ib.quality_grade,
+        -- Beside the rate for the same reason the quality is: a lot kept aside is priced on its own
+        -- and the rate list is where that price is set.
+        ib.sell_separately,
         p.selling_rate_updated_at,
         u.full_name AS updated_by_name,
         COALESCE(ib.remaining_qty, stock.current_stock, 0) AS current_stock,
@@ -25907,6 +26035,8 @@ app.get("/reports/balance-sheet/details/:lineKey", async (req, res) => {
           p.product_name,
           COALESCE(ib.lot_name, ib.batch_no) AS lot,
           ib.lot_size,
+          ib.quality_grade,
+          ib.sell_separately,
           ib.remaining_qty AS quantity,
           COALESCE(ib.effective_cost_per_unit, ib.purchase_rate, 0) AS cost_rate,
           ib.remaining_qty * COALESCE(ib.effective_cost_per_unit, ib.purchase_rate, 0) AS value,
@@ -26662,6 +26792,8 @@ app.get("/reports/summary", async (req, res) => {
           p.unit,
           ib.lot_name,
           ib.lot_size,
+          ib.quality_grade,
+          ib.sell_separately,
           ib.stock_source,
           ib.purchase_qty,
           ib.remaining_qty,
@@ -28481,6 +28613,8 @@ const readPurchaseEntryPayload = (body, actorUserId) => {
   // it. `manualRebateSent` tells an edit from an older app (no key: a stored typed rebate is kept)
   // from one that emptied the box (back to automatic).
   const manualRebate = purchaseRebate.readManualRebate(body.manual_rebate_amount);
+  const qualityGrade = readLotQualityGrade(body.quality_grade);
+  const sellSeparately = readSellSeparately(body.sell_separately);
   const purchaseType = String(body.purchase_type || "CREDIT").trim().toUpperCase();
   const purchaseBillStatus = String(body.purchase_bill_status || "BILL_COMPLETED").trim().toUpperCase();
   const paymentDateText = body.payment_date === null || body.payment_date === undefined ? "" : String(body.payment_date).trim();
@@ -28532,6 +28666,23 @@ const readPurchaseEntryPayload = (body, actorUserId) => {
     billDate: isDateInput(body.bill_date) ? body.bill_date : null,
     lotName: nullableText(body.lot_name || body.lot_number),
     lotSize: nullableText(body.lot_size || body.size_grade || body.size),
+    // How good this lot is: GOOD, FAIR or LIGHT, blank for "nobody has said" (25 Dec 2026).
+    // `qualityGradeSent` tells a screen that never mentions quality -- an older app, or the evening
+    // rate entry -- from one that cleared the box, so a repricing cannot wipe a grade somebody set
+    // when the crates arrived. An unreadable value is refused in `validatePurchaseEntry` rather
+    // than rounded to the nearest grade.
+    qualityGrade: qualityGrade.value,
+    qualityGradeSent: lotQualityGradeSent(body.quality_grade),
+    qualityGradeError: qualityGrade.error,
+    // "Alag bechna hai": this lot is kept out of the mixed pile and sold at its own rate (25 Dec
+    // 2026). Read with exactly the `...Sent` rule above and for the same reason -- an evening rate
+    // entry, or an older app, mentions no mark and must leave the one somebody set alone, while a
+    // cleared tick puts the lot back into the pile. An unreadable value is refused in
+    // `validatePurchaseEntry` rather than read as "in the pile", which would quietly sell a crate
+    // the owner had set aside at the pile's rate.
+    sellSeparately: sellSeparately.value,
+    sellSeparatelySent: sellSeparatelySent(body.sell_separately),
+    sellSeparatelyError: sellSeparately.error,
     unit: nullableText(body.unit),
     originType: nullableText(body.origin_type) ? String(body.origin_type).trim().toUpperCase() : null,
     branchId: parsePositiveInteger(body.branch_id),
@@ -28681,6 +28832,15 @@ const resolveSupplierForPurchase = async (client, { companyId, name }) => {
 
 const validatePurchaseEntry = (entry) => {
   if (!entry.supplierId) return "Please select supplier";
+  // Before anything else about the goods: a quality grade this server does not recognise is
+  // refused outright, never stored as blank and never nudged to the nearest of the three. An
+  // arrival saved with the grade silently dropped reads at the counter as a lot nobody graded,
+  // which is precisely the state the grade exists to end.
+  if (entry.qualityGradeError) return entry.qualityGradeError.message;
+  // Same place, same reasoning, for the "sell separately" mark: a value this server cannot read is
+  // refused by name rather than stored as "in the pile", because that is the reading that loses a
+  // crate the owner had set aside.
+  if (entry.sellSeparatelyError) return entry.sellSeparatelyError.message;
   if (!PURCHASE_BILL_STATUSES.has(entry.purchaseBillStatus)) return "Select a valid purchase bill status";
   if (entry.purchaseBillStatus === "BILL_PENDING") {
     if (!entry.productId) return "Please select product";
@@ -29104,6 +29264,12 @@ const insertOpeningStockLot = async (client, { product, lot, actorId, branchId, 
   const purchaseRate = parsePositiveNumber(lot.purchase_rate || lot.opening_cost);
   const saleRate = parsePositiveNumber(lot.sale_rate) || Number(product.selling_rate || 0);
   const lotSize = nullableText(lot.lot_size || lot.size_grade || lot.size);
+  // GOOD, FAIR, LIGHT, or nothing. Refused rather than dropped: an opening lot saved with the grade
+  // silently discarded reads at the counter as a lot nobody graded.
+  const qualityGrade = readLotQualityGrade(lot.quality_grade);
+  // "Alag bechna hai": an opening lot can be the crate kept aside from the start. Refused rather
+  // than read as "in the pile", for the same reason the grade is refused rather than dropped.
+  const sellSeparately = readSellSeparately(lot.sell_separately);
   let lotName = cleanText(lot.lot_name || lot.lot_number);
   if (!lotName) {
     const countResult = await client.query(
@@ -29117,6 +29283,8 @@ const insertOpeningStockLot = async (client, { product, lot, actorId, branchId, 
   const supplierName = nullableText(lot.supplier_name);
   const remarks = nullableText(lot.remarks) || "Opening stock";
   const allowDuplicateLot = lot.allow_duplicate_lot === true || lot.allow_duplicate_lot === "true";
+  if (qualityGrade.error) return { error: qualityGrade.error.message };
+  if (sellSeparately.error) return { error: sellSeparately.error.message };
   if (!quantity) return { error: "Please enter lot quantity." };
   if (!purchaseRate) return { error: "Please enter opening stock rate." };
   if (!saleRate || saleRate <= 0) return { error: "Please enter sale rate." };
@@ -29146,10 +29314,10 @@ const insertOpeningStockLot = async (client, { product, lot, actorId, branchId, 
     INSERT INTO inventory_batches (
       global_id, product_id, batch_no, purchase_qty, remaining_qty, purchase_rate, effective_cost_per_unit,
       supplier_id, supplier_name, branch_id, gross_amount, net_payable, balance_amount,
-      batch_status, purchase_bill_status, temporary_sale_rate, lot_name, lot_size,
-      stock_source, remarks, purchase_date, company_id, operational_location_id
+      batch_status, purchase_bill_status, temporary_sale_rate, lot_name, lot_size, quality_grade,
+      sell_separately, stock_source, remarks, purchase_date, company_id, operational_location_id
     )
-    VALUES ($14, $1, $2, $3, $3, $4, $4, $5, $6, $7, $8, $8, 0, 'ACTIVE', 'BILL_COMPLETED', $9, $10, $11, 'OPENING_STOCK', $12, $13, $15, $16)
+    VALUES ($14, $1, $2, $3, $3, $4, $4, $5, $6, $7, $8, $8, 0, 'ACTIVE', 'BILL_COMPLETED', $9, $10, $11, $17, $18, 'OPENING_STOCK', $12, $13, $15, $16)
     RETURNING *
     `,
     [
@@ -29158,6 +29326,8 @@ const insertOpeningStockLot = async (client, { product, lot, actorId, branchId, 
       `lot-${crypto.randomUUID()}`,
       operationalContext?.company_id || null,
       operationalContext?.operational_location_id || null,
+      qualityGrade.value,
+      sellSeparately.value,
     ]
   );
   await client.query(
@@ -29204,6 +29374,8 @@ const insertOpeningStockLot = async (client, { product, lot, actorId, branchId, 
         supplier_name: supplierName,
         lot_name: lotName,
         lot_size: lotSize,
+        quality_grade: qualityGrade.value,
+        sell_separately: sellSeparately.value,
         quantity,
         cost_rate: purchaseRate,
         sale_rate: saleRate,
@@ -29405,6 +29577,14 @@ app.get("/purchases", async (req, res) => {
         ib.batch_no,
         ib.lot_name,
         ib.lot_size,
+        -- Read back so the bill's edit screen can show the grade the crates were given and send it
+        -- again unchanged. A screen that cannot see it would have to send nothing, and a bill saved
+        -- with no quality field leaves the stored grade alone -- but then the owner cannot correct
+        -- it from the only screen that shows the lot's own figures either.
+        ib.quality_grade,
+        -- Read back beside the grade, and for the same reason: the bill's edit screen is one of the
+        -- places the mark can be set, so it must be able to send back what is stored unchanged.
+        ib.sell_separately,
         ib.stock_source,
         ib.purchase_qty AS batch_purchase_qty,
         ib.remaining_qty AS batch_remaining_qty,
@@ -29550,14 +29730,15 @@ app.post("/purchase", async (req, res) => {
           product_id, batch_no, purchase_qty, remaining_qty, purchase_rate, effective_cost_per_unit,
           supplier_id, supplier_name, branch_id, gross_amount, net_payable, balance_amount,
           purchase_id, batch_status, purchase_bill_status, temporary_sale_rate, lot_name, lot_size,
-          unit, origin_type
+          quality_grade, sell_separately, unit, origin_type
         )
-        VALUES ($1, $2, $3, $3, $4, $4, $5, $6, $7, 0, 0, 0, $8, 'ACTIVE', 'BILL_PENDING', $9, $10, $11, $12, $13)
+        VALUES ($1, $2, $3, $3, $4, $4, $5, $6, $7, 0, 0, 0, $8, 'ACTIVE', 'BILL_PENDING', $9, $10, $11, $14, $15, $12, $13)
         `,
         [
           entry.productId, batchNo, entry.quantity, provisionalCost, arrival.supplier.id,
           arrival.supplier.supplier_name, entry.branchId, purchase.id, entry.temporarySaleRate,
-          entry.lotName, entry.lotSize, itemUnit, itemOriginType,
+          entry.lotName, entry.lotSize, itemUnit, itemOriginType, entry.qualityGrade,
+          entry.sellSeparately,
         ]
       );
       await client.query(
@@ -29646,9 +29827,10 @@ app.post("/purchase", async (req, res) => {
         product_id, batch_no, purchase_qty, remaining_qty, purchase_rate, effective_cost_per_unit,
         supplier_id, supplier_name, branch_id, mandi_tax_amount, freight_charges, labour_charges,
         other_charges, gross_amount, rebate_amount, net_payable, payment_timing, balance_amount,
-        purchase_id, batch_status, purchase_bill_status, lot_name, lot_size, unit, origin_type
+        purchase_id, batch_status, purchase_bill_status, lot_name, lot_size, quality_grade,
+        sell_separately, unit, origin_type
       )
-      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, 'ACTIVE', 'BILL_COMPLETED', $20, $21, $22, $23)
+      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, 'ACTIVE', 'BILL_COMPLETED', $20, $21, $24, $25, $22, $23)
       `,
       [
         entry.productId,
@@ -29674,6 +29856,8 @@ app.post("/purchase", async (req, res) => {
         entry.lotSize,
         itemUnit,
         itemOriginType,
+        entry.qualityGrade,
+        entry.sellSeparately,
       ]
     );
 
@@ -29892,6 +30076,14 @@ const createPurchaseBillHandler = async (req, res) => {
           origin_type: item.origin_type,
           lot_name: item.lot_name,
           lot_size: item.lot_size,
+          // Per fruit, because each fruit of one arrival is its own lot and the crates of one are
+          // not the crates of another. A quality typed once for the whole arrival (the one-fruit
+          // form) still applies: the item's own value wins only when the item sent one.
+          quality_grade: item.quality_grade !== undefined ? item.quality_grade : req.body.quality_grade,
+          // And the same per fruit for "alag bechna hai": one fruit of an arrival can be the crate
+          // kept aside while the rest go into their piles, so the item's own mark wins when the item
+          // sent one and the bill's applies otherwise.
+          sell_separately: item.sell_separately !== undefined ? item.sell_separately : req.body.sell_separately,
           remarks: cleanText(item.remarks) || baseEntry.remarks,
           paid_amount: 0,
           purchase_type: baseEntry.purchaseBillStatus === "BILL_COMPLETED" ? "CREDIT" : "PENDING_BILL",
@@ -30077,10 +30269,10 @@ const createPurchaseBillHandler = async (req, res) => {
              product_id, batch_no, purchase_qty, remaining_qty, purchase_rate, effective_cost_per_unit,
              supplier_id, supplier_name, branch_id, gross_amount, net_payable, balance_amount,
              purchase_id, batch_status, purchase_bill_status, temporary_sale_rate, lot_name, lot_size,
-             stock_source, remarks, purchase_date, unit, origin_type,
+             quality_grade, sell_separately, stock_source, remarks, purchase_date, unit, origin_type,
              company_id, operational_location_id, global_id
            ) VALUES (
-             $1,$2,$3,$3,$4,$4,$5,$6,$7,0,0,0,$8,'ACTIVE','BILL_PENDING',$9,$10,$11,
+             $1,$2,$3,$3,$4,$4,$5,$6,$7,0,0,0,$8,'ACTIVE','BILL_PENDING',$9,$10,$11,$19,$20,
              'PURCHASE',$12,$13,$14,$15,$16,$17,$18
            ) RETURNING *`,
           [
@@ -30088,7 +30280,7 @@ const createPurchaseBillHandler = async (req, res) => {
             supplier.supplier_name, receivedAt.branchId, purchase.id, entry.temporarySaleRate,
             entry.lotName, entry.lotSize, entry.remarks, baseEntry.purchaseDate, itemUnit,
             itemOriginType, context?.company_id || null, receivedAt.locationId,
-            entry.lotGlobalId,
+            entry.lotGlobalId, entry.qualityGrade, entry.sellSeparately,
           ]
         );
         await client.query(
@@ -30374,11 +30566,12 @@ const createPurchaseBillHandler = async (req, res) => {
              product_id, batch_no, purchase_qty, remaining_qty, purchase_rate, effective_cost_per_unit,
              supplier_id, supplier_name, branch_id, mandi_tax_amount, freight_charges, labour_charges,
              other_charges, gross_amount, rebate_amount, net_payable, payment_timing, balance_amount,
-             purchase_id, batch_status, purchase_bill_status, lot_name, lot_size, stock_source, remarks,
+             purchase_id, batch_status, purchase_bill_status, lot_name, lot_size, quality_grade,
+             sell_separately, stock_source, remarks,
              purchase_date, unit, origin_type, company_id, operational_location_id, global_id
            ) VALUES (
              $1,$2,$3,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,'ACTIVE',
-             'BILL_COMPLETED',$19,$20,'PURCHASE',$21,$22,$23,$24,$25,$26,$27
+             'BILL_COMPLETED',$19,$20,$28,$29,'PURCHASE',$21,$22,$23,$24,$25,$26,$27
            ) RETURNING *`,
           [
             entry.productId, batchNo, entry.quantity, entry.purchaseRate, financials.effectiveCostPerUnit,
@@ -30387,7 +30580,7 @@ const createPurchaseBillHandler = async (req, res) => {
             financials.grossAmount, financials.rebateAmount, financials.netPayable, rebateRule.rule_name,
             financials.balanceAmount, purchase.id, entry.lotName, entry.lotSize, entry.remarks,
             baseEntry.purchaseDate, itemUnit, itemOriginType, context?.company_id || null,
-            receivedAt.locationId, entry.lotGlobalId,
+            receivedAt.locationId, entry.lotGlobalId, entry.qualityGrade, entry.sellSeparately,
           ]
         );
         await client.query(
@@ -30661,6 +30854,12 @@ const updatePurchaseHandler = async (req, res) => {
         `,
         [entry.productId, entry.quantity, provisionalCost, roundCurrency(entry.quantity * provisionalCost), oldItem.id, entry.lotName, entry.lotSize]
       );
+      // `quality_grade` is written only when the request mentioned it. Every other field here is
+      // rewritten from the form, which is right for the bill's own figures -- but the quality is a
+      // judgement somebody made at the crates, not a number on the bill, and the evening rate entry
+      // and older apps send no quality at all. Rewriting it unconditionally would wipe a grade set
+      // at arrival every time the bill was priced again. Sending `quality_grade: ""` still clears
+      // it, so the tick is not a one-way door.
       const batchUpdateResult = await client.query(
         `
         UPDATE inventory_batches
@@ -30668,7 +30867,14 @@ const updatePurchaseHandler = async (req, res) => {
             purchase_rate = $4, effective_cost_per_unit = $4,
             supplier_id = $5, supplier_name = $6, branch_id = COALESCE(branch_id, $7),
             purchase_bill_status = 'BILL_PENDING', temporary_sale_rate = $8,
-            lot_name = $10, lot_size = $11, remarks = $12, purchase_date = $13
+            lot_name = $10, lot_size = $11, remarks = $12, purchase_date = $13,
+            quality_grade = CASE WHEN $14::BOOLEAN THEN $15::VARCHAR ELSE quality_grade END,
+          -- The "alag bechna hai" mark rides the same "did the request name the key" rule as the
+          -- grade above, and for the same reason: this statement rewrites the lot's whole row every
+          -- time the bill is priced again, and the pricing screens mention no mark. A request that
+          -- says nothing leaves it where somebody put it; a request that sends the mark as false
+          -- puts the lot back into the pile, so the tick is not a one-way door.
+            sell_separately = CASE WHEN $16::BOOLEAN THEN $17::BOOLEAN ELSE sell_separately END
         WHERE id = $9
         RETURNING *
         `,
@@ -30676,6 +30882,8 @@ const updatePurchaseHandler = async (req, res) => {
           entry.productId, entry.quantity, nextRemainingForPending, provisionalCost,
           arrival.supplier.id, arrival.supplier.supplier_name, entry.branchId,
           entry.temporarySaleRate, batch.id, entry.lotName, entry.lotSize, entry.remarks, entry.purchaseDate,
+          entry.qualityGradeSent, entry.qualityGrade,
+          entry.sellSeparatelySent, entry.sellSeparately,
         ]
       );
       await client.query(
@@ -30833,7 +31041,14 @@ const updatePurchaseHandler = async (req, res) => {
           gross_amount = $14, rebate_amount = $15, net_payable = $16,
           payment_timing = $17, balance_amount = $18, batch_status = 'ACTIVE',
           purchase_bill_status = 'BILL_COMPLETED', lot_name = $20, lot_size = $21,
-          stock_source = 'PURCHASE', remarks = $22, purchase_date = $23
+          stock_source = 'PURCHASE', remarks = $22, purchase_date = $23,
+          quality_grade = CASE WHEN $24::BOOLEAN THEN $25::VARCHAR ELSE quality_grade END,
+          -- The "alag bechna hai" mark rides the same "did the request name the key" rule as the
+          -- grade above, and for the same reason: this statement rewrites the lot's whole row every
+          -- time the bill is priced again, and the pricing screens mention no mark. A request that
+          -- says nothing leaves it where somebody put it; a request that sends the mark as false
+          -- puts the lot back into the pile, so the tick is not a one-way door.
+          sell_separately = CASE WHEN $26::BOOLEAN THEN $27::BOOLEAN ELSE sell_separately END
       WHERE id = $19
       RETURNING *
       `,
@@ -30844,6 +31059,8 @@ const updatePurchaseHandler = async (req, res) => {
         financials.grossAmount, financials.rebateAmount, financials.netPayable,
         rebateRule.rule_name, financials.balanceAmount, batch.id,
         entry.lotName, entry.lotSize, entry.remarks, entry.purchaseDate,
+        entry.qualityGradeSent, entry.qualityGrade,
+        entry.sellSeparatelySent, entry.sellSeparately,
       ]
     );
     const editedCharges = editCharges ? await replacePurchaseCharges(client, purchaseId, editCharges) : null;
@@ -31183,6 +31400,13 @@ const rewritePendingArrivalLines = async (client, { req, purchaseId, oldPurchase
       origin_type: item.origin_type,
       lot_name: line.lot_name !== undefined ? line.lot_name : (lot.lot_name || item.lot_name),
       lot_size: line.lot_size !== undefined ? line.lot_size : (lot.lot_size || item.lot_size),
+      // The line's own quality when it sent one, else the lot's as stored: an edit screen that
+      // does not show quality must not take a grade off the crates it is not talking about.
+      quality_grade: line.quality_grade !== undefined ? line.quality_grade : lot.quality_grade,
+      // Likewise the "sell separately" mark: the line's own when it sent one, else the lot's as
+      // stored, so an edit screen that does not show the mark cannot put a kept-aside crate back
+      // into the pile.
+      sell_separately: line.sell_separately !== undefined ? line.sell_separately : lot.sell_separately,
       remarks: lot.remarks,
     }, req.auth.userId);
     const validationMessage = validatePurchaseEntry(entry);
@@ -31244,10 +31468,19 @@ const rewritePendingArrivalLines = async (client, { req, purchaseId, oldPurchase
     const lotResult = await client.query(
       `UPDATE inventory_batches
        SET purchase_qty = $1, remaining_qty = $2, purchase_rate = $3, effective_cost_per_unit = $3,
-           purchase_bill_status = 'BILL_PENDING', lot_name = $4, lot_size = $5
+           purchase_bill_status = 'BILL_PENDING', lot_name = $4, lot_size = $5,
+           quality_grade = CASE WHEN $7::BOOLEAN THEN $8::VARCHAR ELSE quality_grade END,
+          -- The "alag bechna hai" mark rides the same "did the request name the key" rule as the
+          -- grade above, and for the same reason: this statement rewrites the lot's whole row every
+          -- time the bill is priced again, and the pricing screens mention no mark. A request that
+          -- says nothing leaves it where somebody put it; a request that sends the mark as false
+          -- puts the lot back into the pile, so the tick is not a one-way door.
+           sell_separately = CASE WHEN $9::BOOLEAN THEN $10::BOOLEAN ELSE sell_separately END
        WHERE id = $6
        RETURNING *`,
-      [entry.quantity, nextRemaining, expectedRate, entry.lotName, entry.lotSize, lot.id]
+      [entry.quantity, nextRemaining, expectedRate, entry.lotName, entry.lotSize, lot.id,
+        entry.qualityGradeSent, entry.qualityGrade,
+        entry.sellSeparatelySent, entry.sellSeparately]
     );
     savedLots.push(lotResult.rows[0]);
     if (entry.quantity !== oldQuantity) {
@@ -31356,6 +31589,10 @@ const rewritePurchaseBillLines = async (client, { req, purchaseId, oldPurchase, 
       origin_type: item.origin_type,
       lot_name: line.lot_name !== undefined ? line.lot_name : (lot.lot_name || item.lot_name),
       lot_size: line.lot_size !== undefined ? line.lot_size : (lot.lot_size || item.lot_size),
+      // As on the arrival-edit path above: the line's quality when it sent one, else the stored one.
+      quality_grade: line.quality_grade !== undefined ? line.quality_grade : lot.quality_grade,
+      // As on the arrival-edit path above: the line's mark when it sent one, else the stored one.
+      sell_separately: line.sell_separately !== undefined ? line.sell_separately : lot.sell_separately,
       remarks: lot.remarks || baseEntry.remarks,
     }, req.auth.userId);
     const validationMessage = validatePurchaseEntry(entry);
@@ -31496,7 +31733,14 @@ const rewritePurchaseBillLines = async (client, { req, purchaseId, oldPurchase, 
           gross_amount = $12, rebate_amount = $13, net_payable = $14,
           payment_timing = $15, balance_amount = $16, purchase_bill_status = 'BILL_COMPLETED',
           temporary_sale_rate = 0, lot_name = $18, lot_size = $19,
-          stock_source = 'PURCHASE', purchase_date = $20
+          stock_source = 'PURCHASE', purchase_date = $20,
+          quality_grade = CASE WHEN $21::BOOLEAN THEN $22::VARCHAR ELSE quality_grade END,
+          -- The "alag bechna hai" mark rides the same "did the request name the key" rule as the
+          -- grade above, and for the same reason: this statement rewrites the lot's whole row every
+          -- time the bill is priced again, and the pricing screens mention no mark. A request that
+          -- says nothing leaves it where somebody put it; a request that sends the mark as false
+          -- puts the lot back into the pile, so the tick is not a one-way door.
+          sell_separately = CASE WHEN $23::BOOLEAN THEN $24::BOOLEAN ELSE sell_separately END
       WHERE id = $17
       RETURNING *
       `,
@@ -31506,6 +31750,8 @@ const rewritePurchaseBillLines = async (client, { req, purchaseId, oldPurchase, 
         entry.freightCharges, entry.labourCharges, entry.otherCharges, financials.grossAmount,
         financials.rebateAmount, financials.netPayable, rebateRule.rule_name, financials.balanceAmount, lot.id,
         entry.lotName, entry.lotSize, baseEntry.purchaseDate,
+        entry.qualityGradeSent, entry.qualityGrade,
+        entry.sellSeparatelySent, entry.sellSeparately,
       ]
     );
     updatedLots.push(lotResult.rows[0]);
@@ -31859,7 +32105,14 @@ const completePurchaseBillHandler = async (req, res) => {
           gross_amount = $13, rebate_amount = $14, net_payable = $15,
           payment_timing = $16, balance_amount = $17, purchase_bill_status = 'BILL_COMPLETED',
           temporary_sale_rate = 0, lot_name = $19, lot_size = $20,
-          stock_source = 'PURCHASE', remarks = $21, purchase_date = $22
+          stock_source = 'PURCHASE', remarks = $21, purchase_date = $22,
+          quality_grade = CASE WHEN $23::BOOLEAN THEN $24::VARCHAR ELSE quality_grade END,
+          -- The "alag bechna hai" mark rides the same "did the request name the key" rule as the
+          -- grade above, and for the same reason: this statement rewrites the lot's whole row every
+          -- time the bill is priced again, and the pricing screens mention no mark. A request that
+          -- says nothing leaves it where somebody put it; a request that sends the mark as false
+          -- puts the lot back into the pile, so the tick is not a one-way door.
+          sell_separately = CASE WHEN $25::BOOLEAN THEN $26::BOOLEAN ELSE sell_separately END
       WHERE id = $18
       RETURNING *
       `,
@@ -31869,6 +32122,8 @@ const completePurchaseBillHandler = async (req, res) => {
         entry.freightCharges, entry.labourCharges, entry.otherCharges, financials.grossAmount,
         financials.rebateAmount, financials.netPayable, rebateRule.rule_name, financials.balanceAmount, batch.id,
         entry.lotName, entry.lotSize, entry.remarks, entry.purchaseDate,
+        entry.qualityGradeSent, entry.qualityGrade,
+        entry.sellSeparatelySent, entry.sellSeparately,
       ]
     );
     const completedCharges = await replacePurchaseCharges(client, purchaseId, pricedCharges.lines);
@@ -32849,6 +33104,13 @@ const createSaleHandler = async (req, res) => {
       if (requestedItem.inventoryBatchId) {
         batchParams.push(requestedItem.inventoryBatchId);
         batchFilter = `AND id = $${batchParams.length}`;
+      } else {
+        // The browser's own billing path, kept in step with `buildSalePayload` above: a line with no
+        // lot is a kilo off the mixed pile and may not take a lot marked "alag bechna hai". In the
+        // query, not the loop, so the `available_stock` the refusal below quotes counts only what
+        // this line may actually sell. The two paths disagreeing would mean the same bill allocating
+        // differently depending on whether it was typed in the browser or pushed from a counter.
+        batchFilter = "AND COALESCE(sell_separately, FALSE) = FALSE";
       }
       const batchesResult = await client.query(
         `
@@ -32858,6 +33120,7 @@ const createSaleHandler = async (req, res) => {
           COALESCE(effective_cost_per_unit, purchase_rate) AS purchase_rate,
           COALESCE(purchase_bill_status, 'BILL_COMPLETED') AS purchase_bill_status,
           COALESCE(temporary_sale_rate, 0) AS temporary_sale_rate,
+          COALESCE(sell_separately, FALSE) AS sell_separately,
           lot_name,
           lot_size
           FROM inventory_batches
@@ -32883,9 +33146,14 @@ const createSaleHandler = async (req, res) => {
         await client.query("ROLLBACK");
         return res.status(409).json({ message: "Selected lot does not have enough stock." });
       }
-      const defaultSellingRate = Number(requestedItem.inventoryBatchId && Number(batchesResult.rows[0]?.temporary_sale_rate || 0) > 0
-        ? batchesResult.rows[0].temporary_sale_rate
-        : product.selling_rate);
+      // The same two branches as `buildSalePayload`, and the same single place the pile's rate is
+      // decided (`backend/looseSaleRate.js`): a named lot bills at its own rate, a loose line at the
+      // pile's.
+      const defaultSellingRate = Number(requestedItem.inventoryBatchId
+        ? (Number(batchesResult.rows[0]?.temporary_sale_rate || 0) > 0
+          ? batchesResult.rows[0].temporary_sale_rate
+          : product.selling_rate)
+        : looseLineSellingRate(batchesResult.rows, product.selling_rate));
       // A line that claims a lot discount gets it only when the lot has that discount running on
       // the bill date, in this branch, with the same id, type and value. A POS that has not
       // picked up a stopped or changed discount is told so, and reloads; the claim used to be
@@ -36110,4 +36378,9 @@ module.exports = {
   cancelProductHandler,
   nextProductCodeForCompany,
   recordSupplierDayPayment,
+  // Exported so `lotQualityGrade.test.js` can add an opening-stock lot against PGlite. A lot's
+  // quality is tapped once by whoever takes the stock in, and opening stock is one of the two ways
+  // stock is taken in, so "the grade is stored, and a value that is not one of the three is
+  // refused" has to be run on that path too and not only on the purchase path.
+  addOpeningStockLotsForProduct,
 };

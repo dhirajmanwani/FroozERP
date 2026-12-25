@@ -76,7 +76,9 @@ test("POS-8: tapping a fruit again with the scale on sets its line, and stock is
   assert.match(add, /scaleLineAfterWeight\(\{ existing: currentQuantity, base: currentItem\?\.scale_base_kg, kg: weighed, newCrate \}\)/);
   // A new crate (pan emptied since the last weight) adds; a pan never emptied still sets.
   assert.match(add, /const newCrate = weighed !== null && Boolean\(currentItem\) && panEmptiedSince\(scale, takenScaleEmpties\);/);
-  assert.match(add, /const nextLotQuantity = getCartQuantityForLot\(lot\.id\) \+ quantityChange;/);
+  // The quantity a tap asks for is still checked as a change against what the line already has;
+  // since 25 Dec 2026 the stock it is checked against is the named crate's or the pile's.
+  assert.match(add, /const nextSourceQuantity = inCartFromSource \+ quantityChange;/);
   assert.doesNotMatch(add, /Number\(currentItem\?\.quantity \|\| 0\) \+ addQuantity/);
 });
 

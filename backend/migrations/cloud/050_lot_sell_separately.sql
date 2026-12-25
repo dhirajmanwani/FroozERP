@@ -1,0 +1,43 @@
+-- 050: `inventory_batches.sell_separately` -- "alag bechna hai", the lot that is not in the pile.
+--
+-- 25 Dec 2026. Fruit is sold loose, and old and new crates are tipped into one pile on purpose so
+-- the old stock goes: "vrna purana wala maal log lenge hi nhi. Toh usme mix toh krna hi pdhega."
+-- Nobody at the counter can know which lot a kilo came from, so POS stopped asking for one: a tap
+-- on the fruit bills it, the stock comes off the oldest crates first and spills into the next, and
+-- the pile sells at one rate. This column is the owner's exception to that -- a crate kept aside
+-- and sold at its own price. While the mark is on, the lot gets its own button at the counter, is
+-- billed only by naming it, and no ordinary loose line can take a gram of it.
+--
+-- ## Why NOT NULL DEFAULT FALSE, where 049 beside it is nullable with no default
+--
+-- Because FALSE is what every existing row actually is, and that is a fact rather than a guess.
+-- There was no mark and no screen to set one, so every crate already in the cloud has been sold as
+-- part of the mixed pile -- which is exactly what FALSE records. That is the difference from
+-- `quality_grade`: nobody was ever asked for a grade, so "nobody has said" had to stay legible as
+-- itself; here there is no third answer to keep -- a lot is either kept aside or it is in the pile,
+-- and until today every one of them was in the pile.
+--
+-- Postgres 11 and later store a NOT NULL ... DEFAULT on an existing table in the catalogue rather
+-- than rewriting every row, so this does not lock a live shop's `inventory_batches` for a table
+-- rewrite. Hosted Postgres is well past 11.
+--
+-- ## Why no backfill, and nothing else in this file
+--
+-- The default *is* the backfill: every row reads FALSE from the moment the column exists. There is
+-- nothing to work out per row, and no UPDATE here, because an UPDATE that decided which crates the
+-- owner had set aside would be the app inventing the mark -- and the mark is the one thing the app
+-- cannot know, exactly as with the grade in 049.
+--
+-- The `inventory_lot` publication trigger (migration 011) builds its payload with `TO_JSONB(lot)`
+-- and `syncReferenceBootstrap.js` does the same, so this column reaches every counter -- on the
+-- incremental feed and in a fresh device's bootstrap -- without either of them naming it. That
+-- matters more here than for a grade: the device skips a marked lot in its own offline allocation,
+-- so a device that could not see the mark would take stock the cloud will not, and the next pull
+-- would bring the wrong shelf down.
+--
+-- Declared in both startup paths (`initializeDatabase` and `ensureProductEntrySchema`); this file
+-- is what carries it to the hosted database, where the startup bootstrap is hard-off. Forward-only
+-- and safe to re-run: the runner replays this whole list every time. Never edit once applied.
+
+-- Exactly the statement from both startup paths, so the three cannot drift.
+ALTER TABLE inventory_batches ADD COLUMN IF NOT EXISTS sell_separately BOOLEAN NOT NULL DEFAULT FALSE;

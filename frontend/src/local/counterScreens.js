@@ -75,6 +75,22 @@ export const lotShortMessage = ({ more, unit, lotName } = {}) => {
   return `Only ${counterQuantityWithUnit(left, unit)} more is left${where}.`;
 };
 
+/**
+ * Said when the mixed pile cannot take more: "Only 2.5 Kg of Papaya is left to sell."
+ *
+ * A pile line names no lot, so the refusal must not either -- `lotShortMessage` would say "in this
+ * lot" about stock spread across crates. The figure counts only what this button may sell: a crate
+ * marked "alag bechna hai" is on the shelf but is not this button's to sell, and quoting it would
+ * send a cashier hunting for fruit the till will refuse again (local/loosePileSale.js).
+ */
+export const pileShortMessage = ({ more, unit, productName } = {}) => {
+  const left = finiteOrNull(more);
+  const name = text(productName);
+  const what = name ? ` of ${name}` : "";
+  if (left === null || left <= 0) return `No${what ? ` ${name}` : ""} stock is left to sell.`;
+  return `Only ${counterQuantityWithUnit(left, unit)}${what} is left to sell.`;
+};
+
 /** Orders: "1 order needs checking." / "3 orders need checking." */
 export const ordersNeedCheckingText = (count) => {
   const number = finiteOrNull(count) ?? 0;

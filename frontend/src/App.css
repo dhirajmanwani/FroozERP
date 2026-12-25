@@ -3274,7 +3274,10 @@ tbody tr:has(> .empty-cell):hover {
 
 .cart-table th:nth-child(2),
 .cart-table td:nth-child(2) {
-  width: 16%;
+  /* A shade wider since 25 Dec 2026: the cell now carries a line saying how the stock is taken,
+     and a kept-aside crate's quality and arrival date under its name. */
+  width: 18%;
+  white-space: normal;
 }
 
 .cart-table th:nth-child(3),
@@ -3333,6 +3336,36 @@ tbody tr:has(> .empty-cell):hover {
   line-height: 1.3;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+/* The lot cell's own stack: the pile's line wraps rather than being cut to "Oldes…", and a crate's
+   quality and date chips each take their own line instead of running out of the column. */
+.cart-table .batch-id-pile {
+  overflow: visible;
+  text-overflow: clip;
+  white-space: normal;
+}
+
+.cart-table .lot-quality-chip,
+.cart-table .lot-date-chip {
+  display: flex;
+  max-width: 100%;
+  margin-top: 3px;
+}
+
+/* A date is one word: broken across lines ("24/12/" then "2026") it stops being a date. */
+.cart-table .lot-date-chip strong,
+.cart-table .lot-date-chip-label {
+  white-space: nowrap;
+}
+
+.cart-table .lot-date-chip {
+  padding: 2px 7px;
+  font-size: 0.92em;
+}
+
+.cart-table .lot-quality-chip {
+  display: inline-block;
 }
 
 .cart-table .amount-cell {
@@ -15026,9 +15059,12 @@ td.wrap-cell {
   width: calc(104px * var(--font-scale, 1));
 }
 
-/* ...and the lot badge gives back what the "+" took, so the product name keeps its words whole. */
+/* ...and the lot badge gives back what the "+" took, so the product name keeps its words whole.
+   25 Dec 2026: the table is fixed-layout and this header cell is what actually sets the column,
+   so it has to carry the same 18% as the rule further up -- at 12% the arrival date was cut to
+   "24/12/202" and the pile line to "Oldes...". */
 .cart-table th:nth-child(2) {
-  width: 12%;
+  width: 18%;
 }
 
 .pos-qty-row {
@@ -15467,6 +15503,189 @@ tr.row-cancelled td {
   border-color: var(--line-strong);
   background: var(--fill);
   color: var(--ink-muted);
+}
+
+/* A lot's quality in the shop's own words -- achha, theek, halka (local/lotQuality.js). The colour
+   carries it, so the three are told apart at a glance by somebody who is not reading. A lot nobody
+   graded shows no chip at all: an empty space says "not said", where a grey "-" would read as a
+   grade of its own. */
+.lot-quality-chip {
+  display: inline-block;
+  margin-top: 3px;
+  padding: 1px 7px;
+  border: 1px solid var(--line-soft);
+  border-radius: 999px;
+  font-size: 0.78em;
+  font-weight: 700;
+  letter-spacing: 0.01em;
+  white-space: nowrap;
+}
+
+.lot-quality-good {
+  border-color: var(--success-line);
+  background: var(--success-soft);
+  color: var(--success-ink);
+}
+
+.lot-quality-fair {
+  border-color: var(--line-strong);
+  background: var(--fill);
+  color: var(--ink-muted);
+}
+
+.lot-quality-light {
+  border-color: var(--warning-line);
+  background: var(--warning-soft);
+  color: var(--warning-ink);
+}
+
+/* A crate kept aside from the mixed pile: its own button at its own rate (25 Dec 2026). The tile is
+   edged rather than tinted, so a shelf of ordinary fruit still reads as one shelf. */
+.product-result-kept {
+  border-color: var(--accent-line, var(--line-strong));
+  box-shadow: inset 3px 0 0 var(--accent);
+}
+
+.product-result-kept-line {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 2px;
+  min-width: 0;
+}
+
+.product-result-kept-name {
+  color: var(--ink-muted);
+  font-size: 11px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.product-kept-tag {
+  display: inline-block;
+  padding: 1px 6px;
+  border-radius: 6px;
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-size: 10px;
+  font-weight: 800;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+}
+
+.product-result-kept-line .lot-quality-chip {
+  margin-top: 0;
+}
+
+/* A bill line off the mixed pile names no crate, because none can be named: it says how the stock
+   is taken instead. Quieter than a lot name, because it is a rule and not an identifier. */
+.batch-id-pile {
+  color: var(--ink-muted);
+  font-style: normal;
+  font-weight: 600;
+}
+
+/* Setting a lot's quality and its "alag bechna hai" mark, at stock entry and afterwards. Three
+   buttons, not a dropdown: at a counter three visible choices are one tap and a dropdown is three.
+   Spans the form grid so the buttons never squeeze into a single column. */
+.lot-sale-setup {
+  grid-column: 1 / -1;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  gap: 18px;
+  padding: 12px 14px;
+  border: 1px solid var(--line-soft);
+  border-radius: 12px;
+  background: var(--fill-subtle);
+}
+
+.lot-sale-setup-label {
+  display: block;
+  margin-bottom: 6px;
+  color: var(--ink-muted);
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+}
+
+.lot-quality-buttons {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.lot-quality-button {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 1px;
+  min-width: 104px;
+  padding: 8px 12px;
+  /* Lifted off the panel they sit in, so the three read as buttons and the chosen one below
+     reads as pressed. On this palette a tinted surface on a tinted panel reads as neither. */
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--raised);
+  color: var(--ink);
+  cursor: pointer;
+  text-align: left;
+  transition: 140ms ease;
+}
+
+.lot-quality-button:hover:not(:disabled) {
+  border-color: var(--accent);
+  background: var(--accent-wash);
+}
+
+.lot-quality-button strong {
+  font-size: calc(13px * var(--font-scale));
+  font-weight: 700;
+}
+
+.lot-quality-button small {
+  color: var(--ink-faint);
+  font-size: 10px;
+}
+
+/* The chosen one, told apart without reading it: a heavier accent edge and a tick. Colour alone
+   was not enough on the light palette, where the accent wash is a few percent of the surface. */
+.lot-quality-button.is-chosen {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  color: var(--accent);
+  box-shadow: inset 0 0 0 2px var(--accent);
+}
+
+.lot-quality-button.is-chosen strong::after {
+  content: " \2713";
+  font-weight: 800;
+}
+
+.lot-quality-button.is-chosen small {
+  color: inherit;
+  opacity: 0.85;
+}
+
+.lot-quality-button:disabled {
+  cursor: not-allowed;
+  opacity: 0.6;
+}
+
+.lot-separate-field {
+  align-items: flex-start;
+  max-width: 340px;
+}
+
+.lot-separate-field strong {
+  display: block;
+  font-size: calc(13px * var(--font-scale));
+}
+
+.lot-separate-field .form-note {
+  margin-top: 2px;
 }
 
 /* The one lot that should leave the shelf first, in POS and in Stock Inventory alike. */
