@@ -911,10 +911,13 @@ test("server: the sale and cancel paths call the packing hooks where the contrac
   const findings = SERVER_SOURCE.indexOf("await recordComboFindings(client, {");
   assert.ok(findings > 0 && afterFindings > findings, "usage is recorded right after the combo findings");
   assert.match(SERVER_SOURCE.slice(afterFindings, afterFindings + 300), /usage: payload\.packing_usage/);
-  for (const reversal of ['"Offline cancellation reversal for invoice", "IN");\n  // Frooz Pack', '"Cancellation reversal for invoice", "IN");\n    // Frooz Pack']) {
+  // Right after the bill's stock goes back, on each cancel path. Matched on the reversal's own
+  // reason text rather than on the line that follows it: the call gained options when the lot
+  // auto-close was added (25 Dec 2026), and what this pins is the order, not the punctuation.
+  for (const reversal of ['"Offline cancellation reversal for invoice"', '"Cancellation reversal for invoice"']) {
     const at = SERVER_SOURCE.indexOf(reversal);
     assert.ok(at > 0, reversal);
-    assert.match(SERVER_SOURCE.slice(at, at + 400), /froozPack\.restoreSalePacking\(client/);
+    assert.match(SERVER_SOURCE.slice(at, at + 900), /froozPack\.restoreSalePacking\(client/);
   }
   // Not inside restoreSaleInventory, which the edit paths use too.
   const restoreInventory = SERVER_SOURCE.indexOf("const restoreSaleInventory = async");

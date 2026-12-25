@@ -118,8 +118,13 @@ const INDIRECT_ACTORS = [
  * 70 -> 73 on 3 Dec 2026: product slabs, a product's quantity offers (`POST /product-discount-slabs`,
  *   `PUT /product-discount-slabs/:id`, `DELETE /product-discount-slabs/:id`). Owner/Admin, as the
  *   bill slabs (`/settings/discount-rules`) are.
+ * 73 -> 75 on 25 Dec 2026: closing the leftover grams old lots are still holding -- the dry run
+ *   (`GET /lots/tiny-leftovers`) and the sweep (`POST /lots/close-tiny-leftovers`), with their v3
+ *   twins. One call each, spelled out in the handler rather than shared through a helper, because
+ *   `masterDataAuthorization.test.js` reads each write handler's own body for its guard. Owner/Admin,
+ *   as the lot adjust and deactivate routes beside them are, and the sweep writes off stock.
  */
-const SESSION_DERIVED_RATE_MANAGER_CALLS = 73;
+const SESSION_DERIVED_RATE_MANAGER_CALLS = 75;
 
 /** Every `requireRateManager(` occurrence in the file, session-derived or listed above. */
 const TOTAL_RATE_MANAGER_CALLS = SESSION_DERIVED_RATE_MANAGER_CALLS + INDIRECT_ACTORS.length;
@@ -286,12 +291,14 @@ const ACTOR_ROUTES = [
   "GET /accounts/supplier-open-bills",
   "GET /api/integrations/email/status",
   "GET /api/integrations/sms/status",
+  "GET /api/v3/lots/tiny-leftovers",
   "GET /auth/recovery/readiness-report",
   "GET /dashboard-analytics",
   "GET /dashboard-expense-trend",
   "GET /dashboard-metrics",
   "GET /dashboard-profit-trend",
   "GET /dashboard-sales-trend",
+  "GET /lots/tiny-leftovers",
   "GET /sale-rate-history",
   "GET /sale-rates",
   "GET /sales-report/change-events",
@@ -303,6 +310,7 @@ const ACTOR_ROUTES = [
   "POST /api/v3/inventory-lots/:lotId/adjust",
   "POST /api/v3/inventory-lots/:lotId/deactivate",
   "POST /api/v3/inventory-lots/:lotId/reactivate",
+  "POST /api/v3/lots/close-tiny-leftovers",
   "POST /api/v3/product-categories",
   "POST /api/v3/products",
   "POST /api/v3/products/:id/deactivate",
@@ -319,6 +327,7 @@ const ACTOR_ROUTES = [
   "POST /lot-discounts",
   "POST /lot-discounts/:id/deactivate",
   "POST /lots/:lotId/adjust-stock",
+  "POST /lots/close-tiny-leftovers",
   "POST /lots/transfer-stock",
   "POST /product-categories",
   "POST /product-discount-slabs",

@@ -244,6 +244,9 @@ export const WASTE_TYPE_LABELS = freeze({
   SAMPLING: "Sampling",
   PERSONAL_USE: "Personal use",
   OTHER: "Other",
+  // The few grams a lot is left holding once the basket is empty. Written by the auto-close in
+  // `local/lotAutoClose.js`'s backend half, and enterable by hand like any other type.
+  WEIGHING_DIFFERENCE: "Tol ka farak (weighing)",
 });
 
 /** `stock_source` on lots. PURCHASE is the column default; OPENING_STOCK is written by the opening-stock route. */

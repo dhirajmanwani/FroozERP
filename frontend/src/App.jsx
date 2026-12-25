@@ -277,6 +277,7 @@ import { completedBillOwedNote, paidNowDefault, paidNowShortfall, paidNowShortfa
 import { CLOUD_HEALTH_CLIENT_TIMEOUT_MS } from "./local/cloudProbeTimeouts";
 import { rasterLogoWidth } from "./local/rasterLogoSize";
 import { LOT_HISTORY_STATE, lotHistoryPresentation } from "./local/lotHistoryView";
+import { autoCloseLotNote, tinyLeftoverCleanupResult, tinyLeftoverCleanupView } from "./local/lotAutoClose";
 import { buildReportPdfModel, renderReportPdf, reportPdfHasContent } from "./local/reportPdf";
 import { adminWritePayload } from "./local/adminWritePayload";
 import { checkProductPhoto, imageFromTransfer, indexProductPhotos, photoForProduct, readCachedProductPhotos, shrinkProductPhoto, withProductPhoto, writeCachedProductPhotos } from "./local/productPhotos";
@@ -9668,6 +9669,47 @@ function App() {
     });
   };
 
+  // Tol ka farak: the lots that were already holding a few grams before a bill could close itself.
+  // A bill now closes such a lot as it rings it up (backend `autoCloseEmptiedLotsForSale`), but a
+  // lot nobody will sell from again would hold its grams for ever, so the Owner can sweep them
+  // once. The dry run says what will go and what it is worth before anything is written, because
+  // this writes the grams off at cost and the shop should see the figure first.
+  const cleanUpLeftoverGrams = async () => {
+    clearLotNotice();
+    let view;
+    try {
+      const response = await axios.get(`${SYNC_API_URL}/api/v3/lots/tiny-leftovers`, { ...createOperationalReadConfig(user), timeout: 20000 });
+      view = tinyLeftoverCleanupView(response.data);
+    } catch (error) {
+      showLotNotice(errorNotice(`The leftover grams could not be read: ${getErrorMessage(error, "no answer from the server")}.`));
+      return;
+    }
+    if (!view.ok) {
+      showLotNotice(errorNotice(view.message));
+      return;
+    }
+    if (!view.ready) {
+      showLotNotice(successNotice(view.message));
+      return;
+    }
+    const ok = await confirmDialog({
+      title: `Close ${view.lotCount} ${view.lotCount === 1 ? "lot" : "lots"} holding leftover grams?`,
+      message: `${view.message} The grams are written off as tol ka farak at cost and the lots come out of POS. Nothing else in your stock changes.`,
+      confirmLabel: "Close them",
+      cancelLabel: "Leave them",
+    });
+    if (!ok) return;
+    try {
+      const cleanUpWrite = createOperationalWrite(user, {});
+      const response = await axios.post(`${SYNC_API_URL}/api/v3/lots/close-tiny-leftovers`, cleanUpWrite.body, cleanUpWrite.config);
+      const result = tinyLeftoverCleanupResult(response.data);
+      await loadReports().catch(() => null);
+      showLotNotice(result.ok ? successNotice(result.message) : warningNotice(result.message));
+    } catch (error) {
+      showLotNotice(errorNotice(`The leftover grams could not be closed: ${getErrorMessage(error, "no answer from the server")}.`));
+    }
+  };
+
   // A bill's lot is changed on its bill (local/lotBill.js): find the bill's rows, from the list
   // already here or from the server's search by bill number, and open it for correction.
   const openLotBill = async (lot) => {
@@ -13633,6 +13675,7 @@ function App() {
               onPrintSale={printSaleInvoice}
               onCancelSale={cancelSale}
               onOpenLotAction={openLotAction}
+              onCleanUpLeftoverGrams={cleanUpLeftoverGrams}
               onOpenSupplierLedger={openSupplierLedgerFromReport}
               onReload={loadReports}
               loadPackingStock={loadPackingStock}
@@ -20736,7 +20779,7 @@ const REPORT_RANGE_LABELS = Object.freeze({
   custom: "custom dates",
 });
 
-function ReportsModule({ accounts = [], loadPackingStock = null, canCancelSales, canEditSales, canManageStock, canWhatsappSend = false, connectivityMode = CONNECTIVITY_MODES.LOCAL_ONLY, customers = [], data = {}, focusSection = null, onFocusSectionHandled, orders: ordersState = {}, onCancelPurchase, onCompletePurchase, onEditPurchase, onOpenBlankPurchaseAmendment, onOpenCustomerLedger, onOpenLotAction, onOpenPurchaseAmendment, onOpenPurchaseBill, onOpenSaleForEdit, onOpenSaleView, onPrintSale, onCancelSale, onOpenSupplierLedger, onReload, appliedParams = null, suppliers = [], user }) {
+function ReportsModule({ accounts = [], loadPackingStock = null, canCancelSales, canEditSales, canManageStock, canWhatsappSend = false, connectivityMode = CONNECTIVITY_MODES.LOCAL_ONLY, customers = [], data = {}, focusSection = null, onFocusSectionHandled, orders: ordersState = {}, onCancelPurchase, onCleanUpLeftoverGrams = null, onCompletePurchase, onEditPurchase, onOpenBlankPurchaseAmendment, onOpenCustomerLedger, onOpenLotAction, onOpenPurchaseAmendment, onOpenPurchaseBill, onOpenSaleForEdit, onOpenSaleView, onPrintSale, onCancelSale, onOpenSupplierLedger, onReload, appliedParams = null, suppliers = [], user }) {
   // Reopening Report Center shows the range it was last loaded with, not "Today" over a year's data.
   const openingRange = appliedParams?.range || "today";
   const openingCustomRange = openingRange === "custom" && appliedParams?.date_from && appliedParams?.date_to
@@ -23664,6 +23707,7 @@ function ReportsModule({ accounts = [], loadPackingStock = null, canCancelSales,
                   loadState={data.inventoryLoadState}
                   lots={data.stockLotReport}
                   onLotAction={onOpenLotAction}
+                  onCleanUpLeftoverGrams={onCleanUpLeftoverGrams}
                   products={data.stockReport}
                   flow={resolveStockFlow(data)}
                   flowDates={`${formatIndianReportDate(data.dateFrom || appliedQuery.date_from)} to ${formatIndianReportDate(data.dateTo || appliedQuery.date_to)}`}
@@ -23751,7 +23795,7 @@ function ReportsModule({ accounts = [], loadPackingStock = null, canCancelSales,
   );
 }
 
-export function StockInventoryReport({ auditEndpoint, auditUnavailableMessage = "", canManageStock, flow = null, flowDates = "", loadError = "", loadState = "idle", lots: rawLots = [], onLotAction, products = [] }) {
+export function StockInventoryReport({ auditEndpoint, auditUnavailableMessage = "", canManageStock, flow = null, flowDates = "", loadError = "", loadState = "idle", lots: rawLots = [], onCleanUpLeftoverGrams = null, onLotAction, products = [] }) {
   // Every reader below says `lot.unit`, and a lot never carried one, so all of them fell into the
   // `|| "UNIT"` bucket and the Stock tile added boxes to kilos to pieces. Resolved once here rather
   // than at each of the eight places that ask: a tile and the table under it reading units from
@@ -24115,6 +24159,7 @@ export function StockInventoryReport({ auditEndpoint, auditUnavailableMessage = 
         <td className="primary-cell">
           {lot.lot_name || lot.batch_no || `Lot #${lot.id}`}
           {sellFirstIds.has(canonicalInventoryId(lot.id)) ? <small className="cell-note lot-sell-first">Sell this first</small> : null}
+          {autoCloseLotNote(lot) ? <small className="cell-note">{autoCloseLotNote(lot)}</small> : null}
         </td>
         <td>{lot.lot_size || MISSING_VALUE}</td>
         <td>
@@ -24147,6 +24192,7 @@ export function StockInventoryReport({ auditEndpoint, auditUnavailableMessage = 
           {stockLotName(lot, formatDisplayDate)}
           <small className="cell-note">{lot.lot_size || ""}</small>
           {sellFirstIds.has(canonicalInventoryId(lot.id)) ? <small className="cell-note lot-sell-first">Sell this first</small> : null}
+          {autoCloseLotNote(lot) ? <small className="cell-note">{autoCloseLotNote(lot)}</small> : null}
         </td>
         <td>{lot.supplier_name || MISSING_VALUE}</td>
         <td><span className={lotBalance(lot) <= 0 ? "origin-rate" : "stock-ok"}>{qty(lotBalance(lot))}</span></td>
@@ -24269,6 +24315,12 @@ export function StockInventoryReport({ auditEndpoint, auditUnavailableMessage = 
           <button className="filter-chip" onClick={() => setFilters({ ...filters, origin: "IMPORTED" })}>Imported</button>
           <button className="filter-chip" onClick={() => setFilters({ ...filters, origin: "LOCAL" })}>Local</button>
           <button className="filter-chip" onClick={() => { setSortBy("UPDATED_NEW"); setFilters({ ...filters, dateType: "MOVEMENT" }); }}>Recently updated</button>
+          {/* Tol ka farak: the old lots still holding a few grams. A bill closes such a lot by
+              itself now, so this is only for the ones nobody will sell from again. It asks first
+              and says what the grams are worth. */}
+          {canManageStock && onCleanUpLeftoverGrams
+            ? <button className="filter-chip" onClick={onCleanUpLeftoverGrams}>Close leftover grams</button>
+            : null}
         </div>
         {/* One panel in four plain groups -- what stock, which dates, which lot, how the list is
             shown -- instead of thirteen equal boxes in one undifferentiated grid, which is what
@@ -25101,7 +25153,7 @@ function WasteManagementModule({ entries, inventory, loadState = { status: "idle
           </Field>
           <Field label="Type of waste">
             <select value={draft.waste_type} onChange={(event) => setDraft({ ...draft, waste_type: event.target.value })}>
-              {["DAAGI", "SAMPLING", "PERSONAL_USE", "OTHER"].map((type) => <option key={type} value={type}>{labelFor("wasteType", type)}</option>)}
+              {["DAAGI", "SAMPLING", "PERSONAL_USE", "WEIGHING_DIFFERENCE", "OTHER"].map((type) => <option key={type} value={type}>{labelFor("wasteType", type)}</option>)}
             </select>
           </Field>
           <Field label="Date"><input type="date" value={draft.waste_date} onChange={(event) => setDraft({ ...draft, waste_date: event.target.value })} /></Field>

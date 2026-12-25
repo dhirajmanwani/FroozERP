@@ -1361,7 +1361,11 @@ const LOT_DISCOUNT_TYPES = new Set(["FIXED_AMOUNT", "PERCENTAGE", "SPECIAL_RATE"
 const ROUNDING_RULES = new Set(["NEAREST_RUPEE", "ROUND_UP_5", "ROUND_UP_10", "NO_ROUND"]);
 const SALE_STATUSES = new Set(["COMPLETED", "EDITED", "CANCELLED"]);
 const REFUND_TYPES = new Set(["CASH_REFUND", "UPI_REFUND", "CREDIT_NOTE", "FUTURE_ADJUSTMENT"]);
-const WASTE_TYPES = new Set(["DAAGI", "SAMPLING", "PERSONAL_USE", "OTHER"]);
+// WEIGHING_DIFFERENCE is the shop's "tol ka farak": the few grams a lot is left holding once the
+// basket is empty, written off by the auto-close below rather than standing in stock for ever. It
+// is a real waste type like any other -- it can be entered by hand, it is cancellable, and it shows
+// in the waste reports and the P&L -- but in practice the system writes it.
+const WASTE_TYPES = new Set(["DAAGI", "SAMPLING", "PERSONAL_USE", "OTHER", "WEIGHING_DIFFERENCE"]);
 const PURCHASE_BILL_STATUSES = new Set(["BILL_PENDING", "BILL_COMPLETED"]);
 const PRODUCT_UNITS = new Set(["KG", "BOX", "PIECE", "DOZEN"]);
 const PERMISSION_KEYS = [
@@ -1421,7 +1425,26 @@ const normalizePaymentMode = (value) => String(value || "").trim().toUpperCase()
 const normalizeDiscountType = (value) => String(value || "FLAT_AMOUNT").toUpperCase();
 const normalizeDiscountPaymentMode = (value) => String(value || "ALL").trim().toUpperCase();
 const normalizeRefundType = (value) => String(value || "CASH_REFUND").trim().toUpperCase();
+// Unchanged default: a request that names no type is DAAGI, as it always has been. The new
+// WEIGHING_DIFFERENCE is never a default -- it is what the auto-close writes, by name.
 const normalizeWasteType = (value) => String(value || "DAAGI").trim().toUpperCase();
+
+/**
+ * A waste type in words, for anything a person reads.
+ *
+ * Only WEIGHING_DIFFERENCE is translated. The older four have been reaching the day book and the
+ * reports as their stored text since they were written and the shop reads them that way, so
+ * rewording them here would change what every existing narration says; `wasteTypeWordsSql` keeps
+ * the same rule in SQL. A type nobody has named stays itself rather than becoming "Other", because
+ * a label that hides an unknown value is how an enum silently becomes wrong.
+ */
+const WASTE_TYPE_WORDS = Object.freeze({
+  WEIGHING_DIFFERENCE: "Tol ka farak (weighing difference)",
+});
+const wasteTypeInWords = (value) => WASTE_TYPE_WORDS[normalizeWasteType(value)] || String(value || "").trim();
+const wasteTypeWordsSql = (column) =>
+  `CASE WHEN UPPER(TRIM(COALESCE(${column}, ''))) = 'WEIGHING_DIFFERENCE'`
+  + ` THEN '${WASTE_TYPE_WORDS.WEIGHING_DIFFERENCE}' ELSE ${column} END`;
 const normalizeProductUnit = (value) => {
   const unit = String(value || "").trim().toUpperCase();
   return PRODUCT_UNITS.has(unit) ? unit : unit;
@@ -3265,6 +3288,16 @@ const initializeDatabase = async () => {
     ALTER TABLE waste_entries ADD COLUMN IF NOT EXISTS cancelled_at TIMESTAMP;
     ALTER TABLE waste_entries ADD COLUMN IF NOT EXISTS cancellation_reason TEXT;
     UPDATE waste_entries SET waste_status = 'ACTIVE' WHERE waste_status IS NULL;
+    -- A lot that a sale all but emptied, closed by the system (25 Dec 2026). When a bill leaves
+    -- under LOT_AUTO_CLOSE_MAX_KG in a lot of a product sold by the kilo, the lot's balance goes to
+    -- zero and the grams become a WEIGHING_DIFFERENCE entry here. auto_close_sale_id is the bill
+    -- that did it, and is what makes it reversible: an edit, a cancel or a sale return finds the
+    -- entry by that bill and puts the lot back exactly. NULL on every hand-entered waste.
+    ALTER TABLE waste_entries ADD COLUMN IF NOT EXISTS auto_close_sale_id INTEGER REFERENCES sales(id);
+    ALTER TABLE waste_entries ADD COLUMN IF NOT EXISTS auto_closed_lot_id INTEGER REFERENCES inventory_batches(id);
+    CREATE INDEX IF NOT EXISTS waste_entries_auto_close_sale_idx
+      ON waste_entries (auto_close_sale_id)
+      WHERE auto_close_sale_id IS NOT NULL;
 
     CREATE TABLE IF NOT EXISTS role_permission_settings (
       role_name VARCHAR(80) PRIMARY KEY,
@@ -7838,13 +7871,409 @@ const saleHasReturns = async (client, saleId) => {
   return result.rows.length > 0;
 };
 
+/**
+ * The few grams a lot may be left holding before the system closes it.
+ *
+ * A 10 kg papaya lot sells 9.970 kg: the basket is empty, there is nothing left to weigh out of it,
+ * and 0.030 kg stands in stock, in POS and in the valuation for ever. The owner: "thda thda ekdum
+ * minimal count krta he". Under this figure the lot closes itself and the leftover is written off
+ * as a weighing difference ("tol ka farak") at cost. 300 g is left alone: that is fruit.
+ *
+ * One number, no setting and no UI control. The frontend keeps the same number in
+ * `frontend/src/local/lotAutoClose.js` so a counter can grey the lot out without asking the cloud;
+ * the two must be changed together, and this one is what actually decides.
+ */
+const LOT_AUTO_CLOSE_MAX_KG = 0.05;
+
+/**
+ * What a tiny-leftover close needs off a lot row, and what makes a lot one.
+ *
+ * Two callers read exactly this: the sale-triggered close below, and the one-time sweep
+ * (`closeTinyLeftoverLotsHandler`) that clears the leftovers already sitting in the shop's old
+ * lots. The conditions are the rule itself and must not drift between the two -- a sweep that
+ * closed a lot the bill path would have left alone would be a second, quieter rule. `p` is
+ * `products`, joined by every caller, because the unit comes from the product and never from
+ * `inventory_batches.unit`, which is NULL on old rows.
+ */
+const TINY_LEFTOVER_LOT_COLUMNS = `
+      ib.id,
+      ib.global_id,
+      ib.product_id,
+      ib.remaining_qty,
+      ib.branch_id,
+      ib.company_id,
+      ib.operational_location_id,
+      ib.entity_version,
+      COALESCE(NULLIF(TRIM(ib.lot_name), ''), ib.batch_no) AS lot_name,
+      COALESCE(ib.effective_cost_per_unit, ib.purchase_rate) AS cost_per_unit`;
+
+/** `maxQuantityParam` is the placeholder the caller bound `LOT_AUTO_CLOSE_MAX_KG` to (`$1`, `$2`). */
+const tinyLeftoverLotConditions = (maxQuantityParam) => `
+      ib.remaining_qty > 0
+      AND ib.remaining_qty <= ${maxQuantityParam}
+      -- Sold out of, not arrived tiny. Closing a fresh tiny lot would refuse its purchase's cancel
+      -- for ever, because purchase_qty - remaining_qty is what this backend reads as "already
+      -- used".
+      AND ib.remaining_qty < ib.purchase_qty
+      AND UPPER(TRIM(COALESCE(p.unit, ''))) = 'KG'
+      AND COALESCE(ib.batch_status, 'ACTIVE') <> 'CANCELLED'`;
+
+/**
+ * Closes one lot's leftover grams: the whole write, for both callers.
+ *
+ * The lot must already be read and locked by the caller, with `TINY_LEFTOVER_LOT_COLUMNS`. This
+ * writes, in order: the lot's balance to 0 with `waste_qty` up, the WEIGHING_DIFFERENCE waste entry
+ * at landed cost carrying the lot trail `lotHistory.js` reads and a waste cancel requires, the
+ * `stock_transactions` OUT row the stock reports need, the sync change, and the ledger posting.
+ *
+ * `saleId` is the bill that emptied it, or NULL when nobody's bill did -- the sweep's entries carry
+ * no `auto_close_sale_id`, so a bill's edit or cancel never reverses somebody else's clean-up.
+ *
+ * Returns `{ closed }`, or `{ error }` on a refused ledger posting for the caller to fail the whole
+ * operation with, or `{ skipped: true }` when the row holds nothing to close.
+ */
+const closeTinyLotLeftover = async (client, lot, {
+  saleId = null,
+  // Appended to the entry's remarks, so the reports say in plain words why the lot closed.
+  reasonSuffix = "",
+  postingEvent,
+  createdBy = null,
+  syncContext = null,
+  branchId = null,
+  companyId = null,
+  operationalLocationId = null,
+  counterId = null,
+  transactionDate = null,
+  idempotencyKey = null,
+} = {}) => {
+  // Quantities carry 3 decimals in this app; money rounds to 2.
+  const leftover = Math.round(Number(lot.remaining_qty || 0) * 1000) / 1000;
+  if (!(leftover > 0)) return { skipped: true };
+  const costAmount = roundCurrency(leftover * Number(lot.cost_per_unit || 0));
+  const lotBranchId = parsePositiveInteger(lot.branch_id) || parsePositiveInteger(branchId) || null;
+  const lotCompanyId = lot.company_id ?? companyId ?? null;
+  const lotLocationId = lot.operational_location_id ?? operationalLocationId ?? null;
+  const wasteDate = transactionDate || toDateKey(new Date());
+  await client.query(
+    "UPDATE inventory_batches SET remaining_qty = 0, waste_qty = COALESCE(waste_qty, 0) + $1 WHERE id = $2",
+    [leftover, lot.id]
+  );
+  // The same shape as the waste route's own trail: `lotHistory.js` reads it, and a cancel is
+  // refused without it.
+  const lotAllocations = [{
+    inventory_batch_id: lot.id,
+    inventory_batch_global_id: lot.global_id || null,
+    lot_name: lot.lot_name || null,
+    quantity: leftover,
+    cost_amount: costAmount,
+  }];
+  // Short enough to read whole in the waste register's Notes column, where a long line is cut
+    // off at the edge. Grams, not "0.035 kg", because grams is how the shop says it.
+    const remarks = `Lot ${lot.lot_name || lot.id} closed with ${Math.round(leftover * 1000)} g left${reasonSuffix}`;
+  const entryResult = await client.query(
+    `
+    INSERT INTO waste_entries (
+      product_id, waste_date, quantity, waste_type, remarks,
+      cost_amount, branch_id, counter_id, created_by, company_id, operational_location_id,
+      lot_allocations, auto_close_sale_id, auto_closed_lot_id
+    )
+    VALUES ($1,$2,$3,'WEIGHING_DIFFERENCE',$4,$5,$6,$7,$8,$9,$10,$11::jsonb,$12,$13)
+    RETURNING *
+    `,
+    [
+      lot.product_id,
+      wasteDate,
+      leftover,
+      remarks,
+      costAmount,
+      lotBranchId,
+      parsePositiveInteger(counterId) || null,
+      parsePositiveInteger(createdBy) || null,
+      lotCompanyId,
+      lotLocationId,
+      JSON.stringify(lotAllocations),
+      parsePositiveInteger(saleId) || null,
+      lot.id,
+    ]
+  );
+  const wasteEntry = entryResult.rows[0];
+  // Without this the stock-movement and stock-flow reports would show the lot emptying by less
+  // than it actually did.
+  await client.query(
+    `
+    INSERT INTO stock_transactions (
+      product_id, quantity, transaction_type, remarks, user_id, branch_id,
+      company_id, operational_location_id
+    )
+    VALUES ($1,$2,'OUT',$3,$4,$5,$6,$7)
+    `,
+    [lot.product_id, leftover, remarks, parsePositiveInteger(createdBy) || null, lotBranchId, lotCompanyId, lotLocationId]
+  );
+  if (syncContext) {
+    await logSyncChange(client, {
+      branchId: syncContext.branchId ?? lotBranchId,
+      operationalLocationId: syncContext.operationalLocationId ?? null,
+      assignmentGeneration: syncContext.assignmentGeneration ?? null,
+      entityType: "waste_entry",
+      entityId: String(wasteEntry.id),
+      operationType: "UPSERT",
+      version: 1,
+      payload: wasteEntry,
+    });
+    // The lot's own change needs no call here: migration 011's
+    // `froozerp_publish_inventory_lot_sync` trigger publishes every `inventory_batches` update,
+    // and it is the only mechanism that publishes an inventory-lot change -- a second row for the
+    // same lot and version would be noise, and a hand-made entity id where the lot has no
+    // `global_id` would be a row no counter can apply.
+  }
+  // A distinct source event per lot: one operation key is already spent on the document that
+  // triggered it, and two lots closed together are two documents. A cost that rounds to zero posts
+  // nothing (`wasteEntryLines`) and that is a legitimate no-op, not a failure -- `postWasteEntry`
+  // answers `skipped`, which has no `error`, and the waste row stands with cost 0.00 either way.
+  const posting = await postWasteEntry(client, {
+    wasteEntry,
+    event: postingEvent,
+    context: {
+      companyId: lotCompanyId,
+      branchId: lotBranchId,
+      operationalLocationId: lotLocationId,
+      transactionDate: toDateKey(wasteEntry.waste_date),
+      createdBy: parsePositiveInteger(createdBy) || null,
+      idempotencyKey: idempotencyKey ? `${idempotencyKey}:${postingEvent}` : null,
+      narration: remarks,
+    },
+  });
+  if (posting.error) return { error: posting.error, code: posting.code || LEDGER_POSTING_FAILED, posted: false };
+  return {
+    closed: {
+      lotId: lot.id,
+      lotName: lot.lot_name || null,
+      productId: lot.product_id,
+      wasteEntryId: wasteEntry.id,
+      quantity: leftover,
+      costAmount,
+    },
+  };
+};
+
+/**
+ * Lots a bill all but emptied, closed inside that bill's own transaction.
+ *
+ * Called by both FIFO engines -- `createSaleHandler` (the browser bill) and the four paths that go
+ * through `buildSalePayload` (sync of an offline bill, offline bill edit, browser bill edit) --
+ * after their deductions and after `sale_batch_allocations` is written, which is where the lots a
+ * bill touched are recorded. Reading the lots from the allocations rather than from each engine's
+ * own loop is what keeps this one function instead of two: the two engines filter lots differently
+ * and would have drifted apart.
+ *
+ * Every condition is re-read from the row, locked, inside the transaction:
+ *
+ * - `remaining_qty > 0` and `<= LOT_AUTO_CLOSE_MAX_KG`: there is something left, and it is grams.
+ * - the unit comes from `products`, never from `inventory_batches.unit`, which is NULL on old rows.
+ *   Only KG. A box, a piece or a dozen is counted, not weighed, and 0.03 of one is not a weighing
+ *   difference -- it is a figure somebody should look at.
+ * - the lot is not CANCELLED.
+ * - `remaining_qty < purchase_qty`: the lot has actually sold something. A lot that *arrived*
+ *   holding under 50 g must not be closed, because `purchase_qty - remaining_qty` is what this
+ *   backend reads as "already used" (`lotUsage`), and closing a fresh tiny lot would refuse that
+ *   purchase's cancel for ever.
+ *
+ * The leftover is not deleted: it becomes a `waste_entries` row of type WEIGHING_DIFFERENCE at
+ * landed cost, with the same lot trail every waste entry carries, so it shows as a small loss in
+ * the waste reports and the P&L and can be undone. `auto_close_sale_id` is how
+ * `reverseAutoClosedLotsForSale` finds it again when the bill is edited, cancelled or returned.
+ *
+ * Returns `{ error }` on a refused ledger posting, exactly as the other posting call sites do, so
+ * the caller fails the bill with it rather than committing a bill whose books disagree.
+ */
+const autoCloseEmptiedLotsForSale = async (client, {
+  saleId,
+  saleReference = null,
+  createdBy = null,
+  // `{ branchId, operationalLocationId, assignmentGeneration }`, or null where the path has no sync
+  // context. Spelled this way, not as the v3 context's own snake_case keys, because the two engines
+  // carry it differently -- `req.v3OperationalContext` (snake_case) and the sync push's `context`
+  // (camelCase) -- and one helper cannot read both.
+  syncContext = null,
+  branchId = null,
+  companyId = null,
+  operationalLocationId = null,
+  counterId = null,
+  transactionDate = null,
+  idempotencyKey = null,
+} = {}) => {
+  const sale = parsePositiveInteger(saleId);
+  if (!sale) return { closed: [] };
+  const lotsResult = await client.query(
+    `
+    SELECT
+${TINY_LEFTOVER_LOT_COLUMNS}
+    FROM inventory_batches ib
+    JOIN products p ON p.id = ib.product_id
+    WHERE ib.id IN (
+        SELECT DISTINCT sba.inventory_batch_id
+        FROM sale_batch_allocations sba
+        JOIN sale_items si ON si.id = sba.sale_item_id
+        WHERE si.sale_id = $1
+      )
+      AND ${tinyLeftoverLotConditions("$2").trim()}
+    ORDER BY ib.id
+    FOR UPDATE OF ib
+    `,
+    [sale, LOT_AUTO_CLOSE_MAX_KG]
+  );
+  const closed = [];
+  for (const lot of lotsResult.rows) {
+    const result = await closeTinyLotLeftover(client, lot, {
+      saleId: sale,
+      reasonSuffix: saleReference ? ` after ${saleReference}` : "",
+      postingEvent: `AUTO_CLOSE:${lot.id}`,
+      createdBy,
+      syncContext,
+      branchId,
+      companyId,
+      operationalLocationId,
+      counterId,
+      transactionDate,
+      idempotencyKey,
+    });
+    if (result.error) return result;
+    if (result.closed) {
+      closed.push({
+        lotId: result.closed.lotId,
+        wasteEntryId: result.closed.wasteEntryId,
+        quantity: result.closed.quantity,
+        costAmount: result.closed.costAmount,
+      });
+    }
+  }
+  return { closed };
+};
+
+/**
+ * Undoes a bill's auto-close, because the bill is being edited, cancelled or returned against.
+ *
+ * The rule this keeps: after any edit, cancel or return, `remaining_qty` must come back to exactly
+ * what it would have been had the auto-close never happened. So the leftover goes back on the lot
+ * before anything else is added back, the waste entry is marked CANCELLED with a reason in plain
+ * words, and its ledger entry is reversed -- the same three things `cancelWasteEntryHandler` does.
+ *
+ * It does not ask for the `waste_management` permission or a typed reason, which that handler does
+ * require: this is the system taking back its own entry, not a person correcting one. The lot trail
+ * is the system's own and is read, not guessed, exactly as there.
+ *
+ * Returns `{ error }` on a refused ledger reversal, for the caller to fail the operation with.
+ */
+const reverseAutoClosedLotsForSale = async (client, saleId, {
+  userId = null,
+  reason = "Bill changed, the lot was opened again",
+  companyId = null,
+  syncContext = null,
+} = {}) => {
+  const sale = parsePositiveInteger(saleId);
+  if (!sale) return { reversed: [] };
+  // The column arrived with migration 049. A device or a cloud that has not had it applied has no
+  // auto-closed entries to reverse either, and must not have its bill cancel taken down by a
+  // missing column -- the probe is a catalogue read, never a failed query inside the transaction.
+  const columnAvailable = await client.query(
+    `SELECT 1 FROM information_schema.columns
+     WHERE table_schema = 'public' AND table_name = 'waste_entries' AND column_name = 'auto_close_sale_id'
+     LIMIT 1`
+  );
+  if (columnAvailable.rows.length === 0) return { reversed: [] };
+  const entriesResult = await client.query(
+    `SELECT * FROM waste_entries
+     WHERE auto_close_sale_id = $1
+       AND COALESCE(waste_status, 'ACTIVE') <> 'CANCELLED'
+     ORDER BY id
+     FOR UPDATE`,
+    [sale]
+  );
+  const reversed = [];
+  for (const entry of entriesResult.rows) {
+    const allocations = Array.isArray(entry.lot_allocations) ? entry.lot_allocations : [];
+    for (const allocation of allocations) {
+      const lotId = parsePositiveInteger(allocation?.inventory_batch_id);
+      const quantity = Number(allocation?.quantity || 0);
+      if (!lotId || !(quantity > 0)) continue;
+      await client.query(
+        // GREATEST keeps `waste_qty` off a negative if it was adjusted by hand meanwhile; the stock
+        // itself is restored exactly, because that is the number the shop counts.
+        "UPDATE inventory_batches SET remaining_qty = remaining_qty + $1, waste_qty = GREATEST(COALESCE(waste_qty, 0) - $1, 0) WHERE id = $2",
+        [quantity, lotId]
+      );
+    }
+    await client.query(
+      `
+      INSERT INTO stock_transactions (
+        product_id, quantity, transaction_type, remarks, user_id, branch_id,
+        company_id, operational_location_id
+      )
+      VALUES ($1,$2,'IN',$3,$4,$5,$6,$7)
+      `,
+      [
+        entry.product_id,
+        entry.quantity,
+        `${wasteTypeInWords("WEIGHING_DIFFERENCE")} reversed: ${reason}`,
+        parsePositiveInteger(userId) || null,
+        entry.branch_id,
+        entry.company_id || null,
+        entry.operational_location_id || null,
+      ]
+    );
+    const updated = await client.query(
+      `
+      UPDATE waste_entries
+      SET waste_status = 'CANCELLED', cancelled_by = $2, cancelled_at = CURRENT_TIMESTAMP,
+          cancellation_reason = $3
+      WHERE id = $1
+      RETURNING *
+      `,
+      [entry.id, parsePositiveInteger(userId) || null, reason]
+    );
+    if (syncContext) {
+      await logSyncChange(client, {
+        branchId: syncContext.branchId ?? entry.branch_id,
+        operationalLocationId: syncContext.operationalLocationId ?? null,
+        assignmentGeneration: syncContext.assignmentGeneration ?? null,
+        entityType: "waste_entry",
+        entityId: String(entry.id),
+        operationType: "UPSERT",
+        version: 2,
+        payload: updated.rows[0],
+      });
+    }
+    const posting = await reverseWasteEntry(client, {
+      wasteEntryId: entry.id,
+      reason: `Lot auto-close reversed: ${reason}`,
+      context: {
+        companyId: entry.company_id ?? companyId ?? null,
+        createdBy: parsePositiveInteger(userId) || null,
+      },
+    });
+    if (posting.error) return { error: posting.error, code: posting.code || LEDGER_POSTING_FAILED, posted: false };
+    reversed.push({ wasteEntryId: entry.id, quantity: Number(entry.quantity || 0) });
+  }
+  return { reversed };
+};
+
 /*
  * Puts a bill's stock back. Quantity a sale return already put back is skipped, by the same rule
  * the return used (a line's allocations are consumed in id order -- see saleReturns.js). Edit and
  * cancel refuse a bill with returns (SALE_HAS_RETURNS) before reaching here, so this is the second
  * line of defence: any other caller must not add returned stock a second time.
  */
-const restoreSaleInventory = async (client, saleId, userId, reason, transactionType = "IN") => {
+const restoreSaleInventory = async (client, saleId, userId, reason, transactionType = "IN", options = {}) => {
+  // Before a single unit goes back: undo any auto-close this bill made, so the leftover is stock
+  // again and not counted both as a loss and as stock. Returned to the caller rather than thrown,
+  // because a refused ledger reversal must fail the edit or cancel, not half-finish it.
+  const autoCloseReversal = await reverseAutoClosedLotsForSale(client, saleId, {
+    userId,
+    reason: options.autoCloseReason || "Bill changed, the lot was opened again",
+    companyId: options.companyId ?? null,
+    syncContext: options.syncContext ?? null,
+  });
+  if (autoCloseReversal.error) return autoCloseReversal;
   const allocationsResult = await client.query(
     `
     SELECT
@@ -7900,6 +8329,7 @@ const restoreSaleInventory = async (client, saleId, userId, reason, transactionT
       ]
     );
   }
+  return autoCloseReversal;
 };
 
 const insertCustomerLedgerEntry = async (
@@ -14188,6 +14618,23 @@ const processPosSaleFoundationOperation = async (client, operation, context) => 
     );
   }
 
+  // The same auto-close as a bill rung in the browser: a counter that was offline must not leave
+  // grams standing in a lot the cloud can see are finished.
+  const syncAutoClose = await autoCloseEmptiedLotsForSale(client, {
+    saleId: sale.id,
+    saleReference: `invoice ${invoiceNo}`,
+    createdBy: context.user.id,
+    syncContext: { branchId: context.branchId, operationalLocationId: context.operationalLocationId, assignmentGeneration: context.assignmentGeneration },
+    branchId: context.branchId,
+    companyId: context.companyId ?? null,
+    operationalLocationId: context.operationalLocationId ?? null,
+    transactionDate,
+    idempotencyKey: operation.operation_id || null,
+  });
+  if (syncAutoClose.error) {
+    return rejectOperation(operation, syncAutoClose.code || LEDGER_POSTING_FAILED, syncAutoClose.error);
+  }
+
   for (const payment of salePayload.payments.filter((entry) => entry.mode !== "CREDIT")) {
     await insertSalePaymentAllocation(client, {
       saleId: sale.id,
@@ -14347,7 +14794,14 @@ const processPosSaleEditOperation = async (client, operation, context) => {
       status: "conflict",
     };
   }
-  await restoreSaleInventory(client, currentSale.id, editor.id, "Offline edit reversal for invoice", "IN");
+  const offlineEditAutoCloseReversal = await restoreSaleInventory(client, currentSale.id, editor.id, "Offline edit reversal for invoice", "IN", {
+    companyId: context.companyId ?? null,
+    syncContext: { branchId: context.branchId, operationalLocationId: context.operationalLocationId, assignmentGeneration: context.assignmentGeneration },
+    autoCloseReason: "Bill changed, the lot was opened again",
+  });
+  if (offlineEditAutoCloseReversal?.error) {
+    return rejectOperation(operation, offlineEditAutoCloseReversal.code || LEDGER_POSTING_FAILED, offlineEditAutoCloseReversal.error);
+  }
   await client.query("DELETE FROM sale_batch_allocations WHERE sale_item_id IN (SELECT id FROM sale_items WHERE sale_id = $1)", [currentSale.id]);
   await client.query("DELETE FROM sale_items WHERE sale_id = $1", [currentSale.id]);
   await client.query("DELETE FROM sale_payments WHERE sale_id = $1", [currentSale.id]);
@@ -14520,6 +14974,23 @@ const processPosSaleEditOperation = async (client, operation, context) => {
     );
   }
 
+  // The edited bill's own lots, re-judged: the edit reversal above opened any lot the bill had
+  // closed, so this closes whatever the new lines leave holding grams.
+  const offlineEditAutoClose = await autoCloseEmptiedLotsForSale(client, {
+    saleId: currentSale.id,
+    saleReference: `invoice ${updatedSale.invoice_no}`,
+    createdBy: editor.id,
+    syncContext: { branchId: context.branchId, operationalLocationId: context.operationalLocationId, assignmentGeneration: context.assignmentGeneration },
+    branchId: salePayload.branchId,
+    companyId: context.companyId ?? null,
+    operationalLocationId: context.operationalLocationId ?? null,
+    transactionDate: requestedSaleDate,
+    idempotencyKey: operation.operation_id || null,
+  });
+  if (offlineEditAutoClose.error) {
+    return rejectOperation(operation, offlineEditAutoClose.code || LEDGER_POSTING_FAILED, offlineEditAutoClose.error);
+  }
+
   // CREDIT is not money received, exactly as on a new bill: a CREDIT row here made an edited credit
   // bill read as paid.
   for (const payment of salePayload.payments.filter((entry) => entry.mode !== "CREDIT")) {
@@ -14639,7 +15110,14 @@ const processPosSaleCancelOperation = async (client, operation, context) => {
   const approval = await authorizeSaleChange(client, { actor: canceller, action: "cancel", approvalId, sale: currentSale, companyId: context.companyId, branchId: context.branchId, deviceId: context.deviceId, viaSync: true });
   if (!approval.ok) return rejectOperation(operation, "AUTHORIZATION_ERROR", approval.message);
   const oldSnapshot = await getSaleSnapshot(client, currentSale.id);
-  await restoreSaleInventory(client, currentSale.id, canceller.id, "Offline cancellation reversal for invoice", "IN");
+  const offlineCancelAutoCloseReversal = await restoreSaleInventory(client, currentSale.id, canceller.id, "Offline cancellation reversal for invoice", "IN", {
+    companyId: context.companyId ?? null,
+    syncContext: { branchId: context.branchId, operationalLocationId: context.operationalLocationId, assignmentGeneration: context.assignmentGeneration },
+    autoCloseReason: "Bill cancelled, the lot was opened again",
+  });
+  if (offlineCancelAutoCloseReversal?.error) {
+    return rejectOperation(operation, offlineCancelAutoCloseReversal.code || LEDGER_POSTING_FAILED, offlineCancelAutoCloseReversal.error);
+  }
   // Frooz Pack: the bill's packing back into the counts, once. Never refuses the cancel.
   await froozPack.restoreSalePacking(client, { saleId: currentSale.id, companyId: context.companyId, actorId: canceller.id }, froozPackDeps());
   await client.query("DELETE FROM sale_batch_allocations WHERE sale_item_id IN (SELECT id FROM sale_items WHERE sale_id = $1)", [currentSale.id]);
@@ -20163,6 +20641,264 @@ const adjustInventoryLotHandler = async (req, res) => {
 };
 app.post(["/inventory-lots/:lotId/adjust", "/lots/:lotId/adjust-stock"], adjustInventoryLotHandler);
 app.post("/api/v3/inventory-lots/:lotId/adjust", rateLimitSyncRequest, v3WriteAdapter(adjustInventoryLotHandler));
+
+/*
+ * ---------------------------------------------------------------------------------------------
+ * The leftovers that are already there (25 Dec 2026)
+ *
+ * The auto-close above only fires when a *new* bill touches a lot. Every lot the shop sold out of
+ * before that rule existed is still holding its few grams -- "thda thda ekdum minimal count krta
+ * he" -- and no bill is ever going to touch those lots again, so the owner would keep seeing them
+ * in stock and in the valuation for ever.
+ *
+ * So: one press, one sweep. `GET /lots/tiny-leftovers` says what would happen and writes nothing;
+ * `POST /lots/close-tiny-leftovers` does it, every qualifying lot in one transaction, writing
+ * exactly the rows a bill-triggered close writes -- same helper, not a copy.
+ *
+ * Two things are deliberately different from the bill path:
+ *
+ * - `auto_close_sale_id` stays NULL. No bill did this, and an entry pinned to a bill would be
+ *   reversed the day that bill was edited, taking back a clean-up it had nothing to do with.
+ * - the remarks say, in plain words, that this was a clean-up of old leftovers, so the waste
+ *   register and the day book read sensibly instead of naming a bill that does not exist.
+ *
+ * Owner/Admin only, the same check the neighbouring lot routes make, and the shop is the session's
+ * own: a sweep is a write-off in that shop's P&L.
+ * ---------------------------------------------------------------------------------------------
+ */
+
+/** Appended to each swept entry's remarks. The reports have to read as what it was. */
+const TINY_LEFTOVER_CLEANUP_REASON = ", in the clean-up of old leftovers (no bill)";
+
+/**
+ * Every lot in one shop that qualifies for a tiny-leftover close, by the same conditions the
+ * bill-triggered close applies. `lock` is true on the sweep itself and false on the dry run, which
+ * must not hold a row lock while somebody reads a screen.
+ */
+const readTinyLeftoverLots = async (client, {
+  branchId,
+  companyId = null,
+  operationalLocationId = null,
+  lock = false,
+}) => {
+  const result = await client.query(
+    `
+    SELECT
+${TINY_LEFTOVER_LOT_COLUMNS},
+      p.product_name,
+      p.unit
+    FROM inventory_batches ib
+    JOIN products p ON p.id = ib.product_id
+    WHERE ib.branch_id = $2
+      AND ($3::INTEGER IS NULL OR (
+        ib.company_id = $3 AND ib.operational_location_id = $4
+      ))
+      AND ${tinyLeftoverLotConditions("$1").trim()}
+    ORDER BY ib.id
+    ${lock ? "FOR UPDATE OF ib" : ""}
+    `,
+    [LOT_AUTO_CLOSE_MAX_KG, branchId, companyId, operationalLocationId]
+  );
+  return result.rows;
+};
+
+/** The most lots a dry run lists by name. The counts and the totals always cover every one. */
+const TINY_LEFTOVER_PREVIEW_LIMIT = 50;
+
+/**
+ * One lot's line for the screen. The value is rounded per lot, exactly as the waste entry's own
+ * `cost_amount` is, so the total the screen adds up is the total that gets written.
+ */
+const tinyLeftoverLine = (lot) => {
+  const quantity = Math.round(Number(lot.remaining_qty || 0) * 1000) / 1000;
+  return {
+    lot_id: lot.id,
+    lot_global_id: lot.global_id || null,
+    lot_name: lot.lot_name || null,
+    product_id: lot.product_id,
+    product_name: lot.product_name || null,
+    quantity,
+    grams: Math.round(quantity * 1000),
+    value: roundCurrency(quantity * Number(lot.cost_per_unit || 0)),
+  };
+};
+
+const summariseTinyLeftovers = (lines) => ({
+  lot_count: lines.length,
+  total_quantity: Math.round(lines.reduce((sum, line) => sum + line.quantity, 0) * 1000) / 1000,
+  total_value: roundCurrency(lines.reduce((sum, line) => sum + line.value, 0)),
+});
+
+/**
+ * What the screen says before and after. Never a bare zero: a sweep that found nothing says so in
+ * words, because `0` beside a stock figure reads as a failure (CLAUDE.md).
+ */
+const tinyLeftoverWords = (summary, done) => {
+  if (summary.lot_count === 0) {
+    return done
+      ? "No lot was holding leftover grams, so nothing was closed. Your stock is unchanged."
+      : "No lot is holding leftover grams right now. There is nothing to clean up.";
+  }
+  const lots = summary.lot_count === 1 ? "1 lot" : `${summary.lot_count} lots`;
+  const quantity = `${summary.total_quantity.toFixed(3)} kg`;
+  const value = `₹${summary.total_value.toFixed(2)}`;
+  return done
+    ? `${lots} closed. ${quantity}, worth ${value}, written off as ${wasteTypeInWords("WEIGHING_DIFFERENCE")}.`
+    : `${lots} holding ${quantity} in all, worth ${value}. Closing them writes the grams off as ${wasteTypeInWords("WEIGHING_DIFFERENCE")} and takes the lots out of POS.`;
+};
+
+/**
+ * Which shop a sweep is for: `req.auth`'s own, never one named in the body or the query, which is
+ * refused rather than obeyed the same way the waste route refuses one. A sweep is a write-off in
+ * that shop's P&L, and `req.auth` is the only identity (CLAUDE.md).
+ *
+ * The Owner/Admin check is deliberately *not* in here. It sits in each handler, spelled
+ * `requireRateManager(req.auth.userId, client)` as the lot routes beside it spell it, because a
+ * guard a reader cannot see at the handler is a guard the next edit removes --
+ * `masterDataAuthorization.test.js` reports a write route whose own body has no permission check,
+ * and it is right to.
+ */
+const tinyLeftoverShop = (req, res) => {
+  const branchId = parsePositiveInteger(req.auth.branchId);
+  const named = req.body?.branch_id ?? req.query?.branch_id;
+  const namedBranchId = named === undefined || named === null || named === "" ? null : parsePositiveInteger(named);
+  if (namedBranchId && branchId && namedBranchId !== branchId) {
+    res.status(403).json({
+      code: "LOT_CLEANUP_OTHER_SHOP",
+      message: "Leftover lots can only be closed for the shop you are signed in to.",
+    });
+    return null;
+  }
+  if (!branchId) {
+    res.status(400).json({
+      code: "LOT_CLEANUP_NO_SHOP",
+      message: "This session is not signed in to a shop, so its leftover lots cannot be read.",
+    });
+    return null;
+  }
+  return { branchId };
+};
+
+/** The one refusal both halves answer with, so the screen sees the same words either way. */
+const refuseLotCleanup = (res) => res.status(403).json({
+  code: "LOT_CLEANUP_PERMISSION_REQUIRED",
+  message: "Only Owner or Admin can close leftover lots.",
+});
+
+/** The dry run. Reads, counts and values; writes nothing. */
+const listTinyLeftoverLotsHandler = async (req, res) => {
+  const client = await pool.connect();
+  try {
+    const manager = await requireRateManager(req.auth.userId, client);
+    if (!manager) return refuseLotCleanup(res);
+    const shop = tinyLeftoverShop(req, res);
+    if (!shop) return;
+    const context = req.v3OperationalContext;
+    const lots = await readTinyLeftoverLots(client, {
+      branchId: shop.branchId,
+      companyId: context?.company_id || null,
+      operationalLocationId: context?.operational_location_id || null,
+    });
+    const lines = lots.map(tinyLeftoverLine);
+    const summary = summariseTinyLeftovers(lines);
+    return res.json({
+      ...summary,
+      max_quantity_per_lot: LOT_AUTO_CLOSE_MAX_KG,
+      nothing_to_close: summary.lot_count === 0,
+      lots: lines.slice(0, TINY_LEFTOVER_PREVIEW_LIMIT),
+      more_lots: Math.max(0, lines.length - TINY_LEFTOVER_PREVIEW_LIMIT),
+      message: tinyLeftoverWords(summary, false),
+    });
+  } catch (error) {
+    console.error(error);
+    return res.status(500).json({
+      code: "LOT_CLEANUP_PREVIEW_FAILED",
+      message: "Could not read which lots are holding leftover grams. Nothing has been changed.",
+    });
+  } finally {
+    client.release();
+  }
+};
+
+/** The sweep itself: every qualifying lot of this shop, closed in one transaction. */
+const closeTinyLeftoverLotsHandler = async (req, res) => {
+  const client = await pool.connect();
+  try {
+    const manager = await requireRateManager(req.auth.userId, client);
+    if (!manager) return refuseLotCleanup(res);
+    const shop = tinyLeftoverShop(req, res);
+    if (!shop) return;
+    await client.query("BEGIN");
+    const replay = await beginV3BusinessOperation(client, req, "lot_leftover_cleanup");
+    if (replay) return sendV3Replay(client, res, replay);
+    const context = req.v3OperationalContext;
+    const cleanupDate = saleReturnRules.indiaBusinessDateKey();
+    const lots = await readTinyLeftoverLots(client, {
+      branchId: shop.branchId,
+      companyId: context?.company_id || null,
+      operationalLocationId: context?.operational_location_id || null,
+      lock: true,
+    });
+    const lines = [];
+    for (const lot of lots) {
+      const result = await closeTinyLotLeftover(client, lot, {
+        // No bill did this, so no bill may take it back. See the section note.
+        saleId: null,
+        reasonSuffix: TINY_LEFTOVER_CLEANUP_REASON,
+        postingEvent: `LOT_CLEANUP:${lot.id}`,
+        createdBy: manager.id,
+        syncContext: context
+          ? {
+            branchId: context.branch_id,
+            operationalLocationId: context.operational_location_id,
+            assignmentGeneration: context.assignment_generation,
+          }
+          : null,
+        branchId: shop.branchId,
+        companyId: context?.company_id || null,
+        operationalLocationId: context?.operational_location_id || null,
+        transactionDate: cleanupDate,
+        idempotencyKey: v3OperationKey(req) || null,
+      });
+      if (result.error) return rejectLedgerPosting(client, res, result);
+      if (!result.closed) continue;
+      lines.push({ ...tinyLeftoverLine(lot), waste_entry_id: result.closed.wasteEntryId });
+    }
+    const summary = summariseTinyLeftovers(lines);
+    const payload = {
+      ...summary,
+      closed_lot_count: summary.lot_count,
+      max_quantity_per_lot: LOT_AUTO_CLOSE_MAX_KG,
+      nothing_to_close: summary.lot_count === 0,
+      cleanup_date: cleanupDate,
+      lots: lines,
+      message: tinyLeftoverWords(summary, true),
+    };
+    await completeV3BusinessOperation(
+      client,
+      req,
+      "lot_leftover_cleanup",
+      `lot-leftover-cleanup:${shop.branchId}:${v3OperationKey(req) || cleanupDate}`,
+      payload,
+      200
+    );
+    await client.query("COMMIT");
+    return res.json(payload);
+  } catch (error) {
+    await client.query("ROLLBACK");
+    console.error(error);
+    return res.status(500).json({
+      code: "LOT_CLEANUP_FAILED",
+      message: "Could not close the leftover lots. Nothing has been changed.",
+    });
+  } finally {
+    client.release();
+  }
+};
+app.get("/lots/tiny-leftovers", listTinyLeftoverLotsHandler);
+app.get("/api/v3/lots/tiny-leftovers", rateLimitSyncRequest, v3ReadAdapter(listTinyLeftoverLotsHandler));
+app.post("/lots/close-tiny-leftovers", closeTinyLeftoverLotsHandler);
+app.post("/api/v3/lots/close-tiny-leftovers", rateLimitSyncRequest, v3WriteAdapter(closeTinyLeftoverLotsHandler));
 
 const deactivateInventoryLotHandler = async (req, res) => {
   const client = await pool.connect();
@@ -26462,7 +27198,7 @@ app.get("/reports/day-book", async (req, res) => {
           '' AS payment_mode,
           we.cost_amount AS debit,
           0::NUMERIC AS credit,
-          COALESCE(we.remarks, we.waste_type) AS narration
+          COALESCE(we.remarks, ${wasteTypeWordsSql("we.waste_type")}) AS narration
         FROM waste_entries we
         JOIN products p ON p.id = we.product_id
         WHERE we.branch_id = $3 AND we.waste_date BETWEEN $1 AND $2 AND COALESCE(we.waste_status, 'ACTIVE') <> 'CANCELLED'
@@ -27294,8 +28030,8 @@ app.get("/reports/summary", async (req, res) => {
             we.cost_amount AS debit,
             0::NUMERIC AS credit,
             'ACTIVE' AS status,
-            COALESCE(we.remarks, we.waste_type) AS remarks,
-            p.product_name || ' ' || TRIM(TRAILING '.' FROM TRIM(TRAILING '0' FROM we.quantity::TEXT)) || COALESCE(p.unit, '') || ' wasted: ' || we.waste_type AS narration,
+            COALESCE(we.remarks, ${wasteTypeWordsSql("we.waste_type")}) AS remarks,
+            p.product_name || ' ' || TRIM(TRAILING '.' FROM TRIM(TRAILING '0' FROM we.quantity::TEXT)) || COALESCE(p.unit, '') || ' wasted: ' || ${wasteTypeWordsSql("we.waste_type")} AS narration,
             NULL::TEXT AS item_detail,
             NULL::TEXT AS source_type,
             NULL::INT AS source_id
@@ -33729,6 +34465,23 @@ const createSaleHandler = async (req, res) => {
       );
     }
 
+    // Any lot this bill left holding grams closes itself here, inside the bill's own transaction:
+    // the allocations above are what say which lots it touched, and a rolled-back bill rolls the
+    // close back with it.
+    const autoClose = await autoCloseEmptiedLotsForSale(client, {
+      saleId: sale.id,
+      saleReference: `invoice ${invoiceNo}`,
+      createdBy: parsedCreatedBy,
+      syncContext: context ? { branchId: context.branch_id, operationalLocationId: context.operational_location_id, assignmentGeneration: context.assignment_generation } : null,
+      branchId: parsedBranchId,
+      companyId: context?.company_id ?? req.auth.companyId ?? null,
+      operationalLocationId: context?.operational_location_id ?? null,
+      counterId: context?.counter_id ?? null,
+      transactionDate,
+      idempotencyKey: v3OperationKey(req) || null,
+    });
+    if (autoClose.error) return rejectLedgerPosting(client, res, autoClose);
+
     for (const payment of parsedPayments.filter((entry) => entry.mode !== "CREDIT")) {
       await insertSalePaymentAllocation(client, {
         saleId: sale.id,
@@ -34483,6 +35236,16 @@ const createSaleReturnHandler = async (req, res) => {
       ]
     );
     const saleReturn = returnResult.rows[0];
+    // Before anything comes back into a lot: undo any auto-close this bill made. Without it the few
+    // grams would be counted twice over -- once as a weighing-difference loss, and once as the
+    // stock the return has just put back on a lot that was closed holding nothing.
+    const returnAutoCloseReversal = await reverseAutoClosedLotsForSale(client, saleId, {
+      userId: createdBy,
+      reason: `Stock returned on invoice ${sale.invoice_no || saleId}, the lot was opened again`,
+      companyId: sale.company_id ?? context?.company_id ?? req.auth.companyId ?? null,
+      syncContext: context ? { branchId: sale.branch_id, operationalLocationId: sale.operational_location_id || null, assignmentGeneration: context.assignment_generation } : null,
+    });
+    if (returnAutoCloseReversal.error) return rejectLedgerPosting(client, res, returnAutoCloseReversal);
     let totalReturnAmount = 0;
     let totalCostAmount = 0;
     for (const requested of items) {
@@ -35402,7 +36165,14 @@ const updateSaleHandler = async (req, res) => {
       await client.query("ROLLBACK");
       return res.status(409).json({ ...COMBO_BILL_EDIT_REFUSAL });
     }
-    await restoreSaleInventory(client, saleId, editor.id, "Edit reversal for invoice", "IN");
+    // Puts the bill's stock back, and first undoes any lot this bill auto-closed, so the leftover
+    // is stock again rather than a loss that stands while the lot is refilled.
+    const editAutoCloseReversal = await restoreSaleInventory(client, saleId, editor.id, "Edit reversal for invoice", "IN", {
+      companyId: editCompanyId,
+      syncContext: context ? { branchId: context.branch_id, operationalLocationId: context.operational_location_id, assignmentGeneration: context.assignment_generation } : null,
+      autoCloseReason: "Bill changed, the lot was opened again",
+    });
+    if (editAutoCloseReversal?.error) return rejectLedgerPosting(client, res, editAutoCloseReversal);
     await client.query("DELETE FROM sale_batch_allocations WHERE sale_item_id IN (SELECT id FROM sale_items WHERE sale_id = $1)", [saleId]);
     await client.query("DELETE FROM sale_items WHERE sale_id = $1", [saleId]);
     await client.query("DELETE FROM sale_payments WHERE sale_id = $1", [saleId]);
@@ -35592,6 +36362,22 @@ const updateSaleHandler = async (req, res) => {
       );
     }
 
+    // As on the offline edit: the reversal above opened any lot this bill had closed, and the new
+    // lines are judged afresh.
+    const editAutoClose = await autoCloseEmptiedLotsForSale(client, {
+      saleId,
+      saleReference: `invoice ${updatedSale.invoice_no}`,
+      createdBy: editor.id,
+      syncContext: context ? { branchId: context.branch_id, operationalLocationId: context.operational_location_id, assignmentGeneration: context.assignment_generation } : null,
+      branchId: salePayload.branchId,
+      companyId: editCompanyId,
+      operationalLocationId: context?.operational_location_id ?? null,
+      counterId: context?.counter_id ?? null,
+      transactionDate: requestedSaleDate,
+      idempotencyKey: v3OperationKey(req) || null,
+    });
+    if (editAutoClose.error) return rejectLedgerPosting(client, res, editAutoClose);
+
     // CREDIT is not money received, exactly as on a new bill: a CREDIT row here made an edited
     // credit bill read as paid.
     for (const payment of salePayload.payments.filter((entry) => entry.mode !== "CREDIT")) {
@@ -35746,7 +36532,14 @@ const cancelSaleHandler = async (req, res) => {
     const approval = await authorizeSaleChange(client, { actor: canceller, action: "cancel", approvalId: req.body.approval_id, sale: currentSale, companyId: context?.company_id ?? req.auth.companyId, deviceId: context?.device_id ?? req.auth.deviceId });
     if (!approval.ok) return rejectSaleChange(client, res, approval);
     const oldSnapshot = await getSaleSnapshot(client, saleId);
-    await restoreSaleInventory(client, saleId, canceller.id, "Cancellation reversal for invoice", "IN");
+    // As on an edit: the auto-closed lot is opened again before anything is added back, so the bill
+    // leaves `remaining_qty` exactly where it would have been had the close never happened.
+    const cancelAutoCloseReversal = await restoreSaleInventory(client, saleId, canceller.id, "Cancellation reversal for invoice", "IN", {
+      companyId: context?.company_id ?? currentSale.company_id ?? req.auth.companyId ?? null,
+      syncContext: context ? { branchId: currentSale.branch_id, operationalLocationId: currentSale.operational_location_id || null, assignmentGeneration: context.assignment_generation } : null,
+      autoCloseReason: "Bill cancelled, the lot was opened again",
+    });
+    if (cancelAutoCloseReversal?.error) return rejectLedgerPosting(client, res, cancelAutoCloseReversal);
     // Frooz Pack: the bill's packing back into the counts, once. Never refuses the cancel.
     await froozPack.restoreSalePacking(client, {
       saleId,
@@ -36423,6 +37216,23 @@ module.exports = {
   // Exported so `saleReturns.test.js` can run the reversal against a real Postgres (PGlite) and see
   // that stock a return already put back is not put back again.
   restoreSaleInventory,
+  // Lot auto-close. Exported so `lotAutoClose.test.js` can ring a real bill against PGlite and see
+  // the lot close, the weighing difference recorded at landed cost with its lot trail, and every
+  // way back -- edit, cancel, return -- put `remaining_qty` exactly where it would have been. The
+  // threshold is exported because the frontend keeps the same number and a test can then compare
+  // them rather than two literals drifting apart.
+  LOT_AUTO_CLOSE_MAX_KG,
+  wasteTypeInWords,
+  autoCloseEmptiedLotsForSale,
+  reverseAutoClosedLotsForSale,
+  // The one-time sweep of the leftovers that were already there, exported so `lotAutoClose.test.js`
+  // can drive both halves -- the dry run that promises and the press that writes -- against PGlite.
+  listTinyLeftoverLotsHandler,
+  closeTinyLeftoverLotsHandler,
+  createSaleHandler,
+  updateSaleHandler,
+  cancelSaleHandler,
+  createSaleReturnHandler,
   // Exported so `combos.test.js` can run the cost/profit re-share against PGlite and see that a
   // combo's lines take no share of the bill discount there either.
   recalculateSalesForBatch,

@@ -337,6 +337,11 @@ const saleClient = ({ lotDiscounts = [], slabs = [TEN_PERCENT], slabsOn = true, 
       if (/FROM product_discount_slabs/i.test(sql)) return { rows: productSlabs.filter((row) => (values?.[0] || []).map(String).includes(String(row.product_id))) };
       if (/FROM products WHERE id = ANY/i.test(sql)) return { rows: [{ id: PRODUCT_ID, product_name: "Alphonso", selling_rate: "100.00", unit: "KG" }] };
       if (/FROM lot_discounts/i.test(sql)) return { rows: lotDiscounts };
+      // The lot auto-close re-reads the lots the bill touched, joined to `products` for the unit
+      // (25 Dec 2026). These bills leave 50 kg in the lot, so no lot qualifies; answered for the
+      // real query rather than letting the generic lot answer below stand in for it, which would
+      // "close" a lot that is nowhere near empty.
+      if (/FROM inventory_batches ib JOIN products p/i.test(sql)) return { rows: [], rowCount: 0 };
       if (/^SELECT[\s\S]*FROM inventory_batches/i.test(sql)) {
         return { rows: [{ id: LOT_ID, remaining_qty: "50.000", purchase_rate: "60.00", purchase_bill_status: "BILL_COMPLETED", temporary_sale_rate: "0", lot_name: "LOT-1", lot_size: "10" }] };
       }
