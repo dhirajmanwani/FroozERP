@@ -274,6 +274,23 @@ export async function listLocalPosSales() {
   return invokeLocal("pos_sale_list_local");
 }
 
+/**
+ * The walk-in customers this computer has billed before: `{ customer_name, customer_mobile,
+ * bill_datetime, bill_count }` per name and number typed, newest first.
+ *
+ * Read from the bills themselves (local_db.rs `list_local_customer_contacts`) rather than from
+ * `listLocalPosSales`, which loads 200 whole bills with their lines, payments and charges -- far
+ * too much work to do at the till every time a bill is saved, for a name and a number.
+ *
+ * The browser has none of this and gets an empty list: there, the saved customer accounts are the
+ * suggestions, and the cloud keeps them.
+ */
+export async function listLocalCustomerContacts() {
+  if (!isTauriRuntime()) return [];
+  const rows = await invokeLocal("pos_customer_contacts_local");
+  return Array.isArray(rows) ? rows : [];
+}
+
 const LOCAL_DATE_KEY = /^\d{4}-\d{2}-\d{2}$/;
 
 /**

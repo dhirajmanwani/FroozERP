@@ -32,8 +32,20 @@ import { labelFor } from "./displayLabels.js";
 
 export const DEFAULT_UPI_PAYEE_NAME = "FEEL THE FREAKIN' FROOZ";
 
-/** The four rows a mixed bill can be split into at the till (App.jsx `mixedPaymentModes`). */
-export const MIXED_PAYMENT_MODES = Object.freeze(["CASH", "UPI", "CARD", "BANK_TRANSFER"]);
+/**
+ * The rows a mixed bill can be split into at the till (App.jsx `mixedPaymentModes`).
+ *
+ * CREDIT is the fifth (25 Dec 2026, the owner): "bill 1500 ka bana he pr usk pass abhi 1000 hi he -
+ * aur 500 vo credit rkhwa rha he". It is not money taken now -- it is the part that stays on the
+ * customer's account -- so it balances the split like any other row but is never counted as paid.
+ */
+export const MIXED_PAYMENT_MODES = Object.freeze(["CASH", "UPI", "CARD", "BANK_TRANSFER", "CREDIT"]);
+
+/** The modes that are money in the drawer today. Everything in the split except the credit part. */
+export const PAID_MIXED_PAYMENT_MODES = Object.freeze(MIXED_PAYMENT_MODES.filter((mode) => mode !== "CREDIT"));
+
+/** A fresh, empty split: one blank box per mode. The till and a waiting bill share this shape. */
+export const emptyMixedPayments = () => Object.fromEntries(MIXED_PAYMENT_MODES.map((mode) => [mode, ""]));
 
 /** Same text Checkout alerted before this module existed; the server refuses the same mismatch. */
 export const PAYMENT_MISMATCH_ERROR = "Payment amounts must match the tax-inclusive invoice total.";
@@ -204,11 +216,33 @@ export const resolveInvoiceUpiQr = ({ paymentSettings, invoice } = {}) => {
 };
 
 /**
+ * How much of a bill's rows is credit -- the part that stays on the customer's account.
+ * `{ paise, unreadable }`: a CREDIT row whose amount cannot be read is said, never read as zero.
+ */
+const creditPortion = (payments) => {
+  let paise = 0;
+  let unreadable = false;
+  for (const row of liveRows(payments)) {
+    if (row.mode !== "CREDIT") continue;
+    if (row.amount === null) unreadable = true;
+    else paise += toPaise(row.amount);
+  }
+  return { paise, unreadable };
+};
+
+/** What the customer will owe after this bill, or null when nothing on it is on credit. */
+export const creditPartAmount = (payments) => {
+  const portion = creditPortion(payments);
+  return portion.unreadable || portion.paise <= 0 ? null : fromPaise(portion.paise);
+};
+
+/**
  * What the "Has the customer paid?" dialog says after Checkout, before anything is saved.
  *
- * kind "CREDIT" for an udhaar bill (no QR, the dialog confirms the credit sale); "PAID" for
- * everything else. `qrAmount` is the UPI part when a UPI ID is configured, else null; when UPI is
- * due but cannot be shown, `note` says why. `rows` lists every payment row with its label.
+ * kind "CREDIT" for an udhaar bill (no QR, the dialog confirms the credit sale); "PART_CREDIT" when
+ * part is taken now and the rest stays on the account; "PAID" for everything else. `qrAmount` is the
+ * UPI part when a UPI ID is configured, else null; when UPI is due but cannot be shown, `note` says
+ * why. `rows` lists every payment row with its label.
  */
 export const describePaymentConfirmation = ({ paymentMode, payments, total, upiConfigured } = {}) => {
   const mode = modeOf(paymentMode);
@@ -218,7 +252,9 @@ export const describePaymentConfirmation = ({ paymentMode, payments, total, upiC
     amount: row.amount === null ? null : roundMoney(row.amount),
   })));
   const totalText = formatRupees(total);
-  const isCredit = mode === "CREDIT" || (!mode && rows.length > 0 && rows.every((row) => row.mode === "CREDIT"));
+  // Rows that are all credit are a credit bill whatever the header says: a Mixed split with only
+  // the credit box filled is an udhaar bill, and asking "has the customer paid ₹0.00?" is nonsense.
+  const isCredit = mode === "CREDIT" || (rows.length > 0 && rows.every((row) => row.mode === "CREDIT"));
 
   if (isCredit) {
     return Object.freeze({
@@ -232,6 +268,13 @@ export const describePaymentConfirmation = ({ paymentMode, payments, total, upiC
     });
   }
 
+  // Part paid now, the rest on the customer's account. The title says what is being collected at
+  // the counter, not the bill's total: a cashier reading "Has the customer paid ₹1,500?" over a
+  // ₹1,000-now bill is being asked the wrong question.
+  const credit = creditPortion(payments);
+  const paidPaise = rows.reduce((sum, row) => (row.mode === "CREDIT" || row.amount === null ? sum : sum + toPaise(row.amount)), 0);
+  const unreadablePaidRow = rows.some((row) => row.mode !== "CREDIT" && row.amount === null);
+
   const upi = upiAmountDetail({ paymentMode, payments });
   let note = null;
   let qrAmount = null;
@@ -243,6 +286,27 @@ export const describePaymentConfirmation = ({ paymentMode, payments, total, upiC
     } else {
       note = `The UPI ID is not set in Settings > UPI, Payment QR, so no QR can be shown. Collect ${formatRupees(upi.amount)} by UPI another way.`;
     }
+  }
+
+  if (credit.unreadable || credit.paise > 0) {
+    const creditText = credit.unreadable ? "₹—" : formatRupees(fromPaise(credit.paise));
+    const paidText = credit.unreadable || unreadablePaidRow ? "₹—" : formatRupees(fromPaise(paidPaise));
+    const creditNote = credit.unreadable
+      ? "The credit part of this bill could not be read. Check the payment split before saving."
+      : `${paidText} is collected now. ${creditText} stays on the customer's account.`;
+    return Object.freeze({
+      kind: "PART_CREDIT",
+      title: `Has the customer paid ${paidText} of ${totalText}?`,
+      rows,
+      qrAmount,
+      paidNow: credit.unreadable || unreadablePaidRow ? null : fromPaise(paidPaise),
+      creditAmount: credit.unreadable ? null : fromPaise(credit.paise),
+      primaryLabel: "Paid – save bill",
+      secondaryLabel: "Not yet",
+      // The UPI note (no QR possible) is not dropped for the credit note: both matter, and a
+      // swallowed one is money nobody was told how to collect.
+      note: note ? `${creditNote} ${note}` : creditNote,
+    });
   }
 
   return Object.freeze({

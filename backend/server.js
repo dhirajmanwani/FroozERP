@@ -6229,6 +6229,78 @@ const getWalkInCustomer = async (client = pool) => {
   return result.rows[0] || null;
 };
 
+/** Not a person: the walk-in placeholders a till sends when nobody typed a name. */
+const PLACEHOLDER_CUSTOMER_NAMES = new Set(["", "1", "customer", "walk-in customer", "walk in customer", "walkin customer", "walkincustomer"]);
+const isPlaceholderCustomerName = (value) => PLACEHOLDER_CUSTOMER_NAMES.has(String(value ?? "").trim().toLowerCase());
+
+/**
+ * The customer a walk-in bill's typed name and number stand for -- found by the number, or saved as
+ * a new customer the first time that number is seen.
+ *
+ * Owner, 25 Dec 2026: "jo b naam aur number walk in customer ka pos me bill banate wakt daalu - vo
+ * save hojaye", and for the part-credit split "us option k liye naam aur number save krwana zaruri
+ * he". Both wants are the same record: a bill that leaves money on credit has to be owed by
+ * somebody the shop can find again, and a number worth owing money to is a number worth offering
+ * back at the till tomorrow.
+ *
+ * Matched on the mobile number alone, which is what the cashier types and what is unique about a
+ * person; the name is only written when the number is new. An existing customer is never renamed
+ * from a till -- "Ravi" typed over "Ravi Traders" would quietly rewrite an account's name on every
+ * ledger and statement it appears on.
+ *
+ * @returns {{ id, customer_name } | null} null when there is nothing to save: no readable number,
+ *          or no name beyond the walk-in placeholder.
+ */
+/** What a bill's payment rows leave on the customer's account: the CREDIT rows, in rupees. */
+const requestedCreditAmount = (payments) => (Array.isArray(payments) ? payments : [])
+  .filter((payment) => String(payment?.mode ?? payment?.payment_mode ?? "").trim().toUpperCase() === "CREDIT")
+  .reduce((sum, payment) => sum + (Number.isFinite(Number(payment?.amount)) ? Number(payment.amount) : 0), 0);
+
+const PART_CREDIT_CUSTOMER_REQUIRED = "This bill leaves money on credit, so it needs the customer's name and mobile number, or a saved customer account.";
+
+/**
+ * May a bill that leaves `creditAmount` on credit be saved against this customer? The owner's rule
+ * (25 Dec 2026): a saved account, or a name and a number. Money owed by nobody is money lost.
+ *
+ * Only the mixed part-credit case is judged here. A plain credit bill -- every row CREDIT, or no
+ * payment rows at all -- keeps its own older rules (the till asks an Owner or Admin before one is
+ * rung up against the walk-in account), so this adds nothing to a bill that already works.
+ */
+const partCreditCustomerMissing = ({ payments, selectedCustomerId, name, mobile } = {}) => {
+  const rows = Array.isArray(payments) ? payments : [];
+  const modes = rows.map((payment) => String(payment?.mode ?? payment?.payment_mode ?? "").trim().toUpperCase());
+  const isPartCredit = modes.includes("CREDIT") && modes.some((mode) => mode && mode !== "CREDIT");
+  if (!isPartCredit || requestedCreditAmount(rows) <= 0) return false;
+  if (selectedCustomerId) return false;
+  return isPlaceholderCustomerName(name) || !/^\d{10,15}$/.test(String(mobile ?? "").replace(/\D/g, ""));
+};
+
+const findOrCreateCustomerContact = async (client, { name, mobile, companyId = null, notes = null } = {}) => {
+  const customerMobile = String(mobile ?? "").replace(/\D/g, "");
+  const customerName = String(name ?? "").trim();
+  if (!/^\d{10,15}$/.test(customerMobile)) return null;
+  if (isPlaceholderCustomerName(customerName)) return null;
+
+  const existing = await client.query(
+    `SELECT id, customer_name FROM customers
+     WHERE mobile_number = $1
+       AND system_account IS DISTINCT FROM TRUE
+       AND (company_id IS NULL OR $2::INTEGER IS NULL OR company_id = $2)
+     ORDER BY active DESC, id
+     LIMIT 1`,
+    [customerMobile, companyId]
+  );
+  if (existing.rows.length > 0) return existing.rows[0];
+
+  const created = await client.query(
+    `INSERT INTO customers (customer_name, customer_type, mobile_number, notes, opening_balance, active, system_account, company_id)
+     VALUES ($1, 'RETAIL', $2, $3, 0, TRUE, FALSE, $4)
+     RETURNING id, customer_name`,
+    [customerName.slice(0, 160), customerMobile, notes || "Saved from a POS bill.", companyId]
+  );
+  return created.rows[0];
+};
+
 const isDateInput = (value) => /^\d{4}-\d{2}-\d{2}$/.test(String(value || ""));
 
 const parseDashboardRange = (query = {}) => {
@@ -8341,6 +8413,10 @@ const buildSalePayload = async (
     return { error: { status: 400, message: "Enter a valid customer mobile number" } };
   }
 
+  if (partCreditCustomerMissing({ payments, selectedCustomerId, name: customer?.name, mobile: customerMobile })) {
+    return { error: { status: 400, code: "PART_CREDIT_CUSTOMER_REQUIRED", message: PART_CREDIT_CUSTOMER_REQUIRED } };
+  }
+
   let customerAccount;
   if (selectedCustomerId) {
     const customerResult = await client.query(
@@ -8358,8 +8434,21 @@ const buildSalePayload = async (
       return { error: { status: 500, message: "Walk-in Customer account is not configured" } };
     }
   }
-  const customerId = customerAccount.id;
-  const customerName = customerAccount.customer_name || "Walk-in Customer";
+  /*
+   * A walk-in bill with a name and a number typed on it belongs to that person, and is recorded
+   * against them (25 Dec 2026): without it the udhaar on a part-credit bill was owed by the shop's
+   * own Walk-in Customer account, which nobody can chase.
+   *
+   * `customerAccount` is left as it was on purpose -- Mandi Tax asks it whether this is a
+   * registered customer, and the till priced the bill as a walk-in. Re-pricing the bill here
+   * because the cloud saved a contact would add tax the cashier never showed the customer, and the
+   * bill would then be refused for not adding up to its own payments.
+   */
+  const contact = selectedCustomerId
+    ? null
+    : await findOrCreateCustomerContact(client, { name: customer?.name, mobile: customerMobile, companyId, notes: customerNotes });
+  const customerId = contact?.id || customerAccount.id;
+  const customerName = contact?.customer_name || customerAccount.customer_name || "Walk-in Customer";
 
   const productIds = [...new Set(parsedItems.map((item) => item.productId))];
   const productResult = await client.query(
@@ -13929,7 +14018,8 @@ const processPosSaleFoundationOperation = async (client, operation, context) => 
       cleanText(payload.date_override_reason) || (transactionDate < toDateKey(new Date()) ? "Backdated offline POS bill synced" : null),
       payload.credit_due_date ? toBusinessDateKey(payload.credit_due_date) : null,
       nullableText(payload.credit_remarks),
-      salePayload.paymentMode === "CREDIT" ? "PENDING" : "PAID",
+      // A credit bill, or a mixed one with a credit part: either way some of it is still owed.
+      salePayload.paymentMode === "CREDIT" || requestedCreditAmount(salePayload.payments) > 0 ? "PENDING" : "PAID",
       invoiceGlobalId,
       offlineInvoiceRef,
       context.deviceId,
@@ -32802,6 +32892,10 @@ const createSaleHandler = async (req, res) => {
     if (customerMobile && !/^\d{10,15}$/.test(customerMobile)) {
       return res.status(400).json({ message: "Enter a valid customer mobile number" });
     }
+    // Part of the bill left on credit needs somebody to owe it (owner, 25 Dec 2026).
+    if (partCreditCustomerMissing({ payments, selectedCustomerId, name: customer?.name, mobile: customerMobile })) {
+      return res.status(400).json({ code: "PART_CREDIT_CUSTOMER_REQUIRED", message: PART_CREDIT_CUSTOMER_REQUIRED });
+    }
 
     await client.query("BEGIN");
     const replay = await beginV3BusinessOperation(client, req, "pos_sale");
@@ -32823,8 +32917,18 @@ const createSaleHandler = async (req, res) => {
         return res.status(500).json({ message: "Walk-in Customer account is not configured" });
       }
     }
-    const customerId = customerAccount.id;
-    const customerName = customerAccount.customer_name || "Walk-in Customer";
+    // The person this walk-in bill is for, saved and recorded against the bill; see
+    // `findOrCreateCustomerContact`. `customerAccount` stays the account the bill was priced with.
+    const contact = selectedCustomerId
+      ? null
+      : await findOrCreateCustomerContact(client, {
+        name: customer?.name,
+        mobile: customerMobile,
+        companyId: context?.company_id ?? req.auth.companyId ?? null,
+        notes: customerNotes,
+      });
+    const customerId = contact?.id || customerAccount.id;
+    const customerName = contact?.customer_name || customerAccount.customer_name || "Walk-in Customer";
 
     const productIds = [...new Set(parsedItems.map((item) => item.productId))];
     const productResult = await client.query(
@@ -33066,10 +33170,15 @@ const createSaleHandler = async (req, res) => {
       return res.status(400).json({ message: "Select a valid payment mode" });
     }
     const paymentMode = paymentModes.length > 1 ? "MIXED" : paymentModes[0];
-    if (paymentMode === "MIXED" && paymentModes.includes("CREDIT")) {
-      await client.query("ROLLBACK");
-      return res.status(400).json({ message: "Credit sale cannot be mixed with cash or bank payment in one bill" });
-    }
+    /*
+     * A mixed bill may carry a credit row (owner, 25 Dec 2026): "bill smjh 1500 ka bana he pr usk
+     * pass abhi 1000 hi he - aur 500 vo credit rkhwa rha he". This used to be refused outright.
+     *
+     * Nothing below has to change for it: a CREDIT row is not written to `sale_payments`, so the
+     * bill's outstanding is its total less what was actually taken, and the ledger places the row
+     * on CUSTOMER_RECEIVABLE with the customer on it (ledgerPostingMap.js). What the bill does need
+     * is a customer to owe it, which is checked before anything is opened.
+     */
     // The bill discount is the server's current slab for this bill. When the POS worked out a
     // different one (it had older slabs), the bill is refused with the amount the server expects,
     // so POS can reload its slabs and show the cashier the new total -- rather than the bare
@@ -33232,7 +33341,9 @@ const createSaleHandler = async (req, res) => {
         cleanText(date_override_reason || backdate_reason) || (isBackdatedBill ? "Backdated POS bill created" : null),
         creditDueDate,
         creditRemarks,
-        paymentMode === "CREDIT" ? "PENDING" : "PAID",
+        // 'PENDING' whenever any of the bill is still owed -- a plain credit bill, and a mixed one
+        // with a credit part. Reading `payment_mode` alone called a part-paid bill 'PAID'.
+        paymentMode === "CREDIT" || requestedCreditAmount(parsedPayments) > 0 ? "PENDING" : "PAID",
         cleanText(req.body.global_id) || `sale-${crypto.randomUUID()}`,
         context?.device_id || cleanText(req.body.device_id || req.body.source_device_id) || null,
         context?.company_id || null,
