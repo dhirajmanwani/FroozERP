@@ -128,7 +128,7 @@ import { SHORTCUT_SHEET_CHORD, SHORTCUT_SHEET_STATUS, buildShortcutSheet, isAddW
 import { WHATSAPP_OPENED, WHATSAPP_ROUTE, chooseWhatsappRoute, describeChatHandoff, initialWhatsappSelection, knownWhatsappApiReady, logRefusalMeansApiOn, rememberWhatsappApi, shouldAutoSendWhatsapp, whatsappApiReadyFromSettings } from "./local/whatsappHandoff";
 import { SALE_EDIT_CATALOG_SOURCE, buildSaleEditCatalog, failedSaleEditCatalog, saleEditLotChoices, saleEditLotLabel } from "./local/saleEditCatalog";
 import { RETURN_INVOICE_DEFAULT_DAYS, buildSaleReturnDraft, filterReturnInvoices, refundPerUnit, returnInvoiceListParams, saleReturnFingerprint, saleReturnPayload } from "./local/saleReturnDraft";
-import { CHECKOUT_GATE, cartEntryFits, cartLineProblem, chargeRefusalProblem, checkoutDateReasonDialog, checkoutGateDialog, checkoutGateRefusal, describeMandiTaxPanel, describeSavedBillRefreshFailure, editLineAmount, editedBillDateTime, lotLeftAfterCart, lotTapQuantity, resolveDateOverrideReason, resolvePosBillDateTime, saleEditTotals } from "./local/posCheckout";
+import { CHECKOUT_GATE, cartEntryFits, cartLineProblem, chargeRefusalProblem, checkoutDateReasonDialog, checkoutGateDialog, checkoutGateRefusal, describeMandiTaxPanel, describeSavedBillRefreshFailure, duplicateLotProblem, editLineAmount, editedBillDateTime, findPlainLotLine, lotLeftAfterCart, lotTapQuantity, resolveDateOverrideReason, resolvePosBillDateTime, saleEditTotals } from "./local/posCheckout";
 import { billDateHint, counterQuantityWithUnit, invoiceCloseLabel, lotArrivalChip, lotShortMessage, orderSavedText, ordersNeedCheckingText, posRateLabel, posTileStockLine, returnInvoiceOptionLabel, returnItemsText, sellFirstMark, shouldShowLotFilters } from "./local/counterScreens";
 import { billStockDateFloorMessage, resolveBillStockDateFloor } from "./local/billStockDateFloor";
 import { ASK_FOR_PRINTER_HINT, ASK_FOR_PRINTER_LABEL, ASK_FOR_PRINTER_STORAGE_KEY, AUTO_PRINT_CLOSE_DELAY_MS, PDF_VIEWER_PRINT_NOTE, pdfViewerPrintNote, printRoute } from "./local/silentPrinting";
@@ -36337,7 +36337,14 @@ function PosBilling({ onOpenOrders = null, productPhotoIndex = null, canManualRa
     const discounted = applyLotDiscount(defaultRate, 1, lotDiscount);
     const comboKey = comboTag?.combo_line_key || "";
     const cartIdentity = `${buildCartIdentity({ product, lot, unit: lot.unit || product.unit, sellingRate: discounted.sellingRate })}${comboKey ? `|combo:${comboKey}` : ""}`;
-    const currentItem = cart.find((item) => item.cart_identity === cartIdentity && String(item.combo_line_key || "") === comboKey);
+    // By identity first (product, lot, name, size, unit AND rate), which is what keeps a line the
+    // cashier re-priced from quietly swallowing a tap at the shelf rate. When that misses, the lot
+    // may still be on the bill under a different rate: join that line rather than open a second
+    // one for the same lot, which the cloud refuses and which strands the bill (local/posCheckout.js).
+    const identityItem = cart.find((item) => item.cart_identity === cartIdentity && String(item.combo_line_key || "") === comboKey);
+    const sameLotItem = identityItem || findPlainLotLine(cart, { productId: product.id, lotId: lot.id, comboKey });
+    const joinedRepricedLine = Boolean(sameLotItem) && !identityItem;
+    const currentItem = sameLotItem;
     // A scale weight sets the line (the pan holds all of it); a plain tap adds one. 3 decimals.
     const currentQuantity = Number(currentItem?.quantity || 0);
     // Weighed crate by crate: the line is the crates already lifted off plus the pan (local/weighingScale.js).
@@ -36409,6 +36416,13 @@ function PosBilling({ onOpenOrders = null, productPhotoIndex = null, canManualRa
         ...(comboTag || {}),
       }]
     ));
+    // Said out loud, because the money is not what a fresh line would have shown: this lot is
+    // already on the bill at a rate somebody set, and the tap went into that line at that rate.
+    if (joinedRepricedLine) {
+      showAddNotice(warningNotice(
+        `${product.product_name} is already on this bill from the same lot at ₹${Number(currentItem.selling_rate || 0).toFixed(2)}. Added to that line - change the quantity or rate there.`
+      ));
+    }
     if (weighed !== null) {
       takeScaleReading();
       setScaleMessage(scaleLine && scaleLine.base > 0
@@ -37068,6 +37082,14 @@ function PosBilling({ onOpenOrders = null, productPhotoIndex = null, canManualRa
     const lineProblem = cartLineProblem(cart);
     if (lineProblem) {
       showCheckoutNotice(errorNotice(lineProblem));
+      return;
+    }
+    // One lot on two plain lines. A tap can no longer make this pair, but a cart seeded from an
+    // order or a parked bill can, and the cloud refuses the bill after the customer has gone --
+    // where nobody sees it. Said here, at the counter, while the lines can still be merged.
+    const lotProblem = duplicateLotProblem(cart);
+    if (lotProblem) {
+      showCheckoutNotice(errorNotice(lotProblem));
       return;
     }
     let zeroRateConfirmed = confirmations.zero_rate_confirmed === true;

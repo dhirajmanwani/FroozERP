@@ -298,3 +298,65 @@ export const checkoutGateRefusal = (gate) => {
   if (gate === CHECKOUT_GATE.WALK_IN_CREDIT) return "Choose a saved customer account for a credit sale.";
   return "";
 };
+
+const sameId = (left, right) => String(left ?? "") === String(right ?? "");
+
+/**
+ * The plain (non-combo) line already selling this lot, if the cart has one.
+ *
+ * POS merges a repeat tap by `cart_identity`, which carries the line's RATE. That is right for
+ * pricing and wrong for identity: change one line's rate by hand, tap the same lot again, and the
+ * identity no longer matches, so a second line appears for the same product and lot. The cloud
+ * reads only product and lot, refuses the pair, and the bill -- already handed to the customer --
+ * sticks in the sync queue. That is exactly what happened on 25 Dec 2026.
+ *
+ * So a tap falls back to this: the quantity joins the line that is already there, at the rate that
+ * line already carries, which is what the cashier last decided for this lot on this bill. It is
+ * also what the "+" box beside a line has always done.
+ *
+ * A combo's lines are not candidates in either direction. Two combos may draw one lot by design,
+ * and a loose kilo must never disappear into a combo's price.
+ */
+export const findPlainLotLine = (cart = [], { productId, lotId, comboKey = "" } = {}) => {
+  if (comboKey) return null;
+  if (!Array.isArray(cart)) return null;
+  if (productId === null || productId === undefined || String(productId) === "") return null;
+  return cart.find((item) => (
+    item
+    && !isComboLine(item)
+    && sameId(item.product_id, productId)
+    && sameId(item.inventory_batch_id, lotId)
+  )) || null;
+};
+
+/**
+ * The plain lines that share a product and lot with another plain line, by product name.
+ *
+ * The last gate before a bill is saved. The tap path above stops the common way of making a pair,
+ * but a cart can also be seeded from an order or a parked bill, and a bill the device saves is a
+ * bill the customer walks away with. Better to say it at the counter, where one line can still be
+ * merged, than to have it refused by the cloud hours later with nobody watching.
+ */
+export const duplicateLotLines = (cart = []) => {
+  if (!Array.isArray(cart)) return [];
+  const seen = new Map();
+  const names = [];
+  cart.forEach((item) => {
+    if (!item || isComboLine(item)) return;
+    const key = `${String(item.product_id ?? "")}-${String(item.inventory_batch_id ?? "FIFO")}`;
+    if (seen.has(key)) {
+      const name = text(item.product_name) || text(item.product_id) || "This item";
+      if (!names.includes(name)) names.push(name);
+      return;
+    }
+    seen.set(key, true);
+  });
+  return names;
+};
+
+/** What to tell the cashier when a bill still holds a duplicated lot. `""` when it does not. */
+export const duplicateLotProblem = (cart = []) => {
+  const names = duplicateLotLines(cart);
+  if (names.length === 0) return "";
+  return `${names.join(", ")}: the same lot is on two lines. Combine them into one line before saving.`;
+};
