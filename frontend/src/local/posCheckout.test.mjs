@@ -14,6 +14,9 @@ import {
   chargeRefusalProblem,
   describeMandiTaxPanel,
   describeSavedBillRefreshFailure,
+  duplicateLotLines,
+  duplicateLotProblem,
+  findPlainLotLine,
   editLineAmount,
   editedBillDateTime,
   localDateTimeText,
@@ -241,4 +244,86 @@ test("while a question is open, a second F4 or an Alt shortcut does nothing behi
   // Enter never confirms: the box opens with the focus on the safe choice.
   const dialogs = readFileSync(new URL("../feedbackDialogs.jsx", import.meta.url), "utf8");
   assert.match(dialogs, /cancelRef\.current\?\.focus\(\);/);
+});
+
+const plainLine = (overrides = {}) => ({
+  line_id: "L1",
+  product_id: 4,
+  inventory_batch_id: 11,
+  product_name: "Banana",
+  selling_rate: 60,
+  quantity: 1,
+  ...overrides,
+});
+
+test("a tap finds the plain line already selling this lot, whatever rate it carries", () => {
+  const cart = [plainLine({ selling_rate: 48 })];
+  const found = findPlainLotLine(cart, { productId: 4, lotId: 11 });
+  assert.equal(found?.line_id, "L1");
+  assert.equal(found?.selling_rate, 48);
+});
+
+test("ids are compared as text, never coerced with Number", () => {
+  const cart = [plainLine({ product_id: "004", inventory_batch_id: "lot-7" })];
+  assert.equal(findPlainLotLine(cart, { productId: "004", lotId: "lot-7" })?.line_id, "L1");
+  assert.equal(findPlainLotLine(cart, { productId: 4, lotId: "lot-7" }), null);
+});
+
+test("another lot of the same fruit is a different line, and stays one", () => {
+  const cart = [plainLine({ inventory_batch_id: 11 })];
+  assert.equal(findPlainLotLine(cart, { productId: 4, lotId: 12 }), null);
+});
+
+test("a combo's line is never joined, and a tap building a combo never joins a loose line", () => {
+  const comboCart = [plainLine({ combo_line_key: "C1", combo_id: 3 })];
+  assert.equal(findPlainLotLine(comboCart, { productId: 4, lotId: 11 }), null);
+  assert.equal(findPlainLotLine([plainLine()], { productId: 4, lotId: 11, comboKey: "C1" }), null);
+});
+
+test("a missing product id or a cart that is not a list finds nothing rather than throwing", () => {
+  assert.equal(findPlainLotLine([plainLine()], { productId: "", lotId: 11 }), null);
+  assert.equal(findPlainLotLine(null, { productId: 4, lotId: 11 }), null);
+});
+
+test("a clean bill reports no duplicated lot", () => {
+  const cart = [plainLine(), plainLine({ line_id: "L2", inventory_batch_id: 12 })];
+  assert.deepEqual(duplicateLotLines(cart), []);
+  assert.equal(duplicateLotProblem(cart), "");
+});
+
+test("the same lot on two plain lines is named, once, by its product", () => {
+  const cart = [plainLine(), plainLine({ line_id: "L2", selling_rate: 48 })];
+  assert.deepEqual(duplicateLotLines(cart), ["Banana"]);
+  assert.match(duplicateLotProblem(cart), /^Banana: the same lot is on two lines\./);
+});
+
+test("two combo lines on one lot are allowed, as the server allows them", () => {
+  const cart = [
+    plainLine({ combo_line_key: "C1", combo_id: 3 }),
+    plainLine({ line_id: "L2", combo_line_key: "C2", combo_id: 3 }),
+  ];
+  assert.deepEqual(duplicateLotLines(cart), []);
+});
+
+test("two lines with no lot at all (FIFO) are a duplicate too, as the cloud reads them", () => {
+  const cart = [
+    plainLine({ inventory_batch_id: null }),
+    plainLine({ line_id: "L2", inventory_batch_id: null }),
+  ];
+  assert.deepEqual(duplicateLotLines(cart), ["Banana"]);
+});
+
+test("a line with no product name is still reported, never silently skipped", () => {
+  const cart = [plainLine({ product_name: "" }), plainLine({ line_id: "L2", product_name: "" })];
+  assert.deepEqual(duplicateLotLines(cart), ["4"]);
+});
+
+test("three lines on one lot name the product once", () => {
+  const cart = [plainLine(), plainLine({ line_id: "L2" }), plainLine({ line_id: "L3" })];
+  assert.deepEqual(duplicateLotLines(cart), ["Banana"]);
+});
+
+test("a cart that is not a list is no problem rather than a crash", () => {
+  assert.deepEqual(duplicateLotLines(undefined), []);
+  assert.equal(duplicateLotProblem(undefined), "");
 });

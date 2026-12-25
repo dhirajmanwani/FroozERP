@@ -128,7 +128,7 @@ import { SHORTCUT_SHEET_CHORD, SHORTCUT_SHEET_STATUS, buildShortcutSheet, isAddW
 import { WHATSAPP_OPENED, WHATSAPP_ROUTE, chooseWhatsappRoute, describeChatHandoff, initialWhatsappSelection, knownWhatsappApiReady, logRefusalMeansApiOn, rememberWhatsappApi, shouldAutoSendWhatsapp, whatsappApiReadyFromSettings } from "./local/whatsappHandoff";
 import { SALE_EDIT_CATALOG_SOURCE, buildSaleEditCatalog, failedSaleEditCatalog, saleEditLotChoices, saleEditLotLabel } from "./local/saleEditCatalog";
 import { RETURN_INVOICE_DEFAULT_DAYS, buildSaleReturnDraft, filterReturnInvoices, refundPerUnit, returnInvoiceListParams, saleReturnFingerprint, saleReturnPayload } from "./local/saleReturnDraft";
-import { CHECKOUT_GATE, cartEntryFits, cartLineProblem, chargeRefusalProblem, checkoutDateReasonDialog, checkoutGateDialog, checkoutGateRefusal, describeMandiTaxPanel, describeSavedBillRefreshFailure, editLineAmount, editedBillDateTime, lotLeftAfterCart, lotTapQuantity, resolveDateOverrideReason, resolvePosBillDateTime, saleEditTotals } from "./local/posCheckout";
+import { CHECKOUT_GATE, cartEntryFits, cartLineProblem, chargeRefusalProblem, checkoutDateReasonDialog, checkoutGateDialog, checkoutGateRefusal, describeMandiTaxPanel, describeSavedBillRefreshFailure, duplicateLotProblem, editLineAmount, editedBillDateTime, findPlainLotLine, lotLeftAfterCart, lotTapQuantity, resolveDateOverrideReason, resolvePosBillDateTime, saleEditTotals } from "./local/posCheckout";
 import { billDateHint, counterQuantityWithUnit, invoiceCloseLabel, lotArrivalChip, lotShortMessage, orderSavedText, ordersNeedCheckingText, posRateLabel, posTileStockLine, returnInvoiceOptionLabel, returnItemsText, sellFirstMark, shouldShowLotFilters } from "./local/counterScreens";
 import { billStockDateFloorMessage, resolveBillStockDateFloor } from "./local/billStockDateFloor";
 import { ASK_FOR_PRINTER_HINT, ASK_FOR_PRINTER_LABEL, ASK_FOR_PRINTER_STORAGE_KEY, AUTO_PRINT_CLOSE_DELAY_MS, PDF_VIEWER_PRINT_NOTE, pdfViewerPrintNote, printRoute } from "./local/silentPrinting";
@@ -477,6 +477,7 @@ import { POS_DISCOUNT_REFRESH_MS, keepDiscountListIfSame, shouldRefreshPosDiscou
 import { salesMandiTaxInEffect, taxableBillFigures } from "./local/salesMandiTax";
 import { lineAddQuantity, lineAddStart } from "./local/cartLineAdd";
 import { EMPTY_PRODUCT_SLAB_DRAFT, bestLineAutoPrice, buildProductSlabPayload, describeLineProductSlab, describeProductSlab, describeProductSlabOffer, describeProductSlabRange, findProductSlabOverlap, groupProductSlabs, lineOwnDiscount, matchProductSlab, productSlabClaim, productSlabDraftFrom, reconcileCartProductSlabs, repriceLineQuantity, validateProductSlabDraft } from "./local/productSlabs";
+import { resolveFailedSyncPresentation } from "./local/syncFailureDetail";
 import { SCALE_STATES, addScaleWeight, addedWeightMessage, createSteadiness, panEmptiedSince, scaleLineAfterWeight, describeScale, findScalePort, formatKg, isWeighedUnit, nextSteadiness, portToRemember, readSavedScalePort, saveScalePort, scaleLineQuantity, scaleQuantityFor, scaleTargetLine } from "./local/weighingScale";
 
 const isDesktopShell = () => Boolean(window.__TAURI_INTERNALS__ || window.__TAURI__);
@@ -5448,6 +5449,9 @@ function App() {
       pendingOperations: Number(snapshot?.pending_operations ?? current?.pendingOperations ?? 0),
       failedOperations: Number(snapshot?.failed_operations ?? current?.failedOperations ?? 0),
       conflictOperations: Number(snapshot?.conflict_operations ?? current?.conflictOperations ?? 0),
+      failedOperationDetails: Array.isArray(snapshot?.failed_operation_details)
+        ? snapshot.failed_operation_details
+        : (current?.failedOperationDetails || []),
       lastSuccessfulSyncAt: snapshot?.last_successful_sync_at || current?.lastSuccessfulSyncAt || "",
       lastPushAt: current?.lastPushAt || "",
       lastPullAt: current?.lastPullAt || "",
@@ -33380,6 +33384,18 @@ function UpdateCenterSection({ canManage, deviceControlSettings = defaultDeviceC
       && normalizeVersion(installedVersion) === backendDiagnosticVersion
       && normalizeVersion(installedVersion) === normalizeVersion(updaterState.latestVersion)
   );
+  // A test build is ahead of the published release by design, and saying "Installation incomplete"
+  // about it is a false alarm the maintainer has to decode every time an RC is hand-installed.
+  // The genuine broken install is the other mismatch: the desktop shell and the backend it ships
+  // with disagreeing. Told apart here rather than lumped together.
+  const desktopMatchesBackend = Boolean(
+    installedVersion && backendDiagnosticVersion && normalizeVersion(installedVersion) === backendDiagnosticVersion
+  );
+  const aheadOfPublished = Boolean(
+    desktopMatchesBackend
+      && updaterState.latestVersion
+      && compareVersions(installedVersion, updaterState.latestVersion) > 0
+  );
   const canInstallUpdate = updateDownloaded && updaterState.signatureVerified && !versionsFullyMatch;
   const displayLatestVersion = updaterState.latestVersion
     || (updaterState.phase === "checking"
@@ -33398,7 +33414,14 @@ function UpdateCenterSection({ canManage, deviceControlSettings = defaultDeviceC
     if (updaterState.phase === "ready_to_install") return "Update downloaded and signature verified";
     if (updaterState.phase === "installing") return "Installing update";
     if (updaterState.phase === "error") return updaterState.errorMessage || "Update check failed";
-    if (updaterState.phase === "up_to_date") return versionsFullyMatch ? "FroozERP is up to date" : "Installation incomplete - desktop/backend/latest versions do not match.";
+    if (updaterState.phase === "up_to_date") {
+      if (versionsFullyMatch) return "FroozERP is up to date";
+      if (aheadOfPublished) return `This computer runs ${installedVersion}, newer than the published ${updaterState.latestVersion}. Nothing to install.`;
+      if (!desktopMatchesBackend && installedVersion && backendDiagnosticVersion) {
+        return `Installation incomplete - the app is ${installedVersion} but its backend is ${backendDiagnosticVersion}. Reinstall this version.`;
+      }
+      return "Installation incomplete - desktop/backend/latest versions do not match.";
+    }
     return "Ready to check for updates";
   })();
   const downloadStatus = updaterState.phase === "downloading"
@@ -34086,6 +34109,14 @@ function SyncSettingsSection({
       deviceRegistrationStatus: cloudDeviceStatus,
       pendingSync: pending,
       failedSync: failed,
+      // The reasons, not just the count. Pasting this used to tell whoever read it that something
+      // was stuck and nothing about what, which made the paste a round trip rather than an answer.
+      failedSyncDetails: failedSyncView.lines.map((line) => ({
+        record: line.title,
+        reason: line.reason,
+        tries: line.tries,
+        conflict: line.conflict,
+      })),
       lastSync,
       timeDiagnostics,
       lastError: syncStatus?.lastError || cloudHealth?.message || "",
@@ -34097,6 +34128,13 @@ function SyncSettingsSection({
   const pending = Number(syncStatus?.pendingOperations ?? draft.pending_count ?? 0);
   const failed = Number(syncStatus?.failedOperations || 0);
   const conflicts = Number(syncStatus?.conflictOperations || 0);
+  // "Sync Failed, 1" and nothing else is a count where an error state belongs. The reason the
+  // cloud gave is already on the device; this is where it stops being invisible.
+  const failedSyncView = resolveFailedSyncPresentation({
+    failedCount: failed,
+    conflictCount: conflicts,
+    rows: syncStatus?.failedOperationDetails || [],
+  });
   const appMode = connectionStatus?.apiModeLabel || getApiModeLabel();
   // Recomputed here rather than passed down, from the same facts the shell uses. It is a pure
   // function of four booleans and a count, so a second call cannot disagree with the first -- and
@@ -34169,6 +34207,32 @@ function SyncSettingsSection({
           </div>
         ))}
       </div>
+      {/* A count is not an error state. If something is stuck, this says which record and the
+          cloud's own reason for refusing it -- the two facts that used to need SQLite read off
+          the machine by hand. */}
+      {failedSyncView.state !== "clear" && (
+        <div className="error-banner sync-failure-detail" role="alert">
+          <strong>{failedSyncView.headline}</strong>
+          {failedSyncView.state === "unavailable" ? (
+            <p className="form-note">
+              Update this computer to see the reason here. Until then the reason is on the cloud only.
+            </p>
+          ) : (
+            <ul className="sync-failure-list">
+              {failedSyncView.lines.map((line) => (
+                <li key={line.key}>
+                  <span className="sync-failure-record">{line.title}</span>
+                  <span className="sync-failure-reason">{line.reason}</span>
+                  <span className="cell-note">
+                    {line.conflict ? "Changed in two places" : "Refused by the cloud"}
+                    {line.tries > 0 ? ` - ${line.tries} ${line.tries === 1 ? "try" : "tries"}` : ""}
+                  </span>
+                </li>
+              ))}
+            </ul>
+          )}
+        </div>
+      )}
       <div className="toolbar-actions">
         <button className="secondary-button" disabled={!onCheckConnection} onClick={onCheckConnection}>Check Connection</button>
         <button className="secondary-button" disabled={!canManage || !onRunSync} onClick={onRunSync}>Sync Now</button>
@@ -36273,7 +36337,14 @@ function PosBilling({ onOpenOrders = null, productPhotoIndex = null, canManualRa
     const discounted = applyLotDiscount(defaultRate, 1, lotDiscount);
     const comboKey = comboTag?.combo_line_key || "";
     const cartIdentity = `${buildCartIdentity({ product, lot, unit: lot.unit || product.unit, sellingRate: discounted.sellingRate })}${comboKey ? `|combo:${comboKey}` : ""}`;
-    const currentItem = cart.find((item) => item.cart_identity === cartIdentity && String(item.combo_line_key || "") === comboKey);
+    // By identity first (product, lot, name, size, unit AND rate), which is what keeps a line the
+    // cashier re-priced from quietly swallowing a tap at the shelf rate. When that misses, the lot
+    // may still be on the bill under a different rate: join that line rather than open a second
+    // one for the same lot, which the cloud refuses and which strands the bill (local/posCheckout.js).
+    const identityItem = cart.find((item) => item.cart_identity === cartIdentity && String(item.combo_line_key || "") === comboKey);
+    const sameLotItem = identityItem || findPlainLotLine(cart, { productId: product.id, lotId: lot.id, comboKey });
+    const joinedRepricedLine = Boolean(sameLotItem) && !identityItem;
+    const currentItem = sameLotItem;
     // A scale weight sets the line (the pan holds all of it); a plain tap adds one. 3 decimals.
     const currentQuantity = Number(currentItem?.quantity || 0);
     // Weighed crate by crate: the line is the crates already lifted off plus the pan (local/weighingScale.js).
@@ -36345,6 +36416,13 @@ function PosBilling({ onOpenOrders = null, productPhotoIndex = null, canManualRa
         ...(comboTag || {}),
       }]
     ));
+    // Said out loud, because the money is not what a fresh line would have shown: this lot is
+    // already on the bill at a rate somebody set, and the tap went into that line at that rate.
+    if (joinedRepricedLine) {
+      showAddNotice(warningNotice(
+        `${product.product_name} is already on this bill from the same lot at ₹${Number(currentItem.selling_rate || 0).toFixed(2)}. Added to that line - change the quantity or rate there.`
+      ));
+    }
     if (weighed !== null) {
       takeScaleReading();
       setScaleMessage(scaleLine && scaleLine.base > 0
@@ -37004,6 +37082,14 @@ function PosBilling({ onOpenOrders = null, productPhotoIndex = null, canManualRa
     const lineProblem = cartLineProblem(cart);
     if (lineProblem) {
       showCheckoutNotice(errorNotice(lineProblem));
+      return;
+    }
+    // One lot on two plain lines. A tap can no longer make this pair, but a cart seeded from an
+    // order or a parked bill can, and the cloud refuses the bill after the customer has gone --
+    // where nobody sees it. Said here, at the counter, while the lines can still be merged.
+    const lotProblem = duplicateLotProblem(cart);
+    if (lotProblem) {
+      showCheckoutNotice(errorNotice(lotProblem));
       return;
     }
     let zeroRateConfirmed = confirmations.zero_rate_confirmed === true;

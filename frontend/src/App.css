@@ -15571,3 +15571,36 @@ tr.ledger-openable-row:focus-visible {
   color: var(--accent);
   font-weight: 700;
 }
+
+/* What is stuck in the sync queue, under the Sync screen's status rows.
+   One row per refused record: its name, the cloud's own reason, and how many times it has been
+   tried. The reason is the point -- a count on its own sent the maintainer to SQLite. */
+.sync-failure-detail {
+  display: block;
+  margin-top: 12px;
+}
+
+.sync-failure-list {
+  list-style: none;
+  margin: 10px 0 0;
+  padding: 0;
+  display: grid;
+  gap: 10px;
+}
+
+.sync-failure-list li {
+  display: grid;
+  gap: 2px;
+  padding: 10px 12px;
+  border: 1px solid var(--line-soft);
+  border-radius: var(--radius-md);
+  background: var(--card);
+}
+
+.sync-failure-record {
+  font-weight: 700;
+}
+
+.sync-failure-reason {
+  overflow-wrap: anywhere;
+}

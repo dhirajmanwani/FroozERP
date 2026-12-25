@@ -8291,6 +8291,17 @@ const buildSalePayload = async (
     // sent no opinion -- an older app, or an edit from a screen without the tick -- and the bill's
     // own stored flag is then passed in by the caller. It only ever takes tax off a bill.
     mandiTaxExempt = false,
+    // Two plain lines drawing on one lot (sync path only). The browser checkout still refuses them:
+    // one lot twice in a cart is a cashier about to be confused, and merging is one keystroke.
+    //
+    // A bill that has already been handed to the customer is a different question. On 25 Dec 2026
+    // one such bill sat in a counter's queue, refused three times, because the cashier had changed
+    // one line's rate by hand and then tapped the same lot again -- the device merges by product,
+    // lot AND rate, so it made a second line, and the cloud's rule reads only product and lot. The
+    // money was right, the stock was right, and the bill could never arrive. Nothing about the
+    // arithmetic needs the rule: every line takes its own stock under its own FOR UPDATE below,
+    // which is exactly why a combo's lines were already exempt.
+    allowDuplicateLotLines = false,
   }
 ) => {
   const parsedItems = (Array.isArray(items) ? items : []).map((item) => ({
@@ -8323,7 +8334,7 @@ const buildSalePayload = async (
   // same fruit. Each line still takes its stock under its own FOR UPDATE below, so the lot is never
   // drawn past what it holds.
   const itemKeys = parsedItems.filter((item) => !item.combo).map((item) => `${item.productId}-${item.inventoryBatchId || "FIFO"}`);
-  if (new Set(itemKeys).size !== itemKeys.length) {
+  if (!allowDuplicateLotLines && new Set(itemKeys).size !== itemKeys.length) {
     return { error: { status: 400, message: "Combine duplicate product lots into one cart item" } };
   }
   if (customerMobile && !/^\d{10,15}$/.test(customerMobile)) {
@@ -13805,6 +13816,9 @@ const processPosSaleFoundationOperation = async (client, operation, context) => 
     // A product slab is accepted as billed; whether the product has (or had) it only decides how
     // much of the line's discount was the slab's and not the cashier's (the 5% trace below).
     productSlabAsBilled: true,
+    // One lot on two lines is a tidiness rule for a cart being built, not a reason to strand a
+    // bill the customer already has: see buildSalePayload.
+    allowDuplicateLotLines: true,
   });
   if (salePayload.error) {
     // 404: a product the bill names is not on the server at all. Held as a conflict, judged again
@@ -14241,6 +14255,9 @@ const processPosSaleEditOperation = async (client, operation, context) => {
     // arithmetic is what it shows the cashier; it is not what the shop's books record.
     charges: editCharges ?? [],
     allowManualChargeAmount: true,
+    // The edit arrives from a counter whose bill already exists in the customer's hand; the
+    // browser edit screen keeps the rule. See buildSalePayload.
+    allowDuplicateLotLines: true,
     companyId: context.companyId,
     operationalLocationId: context.operationalLocationId,
   });

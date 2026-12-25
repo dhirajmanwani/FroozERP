@@ -11,6 +11,7 @@ const emptyStatus = {
   pendingOperations: 0,
   failedOperations: 0,
   conflictOperations: 0,
+  failedOperationDetails: [],
   lastSuccessfulSyncAt: "",
   lastPushAt: "",
   lastPullAt: "",
@@ -57,6 +58,11 @@ const normalizeStatus = (status, fallback = {}) => ({
   pendingOperations: Number(status?.pending_operations || 0),
   failedOperations: Number(status?.failed_operations || 0),
   conflictOperations: Number(status?.conflict_operations || 0),
+  // The rows behind the counts. An older desktop shell sends none, which is why the panel has a
+  // state for "a count arrived with no reasons" rather than treating an empty list as all-clear.
+  failedOperationDetails: Array.isArray(status?.failed_operation_details)
+    ? status.failed_operation_details
+    : [],
   lastSuccessfulSyncAt: status?.last_successful_sync_at || "",
   lastPushAt: status?.last_push_at || "",
   lastPullAt: status?.last_pull_at || "",

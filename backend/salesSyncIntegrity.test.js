@@ -683,3 +683,62 @@ test("every published pos_sale change strips the counter's declared totals", () 
     "a published change still spreads a raw device payload under the saved row",
   );
 });
+
+/**
+ * One lot on two lines: refused while a cart is being built, accepted once the bill exists.
+ *
+ * 25 Dec 2026. A counter's bill sat in the sync queue, refused three times, because the cashier
+ * had changed one line's rate by hand and then tapped the same lot again -- the device merges by
+ * product, lot AND rate, the cloud reads product and lot alone. The money and the stock were both
+ * right and the bill could never arrive.
+ */
+const duplicateLotItems = () => ([
+  { product_id: 4, inventory_batch_id: 11, quantity: 2, discount_amount: 0, selling_rate: 60 },
+  { product_id: 4, inventory_batch_id: 11, quantity: 1, discount_amount: 0, selling_rate: 48 },
+]);
+
+test("the browser checkout still refuses one lot on two plain lines", async () => {
+  const result = await buildSalePayload({}, {
+    items: duplicateLotItems(),
+    branchId: 1,
+    createdBy: 1,
+  });
+  assert.equal(result.error?.status, 400);
+  assert.equal(result.error?.message, "Combine duplicate product lots into one cart item");
+});
+
+test("a bill already handed to the customer is not refused for it", async () => {
+  let reached = false;
+  const client = {
+    query: async () => {
+      reached = true;
+      throw new Error("stop-after-the-duplicate-check");
+    },
+  };
+  let result = null;
+  try {
+    result = await buildSalePayload(client, {
+      items: duplicateLotItems(),
+      branchId: 1,
+      createdBy: 1,
+      customer: { account_id: 7 },
+      allowDuplicateLotLines: true,
+    });
+  } catch (error) {
+    assert.match(error.message, /stop-after-the-duplicate-check/);
+  }
+  assert.equal(reached, true, "the duplicate check must no longer stop the sync path");
+  assert.notEqual(result?.error?.message, "Combine duplicate product lots into one cart item");
+});
+
+test("the relaxation is the sync path's alone, and both sync call sites take it", () => {
+  const signature = bodyOf("const buildSalePayload = async (");
+  assert.match(signature, /allowDuplicateLotLines = false/, "it must default to refusing");
+  const callSites = SOURCE.split("allowDuplicateLotLines: true").length - 1;
+  assert.equal(callSites, 2, "the offline bill and the offline edit, and nothing else");
+});
+
+test("a combo's lines were always exempt, and still are", () => {
+  const body = bodyOf("const buildSalePayload = async (");
+  assert.match(body, /parsedItems\.filter\(\(item\) => !item\.combo\)/);
+});
