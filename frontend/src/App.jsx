@@ -21,6 +21,7 @@ import {
   importEntitlementFile,
   initializeLocalDatabase,
   isTauriRuntime,
+  listLocalCustomerContacts,
   listLocalPurchases,
   listLocalPosSales,
   listLocalPosSalesBetween,
@@ -149,7 +150,8 @@ import { POS_TAB_LIMIT, canOpenPosTab, closePosTab, emptyPosBillDraft, finishPos
 import { canRetireDeviceId, normalizeMachineFingerprint, previousIdsNote, retireDeviceConfirmText, waitingIdsNote } from "./local/deviceBoxes";
 import { DASHBOARD_BLOCKS, DEFAULT_DASHBOARD_ORDER, dashboardDropIndex, isDefaultDashboardOrder, moveDashboardBlock, nudgeDashboardBlock, readDashboardOrder, writeDashboardOrder } from "./local/dashboardLayout";
 import { PRICE_LIST_SHARE_ROUTE, PRICE_LIST_SHARE_TIMEOUT_MS, PRICE_LIST_STATUS, buildPriceList, buildPriceListHeader, choosePriceListShareRoute, parseWhatsappGroupInvite, priceListCaption, priceListCopySaveOutcome, priceListFileName, priceListGroupLink, priceListBaseline, priceListGroupOutcome, priceListSinceLabel, readLastPreparedOn, readPriceListRateDays, rememberPriceListRates, withPriceListChanges, localDateString as priceListToday, readPriceListGroup, readPriceListSchedule, shouldPreparePriceList, writeLastPreparedOn, writePriceListGroup, writePriceListSchedule } from "./local/dailyPriceList";
-import { buildPosPayments, buildUpiPayload, describePaymentConfirmation, invoiceUpiNote, resolveInvoiceUpiQr } from "./local/posPaymentConfirmation";
+import { buildPosPayments, buildUpiPayload, creditPartAmount, describePaymentConfirmation, emptyMixedPayments, invoiceUpiNote, resolveInvoiceUpiQr } from "./local/posPaymentConfirmation";
+import { buildCustomerContacts, isBillableMobile, matchCustomerContacts, partCreditCustomerRequirement } from "./local/posCustomerContacts";
 import { buildOrderNotifications } from "./local/orderNotifications";
 import { COUNTER_STOCK, buildReservedIndex, describeCounterStock, reservedForProduct, reservedNote } from "./local/reservedStock";
 import { buildOrderCartSeed, describeOrderBillingProblems, seedLinesToCart } from "./local/orderBilling";
@@ -35682,7 +35684,7 @@ function PosBilling({ onOpenOrders = null, productPhotoIndex = null, canManualRa
     if (posSettings.enable_weighing_scale && !quantityModeChosenRef.current) setQuantityMode("SCALE");
   }, [posSettings.enable_weighing_scale]);
   const [scaleMessage, setScaleMessage] = useState("");
-  const [mixedPayments, setMixedPayments] = useState({ CASH: "", UPI: "", CARD: "", BANK_TRANSFER: "" });
+  const [mixedPayments, setMixedPayments] = useState(emptyMixedPayments);
   const [customer, setCustomer] = useState({ account_id: "", name: "", mobile: "", notes: "", system_account: false });
   const [creditInfo, setCreditInfo] = useState({ due_date: "", remarks: "" });
   // The counter's say over this one bill's mandi tax. Off by default: the rules are the rules
@@ -35717,6 +35719,29 @@ function PosBilling({ onOpenOrders = null, productPhotoIndex = null, canManualRa
   const heldApprovalRef = useRef(null);
   const [saving, setSaving] = useState(false);
   const [lastInvoice, setLastInvoice] = useState(null);
+  /*
+   * The walk-in customers this counter already knows, offered under the Customer Name and Mobile
+   * Number boxes (owner, 25 Dec 2026: "fir aage k ek do number daalte hi vo suggestion niche option
+   * me aajaye").
+   *
+   * Two sources, merged by `local/posCustomerContacts.js`: the saved customer accounts the app
+   * holds, and the names and numbers typed on this computer's own bills -- which on a counter that
+   * has been offline all day are the only ones there are. A list that cannot be read is left empty;
+   * suggestions are a convenience and must never stop a bill.
+   */
+  const [billedContacts, setBilledContacts] = useState([]);
+  const [contactPickerFor, setContactPickerFor] = useState("");
+  useEffect(() => {
+    let active = true;
+    listLocalCustomerContacts()
+      .then((rows) => { if (active) setBilledContacts(Array.isArray(rows) ? rows : []); })
+      .catch(() => { if (active) setBilledContacts([]); });
+    return () => { active = false; };
+  }, [lastInvoice, refreshToken]);
+  const customerContacts = useMemo(
+    () => buildCustomerContacts({ accounts: customers, bills: billedContacts }),
+    [customers, billedContacts],
+  );
   // A bill that saved while the screen behind it could not refresh: said as saved, never as failed.
   const [saveNotice, setSaveNotice] = useState("");
   /**
@@ -36272,17 +36297,39 @@ function PosBilling({ onOpenOrders = null, productPhotoIndex = null, canManualRa
     setDiscountApproval((current) => (current && !current.saving ? null : current));
   }, [cart, billDiscountInput.mode, billDiscountInput.value]);
 
+  /*
+   * The boxes a Mixed bill is split into. "Credit (udhaar)" is the fifth (owner, 25 Dec 2026):
+   * "bill smjh 1500 ka bana he pr usk pass abhi 1000 hi he - aur 500 vo credit rkhwa rha he".
+   *
+   * It balances the split like the others, but it is not money taken: the bill records it as the
+   * customer's own balance, and the shop's cash, UPI and card figures never see it.
+   */
   const mixedPaymentModes = [
     ["CASH", "Cash Amount"],
     ["UPI", "UPI Amount"],
     ["CARD", "Card Amount"],
     ["BANK_TRANSFER", "Bank Transfer Amount"],
+    ["CREDIT", "Credit (udhaar) Amount"],
   ];
   const mixedAllocated = roundUi(mixedPaymentModes.reduce((sum, [mode]) => sum + Number(mixedPayments[mode] || 0), 0));
   const mixedRemaining = roundUi(Math.max(totals.total - mixedAllocated, 0));
   const mixedExcess = roundUi(Math.max(mixedAllocated - totals.total, 0));
   const isMixedPaymentBalanced = paymentMode !== "MIXED" || Math.abs(mixedAllocated - totals.total) <= 0.01;
   const hasInvalidMixedPayment = paymentMode === "MIXED" && mixedPaymentModes.some(([mode]) => Number(mixedPayments[mode] || 0) < 0);
+  // What this bill leaves on the customer's account: the credit box of a Mixed split, or the whole
+  // bill on a plain Credit one. Drives the name-and-number rule and the due-date fields.
+  const billCreditPart = paymentMode === "CREDIT"
+    ? roundUi(totals.total)
+    : paymentMode === "MIXED"
+      ? roundUi(Math.max(Number(mixedPayments.CREDIT || 0), 0))
+      : 0;
+  // Only the Mixed split's credit box asks for a name and a number. A plain Credit bill keeps its
+  // own older rule -- a saved account, or an Owner/Admin's go-ahead at the till (Gate 4) -- so this
+  // does not quietly add a second thing to type to a bill that already works.
+  const partCreditCheck = partCreditCustomerRequirement({
+    creditAmount: paymentMode === "MIXED" ? billCreditPart : 0,
+    customer,
+  });
   const registeredCustomerSelected = Boolean(customer.account_id) && customer.system_account !== true;
   const salesMandiCustomerScope = String(paymentSettings.sales_mandi_tax_customer_scope || "REGISTERED_CUSTOMERS").toUpperCase();
   // The panel is driven by the same figures as the totals: "Applied" whenever the bill is charging
@@ -36887,6 +36934,27 @@ function PosBilling({ onOpenOrders = null, productPhotoIndex = null, canManualRa
     });
   };
 
+  /**
+   * A suggestion tapped under the name or number box. A saved account is selected as such (so the
+   * bill is that account's and Accounts can receive against it); a name and number only billed here
+   * before are filled in as a walk-in, which is what they were.
+   */
+  const pickCustomerContact = (contact) => {
+    setContactPickerFor("");
+    if (!contact) return;
+    if (contact.accountId) {
+      selectCustomer(contact.accountId);
+      return;
+    }
+    setCustomer((current) => ({
+      ...current,
+      account_id: "",
+      system_account: false,
+      name: contact.name,
+      mobile: contact.mobile,
+    }));
+  };
+
 
   /**
    * PEP Pack on this bill (desktop only): what packing its combos use -- a fixed combo's own, a
@@ -36965,9 +37033,16 @@ function PosBilling({ onOpenOrders = null, productPhotoIndex = null, canManualRa
   const buildLocalSalePayload = ({ payments, selectedBillDate, billDateTime: savedBillDateTime, dateOverrideReason, operationId = "", discountApprovalId = "", billNo = "" }) => {
     const invoiceGlobalId = newSyncId("invoice");
     const offlineInvoiceRef = newOfflineInvoiceRef();
+    /*
+     * The customer as the bill records them. With no saved account the bill is still a walk-in one
+     * -- it is priced as a walk-in and the cloud keeps it against the walk-in account unless the
+     * name and number name somebody -- but the typed name now travels with it (25 Dec 2026). It
+     * used to be replaced with "Walk-in Customer" here while the number went through, so the cloud
+     * was handed a number with no name and could save neither the contact nor whose the udhaar was.
+     */
     const savedCustomer = customer.account_id
       ? customer
-      : { ...customer, name: "Walk-in Customer", mobile: customer.mobile || "", system_account: true };
+      : { ...customer, name: customer.name?.trim() || "Walk-in Customer", mobile: customer.mobile || "", system_account: true };
     return {
       // The bill's reference: an Owner/Admin discount approval was issued against exactly this id,
       // and the cloud reads it back off the queued sync operation.
@@ -36988,8 +37063,9 @@ function PosBilling({ onOpenOrders = null, productPhotoIndex = null, canManualRa
       payment_mode: paymentMode,
       // A credit bill's due date and remarks, as the browser path sends them; the cloud reads both
       // off the synced sale. Without them every counter credit bill reached Dues with no due date.
-      credit_due_date: paymentMode === "CREDIT" ? creditInfo.due_date || null : null,
-      credit_remarks: paymentMode === "CREDIT" ? creditInfo.remarks || customer.notes || "" : "",
+      // A part-credit bill (Mixed with a credit box) carries them too: its unpaid part is a due.
+      credit_due_date: billCreditPart > 0 ? creditInfo.due_date || null : null,
+      credit_remarks: billCreditPart > 0 ? creditInfo.remarks || customer.notes || "" : "",
       gross_total: Number(totals.gross || 0),
       item_discount_total: Number(totals.itemDiscount || 0),
       bill_discount_total: roundUi(totals.invoiceDiscount),
@@ -37301,6 +37377,21 @@ function PosBilling({ onOpenOrders = null, productPhotoIndex = null, canManualRa
       showCheckoutNotice(errorNotice("Mixed payment amounts cannot be negative."));
       return;
     }
+    // Gate 7: part of the bill is being left on credit. The owner's rule for it (25 Dec 2026): the
+    // name and the number are not optional, because the unpaid part has to be owed by somebody the
+    // shop can find again. A saved customer account already is that somebody.
+    if (!partCreditCheck.ok) {
+      // The panel above already carries the full sentence, so the notice points at the box instead
+      // of printing the same words twice on one screen.
+      showCheckoutNotice(
+        errorNotice(
+          partCreditCheck.field === "mobile"
+            ? `Fill the customer's mobile number above to leave ${currency.format(billCreditPart)} on credit.`
+            : `Fill the customer's name above to leave ${currency.format(billCreditPart)} on credit.`
+        )
+      );
+      return;
+    }
 
     const { payments, error: paymentError } = buildPosPayments({ paymentMode, mixedPayments, total: totals.total });
     if (paymentError) {
@@ -37444,7 +37535,7 @@ function PosBilling({ onOpenOrders = null, productPhotoIndex = null, canManualRa
         setCustomBuild(null);
         setCustomPacking({});
         setPackPickFor(null);
-        setMixedPayments({ CASH: "", UPI: "", CARD: "", BANK_TRANSFER: "" });
+        setMixedPayments(emptyMixedPayments());
         setPaymentMode("CASH");
         setCustomer({ account_id: "", name: "", mobile: "", notes: "", system_account: false });
       // Charges belong to the bill that just left, not the next customer. A crate charge
@@ -37518,8 +37609,8 @@ function PosBilling({ onOpenOrders = null, productPhotoIndex = null, canManualRa
         device_id: deviceInfo.device_id,
         bill_date: selectedBillDate,
         bill_datetime: effectiveBillDateTime,
-        credit_due_date: paymentMode === "CREDIT" ? creditInfo.due_date || null : null,
-        credit_remarks: paymentMode === "CREDIT" ? creditInfo.remarks || customer.notes || "" : "",
+        credit_due_date: billCreditPart > 0 ? creditInfo.due_date || null : null,
+        credit_remarks: billCreditPart > 0 ? creditInfo.remarks || customer.notes || "" : "",
         date_override_reason: dateOverrideReason,
         backdate_confirmed: confirmations.backdate_confirmed || dateConfirmations.backdate_confirmed || false,
         future_date_confirmed: confirmations.future_date_confirmed || dateConfirmations.future_date_confirmed || false,
@@ -37535,7 +37626,7 @@ function PosBilling({ onOpenOrders = null, productPhotoIndex = null, canManualRa
       setCustomBuild(null);
       setCustomPacking({});
       setPackPickFor(null);
-      setMixedPayments({ CASH: "", UPI: "", CARD: "", BANK_TRANSFER: "" });
+      setMixedPayments(emptyMixedPayments());
       setPaymentMode("CASH");
       setCustomer({ account_id: "", name: "", mobile: "", notes: "", system_account: false });
       // Charges belong to the bill that just left, not the next customer. A crate charge
@@ -38368,8 +38459,45 @@ function PosBilling({ onOpenOrders = null, productPhotoIndex = null, canManualRa
               {customers.map((item) => <option key={item.id} value={item.id}>{item.customer_name}{item.mobile_number ? ` - ${item.mobile_number}` : ""}</option>)}
             </select>
           </Field>
-          <Field label="Customer Name"><input placeholder="Walk-in customer" value={customer.name} onChange={(event) => setCustomer({ ...customer, name: event.target.value })} /></Field>
-          <Field label="Mobile Number"><input inputMode="numeric" placeholder="Optional for WhatsApp" value={customer.mobile} onChange={(event) => setCustomer({ ...customer, mobile: event.target.value.replace(/\D/g, "") })} /></Field>
+          {/* Name and number, each with the counter's own customers offered underneath as it is
+              typed. Picking one fills both boxes; typing on regardless is always allowed. */}
+          <div className="pos-contact-field">
+            <Field label="Customer Name">
+              <input
+                placeholder="Walk-in customer"
+                value={customer.name}
+                onChange={(event) => { setCustomer({ ...customer, name: event.target.value }); setContactPickerFor("name"); }}
+                onFocus={() => setContactPickerFor("name")}
+                onBlur={() => window.setTimeout(() => setContactPickerFor((current) => (current === "name" ? "" : current)), 150)}
+                onKeyDown={(event) => { if (event.key === "Escape" && contactPickerFor === "name") { event.stopPropagation(); setContactPickerFor(""); } }}
+              />
+            </Field>
+            <CustomerContactList
+              contacts={customerContacts}
+              onPick={pickCustomerContact}
+              open={contactPickerFor === "name"}
+              query={customer.name}
+            />
+          </div>
+          <div className="pos-contact-field">
+            <Field label="Mobile Number">
+              <input
+                inputMode="numeric"
+                placeholder="Optional for WhatsApp"
+                value={customer.mobile}
+                onChange={(event) => { setCustomer({ ...customer, mobile: event.target.value.replace(/\D/g, "") }); setContactPickerFor("mobile"); }}
+                onFocus={() => setContactPickerFor("mobile")}
+                onBlur={() => window.setTimeout(() => setContactPickerFor((current) => (current === "mobile" ? "" : current)), 150)}
+                onKeyDown={(event) => { if (event.key === "Escape" && contactPickerFor === "mobile") { event.stopPropagation(); setContactPickerFor(""); } }}
+              />
+            </Field>
+            <CustomerContactList
+              contacts={customerContacts}
+              onPick={pickCustomerContact}
+              open={contactPickerFor === "mobile"}
+              query={customer.mobile}
+            />
+          </div>
           <Field label="Notes"><textarea placeholder="Optional notes" value={customer.notes} onChange={(event) => setCustomer({ ...customer, notes: event.target.value })} /></Field>
         </div>
         <div className="checkout-section mandi-tax-panel">
@@ -38425,13 +38553,6 @@ function PosBilling({ onOpenOrders = null, productPhotoIndex = null, canManualRa
               <option value="MIXED">Mixed Payment</option>
             </select>
           </Field>
-          {paymentMode === "CREDIT" && (
-            <div className="credit-panel">
-              <p className="form-note">Credit sale will reduce inventory now and create customer receivable. Cash Book updates only when payment is received.</p>
-              <Field label="Due Date"><input type="date" value={creditInfo.due_date} onChange={(event) => setCreditInfo({ ...creditInfo, due_date: event.target.value })} /></Field>
-              <Field label="Credit Remarks"><input value={creditInfo.remarks} onChange={(event) => setCreditInfo({ ...creditInfo, remarks: event.target.value })} placeholder="Optional credit note" /></Field>
-            </div>
-          )}
           {paymentSettings.business_upi_id && ["UPI", "MIXED"].includes(paymentMode) && (
             <p className="form-note">At checkout a UPI QR for {paymentSettings.business_upi_id} is shown for the UPI amount.</p>
           )}
@@ -38439,7 +38560,7 @@ function PosBilling({ onOpenOrders = null, productPhotoIndex = null, canManualRa
             <div className="mixed-payment-panel">
               <div className="mixed-grid">
                 {mixedPaymentModes.map(([mode, label], index) => (
-                  <Field key={mode} label={label}>
+                  <Field className={mode === "CREDIT" ? "mixed-credit-field" : ""} key={mode} label={label}>
                     <input
                       min="0"
                       step="0.01"
@@ -38464,6 +38585,27 @@ function PosBilling({ onOpenOrders = null, productPhotoIndex = null, canManualRa
                 <TotalLine label="Excess Amount" value={mixedExcess} muted={mixedExcess === 0} />
               </div>
               {!isMixedPaymentBalanced && <p className="form-note stock-low">Mixed payment split must exactly match Net Payable.</p>}
+              {billCreditPart > 0 && (
+                <p className="form-note">
+                  Taken now {currency.format(roundUi(Math.max(mixedAllocated - billCreditPart, 0)))} · on account {currency.format(billCreditPart)}
+                </p>
+              )}
+              {/* Said while the bill can still be fixed, not only when Checkout refuses it. */}
+              {!partCreditCheck.ok && <p className="form-note stock-low">{partCreditCheck.message}</p>}
+            </div>
+          )}
+          {/* A plain Credit bill, and the credit part of a Mixed one: both leave money on the
+              customer's account, so both get a due date and a note. Under the split, not above it,
+              so typing into the credit box does not push the boxes down under the cashier's hands. */}
+          {billCreditPart > 0 && (
+            <div className="credit-panel">
+              <p className="form-note">
+                {paymentMode === "CREDIT"
+                  ? "Credit sale will reduce inventory now and create customer receivable. Cash Book updates only when payment is received."
+                  : `${currency.format(billCreditPart)} of this bill stays on the customer's account. Only the rest is money taken now.`}
+              </p>
+              <Field label="Due Date"><input type="date" value={creditInfo.due_date} onChange={(event) => setCreditInfo({ ...creditInfo, due_date: event.target.value })} /></Field>
+              <Field label="Credit Remarks"><input value={creditInfo.remarks} onChange={(event) => setCreditInfo({ ...creditInfo, remarks: event.target.value })} placeholder="Optional credit note" /></Field>
             </div>
           )}
         </div>
@@ -39118,14 +39260,29 @@ function SaleEditModal({ canSaleDateEdit = false, chargeTypes = [], connectivity
     };
   })();
   const invoicePayments = invoice.payments || [];
+  /*
+   * The bill's split as it was taken. The credit box is filled from what the bill still owes rather
+   * than from a row, because a CREDIT row is never stored in `sale_payments` -- the unpaid part of
+   * a bill is its total less what was actually collected. Without this a part-credit bill reopened
+   * for an edit showed ₹1,000 against a ₹1,500 bill and could not be saved at all.
+   */
   const initialMixedPayments = (() => {
-    const draft = { CASH: "", UPI: "", CARD: "", BANK_TRANSFER: "" };
+    const draft = emptyMixedPayments();
+    let collected = 0;
     for (const payment of invoicePayments) {
       const mode = String(payment.mode || payment.payment_mode || "").toUpperCase();
-      if (Object.prototype.hasOwnProperty.call(draft, mode)) draft[mode] = String(Number(payment.amount || 0));
+      if (mode === "CREDIT" || !Object.prototype.hasOwnProperty.call(draft, mode)) continue;
+      draft[mode] = String(Number(payment.amount || 0));
+      collected += Number(payment.amount || 0);
     }
+    const billTotal = Number(invoice.total_amount ?? invoice.net_total);
+    const owed = Number.isFinite(billTotal) ? roundUi(billTotal - collected) : 0;
+    // Only when something was collected: a bill with no payment at all is a plain credit bill and
+    // keeps its own Credit mode, not a Mixed split with one box filled.
+    if (collected > 0 && owed > 0.005) draft.CREDIT = String(owed);
     return draft;
   })();
+  const reopensAsPartCredit = Number(initialMixedPayments.CREDIT || 0) > 0;
   const [items, setItems] = useState(() => (invoice.items || []).map((item) => ({
     id: item.id || item.sale_item_id,
     product_id: item.product_id,
@@ -39149,7 +39306,7 @@ function SaleEditModal({ canSaleDateEdit = false, chargeTypes = [], connectivity
   })));
   const [customer, setCustomer] = useState(initialCustomer);
   const [customerSearch, setCustomerSearch] = useState("");
-  const [paymentMode, setPaymentMode] = useState(invoice.payment_mode === "MIXED" || invoicePayments.length > 1 ? "MIXED" : invoice.payment_mode || "CASH");
+  const [paymentMode, setPaymentMode] = useState(invoice.payment_mode === "MIXED" || invoicePayments.length > 1 || reopensAsPartCredit ? "MIXED" : invoice.payment_mode || "CASH");
   const [mixedPayments, setMixedPayments] = useState(initialMixedPayments);
   const [billDate, setBillDate] = useState(toDateKey(invoice.sale_date || invoice.transaction_date || new Date()));
   const [invoiceDiscount, setInvoiceDiscount] = useState(invoice.invoice_discount_amount || 0);
@@ -39183,11 +39340,14 @@ function SaleEditModal({ canSaleDateEdit = false, chargeTypes = [], connectivity
   const changeProblem = saleChangeFormProblem(changeForm, approvalRoute);
   const [saving, setSaving] = useState(false);
   const canChangeRate = ["Owner", "Admin"].includes(user.role);
+  // The same five boxes as the till, credit included: a part-credit bill has to be able to keep
+  // its credit part through an edit, and a bigger bill can leave more of itself on the account.
   const mixedPaymentModes = [
     ["CASH", "Cash Amount"],
     ["UPI", "UPI Amount"],
     ["CARD", "Card Amount"],
     ["BANK_TRANSFER", "Bank Transfer Amount"],
+    ["CREDIT", "Credit (udhaar) Amount"],
   ];
   // Open lots with stock left. `inventory` is read from the bill's own side (local/saleEditCatalog.js).
   const activeLotsForProduct = (productId) => saleEditLotChoices(inventory, productId).choices.map((choice) => choice.lot);
@@ -39348,6 +39508,16 @@ function SaleEditModal({ canSaleDateEdit = false, chargeTypes = [], connectivity
     const paidAmount = roundUi(payments.reduce((sum, payment) => sum + Number(payment.amount || 0), 0));
     if (paymentMode === "MIXED" && (!isMixedPaymentBalanced || Math.abs(paidAmount - netPayable) > 0.01)) {
       setChangeError("The mixed payment split must add up to exactly the Net Payable.");
+      return;
+    }
+    // Money left on the account has to be owed by somebody (owner, 25 Dec 2026). Said here, with
+    // the bill still open, rather than as the server's refusal after Save.
+    const editCreditCheck = partCreditCustomerRequirement({
+      creditAmount: paymentMode === "MIXED" ? Number(mixedPayments.CREDIT || 0) : 0,
+      customer,
+    });
+    if (!editCreditCheck.ok) {
+      setChangeError(editCreditCheck.message);
       return;
     }
     // Decided before anything is written or sent. REFUSED (offline, Local Only, cloud gate closed)
@@ -39567,7 +39737,7 @@ function SaleEditModal({ canSaleDateEdit = false, chargeTypes = [], connectivity
             <div className="mixed-payment-panel sale-edit-mixed-panel">
               <div className="mixed-grid">
                 {mixedPaymentModes.map(([mode, label], index) => (
-                  <Field key={mode} label={label}>
+                  <Field className={mode === "CREDIT" ? "mixed-credit-field" : ""} key={mode} label={label}>
                     <input
                       min="0"
                       step="0.01"
@@ -41319,8 +41489,37 @@ function ChoiceCards({ choices, label, labelledBy, onChange, value }) {
   );
 }
 
-function Field({ children, label }) {
-  return <label><span>{label}</span>{children}</label>;
+/**
+ * The customers offered under the Customer Name or Mobile Number box at the till.
+ *
+ * Shown only once something has been typed that matches (`matchCustomerContacts`): a list of
+ * everybody is not a suggestion, and a box that drops a panel over the bill the moment it is
+ * focused is in the cashier's way. Tapped with `onMouseDown`, which fires before the box loses
+ * focus -- on `onClick` the blur would close the list first and the tap would land on the bill.
+ */
+function CustomerContactList({ contacts = [], onPick, open = false, query = "" }) {
+  const matches = open ? matchCustomerContacts(contacts, query) : [];
+  if (matches.length === 0) return null;
+  return (
+    <ul className="pos-contact-suggestions" role="listbox">
+      {matches.map((contact) => (
+        <li key={contact.key}>
+          <button
+            type="button"
+            onMouseDown={(event) => { event.preventDefault(); onPick?.(contact); }}
+          >
+            <strong>{contact.name}</strong>
+            <span>{contact.mobile}</span>
+            {contact.accountId && <small>Saved account</small>}
+          </button>
+        </li>
+      ))}
+    </ul>
+  );
+}
+
+function Field({ children, className = "", label }) {
+  return <label className={className || undefined}><span>{label}</span>{children}</label>;
 }
 
 /**

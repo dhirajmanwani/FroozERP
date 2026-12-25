@@ -3661,6 +3661,74 @@ tbody tr:has(> .empty-cell):hover {
   border-top: 1px solid var(--line-soft);
 }
 
+/* The customers offered under the Customer Name / Mobile Number boxes at the till. The field is
+   the positioning context so the list hangs under its own box, above the rest of the panel. */
+.pos-contact-field {
+  position: relative;
+}
+
+.pos-contact-suggestions {
+  position: absolute;
+  z-index: 30;
+  top: 100%;
+  right: 0;
+  left: 0;
+  max-height: 232px;
+  margin: 2px 0 0;
+  padding: 4px;
+  overflow-y: auto;
+  list-style: none;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--card);
+  box-shadow: 0 1px 2px var(--shadow-faint), 0 12px 32px var(--shadow-soft);
+}
+
+.pos-contact-suggestions li + li {
+  margin-top: 2px;
+}
+
+.pos-contact-suggestions button {
+  display: grid;
+  grid-template-columns: 1fr auto;
+  align-items: baseline;
+  gap: 2px 10px;
+  width: 100%;
+  padding: 7px 9px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--ink);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.pos-contact-suggestions button:hover,
+.pos-contact-suggestions button:focus-visible {
+  background: var(--accent-wash);
+}
+
+.pos-contact-suggestions strong {
+  font-size: 13px;
+  font-weight: 700;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.pos-contact-suggestions span {
+  color: var(--ink-muted);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+
+.pos-contact-suggestions small {
+  grid-column: 1 / -1;
+  color: var(--ink-muted);
+  font-size: 11px;
+}
+
 .discount-preview {
   display: flex;
   align-items: flex-start;
@@ -3767,6 +3835,19 @@ tbody tr:has(> .empty-cell):hover {
 
 .mixed-payment-panel input {
   min-width: 0;
+}
+
+/* The credit box is the odd one out: it is not money taken, it is money left on the customer's
+   account. Its own full-width row, under a hairline, so a cashier in a hurry cannot read it as a
+   fifth way of being paid. */
+.mixed-credit-field {
+  grid-column: 1 / -1;
+  padding-top: 8px;
+  border-top: 1px dashed var(--line);
+}
+
+.mixed-credit-field > span {
+  color: var(--ink);
 }
 
 .mixed-payment-summary {
