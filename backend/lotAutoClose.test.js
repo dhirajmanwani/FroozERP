@@ -178,8 +178,11 @@ test("a sale that leaves 30 g in a kilo lot closes it and writes the grams off a
     assert.equal(num(entry.product_id), 10);
     assert.equal(num(entry.branch_id), 1);
     assert.equal(entry.waste_status, "ACTIVE");
-    assert.match(entry.remarks, /Tol ka farak/i, "plain words, not a raw enum");
-    assert.match(entry.remarks, /LOT-A/, "and it names the lot");
+    // Short, and in grams: the waste register's Notes column cuts a long line off at the edge, and
+    // the type beside it already reads "Tol ka farak (weighing)".
+    assert.match(entry.remarks, /LOT-A/, "the note names the lot");
+    assert.match(entry.remarks, /30 g left/, "and says what was left, in grams");
+    assert.ok(entry.remarks.length <= 80, `the note must stay short, got ${entry.remarks.length} characters`);
 
     // The trail is mandatory: lotHistory reads it, and cancelWasteEntryHandler refuses without it.
     assert.deepEqual(entry.lot_allocations, [{

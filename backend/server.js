@@ -7882,7 +7882,9 @@ const closeTinyLotLeftover = async (client, lot, {
     quantity: leftover,
     cost_amount: costAmount,
   }];
-  const remarks = `${wasteTypeInWords("WEIGHING_DIFFERENCE")}: lot ${lot.lot_name || lot.id} closed with ${leftover} kg left${reasonSuffix}`;
+  // Short enough to read whole in the waste register's Notes column, where a long line is cut
+    // off at the edge. Grams, not "0.035 kg", because grams is how the shop says it.
+    const remarks = `Lot ${lot.lot_name || lot.id} closed with ${Math.round(leftover * 1000)} g left${reasonSuffix}`;
   const entryResult = await client.query(
     `
     INSERT INTO waste_entries (
@@ -20454,7 +20456,7 @@ app.post("/api/v3/inventory-lots/:lotId/adjust", rateLimitSyncRequest, v3WriteAd
  */
 
 /** Appended to each swept entry's remarks. The reports have to read as what it was. */
-const TINY_LEFTOVER_CLEANUP_REASON = " -- purane lots ki safai (clean-up of old leftovers, no bill)";
+const TINY_LEFTOVER_CLEANUP_REASON = ", in the clean-up of old leftovers (no bill)";
 
 /**
  * Every lot in one shop that qualifies for a tiny-leftover close, by the same conditions the
