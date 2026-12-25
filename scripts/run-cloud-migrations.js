@@ -226,6 +226,10 @@ const migrationFiles = [
   "backend/migrations/cloud/046_period_lock_and_corrections.sql",
   "backend/migrations/cloud/047_fixed_assets.sql",
   "backend/migrations/cloud/048_gst.sql",
+  // 049 lets a lot that a sale has all but emptied close itself: the two columns that say which
+  // bill wrote a weighing-difference waste entry and which lot it closed, so a bill edit, cancel
+  // or return can undo it exactly.
+  "backend/migrations/cloud/049_lot_auto_close.sql",
 ];
 
 module.exports = { migrationFiles, deliberatelyNotRun };

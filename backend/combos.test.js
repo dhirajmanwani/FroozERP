@@ -820,6 +820,11 @@ const syncClient = ({ masters: masterRows = [SYNC_MASTER], role = "Cashier" } = 
     if (/^SELECT id, product_id, remaining_qty, batch_status FROM inventory_batches/.test(sql)) {
       return rows(values[0].map((id) => ({ id, product_id: id === 900 ? 11 : 12, remaining_qty: "50.000", batch_status: "ACTIVE" })));
     }
+    // The lot auto-close re-reads the lots the bill touched, joined to `products` for the unit
+    // (25 Dec 2026). These bills leave 50 kg in the lot, so no lot qualifies; answered for the
+    // real query rather than letting the generic lot answer below stand in for it, which would
+    // "close" a lot that is nowhere near empty.
+    if (/FROM inventory_batches ib JOIN products p/i.test(sql)) return rows([]);
     if (/^SELECT[\s\S]*FROM inventory_batches/i.test(sql)) {
       return rows([{ id: LOT_OF[values[0]], remaining_qty: "50.000", purchase_rate: "40.00", purchase_bill_status: "BILL_COMPLETED", temporary_sale_rate: "0", lot_name: "L", lot_size: null }]);
     }

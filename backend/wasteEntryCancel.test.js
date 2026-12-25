@@ -286,3 +286,25 @@ test("every total that reads waste_entries excludes cancelled rows", () => {
   });
   assert.deepEqual(unfiltered, [], `these readers of waste_entries would still count a cancelled entry: lines ${unfiltered.join(", ")}`);
 });
+
+test("a weighing difference is a waste entry like any other: recordable by hand, and cancellable", async () => {
+  // The type the lot auto-close writes (25 Dec 2026, `lotAutoClose.test.js`). Nothing about it is
+  // special-cased in the register or the cancel: an entry of it takes stock out of the named lot and
+  // gives it back when cancelled, exactly as DAAGI does.
+  await withDatabase(async ({ db }) => {
+    const saved = await call(server.createWasteEntryHandler, {
+      body: wasteOf(0.04, { inventory_batch_id: 500, waste_type: "WEIGHING_DIFFERENCE" }),
+    });
+    assert.equal(saved.status, 201, JSON.stringify(saved.body));
+    assert.equal(saved.body.waste_type, "WEIGHING_DIFFERENCE");
+    assert.equal(saved.body.auto_close_sale_id, null, "a hand-entered one belongs to no bill");
+    assert.equal(num((await lot(db, 500)).remaining_qty), 9.96);
+
+    const cancelled = await call(server.cancelWasteEntryHandler, {
+      params: { id: String(saved.body.id) },
+      body: { reason: "Weighed again" },
+    });
+    assert.equal(cancelled.status, 200, JSON.stringify(cancelled.body));
+    assert.equal(num((await lot(db, 500)).remaining_qty), 10);
+  });
+});
