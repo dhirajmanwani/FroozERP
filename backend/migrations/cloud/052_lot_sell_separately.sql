@@ -8,7 +8,7 @@
 -- and sold at its own price. While the mark is on, the lot gets its own button at the counter, is
 -- billed only by naming it, and no ordinary loose line can take a gram of it.
 --
--- ## Why NOT NULL DEFAULT FALSE, where 049 beside it is nullable with no default
+-- ## Why NOT NULL DEFAULT FALSE, where 051 beside it is nullable with no default
 --
 -- Because FALSE is what every existing row actually is, and that is a fact rather than a guess.
 -- There was no mark and no screen to set one, so every crate already in the cloud has been sold as
@@ -26,7 +26,7 @@
 -- The default *is* the backfill: every row reads FALSE from the moment the column exists. There is
 -- nothing to work out per row, and no UPDATE here, because an UPDATE that decided which crates the
 -- owner had set aside would be the app inventing the mark -- and the mark is the one thing the app
--- cannot know, exactly as with the grade in 049.
+-- cannot know, exactly as with the grade in 051.
 --
 -- The `inventory_lot` publication trigger (migration 011) builds its payload with `TO_JSONB(lot)`
 -- and `syncReferenceBootstrap.js` does the same, so this column reaches every counter -- on the

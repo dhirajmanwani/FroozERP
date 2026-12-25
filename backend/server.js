@@ -2460,13 +2460,13 @@ const initializeDatabase = async () => {
     ALTER TABLE inventory_batches ADD COLUMN IF NOT EXISTS lot_size VARCHAR(120);
     -- How good this lot is: GOOD, FAIR, LIGHT, or nothing at all (25 Dec 2026). Nullable with no
     -- default on purpose -- a lot nobody graded must keep saying so rather than claiming to be
-    -- average. Both startup paths and migrations/cloud/049_lot_quality_grade.sql carry it.
+    -- average. Both startup paths and migrations/cloud/051_lot_quality_grade.sql carry it.
     ALTER TABLE inventory_batches ADD COLUMN IF NOT EXISTS quality_grade VARCHAR(20);
     -- "Alag bechna hai" (25 Dec 2026): this lot is kept out of the mixed pile and sold at its own
     -- rate, so no ordinary loose line may take its stock. NOT NULL DEFAULT FALSE because FALSE is
     -- what every existing row *is* -- there was no mark and no screen for it, so every crate in the
     -- shop has been sold as part of the pile. Both startup paths and
-    -- migrations/cloud/050_lot_sell_separately.sql carry it.
+    -- migrations/cloud/052_lot_sell_separately.sql carry it.
     ALTER TABLE inventory_batches ADD COLUMN IF NOT EXISTS sell_separately BOOLEAN NOT NULL DEFAULT FALSE;
     ALTER TABLE inventory_batches ADD COLUMN IF NOT EXISTS stock_source VARCHAR(40) DEFAULT 'PURCHASE';
     ALTER TABLE inventory_batches ADD COLUMN IF NOT EXISTS remarks TEXT;

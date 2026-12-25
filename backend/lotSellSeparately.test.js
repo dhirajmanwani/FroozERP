@@ -52,7 +52,7 @@ const { looseLineSellingRate } = require("./looseSaleRate");
 const { migrationFiles } = require("../scripts/run-cloud-migrations.js");
 
 const SOURCE = fs.readFileSync(path.join(__dirname, "server.js"), "utf8");
-const MIGRATION_FILE = "backend/migrations/cloud/050_lot_sell_separately.sql";
+const MIGRATION_FILE = "backend/migrations/cloud/052_lot_sell_separately.sql";
 const MIGRATION = fs.readFileSync(path.join(__dirname, "..", MIGRATION_FILE), "utf8");
 
 /* ------------------------------------------------------------------ *

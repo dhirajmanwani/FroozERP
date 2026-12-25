@@ -62,7 +62,7 @@ const { migrationFiles } = require("../scripts/run-cloud-migrations.js");
 
 const SOURCE = fs.readFileSync(path.join(__dirname, "server.js"), "utf8");
 const MIGRATION = fs.readFileSync(
-  path.join(__dirname, "migrations/cloud/049_lot_quality_grade.sql"),
+  path.join(__dirname, "migrations/cloud/051_lot_quality_grade.sql"),
   "utf8",
 );
 
@@ -160,7 +160,7 @@ test("the cloud migration exists, is registered, and says the same thing", () =>
   // cloudSchemaBaseline.js. Writing the file is not registering it: 011 was committed and left out
   // of the runner, and nothing errored.
   assert.ok(
-    migrationFiles.includes("backend/migrations/cloud/049_lot_quality_grade.sql"),
+    migrationFiles.includes("backend/migrations/cloud/051_lot_quality_grade.sql"),
     "049 must be named in scripts/run-cloud-migrations.js",
   );
   assert.ok(MIGRATION.includes(STATEMENT), "the migration runs exactly the startup statement");

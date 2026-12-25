@@ -1,4 +1,4 @@
--- 049: `inventory_batches.quality_grade` -- how good this particular lot is.
+-- 051: `inventory_batches.quality_grade` -- how good this particular lot is.
 --
 -- 25 Dec 2026, the owner: "har lot ka rate aur quality thdi different hoti he. Koi lot achaa hota
 -- he kisi ka aur kisi ka lot thda halka aa jata he." Then, asked how the app would know:
