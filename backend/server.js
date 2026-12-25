@@ -21884,7 +21884,13 @@ const loadCustomerAccountLedger = async ({ customerId, companyId }) => {
         COALESCE(pay.total_paid, 0) AS credit,
         s.total_amount - COALESCE(pay.total_paid, 0) AS delta,
         COALESCE(s.customer_name, c.customer_name, 'Walk-in Customer') || ' - ' || COALESCE(s.invoice_no, 'Sale #' || s.id) AS remarks,
-        s.created_at
+        s.created_at,
+        -- What the customer took on this bill, one fruit a line, and the bill the row opens (25 Dec
+        -- 2026, the same as the Report Center's ledgers). NULL, never an empty string, when the
+        -- bill has no item rows: a bill with nothing on it must not read as one with items.
+        items.item_detail,
+        'SALE'::TEXT AS source_type,
+        s.id::INT AS source_id
       FROM sales s
       ${SALE_CUSTOMER_MATCH_LATERAL_SQL}
       JOIN customers c ON c.id = matched.customer_id
@@ -21894,6 +21900,12 @@ const loadCustomerAccountLedger = async ({ customerId, companyId }) => {
         WHERE payment_mode IS DISTINCT FROM 'CREDIT'
         GROUP BY sale_id
       ) pay ON pay.sale_id = s.id
+      LEFT JOIN LATERAL (
+        SELECT STRING_AGG(pr.product_name || ' ' || TRIM(TRAILING '.' FROM TRIM(TRAILING '0' FROM si.quantity::TEXT)) || COALESCE(pr.unit, '') || ' @ ' || si.selling_rate || ' = ' || si.amount, E'\n' ORDER BY si.id) AS item_detail
+        FROM sale_items si
+        LEFT JOIN products pr ON pr.id = si.product_id
+        WHERE si.sale_id = s.id
+      ) items ON TRUE
       WHERE matched.customer_id = $1
         AND COALESCE(s.sale_status, 'COMPLETED') <> 'CANCELLED'
         AND s.branch_id IN (SELECT id FROM branches WHERE company_id = $2)
@@ -21907,7 +21919,10 @@ const loadCustomerAccountLedger = async ({ customerId, companyId }) => {
         cp.payment_amount AS credit,
         -cp.payment_amount AS delta,
         COALESCE(cp.remarks, cp.reference_number, 'Customer payment') AS remarks,
-        cp.created_at
+        cp.created_at,
+        NULL::TEXT AS item_detail,
+        'CUSTOMER_PAYMENT'::TEXT AS source_type,
+        cp.id::INT AS source_id
       FROM customer_payments cp
       WHERE cp.customer_id = $1 AND cp.cancelled = FALSE
         AND cp.branch_id IN (SELECT id FROM branches WHERE company_id = $2)
@@ -21922,9 +21937,19 @@ const loadCustomerAccountLedger = async ({ customerId, companyId }) => {
         sr.total_return_amount AS credit,
         -sr.total_return_amount AS delta,
         'Return ' || COALESCE(sr.return_no, 'RET-' || sr.id) || ' against ' || COALESCE(s.invoice_no, 'Sale #' || s.id) || ' (' || sr.refund_type || ')' AS remarks,
-        sr.created_at
+        sr.created_at,
+        returned.item_detail,
+        -- A return opens the bill it was made against: the screen the shop knows it by.
+        'SALE'::TEXT AS source_type,
+        s.id::INT AS source_id
       FROM sale_returns sr
       JOIN sales s ON s.id = sr.sale_id
+      LEFT JOIN LATERAL (
+        SELECT STRING_AGG(pr.product_name || ' ' || TRIM(TRAILING '.' FROM TRIM(TRAILING '0' FROM sri.return_quantity::TEXT)) || COALESCE(pr.unit, '') || ' @ ' || sri.selling_rate || ' = ' || sri.return_amount, E'\n' ORDER BY sri.id) AS item_detail
+        FROM sale_return_items sri
+        LEFT JOIN products pr ON pr.id = sri.product_id
+        WHERE sri.sale_return_id = sr.id
+      ) returned ON TRUE
       ${SALE_CUSTOMER_MATCH_LATERAL_SQL}
       WHERE matched.customer_id = $1
         AND COALESCE(sr.return_status, 'ACTIVE') <> 'CANCELLED'
@@ -21953,6 +21978,10 @@ const loadCustomerAccountLedger = async ({ customerId, companyId }) => {
       credit: Number(row.credit || 0),
       balance,
       remarks: row.remarks || "",
+      // Absent, never "" or 0: the screen tells "no goods on this row" from "a bill with none".
+      item_detail: row.item_detail || null,
+      source_type: row.source_type || null,
+      source_id: row.source_id || null,
       created_at: row.created_at || null,
     });
   }
@@ -21975,8 +22004,18 @@ const loadSupplierAccountLedger = async ({ supplierId, companyId }) => {
         p.supplier_name AS account_name,
         COALESCE(p.payment_timing, '') AS remarks,
         '' AS payment_mode,
-        p.created_at
+        p.created_at,
+        -- What came in on this bill, and the purchase entry the row opens.
+        items.item_detail,
+        'PURCHASE'::TEXT AS source_type,
+        p.id::INT AS source_id
       FROM purchases p
+      LEFT JOIN LATERAL (
+        SELECT STRING_AGG(pr.product_name || ' ' || TRIM(TRAILING '.' FROM TRIM(TRAILING '0' FROM pi.quantity::TEXT)) || COALESCE(pr.unit, '') || ' @ ' || pi.purchase_rate || ' = ' || pi.basic_amount, E'\n' ORDER BY pi.id) AS item_detail
+        FROM purchase_items pi
+        LEFT JOIN products pr ON pr.id = pi.product_id
+        WHERE pi.purchase_id = p.id
+      ) items ON TRUE
       WHERE p.supplier_id = $1
         AND p.branch_id IN (SELECT id FROM branches WHERE company_id = $2)
         AND COALESCE(p.purchase_status, 'ACTIVE') <> 'CANCELLED'
@@ -21994,7 +22033,10 @@ const loadSupplierAccountLedger = async ({ supplierId, companyId }) => {
         s.supplier_name AS account_name,
         COALESCE(sp.remarks, sp.reference_number, '') AS remarks,
         sp.payment_mode,
-        sp.created_at
+        sp.created_at,
+        NULL::TEXT AS item_detail,
+        'SUPPLIER_PAYMENT'::TEXT AS source_type,
+        sp.id::INT AS source_id
       FROM supplier_payments sp
       JOIN suppliers s ON s.id = sp.supplier_id
       WHERE sp.supplier_id = $1 AND sp.cancelled = FALSE
@@ -22019,6 +22061,9 @@ const loadSupplierAccountLedger = async ({ supplierId, companyId }) => {
       credit: Number(row.credit || 0),
       balance,
       remarks: row.remarks || "",
+      item_detail: row.item_detail || null,
+      source_type: row.source_type || null,
+      source_id: row.source_id || null,
       created_at: row.created_at || null,
     });
   }
