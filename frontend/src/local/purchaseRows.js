@@ -51,6 +51,22 @@ export const groupPurchaseBills = (rows = []) => {
 export const lineRemoved = (line) => line?.remove === true;
 
 /**
+ * The supplier this line's fruit is marked to move to, as a canonical id, or null (26 Dec 2026).
+ *
+ * The owner: "agar galti se koi product kisi aur k supplier me chala jaye ... jese 4-5 item he usme
+ * 1-2 item dusre supplier k he." Taking the fruit off is no answer when its stock is already sold,
+ * because that ends the lot; a move keeps the lot exactly as it is and only changes whose bill the
+ * fruit sits on, so the kilos and every bill already cut from them stay untouched.
+ */
+export const lineMovedToSupplier = (line) => {
+  const id = canonicalInventoryId(line?.move_to_supplier_id);
+  return id ? id : null;
+};
+
+/** True when this fruit leaves the bill when it is saved, whether taken off or moved. */
+export const lineLeavingBill = (line) => lineRemoved(line) || lineMovedToSupplier(line) !== null;
+
+/**
  * The net to show on one item row. A one-item bill shows the bill's net as before. On a bill with
  * several items the bill's net would be repeated on every row, so the row shows its own item's net
  * when the server sent one, and nothing (null) when it did not -- never the whole bill's figure.
@@ -127,8 +143,16 @@ export const pendingCompletionLines = (rows = []) => {
 export const completionLinesProblem = (lines = [], { pending = false } = {}) => {
   if (!Array.isArray(lines) || lines.length === 0) return "This arrival has no fruits to complete.";
   if (lines.every(lineRemoved)) return "Every fruit is marked to come off. Keep at least one, or cancel the whole bill instead.";
+  // Every fruit moved means the whole bill is under the wrong supplier, which Edit changes in one
+  // step. The server refuses this too (`PURCHASE_LINES_ALL_MOVED`); said here it costs no round trip.
+  if (lines.length > 0 && lines.every((line) => lineMovedToSupplier(line) !== null)) {
+    return "Every fruit is marked to move, so the whole bill is under the wrong supplier. Change the supplier at the top of the bill instead.";
+  }
+  if (lines.every(lineLeavingBill)) return "Every fruit is marked to leave this bill. Keep at least one, or cancel the whole bill instead.";
   for (const line of lines) {
-    if (lineRemoved(line)) continue;
+    // A fruit that is leaving -- taken off or moved to its own supplier's bill -- carries no rate
+    // for this bill. A moved one keeps the quantity and rate it was saved with, untouched.
+    if (lineLeavingBill(line)) continue;
     const quantity = finiteNumber(line?.quantity);
     if (quantity === null || quantity <= 0) return `Please enter quantity for ${line?.product_name || "every fruit"}`;
     // `pending`: correcting an arrival whose bill has not come (11 Dec 2026). The rate on such a
@@ -154,6 +178,10 @@ export const completionLinesProblem = (lines = [], { pending = false } = {}) => 
  */
 export const completionLinesPayload = (lines = []) => (Array.isArray(lines) ? lines : []).map((line) => (lineRemoved(line)
   ? { purchase_item_id: line.purchase_item_id, remove: true }
+  : lineMovedToSupplier(line) !== null
+  // A moved fruit is sent by name alone: the server moves the item and its lot exactly as stored,
+  // so a quantity or a rate sent with it could only disagree with what is already there.
+  ? { purchase_item_id: line.purchase_item_id, move_to_supplier_id: lineMovedToSupplier(line) }
   : {
     purchase_item_id: line.purchase_item_id,
     quantity: line.quantity,
@@ -162,8 +190,8 @@ export const completionLinesPayload = (lines = []) => (Array.isArray(lines) ? li
     lot_size: line.lot_size,
   }));
 
-/** The lines that stay on the bill, for its totals. */
-export const keptLines = (lines = []) => (Array.isArray(lines) ? lines : []).filter((line) => !lineRemoved(line));
+/** The lines that stay on the bill, for its totals. A moved fruit is as gone as a taken-off one. */
+export const keptLines = (lines = []) => (Array.isArray(lines) ? lines : []).filter((line) => !lineLeavingBill(line));
 
 /**
  * Marks one fruit to come off the bill, or puts it back. `purchaseItemId` is compared as a
@@ -172,6 +200,30 @@ export const keptLines = (lines = []) => (Array.isArray(lines) ? lines : []).fil
 export const toggleLineRemoved = (lines = [], purchaseItemId, remove) => (Array.isArray(lines) ? lines : []).map((line) => (
   canonicalInventoryId(line?.purchase_item_id) === canonicalInventoryId(purchaseItemId) ? { ...line, remove: Boolean(remove) } : line
 ));
+
+/**
+ * Marks one fruit to move to another supplier's bill, or puts it back (pass "" or null). Taking off
+ * and moving are the two ways a fruit leaves a bill and they are never both set: the server refuses
+ * a line that says both, and here picking one simply clears the other.
+ */
+export const toggleLineMoved = (lines = [], purchaseItemId, supplierId) => (Array.isArray(lines) ? lines : []).map((line) => {
+  if (canonicalInventoryId(line?.purchase_item_id) !== canonicalInventoryId(purchaseItemId)) return line;
+  const id = canonicalInventoryId(supplierId);
+  if (!id) {
+    const { move_to_supplier_id: _dropped, ...rest } = line;
+    return rest;
+  }
+  return { ...line, move_to_supplier_id: id, remove: false };
+});
+
+/** What a row says about itself while it waits to be saved, or "". */
+export const lineLeavingNote = (line, supplierName) => {
+  if (lineRemoved(line)) return "Comes off this bill when you save";
+  if (lineMovedToSupplier(line) === null) return "";
+  return supplierName
+    ? `Moves to ${supplierName}'s own bill when you save`
+    : "Moves to another supplier's own bill when you save";
+};
 
 /**
  * The money one Purchase History row stands for.

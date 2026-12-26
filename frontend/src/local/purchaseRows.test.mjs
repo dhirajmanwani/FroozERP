@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
-import { billsBySupplier, completionLinesPayload, completionLinesProblem, groupPurchaseBills, keptLines, lineRemoved, pendingItemRate, purchaseHistoryAmounts, pendingCompletionLines, purchaseItemCounts, purchaseRowNet, supplierDayBillToJoin, toggleLineRemoved } from "./purchaseRows.js";
+import { billsBySupplier, completionLinesPayload, completionLinesProblem, groupPurchaseBills, keptLines, lineLeavingBill, lineLeavingNote, lineMovedToSupplier, lineRemoved, pendingItemRate, purchaseHistoryAmounts, pendingCompletionLines, purchaseItemCounts, purchaseRowNet, supplierDayBillToJoin, toggleLineMoved, toggleLineRemoved } from "./purchaseRows.js";
 
 // One bill per supplier per day (2 Dec 2026): Purchase Entry's "Will be added to bill #X" note.
 test("the note names the day's open bill from the supplier, as the server will choose it", () => {
@@ -319,4 +319,69 @@ test("an arrival whose bill has not come is corrected without a final rate", asy
   assert.match(completionLinesProblem([{ product_name: "Apple", remove: true }], { pending: true }), /Every fruit is marked to come off/);
   // No option object means completion, as every existing caller expects.
   assert.match(completionLinesProblem(lines, {}), /Please enter final purchase rate/);
+});
+
+// ---------------------------------------------------------------------------------------------
+// Moving one fruit to the supplier it really came from (26 Dec 2026). The owner: "agar galti se koi
+// product kisi aur k supplier me chala jaye, aur vo product sell b ho chuka he ... jese 4-5 item he
+// usme 1-2 item dusre supplier k he."
+// ---------------------------------------------------------------------------------------------
+
+test("a fruit marked to move names its supplier, and sends itself by name alone", () => {
+  const lines = [
+    { purchase_item_id: "7", product_name: "Apple", quantity: "10", purchase_rate: "100", lot_name: "A" },
+    { purchase_item_id: "8", product_name: "Mango", quantity: "4", purchase_rate: "250", lot_name: "B" },
+  ];
+
+  assert.equal(lineMovedToSupplier(lines[0]), null, "a plain line is going nowhere");
+  const moved = toggleLineMoved(lines, "8", "41");
+  assert.equal(lineMovedToSupplier(moved[1]), "41");
+  assert.equal(lineMovedToSupplier(moved[0]), null, "only the fruit named is marked");
+  assert.equal(lineLeavingBill(moved[1]), true, "a moved fruit leaves the bill, like a taken-off one");
+  assert.equal(lineRemoved(moved[1]), false, "but it is not taken off: its lot lives on");
+
+  // Ids are compared as canonical ids, never with Number(): "004" and 4 are different suppliers.
+  assert.equal(lineMovedToSupplier(toggleLineMoved(lines, "8", "004")[1]), "004");
+  assert.deepEqual(toggleLineMoved(lines, "nope", "41"), lines, "an id that matches nothing changes nothing");
+
+  // Sent by name alone: the server moves the item and its lot exactly as stored.
+  assert.deepEqual(completionLinesPayload(moved), [
+    { purchase_item_id: "7", quantity: "10", purchase_rate: "100", lot_name: "A", lot_size: undefined },
+    { purchase_item_id: "8", move_to_supplier_id: "41" },
+  ]);
+
+  // Put back, the line is a plain line again -- not one carrying an empty instruction.
+  const back = toggleLineMoved(moved, "8", "");
+  assert.equal("move_to_supplier_id" in back[1], false);
+  assert.equal(lineLeavingBill(back[1]), false);
+
+  // The two ways off the bill are never both set: picking one clears the other.
+  assert.equal(lineRemoved(toggleLineMoved(toggleLineRemoved(lines, "8", true), "8", "41")[1]), false);
+  assert.equal(lineMovedToSupplier(toggleLineRemoved(moved, "8", true)[1]), "41",
+    "and taking off a moved fruit is refused by the server, which is why the picker clears it instead");
+
+  // The row says what will happen, by name when the supplier is known.
+  assert.equal(lineLeavingNote(moved[1], "Mandi Traders"), "Moves to Mandi Traders's own bill when you save");
+  assert.equal(lineLeavingNote(moved[1], ""), "Moves to another supplier's own bill when you save");
+  assert.equal(lineLeavingNote(toggleLineRemoved(lines, "8", true)[1]), "Comes off this bill when you save");
+  assert.equal(lineLeavingNote(lines[0]), "");
+});
+
+test("a moved fruit needs no rate, counts out of the bill's totals, and cannot be the whole bill", () => {
+  const lines = [
+    { purchase_item_id: "7", product_name: "Apple", quantity: "10", purchase_rate: "100" },
+    { purchase_item_id: "8", product_name: "Mango", quantity: "4", purchase_rate: "" },
+  ];
+  const moved = toggleLineMoved(lines, "8", "41");
+  assert.equal(completionLinesProblem(moved), "", "the fruit that is leaving is not asked for a final rate");
+  assert.equal(keptLines(moved).length, 1, "and the bill's totals are the fruits that stay");
+  assert.match(completionLinesProblem(lines), /Please enter final purchase rate for Mango/, "the fruit that stays still is");
+
+  // Every fruit moving means the whole bill is under the wrong supplier, which Edit fixes in one
+  // step. Said here as well as by the server, so the owner is not sent on a round trip to hear it.
+  const all = lines.map((line) => ({ ...line, move_to_supplier_id: "41" }));
+  assert.match(completionLinesProblem(all), /Change the supplier at the top of the bill instead/);
+  // One moved, one taken off, none left: the same dead end, in the words that fit it.
+  const none = [{ ...lines[0], move_to_supplier_id: "41" }, { ...lines[1], remove: true }];
+  assert.match(completionLinesProblem(none), /Every fruit is marked to leave this bill/);
 });
