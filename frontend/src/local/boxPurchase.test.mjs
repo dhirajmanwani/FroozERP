@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import { computeBoxPurchase, describeBoxPurchase, describeBoxRounding } from "./boxPurchase.js";
+import { PACK_KIND, computeBoxPurchase, computePackPurchase, describeBoxPurchase, describeBoxRounding, describePackPurchase } from "./boxPurchase.js";
 
 const money = (value) => `₹${Number(value).toFixed(2)}`;
 
@@ -82,13 +82,13 @@ test("an empty form waits instead of erroring", () => {
 
 test("a box that cannot be read is an error, never a 0", () => {
   for (const [input, field] of [
-    [{ boxes: "abc" }, "purchase-box-count"],
-    [{ boxes: "0" }, "purchase-box-count"],
-    [{ boxes: "-1" }, "purchase-box-count"],
-    [{ boxes: "1", weightPerBox: "0", pricePerBox: "100" }, "purchase-box-weight"],
-    [{ boxes: "1", weightPerBox: "abc", pricePerBox: "100" }, "purchase-box-weight"],
-    [{ boxes: "1", weightPerBox: "10", pricePerBox: "-5" }, "purchase-box-price"],
-    [{ boxes: "1", weightPerBox: "10", pricePerBox: "abc" }, "purchase-box-price"],
+    [{ boxes: "abc" }, "purchase-pack-count"],
+    [{ boxes: "0" }, "purchase-pack-count"],
+    [{ boxes: "-1" }, "purchase-pack-count"],
+    [{ boxes: "1", weightPerBox: "0", pricePerBox: "100" }, "purchase-pack-units"],
+    [{ boxes: "1", weightPerBox: "abc", pricePerBox: "100" }, "purchase-pack-units"],
+    [{ boxes: "1", weightPerBox: "10", pricePerBox: "-5" }, "purchase-pack-price"],
+    [{ boxes: "1", weightPerBox: "10", pricePerBox: "abc" }, "purchase-pack-price"],
   ]) {
     const result = computeBoxPurchase(input);
     assert.equal(result.ready, false, JSON.stringify(input));
@@ -117,11 +117,90 @@ test("the sentence reads one box first, then all of them", () => {
   assert.equal(describeBoxRounding(result, { money }), "");
 });
 
-test("Purchase Entry is wired to the box helper", () => {
+test("Purchase Entry is wired to the pack helper", () => {
   const source = readFileSync(new URL("../App.jsx", import.meta.url), "utf8");
-  assert.match(source, /computeBoxPurchase/);
-  assert.match(source, /describeBoxPurchase/);
-  assert.match(source, /purchase-box-count/);
-  assert.match(source, /purchase-box-weight/);
-  assert.match(source, /purchase-box-price/);
+  assert.match(source, /computePackPurchase/);
+  assert.match(source, /describePackPurchase/);
+  assert.match(source, /purchase-pack-count/);
+  assert.match(source, /purchase-pack-boxes/);
+  assert.match(source, /purchase-pack-units/);
+  assert.match(source, /purchase-pack-price/);
+});
+
+// --- Packs: pieces in a box, and boxes in a carton (owner, 26 Dec 2026) --------------------------
+
+test("a box of pieces: 20 dragon in a box at ₹600 is ₹30 a piece", () => {
+  const result = computePackPurchase({ packKind: PACK_KIND.BOX, count: "2", unitsPerBox: "20", pricePerPack: "600" });
+  assert.equal(result.ready, true);
+  assert.equal(result.unitsPerPack, 20);
+  assert.equal(result.rate, 30);
+  assert.equal(result.quantity, 40);
+  assert.equal(result.amount, 1200);
+});
+
+test("a carton of boxes: 12 boxes of 20 pieces is 240 pieces", () => {
+  const result = computePackPurchase({
+    packKind: PACK_KIND.CARTON,
+    count: "1",
+    boxesPerCarton: "12",
+    unitsPerBox: "20",
+    pricePerPack: "2400",
+  });
+  assert.equal(result.ready, true);
+  assert.equal(result.unitsPerPack, 240);
+  assert.equal(result.quantity, 240);
+  assert.equal(result.rate, 10);
+  assert.equal(result.amount, 2400);
+  assert.equal(
+    describePackPurchase(result, { unitName: "Piece", money }),
+    "One carton = 12 boxes x 20 Piece = 240 Piece, ₹2400.00. Rate ₹10.00 per piece.",
+  );
+});
+
+test("two cartons double the quantity and the amount, never the rate", () => {
+  const result = computePackPurchase({ packKind: PACK_KIND.CARTON, count: "2", boxesPerCarton: "12", unitsPerBox: "20", pricePerPack: "2400" });
+  assert.equal(result.quantity, 480);
+  assert.equal(result.rate, 10);
+  assert.equal(result.amount, 4800);
+});
+
+test("a carton without its boxes-per-carton waits, and will not guess 1", () => {
+  const waitingResult = computePackPurchase({ packKind: PACK_KIND.CARTON, count: "1", unitsPerBox: "20", pricePerPack: "2400" });
+  assert.equal(waitingResult.ready, false);
+  assert.equal(waitingResult.error, null);
+  assert.equal(waitingResult.missingField, "purchase-pack-boxes");
+  const refused = computePackPurchase({ packKind: PACK_KIND.CARTON, count: "1", boxesPerCarton: "0", unitsPerBox: "20", pricePerPack: "2400" });
+  assert.equal(refused.ready, false);
+  assert.equal(refused.errorField, "purchase-pack-boxes");
+});
+
+test("a rate per unit fills the pack price in, for a carton too", () => {
+  const result = computePackPurchase({ packKind: PACK_KIND.CARTON, count: "1", boxesPerCarton: "12", unitsPerBox: "20", ratePerUnit: "10" });
+  assert.equal(result.perPackAmount, 2400);
+  assert.equal(result.quantity, 240);
+});
+
+test("a carton of boxes nobody weighs: the box is the unit", () => {
+  const result = computePackPurchase({ packKind: PACK_KIND.CARTON, count: "1", boxesPerCarton: "12", pricePerPack: "1200" });
+  assert.equal(result.unitsPerPack, 12);
+  assert.equal(result.quantity, 12);
+  assert.equal(result.rate, 100);
+  assert.equal(describePackPurchase(result, { unitName: "Box", money }), "One carton = 12 boxes = 12 Box, ₹1200.00. Rate ₹100.00 per box.");
+});
+
+test("the old box shape still answers the owner's first example", () => {
+  const result = computeBoxPurchase({ boxes: "1", weightPerBox: "10", pricePerBox: "1150" });
+  assert.equal(result.rate, 115);
+  assert.equal(result.perBoxAmount, 1150);
+  assert.equal(result.boxes, 1);
+  assert.equal(result.weightPerBox, 10);
+});
+
+test("more than one pack keeps the sentence that adds them up", () => {
+  const result = computePackPurchase({ packKind: PACK_KIND.BOX, count: "3", unitsPerBox: "20", pricePerPack: "240" });
+  assert.equal(result.ready, true);
+  assert.equal(
+    describePackPurchase(result, { unitName: "Piece", money }),
+    "One box = 20 Piece, ₹240.00. 3 boxes = 60 Piece, ₹720.00. Rate ₹12.00 per piece.",
+  );
 });

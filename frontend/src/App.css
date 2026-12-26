@@ -15905,18 +15905,52 @@ tr.ledger-openable-row:focus-visible {
   overflow-wrap: anywhere;
 }
 
-/* Bought by the box or carton (local/boxPurchase.js): the tick, the three boxes, and the line that
-   says what one box and all the boxes come to. Kept to the same tokens as the bill notes so it
-   reads as part of the entry form, light and dark alike. */
-.box-purchase-row {
+/* How a purchase was bought: loose, by the box, or by the carton (local/boxPurchase.js). One row
+   of plain choices, then only the boxes that choice needs, then one line that says what it works
+   out to. Same tokens as the bill notes, so it reads as part of the entry form in both themes. */
+.pack-purchase {
   margin-bottom: var(--space-3, 12px);
 }
 
-.box-purchase-grid {
+.pack-purchase-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 14px;
+}
+
+.pack-choice {
+  display: inline-flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.pack-choice-button {
+  padding: 8px 14px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm, 8px);
+  background: var(--card);
+  color: var(--ink-body);
+  font: inherit;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.pack-choice-button:hover {
+  border-color: var(--accent-line-strong);
+}
+
+.pack-choice-button.is-current {
+  border-color: var(--accent);
+  background: var(--accent-wash);
+  color: var(--ink-strong);
+}
+
+.pack-purchase-grid {
   margin-top: var(--space-3, 12px);
 }
 
-.box-purchase-sum {
+.pack-purchase-sum {
   display: flex;
   flex-direction: column;
   gap: 4px;
@@ -15930,22 +15964,22 @@ tr.ledger-openable-row:focus-visible {
   font-size: 13px;
 }
 
-.box-purchase-sum strong {
+.pack-purchase-sum strong {
   font-size: 14px;
   color: var(--ink-strong);
 }
 
-.box-purchase-rounding {
+.pack-purchase-rounding {
   color: var(--ink-muted);
 }
 
-.box-purchase-note {
+.pack-purchase-note {
   margin: var(--space-3, 12px) 0 0;
   color: var(--ink-muted);
   font-size: 13px;
 }
 
-.box-purchase-error {
+.pack-purchase-error {
   margin: var(--space-3, 12px) 0 0;
   padding: 10px 12px;
   border: 1px solid var(--danger-line);
@@ -15954,3 +15988,4 @@ tr.ledger-openable-row:focus-visible {
   color: var(--danger-ink);
   font-size: 13px;
 }
+
