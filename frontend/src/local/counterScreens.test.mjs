@@ -137,8 +137,12 @@ test("the counter screens use the app's own notices and boxes, never the browser
 
 test("POS: one stock line per tile, the scale panel only with a scale, and lot filters only when useful", () => {
   const pos = functionBody("PosBilling");
-  assert.match(pos, /posTileStockLine\(\{ stock, unit: product\.unit, lotCount: activeLots\.length \}\)/);
-  assert.match(pos, /posRateLabel\(\{ min: minRate, max: maxRate, unit: product\.unit/);
+  // One stock line per button, and since 25 Dec 2026 a button is one thing to sell -- the mixed
+  // pile or a crate kept aside -- so the lot count is the entry's, not every lot of the fruit.
+  assert.match(pos, /posTileStockLine\(\{ stock, unit: product\.unit, lotCount: entry\.lotCount \}\)/);
+  // One rate per button too: the pile bills at the newest crate's rate, a kept-aside crate at its
+  // own, so the old "₹170-₹180" range -- the picker's question asked on the tile -- is gone.
+  assert.match(pos, /posRateLabel\(\{ min: entry\.rate, max: entry\.rate, unit: product\.unit/);
   assert.match(pos, /\{posSettings\.enable_weighing_scale && \(\s*<div className="pos-mode-panel">/);
   assert.match(pos, /const showLotFilters = shouldShowLotFilters\(\{ sizes: lotSelectorSizeOptions, units: lotSelectorUnitOptions \}\)/);
   assert.match(pos, /lotShortMessage\(\{ more: moreAvailable/);

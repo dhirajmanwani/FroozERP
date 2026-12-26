@@ -16,8 +16,11 @@ test("Back/Forward runs the same loader path as the sidebar, without pushing his
   assert.match(appSource, /navigateRef\.current = navigate/);
 });
 
-test("tapping a lot adds what is left when less than one unit remains", () => {
-  assert.match(appSource, /weighed \?\? lotTapQuantity\(\{ available: availableStock, inCart: getCartQuantityForLot\(lot\.id\) \}\)/);
+test("a tap adds what is left when less than one unit remains, in the lot or in the pile", () => {
+  // 25 Dec 2026: the stock behind a tap is the named crate's, or the mixed pile's when the line
+  // names none, so the "what is left" figure is read from whichever one the line is taking from.
+  assert.match(appSource, /weighed \?\? lotTapQuantity\(\{ available: availableStock, inCart: inCartFromSource \}\)/);
+  assert.match(appSource, /const inCartFromSource = lot \? getCartQuantityForLot\(lot\.id\) : getCartPileQuantity\(product\.id\)/);
 });
 
 test("waste and expense saves cannot run twice from a double click", () => {

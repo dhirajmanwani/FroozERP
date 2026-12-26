@@ -1,0 +1,43 @@
+-- The lots a bill line actually took its stock from, when the line did not name one.
+--
+-- WHY THIS EXISTS. A loose line no longer names a lot: the POS bills the fruit and the device takes
+-- the quantity off the oldest lot first, moving to the next when one runs out, so 4 kg of grapes can
+-- come off two lots inside one line. `local_pos_invoice_items` has room for exactly one `lot_id`,
+-- and it is NOT NULL, so the row can only record the first of those lots -- which is also what the
+-- cloud stores (`inventoryBatchId: allocations[0]` in `buildSalePayload`). The rest of the split had
+-- nowhere to live on the line.
+--
+-- WHY THE LINE NEEDS IT AT ALL, GIVEN `local_stock_movements`. The movements are the stock trail and
+-- stay the record of what came off which lot -- one row per lot, which is what lets a cancel give
+-- each lot its own share back instead of returning the whole quantity to the first one and inventing
+-- stock in it. But a movement is a fact about stock, not about the line's intent, and an edit has to
+-- know the intent: an edited bill re-sends its old lines, and the line it sends carries the one
+-- `lot_id` the item row could hold. Re-deducting the whole quantity from that lot is wrong twice --
+-- it refuses the edit when that lot only ever held part of the line, and it takes stock from a lot
+-- the sale never touched when it does not refuse. This column is how the edit path can tell "this
+-- line chose its own lots, allocate it again the same way" from "the cashier picked this lot, take
+-- it from there and refuse if it is short", which is still the behaviour of a line that names a lot.
+--
+-- SHAPE. A JSON array of objects, oldest lot first, in the order the stock was taken:
+--   [{"lot_id":"inventory-lot-5","quantity":2.5},{"lot_id":"inventory-lot-9","quantity":1.5}]
+-- `quantity` carries 3 decimals like every other quantity here and the entries sum to the line's
+-- quantity. A JSON column rather than a child table because these rows have no life of their own:
+-- they are read and written only with the line, always all of them at once, never queried across
+-- bills (the movements answer that), and they are deleted with the line -- a table would buy
+-- referential machinery for no query. `lot_id` is stored as the opaque text the lot is keyed by on
+-- this device, never coerced to a number: "004" and 4 are different entities.
+--
+-- WHY NULLABLE, AND WITH NO BACKFILL. NULL means "this line named its lot", which is every line
+-- billed before this migration and every line a cashier still picks a lot for by hand. That is the
+-- distinction the edit path reads, so it must stay a distinction: a default of `[]` would say "this
+-- line allocated itself across no lots", which is not true of any bill. Nothing is backfilled for
+-- the reason 019, 033 and 034 give: a line sold before this existed named exactly one lot and its
+-- movements say so, so there is no split to recover, and writing `[{lot_id, whole quantity}]` onto
+-- those rows would be a guess that reads afterwards as a recorded allocation -- it would turn every
+-- old hand-picked line into an automatic one and let a later edit move its stock to another lot.
+--
+-- Idempotent across restarts by version-gating in apply_migration(), which skips a version already
+-- recorded APPLIED in local_schema_migrations. SQLite has no ADD COLUMN IF NOT EXISTS, so this file
+-- is not safe to run twice on its own -- the gate is what makes it idempotent, as for every other
+-- ALTER-bearing migration here (013, 019, 028, 033, 037 and the rest).
+ALTER TABLE local_pos_invoice_items ADD COLUMN lot_allocations TEXT;

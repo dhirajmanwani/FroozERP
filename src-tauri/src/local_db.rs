@@ -9,7 +9,7 @@ use tauri::{AppHandle, Manager};
 use crate::entitlement::{self, EntitlementState};
 use crate::machine_identity::{self, AnchorOutcome, AnchorWritePolicy, MachineContext};
 
-const CURRENT_SCHEMA_VERSION: &str = "036_dedupe_cached_sale_copies_again";
+const CURRENT_SCHEMA_VERSION: &str = "038_sale_line_lot_allocations";
 const LOCAL_DB_FILE: &str = "froozerp-local.sqlite3";
 const MIGRATION_001: &str = include_str!("../migrations/sqlite/001_local_foundation.sql");
 const MIGRATION_002: &str = include_str!("../migrations/sqlite/002_sync_engine_foundation.sql");
@@ -46,6 +46,8 @@ const MIGRATION_033: &str = include_str!("../migrations/sqlite/033_inventory_lot
 const MIGRATION_034: &str = include_str!("../migrations/sqlite/034_offline_purchase_supplier_name.sql");
 const MIGRATION_035: &str = include_str!("../migrations/sqlite/035_product_code.sql");
 const MIGRATION_036: &str = include_str!("../migrations/sqlite/036_dedupe_cached_sale_copies_again.sql");
+const MIGRATION_037: &str = include_str!("../migrations/sqlite/037_inventory_lot_quality_and_separate_sale.sql");
+const MIGRATION_038: &str = include_str!("../migrations/sqlite/038_sale_line_lot_allocations.sql");
 
 /// One queued change the cloud refused, with the reason it gave.
 ///
@@ -2274,6 +2276,285 @@ fn list_local_purchase_intents_with_conn(conn: &Connection) -> Result<Vec<serde_
     rows.collect::<Result<Vec<_>, _>>().map_err(to_error)
 }
 
+/// One lot's share of a bill line, oldest lot first.
+///
+/// A loose line no longer names a lot (the fruit is sold off a pile the shop deliberately mixes old
+/// and new stock into), so one line's quantity can come off several lots. `quantity` is in the same
+/// 3-decimal units as everything else here; the shares of a line sum to the line's quantity exactly,
+/// because the split is computed in whole thousandths and only then converted back.
+#[derive(Clone, Debug, PartialEq)]
+struct SaleLotAllocation {
+    lot_id: String,
+    quantity: f64,
+}
+
+impl SaleLotAllocation {
+    /// The shape stored in `local_pos_invoice_items.lot_allocations` and handed to the cloud
+    /// (migration 038). Keys are fixed here so the writer and both readers cannot drift apart.
+    fn canonical(&self) -> serde_json::Value {
+        serde_json::json!({ "lot_id": self.lot_id, "quantity": self.quantity })
+    }
+}
+
+/// What one bill line did to the shelf, kept so the outbox payload can be written from what was
+/// actually stored rather than from what the cart asked for.
+struct SaleLineStockPlan {
+    /// True when the cashier named the lot. Such a line keeps every bit of its old behaviour: the
+    /// stock comes off that lot and nowhere else, and the bill is refused if it is short. False is
+    /// the ordinary loose line, which chose its own lots oldest-first.
+    named_lot: bool,
+    allocations: Vec<SaleLotAllocation>,
+}
+
+/// The lots a loose line takes its stock from, oldest first, without writing anything.
+///
+/// The owner tips a new lot onto the pile the old one is still selling from, on purpose, so the old
+/// fruit moves. Nobody at the counter can then say which lot a kilo came from, so the POS stopped
+/// asking and the device decides: oldest lot first, on to the next when one runs out, inside a
+/// single line if the quantity spans two lots. This mirrors `buildSalePayload` in the cloud, which
+/// selects a product's lots `ORDER BY purchase_date, created_at, id` and allocates across them when
+/// a line carries no lot id.
+///
+/// `sell_separately = 0` is part of the candidate test, not an afterthought. A lot the owner marked
+/// "Alag bechna hai" is deliberately kept out of the pile and sold at its own rate from its own
+/// button; taking from it here would sell a crate of Alphonso at the mixed rate, quietly, and the
+/// bill would not even show whose fruit it was.
+///
+/// Undated lots sort last. `opening_date` is NULL on a lot the cloud never dated and on a provisional
+/// lot from an offline GRN, and "no date" is not "the beginning of time": SQLite sorts NULL first, so
+/// without the CASE an undated lot would be treated as the oldest fruit in the shop and sold before
+/// stock that is genuinely older. Dated lots go first, oldest to newest, then the undated ones in a
+/// stable order of their own.
+///
+/// Arithmetic is in whole thousandths throughout, for the reason `stock_thousandths` gives: a lot of
+/// 4.3 kg that sold 0.7 holds 3.5999999999999996 in a REAL, and a split computed in floats leaves
+/// crumbs of stock behind in a lot it meant to empty and then cannot cover the last line of the day.
+///
+/// Returns an error naming the product and the quantity actually free when the lots together cannot
+/// cover the line. Nothing is deducted in that case -- not even the part that could have been --
+/// because a half-deducted line is stock that left the shelf without a bill behind it.
+fn plan_oldest_lots_first(
+    conn: &Connection,
+    product_id: &str,
+    product_name: &str,
+    quantity: f64,
+) -> Result<Vec<SaleLotAllocation>, String> {
+    let mut statement = conn
+        .prepare(
+            "SELECT id, balance_qty
+             FROM local_inventory_lots
+             WHERE product_id = ?1
+               AND deleted_at IS NULL
+               AND UPPER(COALESCE(status, 'ACTIVE')) NOT IN ('CANCELLED', 'INACTIVE', 'EXPIRED', 'RESERVED', 'BLOCKED', 'EXHAUSTED')
+               AND ROUND(balance_qty * 1000) > 0
+               AND COALESCE(sell_separately, 0) = 0
+             ORDER BY CASE WHEN opening_date IS NULL OR TRIM(opening_date) = '' THEN 1 ELSE 0 END,
+                      opening_date, created_at, id",
+        )
+        .map_err(to_error)?;
+    let candidates = statement
+        .query_map([product_id], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, f64>(1)?))
+        })
+        .map_err(to_error)?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(to_error)?;
+
+    let mut remaining = stock_thousandths(quantity);
+    let mut free = 0_i64;
+    let mut allocations: Vec<SaleLotAllocation> = Vec::new();
+    for (lot_id, balance) in candidates {
+        let available = stock_thousandths(balance);
+        if available <= 0 {
+            continue;
+        }
+        free += available;
+        if remaining <= 0 {
+            continue;
+        }
+        let take = available.min(remaining);
+        remaining -= take;
+        allocations.push(SaleLotAllocation {
+            lot_id,
+            quantity: take as f64 / 1000.0,
+        });
+    }
+    if remaining > 0 {
+        // Names the product and what is genuinely free, because the cashier is standing at the
+        // counter with the fruit on the scale and "not enough stock" alone tells them nothing they
+        // can act on. The free figure is the sum over the same candidate lots the allocation would
+        // have used, so it never counts a lot the counter cannot sell from -- a figure that
+        // included the Alag-bechna-hai crate would send the cashier looking for stock that is on
+        // the shelf but not theirs to sell.
+        return Err(format!(
+            "Not enough stock of {product_name} on this counter: {:.3} free, {:.3} needed",
+            free as f64 / 1000.0,
+            quantity
+        ));
+    }
+    Ok(allocations)
+}
+
+/// Takes `quantity` off one lot, in thousandths, or refuses.
+///
+/// Lifted out of the checkout loop unchanged -- same statement, same predicate, same refusal -- so
+/// that the one lot a cashier named and each lot an oldest-first allocation chose are deducted by
+/// exactly one piece of code. Two copies of this UPDATE would eventually part company over the
+/// status exclusions or the rounding, and the first anyone would hear of it is a shelf that does not
+/// add up.
+///
+/// The `ROUND(balance_qty * 1000) >= ROUND(?2 * 1000)` guard is the real check and it is in the
+/// WHERE clause on purpose: a check done first and an UPDATE done second are two reads of a row that
+/// something else can move in between. If the guard does not hold the UPDATE touches nothing, and
+/// `changes() != 1` is what the refusal is built on.
+fn deduct_lot_for_sale(
+    tx: &rusqlite::Transaction<'_>,
+    lot_id: &str,
+    quantity: f64,
+    product_label: &str,
+) -> Result<(), String> {
+    tx.execute(
+        // Quantities carry 3 decimals. The check and the new balance are both taken in
+        // thousandths, so 4.3 - 0.7 (3.5999999999999996 in a REAL) still sells 3.6.
+        "UPDATE local_inventory_lots
+         SET sold_qty = ROUND(sold_qty + ?2, 3),
+             balance_qty = CASE WHEN ROUND(balance_qty - ?2, 3) <= 0 THEN 0 ELSE ROUND(balance_qty - ?2, 3) END,
+             updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now'),
+             sync_status = CASE WHEN LOWER(sync_status) = 'pending' THEN sync_status ELSE 'synced' END
+         WHERE id = ?1
+           AND deleted_at IS NULL
+           AND UPPER(COALESCE(status, 'ACTIVE')) NOT IN ('CANCELLED', 'INACTIVE', 'EXPIRED', 'RESERVED', 'BLOCKED', 'EXHAUSTED')
+           AND ROUND(balance_qty * 1000) >= ROUND(?2 * 1000)",
+        params![lot_id, quantity],
+    )
+    .map_err(to_error)?;
+    if tx.changes() != 1 {
+        let _ = product_label;
+        return Err("Selected lot does not have enough local stock".to_string());
+    }
+    Ok(())
+}
+
+/// The lot a cashier named, deducted exactly as it always was.
+///
+/// This is the old checkout path, moved and not changed: the lot's balance is read (falling back to
+/// the cart's `available_qty` for a lot this device does not hold), refused with the same words if
+/// it is short, seeded as a local row if it is missing, and then deducted. The "Alag bechna hai"
+/// lots are what still reach it -- a lot sold apart at its own rate has its own POS button, and the
+/// line it bills names the lot -- so this path is not legacy, it is the deliberate-choice path. It
+/// deliberately does NOT fall back to allocating across other lots when the named lot is short:
+/// that lot was chosen, and quietly selling someone else's fruit instead is not a kindness.
+#[allow(clippy::too_many_arguments)]
+fn allocate_named_lot(
+    tx: &rusqlite::Transaction<'_>,
+    item: &serde_json::Value,
+    lot_id: &str,
+    product_id: &str,
+    product_label: &str,
+    branch_id: &str,
+    device_id: &str,
+    quantity: f64,
+    counter_rate: Option<f64>,
+) -> Result<Vec<SaleLotAllocation>, String> {
+    let existing_balance: Option<f64> = tx
+        .query_row(
+            "SELECT balance_qty FROM local_inventory_lots
+             WHERE (id = ?1 OR cloud_id = ?1)
+               AND deleted_at IS NULL
+               AND UPPER(COALESCE(status, 'ACTIVE')) NOT IN ('CANCELLED', 'INACTIVE', 'EXPIRED', 'RESERVED', 'BLOCKED', 'EXHAUSTED')
+             LIMIT 1",
+            [lot_id],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(to_error)?;
+    let starting_balance = existing_balance.unwrap_or_else(|| number_or_zero(item, "available_qty"));
+    // Compared in thousandths: see `stock_thousandths`.
+    if stock_thousandths(starting_balance) < stock_thousandths(quantity) {
+        return Err(format!(
+            "Selected lot does not have enough local stock for {product_label}"
+        ));
+    }
+
+    tx.execute(
+        "INSERT INTO local_inventory_lots (
+            id, cloud_id, branch_id, device_id, product_id, product_name, lot_no, size_grade,
+            opening_qty, balance_qty, sale_rate, status, sync_status, updated_at
+         ) VALUES (?1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?8, ?9, 'ACTIVE', 'synced', strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+         ON CONFLICT(id) DO NOTHING",
+        params![
+            lot_id,
+            branch_id,
+            device_id,
+            product_id,
+            optional_text(item, "product_name"),
+            optional_text(item, "lot_name"),
+            optional_text(item, "lot_size"),
+            starting_balance,
+            counter_rate,
+        ],
+    )
+    .map_err(to_error)?;
+
+    deduct_lot_for_sale(tx, lot_id, quantity, product_label)?;
+    Ok(vec![SaleLotAllocation {
+        lot_id: lot_id.to_string(),
+        quantity,
+    }])
+}
+
+/// One `local_stock_movements` row per lot the line took stock from.
+///
+/// Per lot, not per line, and that is the whole point: the movements are this device's stock trail,
+/// and they are also what `restore_invoice_stock` reads when a bill is cancelled or edited. A single
+/// movement carrying the line's whole quantity against the first lot would, on cancel, hand that lot
+/// stock it never held -- fruit invented out of a reversal -- while the second lot stayed short for
+/// ever. Splitting the movements is what makes the cancel correct without the cancel path needing to
+/// know that lines can span lots at all.
+///
+/// The first allocation keeps the line's own `stock_movement_id`, which is also what the item row
+/// stores, so a bill that came off one lot is byte-for-byte what it always was. Further allocations
+/// get `{id}-lot2`, `{id}-lot3`: derived rather than minted, so replaying the same bill writes the
+/// same ids instead of a second set beside the first.
+#[allow(clippy::too_many_arguments)]
+fn write_sale_line_movements(
+    tx: &rusqlite::Transaction<'_>,
+    invoice_id: &str,
+    item_id: &str,
+    product_id: &str,
+    branch_id: &str,
+    device_id: &str,
+    stock_movement_id: &str,
+    allocations: &[SaleLotAllocation],
+) -> Result<(), String> {
+    for (index, allocation) in allocations.iter().enumerate() {
+        let movement_id = if index == 0 {
+            stock_movement_id.to_string()
+        } else {
+            format!("{stock_movement_id}-lot{}", index + 1)
+        };
+        tx.execute(
+            "INSERT INTO local_stock_movements (
+                id, invoice_id, item_id, product_id, lot_id, branch_id, device_id,
+                movement_type, quantity, quantity_delta, movement_time, sync_status
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'SALE_OUT', ?8, ?9, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'), 'pending')",
+            params![
+                movement_id,
+                invoice_id,
+                item_id,
+                product_id,
+                allocation.lot_id,
+                branch_id,
+                device_id,
+                allocation.quantity,
+                -allocation.quantity,
+            ],
+        )
+        .map_err(to_error)?;
+    }
+    Ok(())
+}
+
 fn complete_local_pos_sale_at(path: &Path, mut sale: serde_json::Value) -> Result<LocalPosSaleResult, String> {
     initialize_at(&path)?;
     let mut conn = Connection::open(path).map_err(to_error)?;
@@ -2363,13 +2644,22 @@ fn complete_local_pos_sale_at(path: &Path, mut sale: serde_json::Value) -> Resul
     )
     .map_err(to_error)?;
 
-    // The lot each line actually sold from, written back into the outbox payload below.
-    let mut sold_lot_ids: Vec<String> = Vec::with_capacity(items.len());
+    // What each line actually did to the shelf, written back into the outbox payload below.
+    let mut line_stock_plans: Vec<SaleLineStockPlan> = Vec::with_capacity(items.len());
     for (item, combo) in items.iter().zip(item_combos.iter()) {
         let item_id = required_text(item, "item_global_id")?;
         let product_id = required_text(item, "product_id")?;
-        let lot_id = sale_line_lot_id(&tx, &required_text(item, "lot_id")?)?;
-        sold_lot_ids.push(lot_id.clone());
+        // A lot id is no longer required on a line. Fruit is sold loose off a pile the shop mixes
+        // old and new stock into deliberately, so the counter cannot know which lot a kilo came
+        // from and the POS stopped asking; such a line allocates itself oldest-lot-first below. A
+        // line that DOES name a lot -- the cashier chose an "Alag bechna hai" lot from its own
+        // button -- keeps exactly the behaviour it always had, refusal included. Blank and null are
+        // read as "no lot named", not as a lot called "": `optional_text` trims both away.
+        let named_lot_id = optional_text(item, "lot_id").or_else(|| optional_text(item, "inventory_batch_id"));
+        let named_lot_id = match named_lot_id {
+            Some(raw) => Some(sale_line_lot_id(&tx, &raw)?),
+            None => None,
+        };
         let quantity = required_number(item, "quantity")?;
         let rate = required_number(item, "rate")?;
         let discount = number_or_zero(item, "discount");
@@ -2387,27 +2677,10 @@ fn complete_local_pos_sale_at(path: &Path, mut sale: serde_json::Value) -> Resul
         // basket sold, so a combo line leaves the stored rate exactly as it was.
         let counter_rate: Option<f64> = if combo.is_combo_line() { None } else { Some(rate) };
 
-        let existing_balance: Option<f64> = tx
-            .query_row(
-                "SELECT balance_qty FROM local_inventory_lots
-                 WHERE (id = ?1 OR cloud_id = ?1)
-                   AND deleted_at IS NULL
-                   AND UPPER(COALESCE(status, 'ACTIVE')) NOT IN ('CANCELLED', 'INACTIVE', 'EXPIRED', 'RESERVED', 'BLOCKED', 'EXHAUSTED')
-                 LIMIT 1",
-                [&lot_id],
-                |row| row.get(0),
-            )
-            .optional()
-            .map_err(to_error)?;
-        let starting_balance = existing_balance.unwrap_or_else(|| number_or_zero(item, "available_qty"));
-        // Compared in thousandths: see `stock_thousandths`.
-        if stock_thousandths(starting_balance) < stock_thousandths(quantity) {
-            return Err(format!(
-                "Selected lot does not have enough local stock for {}",
-                optional_text(item, "product_name").unwrap_or_else(|| product_id.clone())
-            ));
-        }
-
+        // Hoisted above the lot work so that both kinds of line -- one that names its lot and one
+        // that allocates itself -- seed the product row through one statement rather than two
+        // copies that can drift. It moves no stock, and a refusal below still leaves nothing
+        // behind: the whole bill is one transaction and rolls back entire.
         tx.execute(
             "INSERT INTO local_products (id, cloud_id, branch_id, product_name, unit, sale_rate, sync_status, updated_at)
              VALUES (?1, ?1, ?2, ?3, ?4, ?5, 'synced', strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
@@ -2430,59 +2703,64 @@ fn complete_local_pos_sale_at(path: &Path, mut sale: serde_json::Value) -> Resul
         )
         .map_err(to_error)?;
 
-        tx.execute(
-            "INSERT INTO local_inventory_lots (
-                id, cloud_id, branch_id, device_id, product_id, product_name, lot_no, size_grade,
-                opening_qty, balance_qty, sale_rate, status, sync_status, updated_at
-             ) VALUES (?1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?8, ?9, 'ACTIVE', 'synced', strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
-             ON CONFLICT(id) DO NOTHING",
-            params![
-                lot_id,
-                branch_id,
-                device_id,
-                product_id,
-                optional_text(item, "product_name"),
-                optional_text(item, "lot_name"),
-                optional_text(item, "lot_size"),
-                starting_balance,
-                counter_rate,
-            ],
-        )
-        .map_err(to_error)?;
-
-        tx.execute(
-            // Quantities carry 3 decimals. The check and the new balance are both taken in
-            // thousandths, so 4.3 - 0.7 (3.5999999999999996 in a REAL) still sells 3.6.
-            "UPDATE local_inventory_lots
-             SET sold_qty = ROUND(sold_qty + ?2, 3),
-                 balance_qty = CASE WHEN ROUND(balance_qty - ?2, 3) <= 0 THEN 0 ELSE ROUND(balance_qty - ?2, 3) END,
-                 updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now'),
-                 sync_status = CASE WHEN LOWER(sync_status) = 'pending' THEN sync_status ELSE 'synced' END
-             WHERE id = ?1
-               AND deleted_at IS NULL
-               AND UPPER(COALESCE(status, 'ACTIVE')) NOT IN ('CANCELLED', 'INACTIVE', 'EXPIRED', 'RESERVED', 'BLOCKED', 'EXHAUSTED')
-               AND ROUND(balance_qty * 1000) >= ROUND(?2 * 1000)",
-            params![lot_id, quantity],
-        )
-        .map_err(to_error)?;
-        if tx.changes() != 1 {
-            return Err("Selected lot does not have enough local stock".to_string());
-        }
+        let product_label = optional_text(item, "product_name").unwrap_or_else(|| product_id.clone());
+        let allocations: Vec<SaleLotAllocation> = if let Some(lot_id) = named_lot_id.clone() {
+            allocate_named_lot(&tx, item, &lot_id, &product_id, &product_label, &branch_id, &device_id, quantity, counter_rate)?
+        } else {
+            // The loose line: the device picks the lots, oldest first. Planned over the whole
+            // product before anything is written, so a line the shelf cannot cover is refused
+            // whole -- a line half taken off two lots is fruit that left without a bill.
+            let allocations = plan_oldest_lots_first(&tx, &product_id, &product_label, quantity)?;
+            for allocation in &allocations {
+                deduct_lot_for_sale(&tx, &allocation.lot_id, allocation.quantity, &product_label)?;
+            }
+            allocations
+        };
+        let Some(primary) = allocations.first().cloned() else {
+            // Unreachable: a positive quantity either produced at least one allocation or was
+            // refused above. It is a contract violation rather than an empty result, so it must not
+            // read as a line that sold nothing from nowhere -- `local_pos_invoice_items.lot_id` is
+            // NOT NULL and there would be nothing honest to put in it.
+            return Err(format!(
+                "Internal error: no lot was allocated for {product_label} after a successful stock check"
+            ));
+        };
+        let primary_lot_id = primary.lot_id.clone();
+        line_stock_plans.push(SaleLineStockPlan {
+            named_lot: named_lot_id.is_some(),
+            allocations: allocations.clone(),
+        });
+        // NULL on a line that named its lot, which is the distinction migration 038 exists to keep:
+        // the edit path reads it to tell "allocate this line again the same way" from "take it from
+        // the lot the cashier chose, and refuse if it is short".
+        let lot_allocations_json: Option<String> = if named_lot_id.is_some() {
+            None
+        } else {
+            Some(
+                serde_json::Value::Array(allocations.iter().map(SaleLotAllocation::canonical).collect())
+                    .to_string(),
+            )
+        };
 
         tx.execute(
             "INSERT INTO local_pos_invoice_items (
                 id, invoice_id, product_id, product_name, lot_id, lot_name, lot_size,
                 quantity, unit, rate, discount, amount, stock_movement_id, entity_version,
                 combo_line_key, combo_id, combo_name, combo_kind, combo_type, combo_qty,
-                combo_price, line_index
+                combo_price, line_index, lot_allocations
              ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14,
-                       ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22)",
+                       ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23)",
             params![
                 item_id,
                 invoice_id,
                 product_id,
                 optional_text(item, "product_name"),
-                lot_id,
+                // ONE row for the line, however many lots it came off, with the first allocation's
+                // lot in `lot_id` -- the same thing the cloud stores (`inventoryBatchId:
+                // allocations[0]` in `buildSalePayload`), so the two sides name the line's lot
+                // identically. The rest of the split is in `lot_allocations` and, as stock, in one
+                // `local_stock_movements` row per lot.
+                primary_lot_id,
                 optional_text(item, "lot_name"),
                 optional_text(item, "lot_size"),
                 quantity,
@@ -2500,28 +2778,21 @@ fn complete_local_pos_sale_at(path: &Path, mut sale: serde_json::Value) -> Resul
                 combo.combo_qty,
                 combo.combo_price,
                 combo.line_index,
+                lot_allocations_json,
             ],
         )
         .map_err(to_error)?;
 
-        tx.execute(
-            "INSERT INTO local_stock_movements (
-                id, invoice_id, item_id, product_id, lot_id, branch_id, device_id,
-                movement_type, quantity, quantity_delta, movement_time, sync_status
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'SALE_OUT', ?8, ?9, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'), 'pending')",
-            params![
-                stock_movement_id,
-                invoice_id,
-                item_id,
-                product_id,
-                lot_id,
-                branch_id,
-                device_id,
-                quantity,
-                -quantity,
-            ],
-        )
-        .map_err(to_error)?;
+        write_sale_line_movements(
+            &tx,
+            &invoice_id,
+            &item_id,
+            &product_id,
+            &branch_id,
+            &device_id,
+            &stock_movement_id,
+            &allocations,
+        )?;
     }
 
     let payments = sale
@@ -2578,12 +2849,34 @@ fn complete_local_pos_sale_at(path: &Path, mut sale: serde_json::Value) -> Resul
         // The server reads `inventory_batch_id` before `lot_id`, so the cart's own spelling there is
         // replaced too; left alone, it won and this resolution never reached the cloud.
         if let Some(lines) = object.get_mut("items").and_then(|value| value.as_array_mut()) {
-            for (line, lot_id) in lines.iter_mut().zip(sold_lot_ids.iter()) {
-                if let Some(line) = line.as_object_mut() {
+            for (line, plan) in lines.iter_mut().zip(line_stock_plans.iter()) {
+                let Some(line) = line.as_object_mut() else { continue };
+                // Both keys carry the device's own record of the split, whether or not the cloud
+                // reads it yet. It is informational: the cloud's figures stay authoritative and it
+                // republishes the lot when the push lands, so an older server that ignores this key
+                // loses nothing. A newer one can reproduce the device's split exactly instead of
+                // recomputing it against a shelf that has moved on.
+                line.insert(
+                    "lot_allocations".to_string(),
+                    serde_json::Value::Array(plan.allocations.iter().map(SaleLotAllocation::canonical).collect()),
+                );
+                if plan.named_lot {
+                    let lot_id = &plan.allocations[0].lot_id;
                     line.insert("lot_id".to_string(), serde_json::json!(lot_id));
                     if line.contains_key("inventory_batch_id") {
                         line.insert("inventory_batch_id".to_string(), serde_json::json!(lot_id));
                     }
+                } else {
+                    // A loose line is sent with NO lot id, which is what makes the cloud allocate
+                    // it the same way (`buildSalePayload` branches on `requestedItem
+                    // .inventoryBatchId` being set). Writing this device's first lot here would
+                    // pin the whole quantity to that one lot in the cloud -- a 4 kg line that came
+                    // off two lots here would take 4 kg off one lot there, and the next pull would
+                    // bring that wrong shelf back down to this counter. The keys are REMOVED
+                    // rather than nulled: a blank string is truthy in the server's check, and a
+                    // cart that sent `"lot_id": ""` would otherwise pin the line to a lot called "".
+                    line.remove("lot_id");
+                    line.remove("inventory_batch_id");
                 }
             }
         }
@@ -6297,7 +6590,7 @@ fn load_invoice_snapshot(conn: &Connection, invoice_id: &str) -> Result<serde_js
                 "SELECT id, product_id, product_name, lot_id, lot_name, lot_size, quantity,
                         unit, rate, discount, amount, stock_movement_id, entity_version,
                         combo_line_key, combo_id, combo_name, combo_kind, combo_type, combo_qty,
-                        combo_price, line_index
+                        combo_price, line_index, lot_allocations
                  FROM local_pos_invoice_items WHERE invoice_id = ?1
                  ORDER BY CASE WHEN line_index IS NULL THEN 1 ELSE 0 END, line_index, id",
             )
@@ -6333,6 +6626,21 @@ fn load_invoice_snapshot(conn: &Connection, invoice_id: &str) -> Result<serde_js
                     "combo_qty": row.get::<_, Option<f64>>(18)?,
                     "combo_price": row.get::<_, Option<f64>>(19)?,
                     "line_index": row.get::<_, Option<i64>>(20)?,
+                    // Migration 038. The lots this line actually came off, oldest first, or null
+                    // when the cashier named the lot -- which is the distinction the edit path
+                    // below reads, so it is emitted as null and never as `[]`. Parsed back into an
+                    // array rather than handed on as the stored text: the edit and cancel outbox
+                    // payloads are built straight from this snapshot, and a JSON string sitting
+                    // where an array belongs is the kind of thing that is only noticed in the
+                    // cloud. Unreadable text (nothing writes it, but a hand-edited device file is
+                    // a real thing) becomes null, which costs the edit its split and makes it
+                    // refuse honestly, rather than becoming an empty array that would silently
+                    // claim the line sold from nowhere.
+                    "lot_allocations": row
+                        .get::<_, Option<String>>(21)?
+                        .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+                        .filter(|value| value.is_array())
+                        .unwrap_or(serde_json::Value::Null),
                 }))
             })
             .map_err(to_error)?;
@@ -6459,12 +6767,37 @@ fn insert_local_sale_items_and_stock(
             .or_else(|| optional_text(item, "id"))
             .unwrap_or_else(|| unique_local_id("sale-item"));
         let product_id = required_text(item, "product_id")?;
-        let lot_id = optional_text(item, "lot_id")
-            .or_else(|| optional_text(item, "inventory_batch_id"))
-            .ok_or_else(|| "Sale item requires lot_id".to_string())?;
-        // An edited bill re-sends its old lines under the spelling they were sold under; if that
-        // spelling has been retired the stock is taken from the live row instead of being refused.
-        let lot_id = live_lot_id_for(tx, &lot_id)?;
+        // A line that allocated its own lots at checkout allocates them again here, rather than
+        // taking its whole quantity off the one lot `local_pos_invoice_items.lot_id` could hold.
+        // `lot_allocations` (migration 038) is what says which kind of line this is: present means
+        // the line chose its lots, absent means a lot was named -- by the cashier at checkout, or
+        // by an operator editing the bill now. The split is RECOMPUTED, not replayed, because an
+        // edit may have changed the quantity and because `restore_invoice_stock` has just put the
+        // old line's stock back on each of its lots: the shelf this allocation sees is the shelf as
+        // it was before the bill, which is exactly what it should be allocating against.
+        let line_chose_its_lots = item
+            .get("lot_allocations")
+            .and_then(|value| value.as_array())
+            .map(|rows| !rows.is_empty())
+            .unwrap_or(false);
+        // `lot_allocations` WINS over `lot_id` when both are there, and both always are on a line
+        // read back from `load_invoice_snapshot`: `local_pos_invoice_items.lot_id` is NOT NULL, so
+        // a line that came off three lots still carries the first of them. Reading that id as "the
+        // cashier chose this lot" would take the line's whole quantity off one third of its stock.
+        // The consequence is deliberate: an edit cannot pin a mixed-pile line to a lot. Nobody can
+        // say which lot those kilos came from -- that is why the line has no lot in the first place
+        // -- so there is nothing to pin it to.
+        let named_lot_id = if line_chose_its_lots {
+            None
+        } else {
+            let raw = optional_text(item, "lot_id")
+                .or_else(|| optional_text(item, "inventory_batch_id"))
+                .ok_or_else(|| "Sale item requires lot_id".to_string())?;
+            // An edited bill re-sends its old lines under the spelling they were sold under; if
+            // that spelling has been retired the stock is taken from the live row instead of being
+            // refused.
+            Some(live_lot_id_for(tx, &raw)?)
+        };
         let quantity = required_number(item, "quantity")?;
         let rate = item
             .get("rate")
@@ -6487,25 +6820,55 @@ fn insert_local_sale_items_and_stock(
         if rate < 0.0 || discount < 0.0 || amount < 0.0 {
             return Err("POS item rate, discount and amount must be non-negative".to_string());
         }
-        tx.execute(
-            // In thousandths, exactly as at checkout.
-            "UPDATE local_inventory_lots
-             SET sold_qty = ROUND(sold_qty + ?2, 3),
-                 balance_qty = CASE WHEN ROUND(balance_qty - ?2, 3) <= 0 THEN 0 ELSE ROUND(balance_qty - ?2, 3) END,
-                 updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
-             WHERE id = ?1
-               AND deleted_at IS NULL
-               AND UPPER(COALESCE(status, 'ACTIVE')) NOT IN ('CANCELLED', 'INACTIVE', 'EXPIRED', 'RESERVED', 'BLOCKED', 'EXHAUSTED')
-               AND ROUND(balance_qty * 1000) >= ROUND(?2 * 1000)",
-            params![lot_id, quantity],
-        )
-        .map_err(to_error)?;
-        if tx.changes() != 1 {
+        let product_label = optional_text(item, "product_name").unwrap_or_else(|| product_id.clone());
+        let allocations: Vec<SaleLotAllocation> = match named_lot_id.clone() {
+            // A named lot keeps the edit path's old behaviour to the letter, refusal words
+            // included: the stock comes off that lot or the edit is refused. An edit is also how an
+            // operator deliberately moves a line to a particular lot, so a named lot here is a
+            // choice as much as it is at the counter.
+            Some(lot_id) => {
+                tx.execute(
+                    // In thousandths, exactly as at checkout.
+                    "UPDATE local_inventory_lots
+                     SET sold_qty = ROUND(sold_qty + ?2, 3),
+                         balance_qty = CASE WHEN ROUND(balance_qty - ?2, 3) <= 0 THEN 0 ELSE ROUND(balance_qty - ?2, 3) END,
+                         updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+                     WHERE id = ?1
+                       AND deleted_at IS NULL
+                       AND UPPER(COALESCE(status, 'ACTIVE')) NOT IN ('CANCELLED', 'INACTIVE', 'EXPIRED', 'RESERVED', 'BLOCKED', 'EXHAUSTED')
+                       AND ROUND(balance_qty * 1000) >= ROUND(?2 * 1000)",
+                    params![lot_id, quantity],
+                )
+                .map_err(to_error)?;
+                if tx.changes() != 1 {
+                    return Err(format!(
+                        "Selected lot does not have enough local stock for {product_label}"
+                    ));
+                }
+                vec![SaleLotAllocation { lot_id, quantity }]
+            }
+            None => {
+                let allocations = plan_oldest_lots_first(tx, &product_id, &product_label, quantity)?;
+                for allocation in &allocations {
+                    deduct_lot_for_sale(tx, &allocation.lot_id, allocation.quantity, &product_label)?;
+                }
+                allocations
+            }
+        };
+        let Some(primary) = allocations.first().cloned() else {
             return Err(format!(
-                "Selected lot does not have enough local stock for {}",
-                optional_text(item, "product_name").unwrap_or_else(|| product_id.clone())
+                "Internal error: no lot was allocated for {product_label} after a successful stock check"
             ));
-        }
+        };
+        let lot_allocations_json: Option<String> = if named_lot_id.is_some() {
+            None
+        } else {
+            Some(
+                serde_json::Value::Array(allocations.iter().map(SaleLotAllocation::canonical).collect())
+                    .to_string(),
+            )
+        };
+        let lot_id = primary.lot_id.clone();
         let stock_movement_id = optional_text(item, "stock_movement_id").unwrap_or_else(|| unique_local_id("stock-out"));
         // The edit path refuses combo lines before it gets here (`COMBO_BILL_EDIT_REFUSAL`), so in
         // practice only `line_index` is ever set; the columns are written anyway so that this
@@ -6516,9 +6879,9 @@ fn insert_local_sale_items_and_stock(
                 id, invoice_id, product_id, product_name, lot_id, lot_name, lot_size,
                 quantity, unit, rate, discount, amount, stock_movement_id, entity_version,
                 combo_line_key, combo_id, combo_name, combo_kind, combo_type, combo_qty,
-                combo_price, line_index
+                combo_price, line_index, lot_allocations
              ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14,
-                       ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22)",
+                       ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23)",
             params![
                 item_id,
                 invoice_id,
@@ -6542,27 +6905,23 @@ fn insert_local_sale_items_and_stock(
                 combo.combo_qty,
                 combo.combo_price,
                 combo.line_index,
+                lot_allocations_json,
             ],
         )
         .map_err(to_error)?;
-        tx.execute(
-            "INSERT INTO local_stock_movements (
-                id, invoice_id, item_id, product_id, lot_id, branch_id, device_id,
-                movement_type, quantity, quantity_delta, movement_time, sync_status
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'SALE_OUT', ?8, ?9, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'), 'pending')",
-            params![
-                stock_movement_id,
-                invoice_id,
-                item_id,
-                product_id,
-                lot_id,
-                branch_id,
-                device_id,
-                quantity,
-                -quantity,
-            ],
-        )
-        .map_err(to_error)?;
+        // One movement per lot, as at checkout, so the NEXT cancel or edit of this bill gives each
+        // lot its own share back. An edited multi-lot line whose movements said "all of it came off
+        // lot one" would invent stock in that lot the moment the bill was cancelled.
+        write_sale_line_movements(
+            tx,
+            invoice_id,
+            &item_id,
+            &product_id,
+            branch_id,
+            device_id,
+            &stock_movement_id,
+            &allocations,
+        )?;
     }
     Ok(())
 }
@@ -6654,6 +7013,41 @@ fn replace_local_payment_postings(
         }
     }
     Ok(())
+}
+
+/// A stored bill as the cloud should read it: a line that chose its own lots travels with no lot id.
+///
+/// `load_invoice_snapshot` must emit `lot_id` on every line -- the column is NOT NULL and the screen,
+/// the audit log and this device's own readers all expect it. The cloud must NOT see it on a line
+/// that allocated itself: `buildSalePayload` branches on `inventoryBatchId` being set, so a line sent
+/// with the first of its three lots would have its whole quantity taken off that one lot in the
+/// cloud, and the next pull would bring that wrong shelf back down to this counter. The split itself
+/// travels as `lot_allocations`, so nothing is hidden -- the cloud is told what this device did and
+/// is left free to allocate the same way against its own rows.
+///
+/// A copy, not a mutation: the snapshot this is built from is also the audit log's record of the
+/// bill, and that has to keep every field the bill was actually stored with. Only the edit payload
+/// is passed through this. A cancel sends its snapshot whole, because a cancel re-bills nothing --
+/// it reverses what is there, and the lots it names are information the cloud may as well have.
+fn sale_snapshot_for_cloud(snapshot: &serde_json::Value) -> serde_json::Value {
+    let mut copy = snapshot.clone();
+    if let Some(lines) = copy.get_mut("items").and_then(|value| value.as_array_mut()) {
+        for line in lines.iter_mut() {
+            let chose_its_lots = line
+                .get("lot_allocations")
+                .and_then(|value| value.as_array())
+                .map(|rows| !rows.is_empty())
+                .unwrap_or(false);
+            if !chose_its_lots {
+                continue;
+            }
+            if let Some(line) = line.as_object_mut() {
+                line.remove("lot_id");
+                line.remove("inventory_batch_id");
+            }
+        }
+    }
+    copy
 }
 
 fn edit_local_pos_sale_at(path: &Path, edit: serde_json::Value) -> Result<LocalPosSaleResult, String> {
@@ -6794,7 +7188,7 @@ fn edit_local_pos_sale_at(path: &Path, edit: serde_json::Value) -> Result<LocalP
         // checks it when this operation syncs; nothing here trusts it.
         "approval_id": optional_text(&edit, "approval_id"),
         "old_snapshot": old_snapshot,
-        "sale": new_snapshot,
+        "sale": sale_snapshot_for_cloud(&new_snapshot),
     });
     enqueue_sync_operation_with_conn(&tx, &SyncOperation {
         id: operation_id.clone(),
@@ -7015,6 +7409,8 @@ fn initialize_at(path: &Path) -> Result<(), String> {
     apply_migration(&mut conn, "034_offline_purchase_supplier_name", MIGRATION_034)?;
     apply_migration(&mut conn, "035_product_code", MIGRATION_035)?;
     apply_migration(&mut conn, "036_dedupe_cached_sale_copies_again", MIGRATION_036)?;
+    apply_migration(&mut conn, "037_inventory_lot_quality_and_separate_sale", MIGRATION_037)?;
+    apply_migration(&mut conn, "038_sale_line_lot_allocations", MIGRATION_038)?;
     if first_open_in_this_process(path) {
         release_interrupted_syncing_at(&conn)?;
     }
@@ -7940,11 +8336,11 @@ fn cache_reference_snapshot_at(path: &Path, snapshot: &serde_json::Value) -> Res
                     lot_no, size_grade, opening_date, opening_qty, purchased_qty, sold_qty, returned_qty, waste_qty,
                     adjusted_qty, transfer_in_qty, transfer_out_qty, balance_qty, cost_rate, sale_rate, status,
                     remarks, created_at, updated_at, version, sync_status, deleted_at,
-                    company_id, operational_location_id
+                    company_id, operational_location_id, quality_grade, sell_separately
                  ) VALUES (
                     ?1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19,
                     ?20, ?21, COALESCE(?22, strftime('%Y-%m-%dT%H:%M:%fZ', 'now')), COALESCE(?23, strftime('%Y-%m-%dT%H:%M:%fZ', 'now')), ?24, 'synced', ?25,
-                    ?26, ?27
+                    ?26, ?27, ?29, COALESCE(?30, 0)
                  )
                  ON CONFLICT(id) DO UPDATE SET
                     branch_id = excluded.branch_id,
@@ -7973,7 +8369,15 @@ fn cache_reference_snapshot_at(path: &Path, snapshot: &serde_json::Value) -> Res
                     sync_status = CASE WHEN ?28 THEN local_inventory_lots.sync_status ELSE 'synced' END,
                     deleted_at = excluded.deleted_at,
                     company_id = excluded.company_id,
-                    operational_location_id = excluded.operational_location_id",
+                    operational_location_id = excluded.operational_location_id,
+                    -- Migration 037. Unlike `unit` just above, these two are read on this path:
+                    -- there is no key collision to fear, because neither has a product-level
+                    -- namesake the snapshot puts under the same name. Bound against the parameters
+                    -- rather than `excluded` and COALESCEd, so a snapshot from a server that does
+                    -- not publish them yet leaves a grade and a mark this device was told about by
+                    -- the pull feed exactly as they are. Silence is not a clearing.
+                    quality_grade = COALESCE(?29, local_inventory_lots.quality_grade),
+                    sell_separately = COALESCE(?30, local_inventory_lots.sell_separately)",
                 params![
                     lot_id,
                     branch_id,
@@ -8005,6 +8409,11 @@ fn cache_reference_snapshot_at(path: &Path, snapshot: &serde_json::Value) -> Res
                     optional_text(lot, "operational_location_id")
                         .or_else(|| canonical_scope.as_ref().map(|scope| scope.1.clone())),
                     keep_local_quantities,
+                    // Migration 037, in the same three-answer shape the pull feed uses: a grade or
+                    // NULL for "nobody graded this", and Some(0)/Some(1)/None for the "Alag bechna
+                    // hai" mark, where None means this snapshot did not mention it.
+                    optional_text(lot, "quality_grade").map(|grade| grade.to_uppercase()),
+                    payload_sell_separately(lot),
                 ],
             )
             .map_err(to_error)?;
@@ -8709,7 +9118,8 @@ fn load_reference_snapshot_at(
                         l.opening_date, l.opening_qty, l.sold_qty, l.adjusted_qty, l.balance_qty, l.cost_rate, l.sale_rate,
                         l.status, l.remarks, l.created_at, l.updated_at, l.purchase_bill_status,
                         l.branch_id, l.company_id, l.operational_location_id,
-                        p.minimum_stock, COALESCE(NULLIF(TRIM(l.unit), ''), p.unit) AS unit
+                        p.minimum_stock, COALESCE(NULLIF(TRIM(l.unit), ''), p.unit) AS unit,
+                        l.quality_grade, l.sell_separately
                  FROM local_inventory_lots l
                  LEFT JOIN local_products p ON p.id = l.product_id
                  WHERE l.deleted_at IS NULL
@@ -8785,6 +9195,27 @@ fn load_reference_snapshot_at(
                     // genuinely has no unit, and "not known" must stay distinguishable from a real
                     // unit rather than defaulting to one.
                     "unit": row.get::<_, Option<String>>(23)?,
+                    // Migration 037. The owner's grade for this load -- GOOD / FAIR / LIGHT, shown
+                    // on the counter as Achha / Theek / Halka. Option on purpose and with no
+                    // fallback of any kind, unlike `unit` above: nobody graded most lots, and
+                    // "not graded" is a different fact from every grade. A default here would put
+                    // our guess on the screen as the owner's own judgement, which he then prices
+                    // fruit down on. There is nothing sensible to fall back to either -- the
+                    // product has no grade; only the load that arrived can have one.
+                    "quality_grade": row.get::<_, Option<String>>(24)?,
+                    // The "Alag bechna hai" mark, emitted as a real boolean rather than the stored
+                    // 0/1, so the frontend cannot read it with a truthiness test that treats the
+                    // string "0" as held back. NOT NULL on the table (migration 037 says why), so
+                    // this is never null: every lot has a true answer to "is this one kept out of
+                    // the mixed pile", and the answer for a lot nobody marked is no.
+                    //
+                    // A marked lot is NOT filtered out of this list. It is still stock, still on
+                    // the shelf, still has to be counted and valued; what the mark changes is who
+                    // may take from it -- the oldest-first allocation skips it, and only its own
+                    // POS button sells it. Filtering here would hide the crate from the inventory
+                    // screen and make the Stock tile and the lot table disagree, which is the
+                    // summary-vs-detail split CLAUDE.md warns about.
+                    "sell_separately": row.get::<_, i64>(25)? != 0,
                 }))
             })
             .map_err(to_error)?;
@@ -10188,6 +10619,31 @@ fn payload_product_code(payload: &serde_json::Value) -> Option<Option<i64>> {
     payload.get("product_code").map(json_integer)
 }
 
+/// The "Alag bechna hai" mark as a payload states it, or `None` when it does not state it at all.
+///
+/// Three answers, not two, for the reason `payload_pos_section` gives: `Some(1)` the cloud says this
+/// lot is held back from the mixed pile, `Some(0)` the cloud says it is not, and `None` the payload
+/// never mentions the field -- an older server, or a partial row. Only `None` must leave a stored
+/// mark alone; read as 0 it would lift a mark the owner set, and the first loose sale of the day
+/// would take the crate he was keeping at its own rate.
+///
+/// Every shape a boolean arrives in is accepted, because this one crosses Postgres, node-postgres
+/// and JSON: a real boolean, 0/1 (as a number or, from a text-typed column, as "0"/"1"), and the
+/// words Postgres itself prints for a boolean ("t"/"f", "true"/"false", "yes"/"no"). Anything else
+/// is `None` rather than a guess -- an unreadable value is not evidence that the mark is off.
+fn payload_sell_separately(payload: &serde_json::Value) -> Option<i64> {
+    match payload.get("sell_separately")? {
+        serde_json::Value::Bool(flag) => Some(if *flag { 1 } else { 0 }),
+        serde_json::Value::Number(number) => number.as_f64().map(|value| if value != 0.0 { 1 } else { 0 }),
+        serde_json::Value::String(text) => match text.trim().to_ascii_lowercase().as_str() {
+            "1" | "t" | "true" | "y" | "yes" => Some(1),
+            "0" | "f" | "false" | "n" | "no" => Some(0),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 /// A whole number from a payload, in either shape a cloud row arrives in.
 ///
 /// `as_i64` alone is not enough: node-postgres hands some numeric columns over as text ("7"), and
@@ -11544,11 +12000,12 @@ fn apply_change_with_tx(tx: &rusqlite::Transaction, change: &PulledChange) -> Re
                         lot_no, size_grade, opening_date, opening_qty, purchased_qty, sold_qty, returned_qty,
                         waste_qty, adjusted_qty, transfer_in_qty, transfer_out_qty, balance_qty, cost_rate,
                         sale_rate, status, purchase_bill_status, remarks, created_at, updated_at, version,
-                        sync_status, deleted_at, unit
+                        sync_status, deleted_at, unit, quality_grade, sell_separately
                      ) VALUES (
                         ?1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?10, ?11, ?12, ?13, ?14, ?15,
                         ?16, ?17, ?18, ?19, ?20, ?21, ?22, COALESCE(?23, strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
-                        COALESCE(?24, strftime('%Y-%m-%dT%H:%M:%fZ', 'now')), ?25, 'synced', NULL, ?27
+                        COALESCE(?24, strftime('%Y-%m-%dT%H:%M:%fZ', 'now')), ?25, 'synced', NULL, ?27, ?28,
+                        COALESCE(?29, 0)
                      ) ON CONFLICT(id) DO UPDATE SET
                         branch_id = excluded.branch_id,
                         product_id = excluded.product_id,
@@ -11580,6 +12037,17 @@ fn apply_change_with_tx(tx: &rusqlite::Transaction, change: &PulledChange) -> Re
                         -- wire still wins, so a correction made in the cloud lands here; the cloud
                         -- only ever fills this column in, never clears it.
                         unit = COALESCE(excluded.unit, local_inventory_lots.unit),
+                        -- Migration 037, COALESCE for the reason 033 gives just above: a server
+                        -- that does not publish these yet sends no key at all, and silence is not
+                        -- the owner clearing a grade or lifting an 'Alag bechna hai' mark this
+                        -- device was told about in an earlier pull. Bound to the parameters rather
+                        -- than to `excluded`, because `sell_separately` is NOT NULL and its
+                        -- `excluded` value has already had the COALESCE(?29, 0) default applied --
+                        -- reading it back would turn 'not mentioned' into a real 0 and lift the
+                        -- mark. A value on the wire still wins both ways: the cloud can clear a
+                        -- grade only by sending one, and can lift the mark only by sending 0.
+                        quality_grade = COALESCE(?28, local_inventory_lots.quality_grade),
+                        sell_separately = COALESCE(?29, local_inventory_lots.sell_separately),
                         remarks = excluded.remarks,
                         updated_at = excluded.updated_at,
                         version = excluded.version,
@@ -11630,6 +12098,20 @@ fn apply_change_with_tx(tx: &rusqlite::Transaction, change: &PulledChange) -> Re
                         // it. Writing it down is what would make a later unit change rewrite
                         // history -- grapes bought by the kilo reading as boxes.
                         optional_text(&change.payload, "unit"),
+                        // Migration 037. The owner's judgement of the load -- GOOD / FAIR / LIGHT,
+                        // read on the counter as Achha / Theek / Halka -- upper-cased so one
+                        // spelling reaches the screen, and left NULL when the payload says nothing:
+                        // "nobody graded this" is a different fact from any grade and stays
+                        // distinguishable all the way up. Never defaulted to a grade here; a
+                        // written guess is indistinguishable from a judgement afterwards, and the
+                        // owner prices fruit down on it.
+                        optional_text(&change.payload, "quality_grade").map(|grade| grade.to_uppercase()),
+                        // The "Alag bechna hai" mark. `None` when the payload does not mention it,
+                        // which the SQL above turns into 0 on insert and into "keep what is stored"
+                        // on conflict. This is the column the oldest-first allocation tests, so a
+                        // wrong answer here either eats a lot that was being kept back or hides a
+                        // sellable lot from the counter.
+                        payload_sell_separately(&change.payload),
                     ],
                 )
                 .map_err(to_error)?;
@@ -11970,7 +12452,7 @@ mod tests {
     /// three at once with nothing but `left: 18, right: 17` to explain why, and the failures were
     /// mistaken for the environment for long enough to reach a merge check. One named constant is
     /// the whole fix: **bump this when you add a migration**, and the number says what it counts.
-    const EXPECTED_APPLIED_MIGRATIONS: i64 = 35;
+    const EXPECTED_APPLIED_MIGRATIONS: i64 = 37;
 
     #[test]
     fn snapshot_preflight_rejects_malformed_database_without_replacing_it() {
@@ -23149,6 +23631,555 @@ mod tests {
             .execute("UPDATE local_customer_orders SET deleted_at = '2026-11-22T00:00:00.000Z' WHERE id = 'order-pay'", [])
             .unwrap();
         assert!(set_customer_order_payment_at(&path, "order-pay", "UNPAID", None).is_err(), "a deleted order is refused");
+        let _ = fs::remove_file(&path);
+    }
+
+    // ---- Migrations 037/038: the mixed pile ------------------------------------------------
+    //
+    // Fruit is sold loose and the shop tips new stock onto the pile the old lot is still selling
+    // from, deliberately, so the old fruit moves. Nobody at the counter can then say which lot a
+    // kilo came from, so the POS stopped asking and the device takes the oldest lot first. A lot
+    // the owner marks "Alag bechna hai" is kept out of that pile and sold from its own button.
+
+    /// A lot on the pile. Written with SQL rather than through the pull path for the reason
+    /// `seed_scoped_lot` gives: these tests are about a shelf that already looks a certain way.
+    fn seed_pile_lot(
+        conn: &Connection,
+        id: &str,
+        product_id: &str,
+        opening_date: Option<&str>,
+        created_at: &str,
+        balance: f64,
+        sell_separately: bool,
+        quality_grade: Option<&str>,
+    ) {
+        // `local_inventory_lots.product_id` is a foreign key, so the pile needs a product to hang
+        // off. OR IGNORE because several lots of one product is the whole point of these tests.
+        conn.execute(
+            "INSERT OR IGNORE INTO local_products (id, product_name, unit, sale_rate, active)
+             VALUES (?1, 'Test Product', 'KG', 20, 1)",
+            params![product_id],
+        )
+        .expect("seed the pile's product");
+        conn.execute(
+            "INSERT INTO local_inventory_lots (
+                id, cloud_id, branch_id, product_id, product_name, lot_no, opening_date, created_at,
+                opening_qty, balance_qty, cost_rate, sale_rate, status, sell_separately, quality_grade
+             ) VALUES (?1, ?1, '1', ?2, 'Apples', ?1, ?3, ?4, ?5, ?5, 10, 20, 'ACTIVE', ?6, ?7)",
+            params![
+                id,
+                product_id,
+                opening_date,
+                created_at,
+                balance,
+                if sell_separately { 1 } else { 0 },
+                quality_grade,
+            ],
+        )
+        .expect("seed pile lot");
+    }
+
+    fn lot_sold(path: &Path, lot_id: &str) -> f64 {
+        Connection::open(path)
+            .expect("open")
+            .query_row(
+                "SELECT sold_qty FROM local_inventory_lots WHERE id = ?1",
+                [lot_id],
+                |row| row.get(0),
+            )
+            .expect("lot sold")
+    }
+
+    /// Every SALE_OUT this bill wrote, as (lot_id, quantity), in the order the stock came off.
+    fn sale_out_movements(path: &Path, invoice_id: &str) -> Vec<(String, f64)> {
+        let conn = Connection::open(path).expect("open");
+        let mut stmt = conn
+            .prepare(
+                "SELECT lot_id, quantity FROM local_stock_movements
+                 WHERE invoice_id = ?1 AND movement_type = 'SALE_OUT'
+                 ORDER BY id",
+            )
+            .expect("prepare movements");
+        let rows = stmt
+            .query_map([invoice_id], |row| Ok((row.get::<_, String>(0)?, row.get::<_, f64>(1)?)))
+            .expect("query movements")
+            .collect::<Result<Vec<_>, _>>()
+            .expect("collect movements");
+        rows
+    }
+
+    fn stored_item_row(path: &Path, invoice_id: &str) -> (String, Option<String>) {
+        Connection::open(path)
+            .expect("open")
+            .query_row(
+                "SELECT lot_id, lot_allocations FROM local_pos_invoice_items WHERE invoice_id = ?1",
+                [invoice_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .expect("item row")
+    }
+
+    fn outbox_payload(path: &Path, operation_id: &str) -> serde_json::Value {
+        let text: String = Connection::open(path)
+            .expect("open")
+            .query_row(
+                "SELECT payload FROM sync_outbox WHERE operation_id = ?1",
+                [operation_id],
+                |row| row.get(0),
+            )
+            .expect("outbox payload");
+        serde_json::from_str(&text).expect("parse outbox payload")
+    }
+
+    /// A bill for one product with no lot named: the ordinary loose line since 25 Dec 2026.
+    fn loose_sale(invoice: &str, product_id: &str, quantity: f64) -> serde_json::Value {
+        let mut sale = test_sale_payload(invoice, &format!("op-{invoice}"), quantity, quantity * 20.0);
+        sale["offline_invoice_ref"] = serde_json::json!(format!("OFF-{invoice}"));
+        sale["items"][0]["item_global_id"] = serde_json::json!(format!("line-{invoice}"));
+        sale["items"][0]["stock_movement_id"] = serde_json::json!(format!("stock-{invoice}"));
+        sale["items"][0]["product_id"] = serde_json::json!(product_id);
+        sale["items"][0]["rate"] = serde_json::json!(20.0);
+        sale["payments"][0]["posting_id"] = serde_json::json!(format!("posting-{invoice}"));
+        sale["items"][0]
+            .as_object_mut()
+            .expect("line object")
+            .remove("lot_id");
+        sale
+    }
+
+    #[test]
+    fn a_line_that_names_its_lot_still_sells_from_that_lot_alone() {
+        let path = sync_fix_path("named-lot-unchanged");
+        initialize_at(&path).expect("initialize");
+        {
+            let conn = Connection::open(&path).expect("open");
+            seed_pile_lot(&conn, "lot-old", "product-test", Some("2026-12-01"), "2026-12-01T06:00:00.000Z", 5.0, false, None);
+            seed_pile_lot(&conn, "lot-new", "product-test", Some("2026-12-20"), "2026-12-20T06:00:00.000Z", 5.0, false, None);
+        }
+        let mut sale = sale_on_lot("inv-named", "lot-new", "product-test", 2.0, "2026-12-25");
+        sale["items"][0]["rate"] = serde_json::json!(20.0);
+        complete_local_pos_sale_at(&path, sale).expect("a named lot bills as it always did");
+
+        assert_eq!(lot_balance(&path, "lot-new"), 3.0, "the named lot is the one that moved");
+        assert_eq!(lot_balance(&path, "lot-old"), 5.0, "an older lot is not touched when a lot was named");
+        assert_eq!(sale_out_movements(&path, "inv-named"), vec![("lot-new".to_string(), 2.0)]);
+        let (stored_lot, allocations) = stored_item_row(&path, "inv-named");
+        assert_eq!(stored_lot, "lot-new");
+        assert!(allocations.is_none(), "a named lot records no allocation split: null is what says 'the cashier chose'");
+        let payload = outbox_payload(&path, "op-inv-named");
+        assert_eq!(payload["items"][0]["lot_id"], serde_json::json!("lot-new"), "the cloud is told which lot was chosen");
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn a_named_lot_that_is_short_is_still_refused_in_the_old_words() {
+        let path = sync_fix_path("named-lot-refusal");
+        initialize_at(&path).expect("initialize");
+        {
+            let conn = Connection::open(&path).expect("open");
+            seed_pile_lot(&conn, "lot-thin", "product-test", Some("2026-12-01"), "2026-12-01T06:00:00.000Z", 1.0, false, None);
+            // Plenty on the pile beside it. A named lot must NOT quietly spill into these.
+            seed_pile_lot(&conn, "lot-fat", "product-test", Some("2026-12-02"), "2026-12-02T06:00:00.000Z", 50.0, false, None);
+        }
+        let mut sale = sale_on_lot("inv-short", "lot-thin", "product-test", 4.0, "2026-12-25");
+        sale["items"][0]["available_qty"] = serde_json::json!(0.0);
+        let error = complete_local_pos_sale_at(&path, sale).expect_err("a short named lot is refused");
+        assert_eq!(error, "Selected lot does not have enough local stock for Test Product");
+        assert_eq!(lot_balance(&path, "lot-thin"), 1.0);
+        assert_eq!(lot_balance(&path, "lot-fat"), 50.0, "a refused named line never spills onto the pile");
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn a_loose_line_takes_the_oldest_lot_first_and_spills_into_the_next() {
+        let path = sync_fix_path("oldest-first");
+        initialize_at(&path).expect("initialize");
+        {
+            let conn = Connection::open(&path).expect("open");
+            // Seeded newest-first so that a pass that merely kept insertion order would fail.
+            seed_pile_lot(&conn, "lot-newest", "product-test", Some("2026-12-24"), "2026-12-24T06:00:00.000Z", 10.0, false, Some("GOOD"));
+            seed_pile_lot(&conn, "lot-middle", "product-test", Some("2026-12-10"), "2026-12-10T06:00:00.000Z", 1.5, false, Some("FAIR"));
+            seed_pile_lot(&conn, "lot-oldest", "product-test", Some("2026-12-01"), "2026-12-01T06:00:00.000Z", 2.25, false, Some("LIGHT"));
+        }
+        // 4.3 kg across three lots: 2.25 + 1.5 + 0.55. The thirds are the point -- a split done in
+        // floats leaves a crumb behind in a lot it meant to empty.
+        complete_local_pos_sale_at(&path, loose_sale("inv-spill", "product-test", 4.3))
+            .expect("a loose line allocates itself");
+
+        assert_eq!(lot_balance(&path, "lot-oldest"), 0.0, "the oldest lot is emptied exactly, not to 0.0000001");
+        assert_eq!(lot_balance(&path, "lot-middle"), 0.0);
+        assert_eq!(lot_balance(&path, "lot-newest"), 9.45);
+        assert_eq!(lot_sold(&path, "lot-oldest"), 2.25);
+        assert_eq!(lot_sold(&path, "lot-newest"), 0.55);
+
+        let mut movements = sale_out_movements(&path, "inv-spill");
+        movements.sort_by(|a, b| a.0.cmp(&b.0));
+        assert_eq!(
+            movements,
+            vec![
+                ("lot-middle".to_string(), 1.5),
+                ("lot-newest".to_string(), 0.55),
+                ("lot-oldest".to_string(), 2.25),
+            ],
+            "one movement per lot: the stock trail has to say where each kilo came from"
+        );
+
+        let (stored_lot, allocations) = stored_item_row(&path, "inv-spill");
+        assert_eq!(stored_lot, "lot-oldest", "the line's own row names the first allocation's lot, as the cloud does");
+        let allocations: serde_json::Value =
+            serde_json::from_str(&allocations.expect("a loose line records its split")).expect("parse");
+        assert_eq!(
+            allocations,
+            serde_json::json!([
+                { "lot_id": "lot-oldest", "quantity": 2.25 },
+                { "lot_id": "lot-middle", "quantity": 1.5 },
+                { "lot_id": "lot-newest", "quantity": 0.55 },
+            ])
+        );
+
+        let item_count: i64 = Connection::open(&path)
+            .expect("open")
+            .query_row(
+                "SELECT COUNT(*) FROM local_pos_invoice_items WHERE invoice_id = 'inv-spill'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("item count");
+        assert_eq!(item_count, 1, "one bill line stays one bill line however many lots it came off");
+
+        let payload = outbox_payload(&path, "op-inv-spill");
+        assert!(
+            payload["items"][0].get("lot_id").is_none(),
+            "a loose line reaches the cloud with no lot id, or the cloud pins the whole 4.3 kg to one lot"
+        );
+        assert!(payload["items"][0].get("inventory_batch_id").is_none());
+        assert_eq!(payload["items"][0]["lot_allocations"], allocations, "the cloud is told what this device did");
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn a_loose_line_the_pile_cannot_cover_is_refused_whole_and_says_what_is_free() {
+        let path = sync_fix_path("loose-short");
+        initialize_at(&path).expect("initialize");
+        {
+            let conn = Connection::open(&path).expect("open");
+            seed_pile_lot(&conn, "lot-a", "product-test", Some("2026-12-01"), "2026-12-01T06:00:00.000Z", 1.25, false, None);
+            seed_pile_lot(&conn, "lot-b", "product-test", Some("2026-12-02"), "2026-12-02T06:00:00.000Z", 0.5, false, None);
+        }
+        let error = complete_local_pos_sale_at(&path, loose_sale("inv-nope", "product-test", 4.0))
+            .expect_err("the pile cannot cover 4 kg");
+        assert_eq!(
+            error,
+            "Not enough stock of Test Product on this counter: 1.750 free, 4.000 needed"
+        );
+        assert_eq!(lot_balance(&path, "lot-a"), 1.25, "nothing is deducted, not even the part that could have been");
+        assert_eq!(lot_balance(&path, "lot-b"), 0.5);
+        let invoices: i64 = Connection::open(&path)
+            .expect("open")
+            .query_row("SELECT COUNT(*) FROM local_pos_invoices", [], |row| row.get(0))
+            .expect("invoice count");
+        assert_eq!(invoices, 0, "a refused bill leaves no half-written invoice behind");
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn an_undated_lot_is_sold_after_every_dated_one() {
+        let path = sync_fix_path("undated-last");
+        initialize_at(&path).expect("initialize");
+        {
+            let conn = Connection::open(&path).expect("open");
+            // SQLite sorts NULL first. Without the CASE this lot would be read as the oldest fruit
+            // in the shop and sold before stock that is genuinely older.
+            seed_pile_lot(&conn, "lot-undated", "product-test", None, "2026-11-01T06:00:00.000Z", 2.0, false, None);
+            seed_pile_lot(&conn, "lot-blank", "product-test", Some("   "), "2026-11-02T06:00:00.000Z", 2.0, false, None);
+            seed_pile_lot(&conn, "lot-dated", "product-test", Some("2026-12-24"), "2026-12-24T06:00:00.000Z", 2.0, false, None);
+        }
+        complete_local_pos_sale_at(&path, loose_sale("inv-undated", "product-test", 3.0))
+            .expect("sell across the dated lot and then an undated one");
+        assert_eq!(lot_balance(&path, "lot-dated"), 0.0, "the only dated lot goes first, new though it is");
+        assert_eq!(lot_balance(&path, "lot-undated"), 1.0, "then the undated ones, in a stable order of their own");
+        assert_eq!(lot_balance(&path, "lot-blank"), 2.0);
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn a_lot_marked_alag_bechna_hai_is_never_taken_by_a_loose_line() {
+        let path = sync_fix_path("sell-separately");
+        initialize_at(&path).expect("initialize");
+        {
+            let conn = Connection::open(&path).expect("open");
+            // The oldest lot on the shelf by a fortnight, and the owner is keeping it back.
+            seed_pile_lot(&conn, "lot-alphonso", "product-test", Some("2026-12-01"), "2026-12-01T06:00:00.000Z", 20.0, true, Some("GOOD"));
+            seed_pile_lot(&conn, "lot-pile", "product-test", Some("2026-12-20"), "2026-12-20T06:00:00.000Z", 3.0, false, None);
+        }
+        complete_local_pos_sale_at(&path, loose_sale("inv-mixed", "product-test", 1.0))
+            .expect("the loose line sells off the pile");
+        assert_eq!(lot_balance(&path, "lot-alphonso"), 20.0, "the marked crate is not the counter's to sell");
+        assert_eq!(lot_balance(&path, "lot-pile"), 2.0);
+
+        // And when the marked crate is the ONLY stock, the line is refused rather than taking it --
+        // and the free figure does not count it either, or the cashier goes looking for fruit that
+        // is on the shelf but not theirs to sell.
+        let error = complete_local_pos_sale_at(&path, loose_sale("inv-mixed-2", "product-test", 5.0))
+            .expect_err("2 kg of pile cannot cover 5 kg");
+        assert_eq!(
+            error,
+            "Not enough stock of Test Product on this counter: 2.000 free, 5.000 needed"
+        );
+        assert_eq!(lot_balance(&path, "lot-alphonso"), 20.0);
+
+        // Its own POS button names the lot, and that line sells it.
+        let mut separate = sale_on_lot("inv-alphonso", "lot-alphonso", "product-test", 4.0, "2026-12-25");
+        separate["items"][0]["rate"] = serde_json::json!(80.0);
+        complete_local_pos_sale_at(&path, separate).expect("the lot's own button sells the lot");
+        assert_eq!(lot_balance(&path, "lot-alphonso"), 16.0, "marked means 'not off the pile', not 'not for sale'");
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn cancelling_a_multi_lot_line_gives_each_lot_its_own_share_back() {
+        let path = sync_fix_path("multi-lot-cancel");
+        initialize_at(&path).expect("initialize");
+        {
+            let conn = Connection::open(&path).expect("open");
+            seed_pile_lot(&conn, "lot-first", "product-test", Some("2026-12-01"), "2026-12-01T06:00:00.000Z", 2.0, false, None);
+            seed_pile_lot(&conn, "lot-second", "product-test", Some("2026-12-20"), "2026-12-20T06:00:00.000Z", 6.0, false, None);
+        }
+        complete_local_pos_sale_at(&path, loose_sale("inv-cancel-split", "product-test", 3.5))
+            .expect("bill across two lots");
+        assert_eq!(lot_balance(&path, "lot-first"), 0.0);
+        assert_eq!(lot_balance(&path, "lot-second"), 4.5);
+
+        cancel_local_pos_sale_at(
+            &path,
+            serde_json::json!({
+                "invoice_global_id": "inv-cancel-split",
+                "reason": "customer changed their mind",
+                "operation_id": "op-cancel-split",
+                "user_id": "1",
+            }),
+        )
+        .expect("cancel the bill");
+
+        // Each lot gets back exactly what it gave. A single reversal against the first lot would
+        // put 3.5 kg into a lot that only ever held 2.
+        assert_eq!(lot_balance(&path, "lot-first"), 2.0);
+        assert_eq!(lot_balance(&path, "lot-second"), 6.0);
+        assert_eq!(lot_sold(&path, "lot-first"), 0.0);
+        assert_eq!(lot_sold(&path, "lot-second"), 0.0);
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn editing_a_multi_lot_line_allocates_again_instead_of_draining_one_lot() {
+        let path = sync_fix_path("multi-lot-edit");
+        initialize_at(&path).expect("initialize");
+        {
+            let conn = Connection::open(&path).expect("open");
+            seed_pile_lot(&conn, "lot-e1", "product-test", Some("2026-12-01"), "2026-12-01T06:00:00.000Z", 2.0, false, None);
+            seed_pile_lot(&conn, "lot-e2", "product-test", Some("2026-12-20"), "2026-12-20T06:00:00.000Z", 6.0, false, None);
+        }
+        complete_local_pos_sale_at(&path, loose_sale("inv-edit-split", "product-test", 3.5))
+            .expect("bill across two lots");
+
+        // The screen re-sends the bill as it was read back, which is to say with the one `lot_id`
+        // the item row could hold (`lot-e1`) and the split beside it. Taking 5 kg off `lot-e1`
+        // alone would refuse this edit outright -- that lot only ever held 2.
+        let stored = {
+            let conn = Connection::open(&path).expect("open");
+            load_invoice_snapshot(&conn, "inv-edit-split").expect("read the bill back")
+        };
+        let mut line = stored["items"][0].clone();
+        assert_eq!(line["lot_id"], serde_json::json!("lot-e1"));
+        assert_eq!(
+            line["lot_allocations"],
+            serde_json::json!([
+                { "lot_id": "lot-e1", "quantity": 2.0 },
+                { "lot_id": "lot-e2", "quantity": 1.5 },
+            ])
+        );
+        line["quantity"] = serde_json::json!(5.0);
+        line["amount"] = serde_json::json!(100.0);
+        line["stock_movement_id"] = serde_json::json!("stock-inv-edit-split-v2");
+
+        edit_local_pos_sale_at(
+            &path,
+            serde_json::json!({
+                "invoice_global_id": "inv-edit-split",
+                "reason": "weighed again",
+                "operation_id": "op-edit-split",
+                "branch_id": "1",
+                "device_id": "device-test",
+                "user_id": "1",
+                "bill_datetime": "2026-12-25T11:00",
+                "payment_mode": "CASH",
+                "gross_total": 100.0,
+                "net_total": 100.0,
+                "items": [line],
+                "payments": [{ "posting_id": "posting-edit-split", "mode": "CASH", "amount": 100.0 }],
+            }),
+        )
+        .expect("an edited mixed-pile line allocates itself again");
+
+        assert_eq!(lot_balance(&path, "lot-e1"), 0.0, "oldest first again, from the shelf as it was before the bill");
+        assert_eq!(lot_balance(&path, "lot-e2"), 3.0);
+        let (stored_lot, allocations) = stored_item_row(&path, "inv-edit-split");
+        assert_eq!(stored_lot, "lot-e1");
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&allocations.expect("the edited line records its split")).unwrap(),
+            serde_json::json!([
+                { "lot_id": "lot-e1", "quantity": 2.0 },
+                { "lot_id": "lot-e2", "quantity": 3.0 },
+            ])
+        );
+
+        // And the next cancel still gives each lot its own share -- which only holds because the
+        // edit wrote a movement per lot too.
+        cancel_local_pos_sale_at(
+            &path,
+            serde_json::json!({
+                "invoice_global_id": "inv-edit-split",
+                "reason": "returned",
+                "operation_id": "op-cancel-after-edit",
+                "user_id": "1",
+            }),
+        )
+        .expect("cancel the edited bill");
+        assert_eq!(lot_balance(&path, "lot-e1"), 2.0);
+        assert_eq!(lot_balance(&path, "lot-e2"), 6.0);
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn the_snapshot_emits_a_lots_grade_and_its_alag_bechna_hai_mark() {
+        let path = activation_temp_path("lot-grade-and-mark");
+        let _ = fs::remove_file(&path);
+        let device = "FZDEV-GRADE-1";
+        seed_device_assignment(&path, device, "1", "3", "loc-a");
+        {
+            let conn = Connection::open(&path).expect("open");
+            seed_scoped_product(&conn, "product-grade", "Mango");
+            seed_scoped_lot(&conn, "lot-graded", "product-grade", "3", "1", "loc-a", 4.0, "ACTIVE", false);
+            seed_scoped_lot(&conn, "lot-ungraded", "product-grade", "3", "1", "loc-a", 4.0, "ACTIVE", false);
+            conn.execute(
+                "UPDATE local_inventory_lots SET quality_grade = 'FAIR', sell_separately = 1 WHERE id = 'lot-graded'",
+                [],
+            )
+            .expect("grade and mark one lot");
+        }
+        let snapshot = load_reference_snapshot_at(&path, None, Some(device)).expect("snapshot");
+        let lots = snapshot["inventory_lots"].as_array().expect("lots");
+        let by_id = |id: &str| lots.iter().find(|lot| lot["id"] == id).expect("lot").clone();
+
+        assert_eq!(by_id("lot-graded")["quality_grade"], serde_json::json!("FAIR"));
+        assert_eq!(
+            by_id("lot-graded")["sell_separately"],
+            serde_json::json!(true),
+            "emitted as a real boolean, not the stored 0/1"
+        );
+        assert!(
+            by_id("lot-ungraded")["quality_grade"].is_null(),
+            "nobody graded this lot, and that is not a grade -- never defaulted to one"
+        );
+        assert_eq!(by_id("lot-ungraded")["sell_separately"], serde_json::json!(false));
+        assert_eq!(lots.len(), 2, "a marked lot is still stock and still listed; the mark changes who may take from it");
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn a_pulled_lot_carries_its_grade_and_mark_and_silence_does_not_clear_them() {
+        let path = sync_fix_path("pulled-grade");
+        initialize_at(&path).expect("initialize");
+        {
+            let conn = Connection::open(&path).expect("open");
+            seed_scoped_product(&conn, "product-test", "Test Product");
+        }
+        let mut lot = pulled_lot("inventory-lot-graded", Some(51), "product-test", 10.0, 10.0);
+        lot.payload["quality_grade"] = serde_json::json!("good");
+        lot.payload["sell_separately"] = serde_json::json!(true);
+        {
+            let mut conn = Connection::open(&path).expect("open");
+            let tx = conn.transaction().expect("tx");
+            apply_change_with_tx(&tx, &lot).expect("apply the graded lot");
+            tx.commit().expect("commit");
+        }
+        let grade = || -> Option<String> {
+            Connection::open(&path)
+                .expect("open")
+                .query_row(
+                    "SELECT quality_grade FROM local_inventory_lots WHERE id = 'inventory-lot-graded'",
+                    [],
+                    |row| row.get(0),
+                )
+                .expect("read grade")
+        };
+        let mark = || -> i64 {
+            Connection::open(&path)
+                .expect("open")
+                .query_row(
+                    "SELECT sell_separately FROM local_inventory_lots WHERE id = 'inventory-lot-graded'",
+                    [],
+                    |row| row.get(0),
+                )
+                .expect("read mark")
+        };
+        assert_eq!(grade().as_deref(), Some("GOOD"), "one spelling reaches the screen");
+        assert_eq!(mark(), 1);
+
+        // A later pull from a server that does not publish these fields says nothing about them.
+        // Silence is not the owner clearing a grade or lifting a mark.
+        let mut silent = pulled_lot("inventory-lot-graded", Some(51), "product-test", 10.0, 8.0);
+        silent.version = Some(2);
+        {
+            let mut conn = Connection::open(&path).expect("open");
+            let tx = conn.transaction().expect("tx");
+            apply_change_with_tx(&tx, &silent).expect("apply the silent lot");
+            tx.commit().expect("commit");
+        }
+        assert_eq!(grade().as_deref(), Some("GOOD"));
+        assert_eq!(mark(), 1);
+        assert_eq!(lot_balance(&path, "inventory-lot-graded"), 8.0, "the quantities still land");
+
+        // Lifting the mark is possible, but only by saying so.
+        let mut lifted = pulled_lot("inventory-lot-graded", Some(51), "product-test", 10.0, 8.0);
+        lifted.version = Some(3);
+        lifted.payload["sell_separately"] = serde_json::json!(false);
+        {
+            let mut conn = Connection::open(&path).expect("open");
+            let tx = conn.transaction().expect("tx");
+            apply_change_with_tx(&tx, &lifted).expect("apply the lifted mark");
+            tx.commit().expect("commit");
+        }
+        assert_eq!(mark(), 0);
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn a_loose_line_never_takes_a_cancelled_or_emptied_or_deleted_lot() {
+        let path = sync_fix_path("loose-candidates");
+        initialize_at(&path).expect("initialize");
+        {
+            let conn = Connection::open(&path).expect("open");
+            seed_pile_lot(&conn, "lot-cancelled", "product-test", Some("2026-12-01"), "2026-12-01T06:00:00.000Z", 9.0, false, None);
+            seed_pile_lot(&conn, "lot-exhausted", "product-test", Some("2026-12-02"), "2026-12-02T06:00:00.000Z", 9.0, false, None);
+            seed_pile_lot(&conn, "lot-deleted", "product-test", Some("2026-12-03"), "2026-12-03T06:00:00.000Z", 9.0, false, None);
+            seed_pile_lot(&conn, "lot-empty", "product-test", Some("2026-12-04"), "2026-12-04T06:00:00.000Z", 0.0, false, None);
+            seed_pile_lot(&conn, "lot-other-product", "product-other", Some("2026-12-05"), "2026-12-05T06:00:00.000Z", 9.0, false, None);
+            seed_pile_lot(&conn, "lot-good", "product-test", Some("2026-12-06"), "2026-12-06T06:00:00.000Z", 9.0, false, None);
+            conn.execute("UPDATE local_inventory_lots SET status = 'CANCELLED' WHERE id = 'lot-cancelled'", []).unwrap();
+            conn.execute("UPDATE local_inventory_lots SET status = 'EXHAUSTED' WHERE id = 'lot-exhausted'", []).unwrap();
+            conn.execute(
+                "UPDATE local_inventory_lots SET deleted_at = '2026-12-10T00:00:00.000Z' WHERE id = 'lot-deleted'",
+                [],
+            )
+            .unwrap();
+        }
+        complete_local_pos_sale_at(&path, loose_sale("inv-candidates", "product-test", 1.0))
+            .expect("sell from the one lot that is actually sellable");
+        assert_eq!(sale_out_movements(&path, "inv-candidates"), vec![("lot-good".to_string(), 1.0)]);
+        for untouched in ["lot-cancelled", "lot-exhausted", "lot-deleted", "lot-other-product"] {
+            assert_eq!(lot_balance(&path, untouched), 9.0, "{untouched} must not be sold from");
+        }
         let _ = fs::remove_file(&path);
     }
 }

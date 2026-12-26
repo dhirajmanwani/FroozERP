@@ -226,6 +226,17 @@ const migrationFiles = [
   "backend/migrations/cloud/046_period_lock_and_corrections.sql",
   "backend/migrations/cloud/047_fixed_assets.sql",
   "backend/migrations/cloud/048_gst.sql",
+  // 049 lets a lot that a sale has all but emptied close itself: the two columns that say which
+  // bill wrote a weighing-difference waste entry and which lot it closed, so a bill edit, cancel
+  // or return can undo it exactly.
+  "backend/migrations/cloud/049_lot_auto_close.sql",
+  // 051 is a lot's quality grade: one nullable column, GOOD/FAIR/LIGHT or nothing at all. No
+  // default, because a lot nobody graded must keep saying so rather than claiming to be average.
+  "backend/migrations/cloud/051_lot_quality_grade.sql",
+  // 052 is "alag bechna hai": one boolean marking a lot that is kept out of the mixed pile and sold
+  // at its own rate. NOT NULL DEFAULT FALSE, because every crate already in the cloud has been sold
+  // as part of the pile -- the default records what is true rather than guessing.
+  "backend/migrations/cloud/052_lot_sell_separately.sql",
 ];
 
 module.exports = { migrationFiles, deliberatelyNotRun };
