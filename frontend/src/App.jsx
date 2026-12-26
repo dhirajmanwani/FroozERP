@@ -343,7 +343,7 @@ import {
   preserveVerifiedLocalValue,
 } from "./local/cloudAvailability";
 import { PURCHASE_FINDER_STATUSES, findPurchaseBills, mergePurchaseRows, purchaseFinderNote, purchaseFinderStatus, wantsPurchaseSearch } from "./local/purchaseFinder";
-import { computeBoxPurchase, describeBoxPurchase, describeBoxRounding } from "./local/boxPurchase";
+import { PACK_KIND, computePackPurchase, describeBoxRounding, describePackPurchase, packWord } from "./local/boxPurchase";
 import { PURCHASE_ENTRY_KINDS, PURCHASE_PAYMENT_CHOICES, purchaseEntryDestination, unsentLocalPurchases, unsentPurchaseKind } from "./local/purchaseEntryChoices";
 import { PURCHASE_FORM_AFTER_SAVE, completionLinesPayload, completionLinesProblem, groupPurchaseBills, keptLines, lineRemoved, pendingCompletionLines, pendingItemRate, purchaseHistoryAmounts, purchaseFormAfterSave, purchaseEditRefusal, purchaseItemCounts, purchaseRowNet, supplierDayBillToJoin, toggleLineRemoved } from "./local/purchaseRows";
 import {
@@ -3199,13 +3199,18 @@ function App() {
   const [purchaseProductId, setPurchaseProductId] = useState("");
   const [purchaseQuantity, setPurchaseQuantity] = useState("");
   const [purchaseRateInput, setPurchaseRateInput] = useState("");
-  // Buying by the box or carton (local/boxPurchase.js). The mandi quotes a box -- "1 box elaichi
-  // kela 1150" -- and the books need a rate per kilo, so these three boxes work out the ordinary
-  // quantity and rate and write them into the two boxes above. Weight is optional.
-  const [purchaseByBox, setPurchaseByBox] = useState(false);
-  const [purchaseBoxCount, setPurchaseBoxCount] = useState("");
-  const [purchaseBoxWeight, setPurchaseBoxWeight] = useState("");
-  const [purchaseBoxPrice, setPurchaseBoxPrice] = useState("");
+  /*
+   * How the fruit was bought: loose, by the box, or by the carton (local/boxPurchase.js).
+   *
+   * The mandi quotes the pack -- "1 box elaichi kela 1150", "dragon 20 piece ek box", "kiwi 12 box
+   * ek cartoon" -- and the books need the kilo or the piece. These boxes work the line out and
+   * write it into the ordinary Quantity and Rate boxes, so nothing downstream knows about packs.
+   */
+  const [purchasePackKind, setPurchasePackKind] = useState(PACK_KIND.LOOSE);
+  const [purchasePackCount, setPurchasePackCount] = useState("");
+  const [purchasePackBoxes, setPurchasePackBoxes] = useState("");
+  const [purchasePackUnits, setPurchasePackUnits] = useState("");
+  const [purchasePackPrice, setPurchasePackPrice] = useState("");
   const [purchaseFreightCharges, setPurchaseFreightCharges] = useState("");
   const [purchaseLabourCharges, setPurchaseLabourCharges] = useState("");
   const [purchaseOtherCharges, setPurchaseOtherCharges] = useState("");
@@ -9961,40 +9966,55 @@ function App() {
     setPurchaseLotQuality("");
     setPurchaseLotSeparate(false);
     setEditingPurchaseItemLineId(null);
-    setPurchaseBoxCount("");
-    setPurchaseBoxWeight("");
-    setPurchaseBoxPrice("");
+    // The pack sizes stay: the next fruit off the same lorry usually comes the same way. Only how
+    // many and what it cost are cleared.
+    setPurchasePackCount("");
+    setPurchasePackPrice("");
   };
 
   // The rate box the bill status is using: a completed bill has the real rate, an arrival has the
   // expected one. The box panel fills whichever of the two is on screen.
   const purchaseRateIsExpected = purchaseBillStatus === "BILL_PENDING";
   const typedPurchaseRateValue = purchaseRateIsExpected ? expectedPurchaseRate : purchaseRateInput;
-  const boxPurchase = computeBoxPurchase({
-    boxes: purchaseBoxCount,
-    weightPerBox: purchaseBoxWeight,
-    pricePerBox: purchaseBoxPrice,
+  const packPurchase = computePackPurchase({
+    packKind: purchasePackKind,
+    count: purchasePackCount,
+    boxesPerCarton: purchasePackBoxes,
+    unitsPerBox: purchasePackUnits,
+    pricePerPack: purchasePackPrice,
     ratePerUnit: typedPurchaseRateValue,
   });
-  const boxPurchaseWords = describeBoxPurchase(boxPurchase, {
+  const packPurchaseWords = describePackPurchase(packPurchase, {
     unitName: purchaseUnitName === MISSING_VALUE ? "" : purchaseUnitName,
     money: (value) => currency.format(value),
     quantityText: (value) => formatQuantityWithUnit(value, selectedPurchaseProduct?.unit),
   });
-  const boxPurchaseRoundingWords = describeBoxRounding(boxPurchase, { money: (value) => currency.format(value) });
-  // Written into the ordinary Quantity and Rate boxes the moment a box figure changes, so every
-  // other part of the form (the bill summary, the payload, the checks) reads one line, not a box.
-  const applyBoxPurchase = (changes) => {
-    const next = computeBoxPurchase({
-      boxes: changes.boxes ?? purchaseBoxCount,
-      weightPerBox: changes.weightPerBox ?? purchaseBoxWeight,
-      pricePerBox: changes.pricePerBox ?? purchaseBoxPrice,
+  const packPurchaseRoundingWords = describeBoxRounding(packPurchase, { money: (value) => currency.format(value) });
+  // Written into the ordinary Quantity and Rate boxes the moment a pack figure changes, so every
+  // other part of the form (the bill summary, the payload, the checks) reads one line, not a pack.
+  const applyPackPurchase = (changes) => {
+    const next = computePackPurchase({
+      packKind: changes.packKind ?? purchasePackKind,
+      count: changes.count ?? purchasePackCount,
+      boxesPerCarton: changes.boxesPerCarton ?? purchasePackBoxes,
+      unitsPerBox: changes.unitsPerBox ?? purchasePackUnits,
+      pricePerPack: changes.pricePerPack ?? purchasePackPrice,
       ratePerUnit: changes.ratePerUnit ?? typedPurchaseRateValue,
     });
     if (!next.ready) return;
     setPurchaseQuantity(next.quantityInput);
     if (purchaseRateIsExpected) setExpectedPurchaseRate(next.rateInput);
     else setPurchaseRateInput(next.rateInput);
+  };
+  // Loose is the plain form; a pack is chosen, and choosing one clears what the last fruit cost.
+  const choosePurchasePack = (kind) => {
+    setPurchasePackKind(kind);
+    setPurchasePackCount("");
+    setPurchasePackPrice("");
+    if (kind === PACK_KIND.LOOSE) {
+      setPurchasePackBoxes("");
+      setPurchasePackUnits("");
+    }
   };
 
   const addPurchaseCartItem = async () => {
@@ -10117,11 +10137,10 @@ function App() {
     setPurchaseLotQuality(lotQualityOf(item));
     setPurchaseLotSeparate(isSeparateLot(item));
     setPurchaseItemRemarks(item.remarks || "");
-    // The saved line carries a quantity and a rate, not boxes; stale box figures would overwrite
-    // them on the next keystroke.
-    setPurchaseBoxCount("");
-    setPurchaseBoxWeight("");
-    setPurchaseBoxPrice("");
+    // The saved line carries a quantity and a rate, not packs; a stale pack count would overwrite
+    // them on the next keystroke. The pack sizes themselves are kept.
+    setPurchasePackCount("");
+    setPurchasePackPrice("");
   };
 
   const removePurchaseCartItem = (lineId) => {
@@ -13099,43 +13118,62 @@ function App() {
                     })}
                   </DataTable>
                 )}
-                {/* A box or carton bought whole: the mandi quotes "1 box elaichi kela 1150" and the
-                    books need a rate per kilo. Weight of one box x rate = one box's amount, and that
-                    amount x how many boxes = the line. Weight is optional -- without it the box is
-                    the unit itself. Worked out in local/boxPurchase.js and written into the
-                    ordinary Quantity and Rate boxes below, so the rest of the bill knows nothing
-                    about boxes. */}
+                {/*
+                  * How this fruit was bought. The mandi quotes the pack, never the kilo: "1 box
+                  * elaichi kela 1150", "dragon 20 piece ek box", "kiwi 12 box ek cartoon". One
+                  * choice, then only the boxes that choice needs -- loose shows none at all.
+                  *
+                  * Everything is worked out in local/boxPurchase.js and written into the ordinary
+                  * Quantity and Rate boxes below, so stock, lots, cost and every report see a
+                  * plain line and know nothing about packs.
+                  */}
                 {!completionLines && (
-                  <div className="box-purchase-row">
-                    <label className="check-field report-check-field">
-                      <input
-                        checked={purchaseByBox}
-                        id="purchase-by-box"
-                        onChange={(event) => {
-                          setPurchaseByBox(event.target.checked);
-                          if (!event.target.checked) {
-                            setPurchaseBoxCount("");
-                            setPurchaseBoxWeight("");
-                            setPurchaseBoxPrice("");
-                          }
-                        }}
-                        type="checkbox"
-                      />
-                      <span>Bought by the box or carton</span>
-                    </label>
-                    {purchaseByBox && (
+                  <div className="pack-purchase">
+                    <div className="pack-purchase-head">
+                      <span className="eyebrow">How it was bought</span>
+                      <div className="pack-choice" role="group" aria-label="How it was bought">
+                        {[
+                          [PACK_KIND.LOOSE, "Loose", purchaseUnitName === MISSING_VALUE ? "By quantity" : `By ${purchaseUnitName.toLowerCase()}`],
+                          [PACK_KIND.BOX, "By box", "A whole box at one price"],
+                          [PACK_KIND.CARTON, "By carton", "Boxes inside a carton"],
+                        ].map(([kind, label, hint]) => (
+                          <button
+                            aria-pressed={purchasePackKind === kind}
+                            className={purchasePackKind === kind ? "pack-choice-button is-current" : "pack-choice-button"}
+                            key={kind}
+                            onClick={() => choosePurchasePack(kind)}
+                            title={hint}
+                            type="button"
+                          >
+                            {label}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                    {purchasePackKind !== PACK_KIND.LOOSE && (
                       <>
-                        <div className="form-grid box-purchase-grid">
-                          <Field label={<RequiredLabel>How many boxes</RequiredLabel>}><input id="purchase-box-count" type="number" min="0" step="1" value={purchaseBoxCount} onChange={(event) => { setPurchaseBoxCount(event.target.value); applyBoxPurchase({ boxes: event.target.value }); }} /></Field>
-                          <Field label={purchaseUnitLabel("Weight of one box")}><input id="purchase-box-weight" type="number" min="0" step="0.001" value={purchaseBoxWeight} onChange={(event) => { setPurchaseBoxWeight(event.target.value); applyBoxPurchase({ weightPerBox: event.target.value }); }} placeholder="Leave empty if the box has no weight" /></Field>
-                          <Field label={<RequiredLabel>Price of one box (₹)</RequiredLabel>}><input id="purchase-box-price" type="number" min="0" step="0.01" value={purchaseBoxPrice} onChange={(event) => { setPurchaseBoxPrice(event.target.value); applyBoxPurchase({ pricePerBox: event.target.value }); }} /></Field>
+                        <div className="form-grid pack-purchase-grid">
+                          <Field label={<RequiredLabel>{`How many ${packWord(purchasePackKind, 2)}`}</RequiredLabel>}>
+                            <input id="purchase-pack-count" type="number" min="0" step="1" value={purchasePackCount} onChange={(event) => { setPurchasePackCount(event.target.value); applyPackPurchase({ count: event.target.value }); }} />
+                          </Field>
+                          {purchasePackKind === PACK_KIND.CARTON && (
+                            <Field label={<RequiredLabel>Boxes in one carton</RequiredLabel>}>
+                              <input id="purchase-pack-boxes" type="number" min="0" step="1" value={purchasePackBoxes} onChange={(event) => { setPurchasePackBoxes(event.target.value); applyPackPurchase({ boxesPerCarton: event.target.value }); }} />
+                            </Field>
+                          )}
+                          <Field label={purchaseUnitLabel("One box has")}>
+                            <input id="purchase-pack-units" type="number" min="0" step="0.001" value={purchasePackUnits} onChange={(event) => { setPurchasePackUnits(event.target.value); applyPackPurchase({ unitsPerBox: event.target.value }); }} placeholder="Leave empty if a box is counted whole" />
+                          </Field>
+                          <Field label={<RequiredLabel>{`Price of one ${packWord(purchasePackKind, 1)} (₹)`}</RequiredLabel>}>
+                            <input id="purchase-pack-price" type="number" min="0" step="0.01" value={purchasePackPrice} onChange={(event) => { setPurchasePackPrice(event.target.value); applyPackPurchase({ pricePerPack: event.target.value }); }} />
+                          </Field>
                         </div>
-                        {boxPurchase.error && <p className="box-purchase-error" role="alert">{boxPurchase.error}</p>}
-                        {!boxPurchase.error && boxPurchase.missing && <p className="box-purchase-note">{boxPurchase.missing} The quantity and the rate below are filled in from these boxes.</p>}
-                        {boxPurchase.ready && (
-                          <div className="box-purchase-sum" role="status">
-                            <strong>{boxPurchaseWords}</strong>
-                            {boxPurchaseRoundingWords && <span className="box-purchase-rounding">{boxPurchaseRoundingWords}</span>}
+                        {packPurchase.error && <p className="pack-purchase-error" role="alert">{packPurchase.error}</p>}
+                        {!packPurchase.error && packPurchase.missing && <p className="pack-purchase-note">{packPurchase.missing} The quantity and the rate below are filled in from these boxes.</p>}
+                        {packPurchase.ready && (
+                          <div className="pack-purchase-sum" role="status">
+                            <strong>{packPurchaseWords}</strong>
+                            {packPurchaseRoundingWords && <span className="pack-purchase-rounding">{packPurchaseRoundingWords}</span>}
                           </div>
                         )}
                       </>
@@ -13162,7 +13200,7 @@ function App() {
                       if ("sell_separately" in patch) setPurchaseLotSeparate(patch.sell_separately);
                     }}
                   />
-                  <Field label={<RequiredLabel>{purchaseUnitLabel("Quantity")}</RequiredLabel>}><input id="purchase-quantity" type="number" min="0" step="0.001" value={purchaseQuantity} onChange={(event) => setPurchaseQuantity(event.target.value)} onKeyDown={addPurchaseLineOnEnter} />{purchaseByBox && boxPurchase.ready && <small className="cell-note">{boxPurchase.boxes} x {formatQuantityWithUnit(boxPurchase.weightPerBox === null ? 1 : boxPurchase.weightPerBox, selectedPurchaseProduct?.unit)}</small>}</Field>
+                  <Field label={<RequiredLabel>{purchaseUnitLabel("Quantity")}</RequiredLabel>}><input id="purchase-quantity" type="number" min="0" step="0.001" value={purchaseQuantity} onChange={(event) => setPurchaseQuantity(event.target.value)} onKeyDown={addPurchaseLineOnEnter} />{purchasePackKind !== PACK_KIND.LOOSE && packPurchase.ready && <small className="cell-note">{packPurchase.packs} {packWord(packPurchase.packKind, packPurchase.packs)} x {formatQuantityWithUnit(packPurchase.unitsPerPack, selectedPurchaseProduct?.unit)}</small>}</Field>
                   {purchaseBillStatus === "BILL_PENDING" ? (
                     <>
                       <Field label={<RequiredLabel>{purchaseRateLabel("Temporary sale rate")}</RequiredLabel>}><input id="purchase-temp-rate" type="number" min="0" step="0.01" readOnly={purchasePlan.saleRateFromProduct} tabIndex={purchasePlan.saleRateFromProduct ? -1 : undefined} value={temporarySaleRate} onChange={(event) => setTemporarySaleRate(event.target.value)} onKeyDown={addPurchaseLineOnEnter} />{purchasePlan.saleRateFromProduct && <small className="cell-note">Today's sale rate. Only the Owner or an Admin changes it.</small>}</Field>

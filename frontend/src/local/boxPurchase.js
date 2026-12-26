@@ -25,6 +25,24 @@
  * A rate is money, so it is kept to 2 decimals. 1150 over 9.5 kg is 121.0526..., and a bill written
  * at 121.05 is not 1150 any more. `roundingNote` says so in paise rather than letting the figure
  * quietly differ from the supplier's bill.
+ *
+ * ## Pieces, and a carton of boxes (owner, 26 Dec 2026)
+ *
+ * "jo unit piece me he vo b boxes me aate he -- dragon 20 piece ek box me aate he, kiwi 12 box ek
+ * cartoon me aata he, pr jb purchase krte he toh poore box/cartoon ko krte he."
+ *
+ * So a pack is one of three things, and the same arithmetic covers all three:
+ *
+ *   LOOSE    the quantity is typed as it always was; this helper is not used
+ *   BOX      one box holds N of the product's own unit (10 Kg, or 20 Piece)
+ *   CARTON   one carton holds N boxes, and each box holds M of the unit
+ *
+ *   units in one pack = (boxes per carton, for a carton) x (what one box holds)
+ *   quantity          = how many packs x units in one pack
+ *   rate per unit     = price of one pack / units in one pack
+ *
+ * What one box holds is optional in every case: a box nobody weighs is itself the unit, exactly as
+ * before. A carton still needs its boxes-per-carton -- that is what makes it a carton.
  */
 
 const QUANTITY_DECIMALS = 3;
@@ -82,38 +100,76 @@ const waiting = (message, field) => ({ ...refusal(null, null), missing: message,
  * which box is still empty and nothing should be written into the line. `error` is for a box that
  * cannot be read at all (not a number, zero, negative) -- never a quiet 0.
  */
-export const computeBoxPurchase = ({ boxes, weightPerBox, pricePerBox, ratePerUnit } = {}) => {
-  const boxCount = finiteOrNaN(boxes);
-  if (isBlank(boxes)) return waiting("Enter how many boxes.", "purchase-box-count");
-  if (!Number.isFinite(boxCount)) return refusal("How many boxes is not a number.", "purchase-box-count");
-  if (boxCount <= 0) return refusal("How many boxes has to be more than 0.", "purchase-box-count");
+export const PACK_KIND = Object.freeze({ LOOSE: "LOOSE", BOX: "BOX", CARTON: "CARTON" });
 
-  const weight = finiteOrNaN(weightPerBox);
-  const hasWeight = !isBlank(weightPerBox);
-  if (hasWeight && !Number.isFinite(weight)) return refusal("The weight of one box is not a number.", "purchase-box-weight");
-  if (hasWeight && weight <= 0) return refusal("The weight of one box has to be more than 0.", "purchase-box-weight");
+const PACK_WORD = Object.freeze({ [PACK_KIND.BOX]: "box", [PACK_KIND.CARTON]: "carton" });
+const PACK_WORD_MANY = Object.freeze({ [PACK_KIND.BOX]: "boxes", [PACK_KIND.CARTON]: "cartons" });
 
-  const price = finiteOrNaN(pricePerBox);
-  const hasPrice = !isBlank(pricePerBox);
-  if (hasPrice && !Number.isFinite(price)) return refusal("The price of one box is not a number.", "purchase-box-price");
-  if (hasPrice && price <= 0) return refusal("The price of one box has to be more than 0.", "purchase-box-price");
+/** "box" or "boxes", "carton" or "cartons". */
+export const packWord = (kind, count = 1) => (
+  Math.abs(Number(count)) === 1 ? (PACK_WORD[kind] || "") : (PACK_WORD_MANY[kind] || "")
+);
+
+/**
+ * One pack purchase worked out from what has been typed so far.
+ *
+ * `ready` is true only when both the quantity and the rate are known; until then `missing` says
+ * which box is still empty and nothing should be written into the line. `error` is for a box that
+ * cannot be read at all (not a number, zero, negative) -- never a quiet 0.
+ */
+export const computePackPurchase = ({
+  packKind = PACK_KIND.BOX,
+  count,
+  unitsPerBox,
+  boxesPerCarton,
+  pricePerPack,
+  ratePerUnit,
+} = {}) => {
+  const kind = packKind === PACK_KIND.CARTON ? PACK_KIND.CARTON : PACK_KIND.BOX;
+  const word = PACK_WORD[kind];
+  const many = PACK_WORD_MANY[kind];
+
+  const packs = finiteOrNaN(count);
+  if (isBlank(count)) return waiting(`Enter how many ${many}.`, "purchase-pack-count");
+  if (!Number.isFinite(packs)) return refusal(`How many ${many} is not a number.`, "purchase-pack-count");
+  if (packs <= 0) return refusal(`How many ${many} has to be more than 0.`, "purchase-pack-count");
+
+  let boxesInCarton = 1;
+  if (kind === PACK_KIND.CARTON) {
+    const perCarton = finiteOrNaN(boxesPerCarton);
+    if (isBlank(boxesPerCarton)) return waiting("Enter how many boxes are in one carton.", "purchase-pack-boxes");
+    if (!Number.isFinite(perCarton)) return refusal("Boxes in one carton is not a number.", "purchase-pack-boxes");
+    if (perCarton <= 0) return refusal("Boxes in one carton has to be more than 0.", "purchase-pack-boxes");
+    boxesInCarton = perCarton;
+  }
+
+  const held = finiteOrNaN(unitsPerBox);
+  const hasHeld = !isBlank(unitsPerBox);
+  if (hasHeld && !Number.isFinite(held)) return refusal("What one box holds is not a number.", "purchase-pack-units");
+  if (hasHeld && held <= 0) return refusal("What one box holds has to be more than 0.", "purchase-pack-units");
+
+  const price = finiteOrNaN(pricePerPack);
+  const hasPrice = !isBlank(pricePerPack);
+  if (hasPrice && !Number.isFinite(price)) return refusal(`The price of one ${word} is not a number.`, "purchase-pack-price");
+  if (hasPrice && price <= 0) return refusal(`The price of one ${word} has to be more than 0.`, "purchase-pack-price");
 
   const typedRate = finiteOrNaN(ratePerUnit);
   const hasRate = !isBlank(ratePerUnit) && Number.isFinite(typedRate) && typedRate > 0;
+  if (!hasPrice && !hasRate) return waiting(`Enter the price of one ${word}.`, "purchase-pack-price");
 
-  if (!hasPrice && !hasRate) return waiting("Enter the price of one box.", "purchase-box-price");
-
-  // Weight is what turns a box price into a rate. Without it the box is the unit itself.
-  const unitsPerBox = hasWeight ? weight : 1;
-  const exactRate = hasPrice ? price / unitsPerBox : typedRate;
+  // What one box holds is what turns a pack price into a rate. Without it a box is the unit itself,
+  // and a carton is simply that many boxes.
+  const unitsInBox = hasHeld ? held : 1;
+  const unitsPerPack = roundQuantity(boxesInCarton * unitsInBox);
+  const exactRate = hasPrice ? price / unitsPerPack : typedRate;
   const rate = roundMoney(exactRate);
-  if (!(rate > 0)) return refusal("The rate works out to 0. Check the price and the weight.", "purchase-box-price");
+  if (!(rate > 0)) return refusal("The rate works out to 0. Check the price and what one box holds.", "purchase-pack-price");
 
-  const perBoxAmount = roundMoney(hasPrice ? price : typedRate * unitsPerBox);
-  const quantity = roundQuantity(boxCount * unitsPerBox);
+  const perPackAmount = roundMoney(hasPrice ? price : typedRate * unitsPerPack);
+  const quantity = roundQuantity(packs * unitsPerPack);
   // What the bill will say, which is the rounded rate times the quantity -- not the ideal product.
   const amount = roundMoney(quantity * rate);
-  const exactAmount = roundMoney(boxCount * (hasPrice ? price : typedRate * unitsPerBox));
+  const exactAmount = roundMoney(packs * perPackAmount);
 
   return {
     ready: true,
@@ -121,15 +177,18 @@ export const computeBoxPurchase = ({ boxes, weightPerBox, pricePerBox, ratePerUn
     errorField: null,
     missing: null,
     missingField: null,
-    boxes: boxCount,
-    weightPerBox: hasWeight ? weight : null,
-    pricePerBox: perBoxAmount,
+    packKind: kind,
+    packs,
+    boxesPerCarton: kind === PACK_KIND.CARTON ? boxesInCarton : null,
+    unitsPerBox: hasHeld ? held : null,
+    unitsPerPack,
+    pricePerPack: perPackAmount,
+    perPackAmount,
     ratePerUnit: rate,
     quantity,
     rate,
     quantityInput: inputText(quantity, QUANTITY_DECIMALS),
     rateInput: inputText(rate, 2),
-    perBoxAmount,
     amount,
     exactAmount,
     roundingNote: Math.abs(amount - exactAmount) >= 0.005
@@ -138,11 +197,55 @@ export const computeBoxPurchase = ({ boxes, weightPerBox, pricePerBox, ratePerUn
   };
 };
 
+/** Boxes only, the shape the first version of this screen used. */
+export const computeBoxPurchase = ({ boxes, weightPerBox, pricePerBox, ratePerUnit } = {}) => {
+  const result = computePackPurchase({
+    packKind: PACK_KIND.BOX,
+    count: boxes,
+    unitsPerBox: weightPerBox,
+    pricePerPack: pricePerBox,
+    ratePerUnit,
+  });
+  return {
+    ...result,
+    boxes: result.ready ? result.packs : null,
+    weightPerBox: result.ready ? result.unitsPerBox : null,
+    pricePerBox: result.ready ? result.perPackAmount : null,
+    perBoxAmount: result.ready ? result.perPackAmount : null,
+  };
+};
+
 /**
- * The sentence under the box panel, in the owner's own order: one box first, then all the boxes.
+ * The one line under the pack panel: what one pack is, then all the packs. In the owner's own
+ * order, and in his own words -- "1 carton = 12 boxes x 20 Piece = 240 Piece".
+ *
  * `money` formats currency (the app passes `currency.format`), `quantityText` formats a quantity
  * with its unit.
  */
+export const describePackPurchase = (result, { unitName = "", money = (value) => String(value), quantityText } = {}) => {
+  if (!result || !result.ready) return "";
+  const unit = String(unitName || "").trim();
+  const showQuantity = (value) => (typeof quantityText === "function"
+    ? quantityText(value)
+    : `${inputText(value, QUANTITY_DECIMALS)}${unit ? ` ${unit}` : ""}`);
+  const one = packWord(result.packKind, 1);
+  const inside = result.packKind === PACK_KIND.CARTON
+    ? `${inputText(result.boxesPerCarton, QUANTITY_DECIMALS)} ${packWord(PACK_KIND.BOX, result.boxesPerCarton)}${
+      result.unitsPerBox === null ? "" : ` x ${showQuantity(result.unitsPerBox)}`} = ${showQuantity(result.unitsPerPack)}`
+    : (result.unitsPerBox === null ? "" : showQuantity(result.unitsPerPack));
+  const onePart = inside
+    ? `One ${one} = ${inside}, ${money(result.perPackAmount)}`
+    : `One ${one} ${money(result.perPackAmount)}`;
+  // One pack says it all when only one was bought, so the second sentence is left out rather
+  // than repeating the same two figures back at the user.
+  const allPart = result.packs === 1
+    ? ""
+    : `${inputText(result.packs, QUANTITY_DECIMALS)} ${packWord(result.packKind, result.packs)} = ${showQuantity(result.quantity)}, ${money(result.amount)}`;
+  const ratePart = `${money(result.rate)}${unit ? ` per ${unit.toLowerCase()}` : ""}`;
+  return `${onePart}.${allPart ? ` ${allPart}.` : ""} Rate ${ratePart}.`;
+};
+
+/** The boxes-only sentence the first version of this screen showed. */
 export const describeBoxPurchase = (result, { unitName = "", money = (value) => String(value), quantityText } = {}) => {
   if (!result || !result.ready) return "";
   const unit = String(unitName || "").trim();
