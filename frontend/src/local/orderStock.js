@@ -27,6 +27,7 @@ import { counterQuantityWithUnit } from "./counterScreens.js";
 import { filterSellableProducts, lotAvailableQuantity } from "./posInventory.js";
 import { buildReservedIndex, reservedForProduct } from "./reservedStock.js";
 import { canonicalInventoryId } from "./stockInventory.js";
+import { filterBySearch } from "./searchMatch.js";
 
 export const ORDER_SHELF_STATUS = Object.freeze({
   READY: "ready",
@@ -212,12 +213,11 @@ export const buildOrderPickList = ({
 };
 
 /** Narrow the pick list to a search, by name, category or unit. */
-export const searchOrderPickList = (items = [], query = "") => {
-  const wanted = text(query).toLowerCase();
-  if (!wanted) return rows(items);
-  return rows(items).filter((item) => [item.name, item.category, item.unit]
-    .some((value) => text(value).toLowerCase().includes(wanted)));
-};
+export const searchOrderPickList = (items = [], query = "") => filterBySearch(
+  rows(items),
+  query,
+  (item) => ({ primary: [item.name, item.category], secondary: [item.unit] }),
+);
 
 /**
  * Is this much of this item free to promise?

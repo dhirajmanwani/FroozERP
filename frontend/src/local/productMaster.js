@@ -1,5 +1,6 @@
 import { canonicalInventoryId, inventoryIdsEqual } from "./stockInventory.js";
 import { isSameProduct, productIdentityKeys } from "./productIdentity.js";
+import { filterBySearch } from "./searchMatch.js";
 
 /**
  * Presentation rules for the Product Master screen.
@@ -181,33 +182,35 @@ export const matchesProductCode = (product, searchText) => {
 };
 
 // Same fields the list searched before, so a search that found a product still finds it.
-const matchesSearch = (product, searchText) => {
-  if (!searchText) return true;
-  if (matchesProductCode(product, searchText)) return true;
-  return [
+// Same fields as before, split into what a product is CALLED and what it merely carries, so a
+// typed "45" answers with the products named 45 before the ones priced at 45 (local/searchMatch.js).
+const productSearchFields = (product) => ({
+  primary: [
     product.product_name,
+    productCode(product),
+    product.barcode,
     product.category_name,
     product.category,
-    product.barcode,
+  ],
+  secondary: [
     product.origin_type,
     product.selling_rate,
     isActiveRecord(product) ? "active" : "inactive",
     product.unit,
     unitDisplayName(product.unit),
-  ].some((value) => String(value ?? "").toLowerCase().includes(searchText));
-};
+  ],
+});
 
 /**
  * The products table's rows. The header tiles count from the same `products` array with the same
  * `isActiveRecord` test, so the table and the tiles cannot disagree about what "active" means.
  */
 export const filterProductMasterList = (products, { search = "", category = null, status = "active" } = {}) => {
-  const searchText = String(search ?? "").trim().toLowerCase();
-  return (Array.isArray(products) ? products : []).filter((product) => (
+  const allowed = (Array.isArray(products) ? products : []).filter((product) => (
     matchesStatus(product, status)
     && productInCategory(product, category)
-    && matchesSearch(product, searchText)
   ));
+  return filterBySearch(allowed, search, productSearchFields);
 };
 
 /**

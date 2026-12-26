@@ -349,7 +349,7 @@ test("App.jsx: POS searches the code too, and an exact code leads the list", () 
   const pos = app.slice(app.indexOf("const posMatches = useMemo("), app.indexOf("const posSearching ="));
   // The whole point of the fix: the owner typed a code at the counter and nothing came up, because
   // POS looked at the name, category, barcode, unit, rate and lots -- and never at the code.
-  assert.match(pos, /if \(matchesProductCode\(product, query\)\) return true;/, "POS must look at the code");
+  assert.match(pos, /productCode\(product\)/, "POS must look at the code");
   assert.match(
     pos,
     /Number\(matchesProductCode\(right, query\)\) - Number\(matchesProductCode\(left, query\)\)/,

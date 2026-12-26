@@ -9,6 +9,7 @@
  */
 
 import { unitDisplayName } from "./productMaster.js";
+import { filterBySearch } from "./searchMatch.js";
 
 export const STOCK_FLOW_STATUS = Object.freeze({ READY: "READY", UNAVAILABLE: "UNAVAILABLE" });
 
@@ -76,5 +77,5 @@ export const resolveStockFlow = (data = {}) => {
 export const filterStockFlowRows = (rows, search) => {
   const term = String(search ?? "").trim().toLowerCase();
   const list = Array.isArray(rows) ? rows : [];
-  return term ? list.filter((row) => row.productName.toLowerCase().includes(term)) : list;
+  return filterBySearch(list, term, (row) => [row.productName]);
 };

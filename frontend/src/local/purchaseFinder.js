@@ -1,4 +1,5 @@
 import { canonicalInventoryId } from "./stockInventory.js";
+import { filterBySearch, matchesSearch } from "./searchMatch.js";
 import { groupPurchaseBills, pendingItemRate } from "./purchaseRows.js";
 import { MISSING_VALUE } from "./productMaster.js";
 import { formatQuantityWithUnit } from "./stockScreens.js";
@@ -67,28 +68,19 @@ export const purchaseBillPaymentNote = (bill) => {
 const lotOf = (row) => text(row?.lot_name || row?.item_lot_name);
 const gradeOf = (row) => text(row?.lot_size || row?.item_lot_size);
 
-/** Everything a person might type to find this bill, lower-cased. */
-const searchableText = (bill) => {
-  const words = [
-    bill.supplier_name,
-    bill.firm_name,
-    bill.bill_number,
-    bill.id,
-    `#${text(bill.id)}`,
-    bill.created_by_name,
-    bill.remarks,
-  ];
-  for (const item of bill.items) words.push(item.product_name, lotOf(item), gradeOf(item));
-  return words.map(text).filter(Boolean).join(" \u0001 ").toLowerCase();
+/**
+ * What a person might type to find this bill: what it is CALLED (supplier, firm, bill number, the
+ * fruits on it) apart from what it merely carries (who entered it, remarks), so a typed word is
+ * answered by the bills named for it before the ones that only mention it (local/searchMatch.js).
+ */
+export const purchaseBillSearchFields = (bill) => {
+  const primary = [bill.supplier_name, bill.firm_name, bill.bill_number, bill.id, `#${text(bill.id)}`];
+  for (const item of bill.items || []) primary.push(item.product_name, lotOf(item), gradeOf(item));
+  return { primary, secondary: [bill.created_by_name, bill.remarks] };
 };
 
 /** True when every word typed is somewhere on the bill ("kela chotu" finds Chotu's kela). */
-export const purchaseBillMatches = (bill, search) => {
-  const words = text(search).toLowerCase().split(/\s+/).filter(Boolean);
-  if (words.length === 0) return true;
-  const haystack = searchableText(bill);
-  return words.every((word) => haystack.includes(word));
-};
+export const purchaseBillMatches = (bill, search) => matchesSearch(purchaseBillSearchFields(bill), search);
 
 const finite = (value) => {
   if (value === null || value === undefined || value === "") return null;
@@ -139,11 +131,16 @@ export const findPurchaseBills = (rows = [], {
 } = {}) => {
   const counts = { ALL: 0, PENDING: 0, RECEIVED: 0, COMPLETED: 0, CANCELLED: 0 };
   const bills = [];
-  for (const bill of groupPurchaseBills(rows)) {
+  // The dates narrow first, then the search keeps only its best answers, so the chips count the
+  // same bills the list shows.
+  const inRange = groupPurchaseBills(rows).filter((bill) => {
     const day = bill.purchase_date ? dateOf(bill.purchase_date) : "";
-    if (from && (!day || day < from)) continue;
-    if (to && (!day || day > to)) continue;
-    if (!purchaseBillMatches(bill, search)) continue;
+    if (from && (!day || day < from)) return false;
+    if (to && (!day || day > to)) return false;
+    return true;
+  });
+  for (const bill of filterBySearch(inRange, search, purchaseBillSearchFields)) {
+    const day = bill.purchase_date ? dateOf(bill.purchase_date) : "";
     const billStatus = purchaseFinderStatus(bill);
     counts.ALL += 1;
     counts[billStatus] += 1;
