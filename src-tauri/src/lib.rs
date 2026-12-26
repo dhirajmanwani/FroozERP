@@ -3126,6 +3126,11 @@ fn pos_sale_list_local(app: AppHandle) -> Result<Vec<serde_json::Value>, String>
 }
 
 #[tauri::command]
+fn pos_customer_contacts_local(app: AppHandle) -> Result<Vec<serde_json::Value>, String> {
+    local_db::list_local_customer_contacts(&app)
+}
+
+#[tauri::command]
 fn pos_sale_list_local_range(
     app: AppHandle,
     from_date: String,
@@ -3526,6 +3531,7 @@ pub fn run() {
             pos_sale_load_local,
             pos_sale_list_local,
             pos_sale_list_local_range,
+            pos_customer_contacts_local,
             purchase_queue_local,
             purchase_list_local,
             runtime_profile,
