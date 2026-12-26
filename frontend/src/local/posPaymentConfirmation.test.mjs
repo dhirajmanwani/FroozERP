@@ -14,6 +14,8 @@ import {
   invoiceUpiNote,
   paymentModeSwitch,
   resolveInvoiceUpiQr,
+  seedSplitPayments,
+  splitPaymentRows,
   upiQrAmount,
 } from "./posPaymentConfirmation.js";
 
@@ -367,19 +369,50 @@ test("the bill header keeps its close button in view: own row, sticky, actions w
   assert.match(appCss, /table:not\(\.bill-table\)/, "large text must not force the bill table to 920px");
 });
 
-test("the payment dialog can switch a plain bill's mode, and never a credit one", () => {
+test("the payment dialog offers the four modes and the split, with the current one marked", () => {
   const cash = paymentModeSwitch({ paymentMode: "CASH", payments: [{ mode: "CASH", amount: 500 }] });
-  assert.equal(cash.switchable, true);
   assert.deepEqual(cash.modes.map((option) => option.mode), [...PAYMENT_CONFIRM_SWITCH_MODES]);
   assert.deepEqual(cash.modes.filter((option) => option.current).map((option) => option.mode), ["CASH"]);
+  assert.equal(cash.split, false);
+  assert.equal(cash.note, "");
+  assert.equal(cash.modes.find((option) => option.mode === "MIXED").label, "Part payment");
+});
+
+test("a part-payment bill opens its boxes; a credit bill is told where its split lives", () => {
+  const part = paymentModeSwitch({ paymentMode: "MIXED", payments: [{ mode: "CASH", amount: 300 }, { mode: "CREDIT", amount: 200 }] });
+  assert.equal(part.split, true);
+  assert.deepEqual(part.modes.filter((option) => option.current).map((option) => option.mode), ["MIXED"]);
 
   const credit = paymentModeSwitch({ paymentMode: "CREDIT", payments: [{ mode: "CREDIT", amount: 500 }] });
-  assert.equal(credit.switchable, false);
-  assert.match(credit.note, /Not yet/);
+  assert.equal(credit.split, false);
+  assert.deepEqual(credit.modes.filter((option) => option.current), []);
+  assert.match(credit.note, /Part payment/);
+});
 
-  const part = paymentModeSwitch({ paymentMode: "MIXED", payments: [{ mode: "CASH", amount: 300 }, { mode: "CREDIT", amount: 200 }] });
-  assert.equal(part.switchable, false);
-  assert.deepEqual(part.modes, []);
+test("the split starts from what the bill was being paid as, and keeps one already typed", () => {
+  const seeded = seedSplitPayments({ paymentMode: "UPI", mixedPayments: emptyMixedPayments(), total: 456 });
+  assert.equal(seeded.UPI, "456");
+  assert.equal(seeded.CASH, "");
+  const kept = seedSplitPayments({ paymentMode: "UPI", mixedPayments: { ...emptyMixedPayments(), CASH: "100" }, total: 456 });
+  assert.equal(kept.CASH, "100");
+  assert.equal(kept.UPI, "");
+  // A credit bill has no box of its own to seed, so the money starts in cash and is moved.
+  assert.equal(seedSplitPayments({ paymentMode: "CREDIT", mixedPayments: emptyMixedPayments(), total: 500 }).CREDIT, "500");
+});
+
+test("the split's five boxes include the credit part", () => {
+  const rows = splitPaymentRows({ ...emptyMixedPayments(), CASH: "1000", CREDIT: "500" });
+  assert.deepEqual(rows.map((row) => row.mode), ["CASH", "UPI", "CARD", "BANK_TRANSFER", "CREDIT"]);
+  assert.equal(rows.find((row) => row.mode === "CASH").value, "1000");
+  assert.equal(rows.find((row) => row.mode === "CREDIT").value, "500");
+});
+
+test("a split that does not add up to the bill is refused, with the same words as the till", () => {
+  const short = buildPosPayments({ paymentMode: "MIXED", mixedPayments: { ...emptyMixedPayments(), CASH: "1000" }, total: 1500 });
+  assert.ok(short.error);
+  const exact = buildPosPayments({ paymentMode: "MIXED", mixedPayments: { ...emptyMixedPayments(), CASH: "1000", CREDIT: "500" }, total: 1500 });
+  assert.equal(exact.error, null);
+  assert.deepEqual(exact.payments, [{ mode: "CASH", amount: 1000 }, { mode: "CREDIT", amount: 500 }]);
 });
 
 test("switching the mode rebuilds the payment rows for the same total", () => {

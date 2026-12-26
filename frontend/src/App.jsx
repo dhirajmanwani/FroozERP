@@ -150,7 +150,7 @@ import { POS_TAB_LIMIT, canOpenPosTab, closePosTab, emptyPosBillDraft, finishPos
 import { canRetireDeviceId, normalizeMachineFingerprint, previousIdsNote, retireDeviceConfirmText, waitingIdsNote } from "./local/deviceBoxes";
 import { DASHBOARD_BLOCKS, DEFAULT_DASHBOARD_ORDER, dashboardDropIndex, isDefaultDashboardOrder, moveDashboardBlock, nudgeDashboardBlock, readDashboardOrder, writeDashboardOrder } from "./local/dashboardLayout";
 import { PRICE_LIST_SHARE_ROUTE, PRICE_LIST_SHARE_TIMEOUT_MS, PRICE_LIST_STATUS, buildPriceList, buildPriceListHeader, choosePriceListShareRoute, parseWhatsappGroupInvite, priceListCaption, priceListCopySaveOutcome, priceListFileName, priceListGroupLink, priceListBaseline, priceListGroupOutcome, priceListSinceLabel, readLastPreparedOn, readPriceListRateDays, rememberPriceListRates, withPriceListChanges, localDateString as priceListToday, readPriceListGroup, readPriceListSchedule, shouldPreparePriceList, writeLastPreparedOn, writePriceListGroup, writePriceListSchedule } from "./local/dailyPriceList";
-import { buildPosPayments, buildUpiPayload, creditPartAmount, describePaymentConfirmation, emptyMixedPayments, invoiceUpiNote, paymentModeSwitch, resolveInvoiceUpiQr } from "./local/posPaymentConfirmation";
+import { buildPosPayments, buildUpiPayload, creditPartAmount, describePaymentConfirmation, emptyMixedPayments, invoiceUpiNote, paymentModeSwitch, resolveInvoiceUpiQr, seedSplitPayments, splitPaymentRows } from "./local/posPaymentConfirmation";
 import { buildCustomerContacts, isBillableMobile, matchCustomerContacts, partCreditCustomerRequirement } from "./local/posCustomerContacts";
 import { buildOrderNotifications } from "./local/orderNotifications";
 import { COUNTER_STOCK, buildReservedIndex, describeCounterStock, reservedForProduct, reservedNote } from "./local/reservedStock";
@@ -39119,16 +39119,33 @@ function PosBilling({ onOpenOrders = null, productPhotoIndex = null, canManualRa
       {paymentConfirm && (
         <PosPaymentConfirmModal
           draft={paymentConfirm}
+          mixedPayments={mixedPayments}
           onChangeMode={(mode) => {
             // Changed here, before anything is saved: the till's own mode moves with it, so the
-            // bill, the print and the next cart all agree.
-            const rebuilt = buildPosPayments({ paymentMode: mode, mixedPayments, total: paymentConfirm.total });
-            if (rebuilt.error) {
-              showCheckoutNotice(errorNotice(rebuilt.error));
-              return;
-            }
+            // bill, the print and the next cart all agree. Part payment starts from whatever the
+            // bill was being paid as, so only the part that moves has to be typed.
+            const nextMixed = mode === "MIXED"
+              ? seedSplitPayments({ paymentMode: paymentConfirm.paymentMode, mixedPayments, total: paymentConfirm.total })
+              : mixedPayments;
+            if (mode === "MIXED") setMixedPayments(nextMixed);
+            const rebuilt = buildPosPayments({ paymentMode: mode, mixedPayments: nextMixed, total: paymentConfirm.total });
             setPaymentMode(mode);
-            setPaymentConfirm((current) => (current ? { ...current, paymentMode: mode, payments: rebuilt.payments } : current));
+            setPaymentConfirm((current) => (current ? {
+              ...current,
+              paymentMode: mode,
+              payments: rebuilt.error ? current.payments : rebuilt.payments,
+              splitError: rebuilt.error || "",
+            } : current));
+          }}
+          onChangeSplit={(mode, value) => {
+            const nextMixed = { ...mixedPayments, [mode]: value };
+            setMixedPayments(nextMixed);
+            const rebuilt = buildPosPayments({ paymentMode: "MIXED", mixedPayments: nextMixed, total: paymentConfirm.total });
+            setPaymentConfirm((current) => (current ? {
+              ...current,
+              payments: rebuilt.error ? current.payments : rebuilt.payments,
+              splitError: rebuilt.error || "",
+            } : current));
           }}
           onClose={() => {
             // "Not yet": the cart stays, and the keyboard is back on the search box.
@@ -39292,11 +39309,13 @@ function DiscountApprovalModal({ draft, onChange, onClose, onConfirm }) {
  * and renders the QR locally with the bundled `qrcode` package, so it works offline and in Local
  * Only with no request at all. Closing it ("Not yet") leaves the cart exactly as it was.
  */
-function PosPaymentConfirmModal({ draft, onChangeMode = () => {}, onClose, onPaid, paymentSettings = {} }) {
+function PosPaymentConfirmModal({ draft, mixedPayments = {}, onChangeMode = () => {}, onChangeSplit = () => {}, onClose, onPaid, paymentSettings = {} }) {
   const upiId = String(paymentSettings.business_upi_id || "").trim();
   // How the bill is being paid, asked here because at Checkout it is often still the mode the
   // last bill left behind (local/posPaymentConfirmation.js).
   const modeSwitch = paymentModeSwitch({ paymentMode: draft.paymentMode, payments: draft.payments });
+  const splitRows = splitPaymentRows(mixedPayments);
+  const splitProblem = String(draft.splitError || "");
   const view = describePaymentConfirmation({
     paymentMode: draft.paymentMode,
     payments: draft.payments,
@@ -39357,7 +39376,23 @@ function PosPaymentConfirmModal({ draft, onChangeMode = () => {}, onClose, onPai
               ))}
             </div>
           )}
-          {!modeSwitch.switchable && modeSwitch.note && <p className="pos-paid-mode-note">{modeSwitch.note}</p>}
+          {modeSwitch.note && <p className="pos-paid-mode-note">{modeSwitch.note}</p>}
+          {modeSwitch.split && (
+            <div className="form-grid pos-paid-split">
+              {splitRows.map((row) => (
+                <Field key={row.mode} label={row.mode === "CREDIT" ? "Credit (udhaar)" : row.label}>
+                  <input
+                    min="0"
+                    step="0.01"
+                    type="number"
+                    value={row.value}
+                    onChange={(event) => onChangeSplit(row.mode, event.target.value)}
+                  />
+                </Field>
+              ))}
+            </div>
+          )}
+          {splitProblem && <div className="error-banner" role="alert">{splitProblem}</div>}
           <ul className="pos-paid-rows">
             {view.rows.map((row) => (
               <li key={row.mode}><span>{row.label}</span><strong>{currency.format(row.amount)}</strong></li>
@@ -39378,7 +39413,7 @@ function PosPaymentConfirmModal({ draft, onChangeMode = () => {}, onClose, onPai
           {view.note && <div className="warning-note">{view.note}</div>}
           <div className="button-row">
             {/* Focused on open, so Enter means "Paid" and Esc means "Not yet": the till stays keyboard-only. */}
-            <button autoFocus className="primary-button" type="submit">{view.primaryLabel}</button>
+            <button autoFocus className="primary-button" disabled={splitProblem !== ""} type="submit">{view.primaryLabel}</button>
             <button className="secondary-button" type="button" onClick={onClose}>{view.secondaryLabel}</button>
           </div>
         </form>

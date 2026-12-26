@@ -244,43 +244,62 @@ export const creditPartAmount = (payments) => {
  * UPI part when a UPI ID is configured, else null; when UPI is due but cannot be shown, `note` says
  * why. `rows` lists every payment row with its label.
  */
-/** The single modes the payment dialog can switch a bill to, in the order it shows them. */
-export const PAYMENT_CONFIRM_SWITCH_MODES = Object.freeze(["CASH", "UPI", "CARD", "BANK_TRANSFER"]);
+/** The choices the payment dialog offers, in the order it shows them. */
+export const PAYMENT_CONFIRM_SWITCH_MODES = Object.freeze(["CASH", "UPI", "CARD", "BANK_TRANSFER", "MIXED"]);
+
+const SWITCH_LABELS = Object.freeze({ MIXED: "Part payment" });
 
 /**
- * Can the payment be changed from the confirmation dialog, and to what?
+ * How the bill is being paid, offered on the confirmation dialog so it can be changed there.
  *
  * Owner, 26 Dec 2026: "bill banate waqt kabhi kabhi checkout kar lete hain toh yaad nahi rehta ki
  * cash se UPI switch karna hota hai" -- the mode is chosen before the cart is finished and
- * remembered too late. So the dialog that already asks "has the customer paid?" also says how, and
- * lets it be changed there, before anything is saved.
+ * remembered too late. Then: "aur mix payment wale ka? koi agar baaki rkhwaye toh aadha aadha wala
+ * vo b?" -- so the split belongs here too, credit part and all.
  *
- * A credit or part-credit bill is NOT switched here: what stays on the customer's account is a
- * split, not a mode, and quietly turning it into a paid bill at the last press is exactly the
- * mistake this is meant to prevent. The dialog says to go back for those.
+ * A credit bill has no chip of its own: credit is the Part payment split with one box filled, and
+ * `note` says so. Nothing is saved from this dialog; the till re-runs its checkout checks (a
+ * credit part still needs a named customer) when Paid is pressed.
  */
 export const paymentModeSwitch = ({ paymentMode, payments } = {}) => {
   const mode = modeOf(paymentMode);
   const credit = creditPortion(payments);
-  const isCredit = mode === "CREDIT" || credit.unreadable || credit.paise > 0;
-  if (isCredit || mode === "MIXED") {
-    return Object.freeze({
-      switchable: false,
-      current: mode,
-      modes: Object.freeze([]),
-      note: "This bill keeps part on the customer's account. Press Not yet to change how it is paid.",
-    });
-  }
+  const isCreditOnly = mode === "CREDIT" || (mode !== "MIXED" && credit.paise > 0);
   return Object.freeze({
     switchable: true,
-    current: mode,
+    current: isCreditOnly ? "" : mode,
+    split: mode === "MIXED",
     modes: Object.freeze(PAYMENT_CONFIRM_SWITCH_MODES.map((value) => Object.freeze({
       mode: value,
-      label: labelFor("paymentMode", value),
-      current: value === mode,
+      label: SWITCH_LABELS[value] || labelFor("paymentMode", value),
+      current: !isCreditOnly && value === mode,
     }))),
-    note: "",
+    note: isCreditOnly ? "This bill is on credit. Choose Part payment to take some of it now." : "",
   });
+};
+
+/** The five boxes of a split, with their labels, for the dialog to draw. */
+export const splitPaymentRows = (mixedPayments = {}) => Object.freeze(MIXED_PAYMENT_MODES.map((mode) => Object.freeze({
+  mode,
+  label: labelFor("paymentMode", mode),
+  value: mixedPayments && mixedPayments[mode] !== undefined && mixedPayments[mode] !== null ? String(mixedPayments[mode]) : "",
+})));
+
+/**
+ * The split to start from when Part payment is chosen on the dialog: whatever the bill was being
+ * paid as, in that box, so the cashier only has to move part of it somewhere else. A split that is
+ * already there is kept.
+ */
+export const seedSplitPayments = ({ paymentMode, mixedPayments, total } = {}) => {
+  const current = mixedPayments && typeof mixedPayments === "object" ? mixedPayments : {};
+  const anyTyped = MIXED_PAYMENT_MODES.some((mode) => text(current[mode]) !== "" && Number(current[mode]) > 0);
+  if (anyTyped) return { ...emptyMixedPayments(), ...current };
+  const seeded = emptyMixedPayments();
+  const mode = modeOf(paymentMode);
+  const amount = Number(total);
+  const box = Object.prototype.hasOwnProperty.call(seeded, mode) ? mode : "CASH";
+  if (Number.isFinite(amount) && amount > 0) seeded[box] = String(roundMoney(amount));
+  return seeded;
 };
 
 export const describePaymentConfirmation = ({ paymentMode, payments, total, upiConfigured } = {}) => {
