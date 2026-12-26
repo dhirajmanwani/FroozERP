@@ -1,4 +1,5 @@
 import { finiteOrNull } from "./productMaster.js";
+import { filterBySearch } from "./searchMatch.js";
 
 /**
  * The owner's morning rate update: what each row shows, what a typed rate means, and what is sent.
@@ -160,11 +161,10 @@ export const buildSaleRateRows = (rates, {
 
 /** Rows matching the search box and the two filters. */
 export const filterSaleRateRows = (rows, { search = "", category = "", origin = "" } = {}) => {
-  const needle = String(search || "").trim().toLowerCase();
-  return (Array.isArray(rows) ? rows : []).filter((row) =>
-    (!needle || `${row.productName} ${row.lotLabel}`.toLowerCase().includes(needle))
-    && (!category || row.category === category)
+  const allowed = (Array.isArray(rows) ? rows : []).filter((row) =>
+    (!category || row.category === category)
     && (!origin || String(row.origin).toUpperCase() === String(origin).toUpperCase()));
+  return filterBySearch(allowed, search, (row) => [row.productName, row.lotLabel]);
 };
 
 /**

@@ -12,6 +12,7 @@
 
 import { canonicalInventoryId } from "./stockInventory.js";
 import { COMBO_RETURN_REFUSAL, isComboLine } from "./combos.js";
+import { filterBySearch } from "./searchMatch.js";
 
 export const RETURN_INVOICE_LIST_LIMIT = 50;
 
@@ -116,14 +117,14 @@ export const buildSaleReturnDraft = ({ invoiceId = "", items = [], quantities = 
  * says how many matched so the screen can say the list is cut.
  */
 export const filterReturnInvoices = (sales, search = "", limit = RETURN_INVOICE_LIST_LIMIT) => {
-  const needle = String(search || "").trim().toLowerCase();
-  const matches = (Array.isArray(sales) ? sales : []).filter((sale) => {
+  const listed = (Array.isArray(sales) ? sales : []).filter((sale) => {
     if (!sale || canonicalInventoryId(sale.id) === "") return false;
-    if (String(sale.sale_status || "").toUpperCase() === "CANCELLED") return false;
-    if (needle === "") return true;
-    return [sale.invoice_no, sale.customer_name, sale.customer_mobile, sale.id]
-      .some((field) => String(field ?? "").toLowerCase().includes(needle));
+    return String(sale.sale_status || "").toUpperCase() !== "CANCELLED";
   });
+  const matches = filterBySearch(listed, search, (sale) => ({
+    primary: [sale.invoice_no, sale.customer_name, sale.customer_mobile],
+    secondary: [sale.id],
+  }));
   return { invoices: matches.slice(0, Math.max(0, limit)), total: matches.length };
 };
 

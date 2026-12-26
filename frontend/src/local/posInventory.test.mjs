@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
+import { filterBySearch } from "./searchMatch.js";
 import test from "node:test";
 import { filterSellableProducts, hasSellableLocalInventory, isSellableLot, lotAvailableQuantity, mergeLocalFirstRows, productAvailableQuantity, selectLocalPosInventory } from "./posInventory.js";
 
@@ -24,7 +25,9 @@ test("desktop POS explicitly reloads SQLite on entry and treats an empty search 
   const source = fs.readFileSync(new URL("../App.jsx", import.meta.url), "utf8");
   assert.match(source, /refreshPosInventoryFromSQLite\("navigate-local-pos"\)/);
   assert.match(source, /refreshPosInventoryFromSQLite\("navigate-auto-pos"\)/);
-  assert.match(source, /if \(!query\) return true/);
+  // An empty box shows the whole shelf; the rule itself lives in local/searchMatch.js now.
+  assert.match(source, /filterBySearch\(\s*filterSellableProducts/);
+  assert.equal(filterBySearch([{ id: 1 }, { id: 2 }], "  ", () => ["kiwi"]).length, 2);
   assert.match(source, /preserveVerifiedLocalCollection\(response\.data, current\)/);
 });
 

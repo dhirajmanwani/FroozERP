@@ -290,6 +290,7 @@ import { bankLineRows, reconciliationHeadline, reconciliationRows, reconciliatio
 import { closeBlockedReason as periodCloseBlockedReason, closeConsequence, correctionRequestRefusal, correctionRows, lockConsequence, periodRows, periodsHeadline, reopenRefusal } from "./local/periodCloseView";
 import { ASSET_PAYMENT_MODES, assetDraftRefusal, assetHeadline, assetRows, assetTiles, chargeRows, depreciationPreviewRows, disposalOutcome, disposalRefusal, monthlyShare } from "./local/fixedAssetView";
 import { GST_STATE, blockerList, gstHeadline, gstState, rateDraftRefusal, rateRows, summaryRows, summaryTiles, switchAvailability, switchConsequence } from "./local/gstView";
+import { filterBySearch, matchesSearch } from "./local/searchMatch";
 import { MISSING_VALUE, PRODUCT_STATUS_FILTERS, PRODUCT_UNITS, filterProductMasterList, formatOptionalCount, formatOptionalMoney, formatOptionalQuantity, isActiveRecord, isLowStock, lotListEmptyMessage, lotPanelMatchesEdit, matchesProductCode, pickQuantity, pickRate, codeListPages, productCategoryLabel, productCode, productCodeListText, productCountSummary, productListEmptyMessage, unitDisplayName } from "./local/productMaster";
 import { DEFAULT_BRAND_IDENTITY, checkBrandLogo, createBrandIdentityStore, hasUnusableLogo, resolveBrandIdentity, shrinkBrandLogo } from "./local/brandIdentity";
 import { posTabFor, posTabsFor, posTileBadge, readPosTab, writePosTab } from "./local/posSections";
@@ -7765,12 +7766,7 @@ function App() {
       }).catch(() => null);
       const localSuppliers = snapshot?.settings_bundle?.offlineSuppliers;
       if (Array.isArray(localSuppliers) && localSuppliers.length > 0) {
-        const normalizedSearch = String(search || "").trim().toLowerCase();
-        setSuppliers(normalizedSearch
-          ? localSuppliers.filter((supplier) =>
-              `${supplier.supplier_name || ""} ${supplier.firm_name || ""}`.toLowerCase().includes(normalizedSearch)
-            )
-          : localSuppliers);
+        setSuppliers(filterBySearch(localSuppliers, search, (supplier) => [supplier.supplier_name, supplier.firm_name]));
         return;
       }
     }
@@ -11745,24 +11741,23 @@ function App() {
   const lotPanelAcceptsNewLot = lotPanelMatchesEdit({ editingProductId, editingProductKeys, lotPanelProduct });
   const productMoreColumnHeaders = showMoreProductColumns ? ["Barcode", "Origin", "Low-stock alert at", "Lots"] : [];
   const lotSearchText = lotListSearch.trim().toLowerCase();
-  const filteredProductLots = productLots.filter((lot) => {
-    if (!showEmptyLots && lotBalanceQuantity(lot) <= 0) return false;
-    if (!lotSearchText) return true;
-    return [
-      lot.lot_name,
-      lot.batch_no,
-      lot.supplier_name,
-      lot.lot_size,
-      lot.purchase_date,
-      lot.purchase_rate,
-      lot.effective_cost_per_unit,
-      lot.temporary_sale_rate,
-      lot.selling_rate,
-      lot.batch_status || "ACTIVE",
-      lot.remarks,
-      lotStatusLabel(lot),
-    ].some((value) => String(value ?? "").toLowerCase().includes(lotSearchText));
-  });
+  const filteredProductLots = filterBySearch(
+    productLots.filter((lot) => showEmptyLots || lotBalanceQuantity(lot) > 0),
+    lotSearchText,
+    (lot) => ({
+      primary: [lot.lot_name, lot.batch_no, lot.supplier_name, lot.lot_size],
+      secondary: [
+        lot.purchase_date,
+        lot.purchase_rate,
+        lot.effective_cost_per_unit,
+        lot.temporary_sale_rate,
+        lot.selling_rate,
+        lot.batch_status || "ACTIVE",
+        lot.remarks,
+        lotStatusLabel(lot),
+      ],
+    }),
+  );
 
   // One set of lot fields for both lot forms on Product Master: the lots staged with a new product,
   // and "Add stock lot" on an existing one. Both edit `openingStockDraft`, and never at the same time.
@@ -15517,10 +15512,10 @@ function FrostProfitAdvisorPanel({ recommendations = [], onProposeAction }) {
 function FrostMemoryPanel({ canManage, memories = [], onMemoryAction, onProposeMemory }) {
   const [draft, setDraft] = useState("");
   const [search, setSearch] = useState("");
-  const filtered = memories.filter((memory) => {
-    const text = `${memory.title || ""} ${memory.content || ""} ${memory.memory_type || ""} ${memory.entity_type || ""}`.toLowerCase();
-    return text.includes(search.toLowerCase());
-  });
+  const filtered = filterBySearch(memories, search, (memory) => ({
+    primary: [memory.title],
+    secondary: [memory.content, memory.memory_type, memory.entity_type],
+  }));
   const submit = async () => {
     if (!draft.trim()) return;
     await onProposeMemory?.(draft.trim());
@@ -17006,12 +17001,10 @@ function WhatsAppSendModal({
   const [handoff, setHandoff] = useState(null);
   const allRecipients = useMemo(() => [...recipients, ...manualRecipients], [manualRecipients, recipients]);
   const filteredRecipients = useMemo(() => {
-    const text = search.trim().toLowerCase();
-    if (!text) return allRecipients;
-    return allRecipients.filter((recipient) =>
-      [recipient.name, recipient.phoneNumber, recipient.mobileNumber, recipient.whatsappNumber, recipient.accountType]
-        .some((value) => String(value || "").toLowerCase().includes(text))
-    );
+    return filterBySearch(allRecipients, search, (recipient) => ({
+      primary: [recipient.name, recipient.phoneNumber, recipient.mobileNumber, recipient.whatsappNumber],
+      secondary: [recipient.accountType],
+    }));
   }, [allRecipients, search]);
   const selectedRecipients = allRecipients.filter((recipient) => selectedKeys.has(recipient.key));
   const toggleRecipient = (key) => {
@@ -17770,11 +17763,7 @@ function PrintableReport({ beforePdfExport, beforePrint, canWhatsappSend = false
   );
 }
 
-const matchesPendingBillSearch = (values, search) => {
-  const text = String(search || "").trim().toLowerCase();
-  if (!text) return true;
-  return values.some((value) => String(value ?? "").toLowerCase().includes(text));
-};
+const matchesPendingBillSearch = (values, search) => matchesSearch(values, search);
 
 
 // A pending arrival with several fruits is corrected through Complete bill (a rate, quantity or
@@ -21106,10 +21095,10 @@ function ReportsModule({ accounts = [], loadPackingStock = null, canCancelSales,
   // The dates and the search go with "Show report"; until it is pressed, the figures are the last
   // report's, and the screen says so (local/backOfficeScreens.js).
   const filtersPending = reportDraftPending({ range, customRange, search }, appliedQuery, resolveReportDateRange);
-  const matchesSearch = (row) => !appliedSearch || Object.values(row || {}).some((value) => {
-    const text = typeof value === "object" && value !== null ? JSON.stringify(value) : String(value ?? "");
-    return text.toLowerCase().includes(appliedSearch.toLowerCase());
-  });
+  // A report row has no one "name" column, so every cell is searched -- but ranked, so a row that
+  // holds the word typed beats one where it is only part of a longer figure (local/searchMatch.js).
+  const reportRowValues = (row) => Object.values(row || {})
+    .map((value) => (typeof value === "object" && value !== null ? JSON.stringify(value) : value));
   const filterRows = (rows) => {
     const safeRows = Array.isArray(rows)
       ? rows
@@ -21120,7 +21109,7 @@ function ReportsModule({ accounts = [], loadPackingStock = null, canCancelSales,
           : Array.isArray(rows?.items)
             ? rows.items
             : [];
-    return safeRows.filter(matchesSearch);
+    return filterBySearch(safeRows, appliedSearch, reportRowValues);
   };
   const totalOf = (rows, key) => rows.reduce((sum, row) => sum + Number(row[key] || 0), 0);
   /**
@@ -21676,8 +21665,8 @@ function ReportsModule({ accounts = [], loadPackingStock = null, canCancelSales,
     if (hasSelectorFilter && selectorItems.length === 0) return null;
     const searchText = search.trim().toLowerCase();
     if (!searchText) return { ...row, visible_items: selectorItems, all_items: allItems, showing_matched_only: false };
-    const matchedItems = selectorItems.filter((item) => saleItemSearchText(row, item).includes(searchText));
-    const headerMatches = saleHeaderSearchText(row).includes(searchText);
+    const matchedItems = selectorItems.filter((item) => matchesSearch([saleItemSearchText(row, item)], searchText));
+    const headerMatches = matchesSearch([saleHeaderSearchText(row)], searchText);
     if (matchedItems.length > 0) {
       return {
         ...row,
@@ -24051,11 +24040,7 @@ export function StockInventoryReport({ auditEndpoint, auditUnavailableMessage = 
     setFilters((current) => ({ ...current, product: productId, lot: "", lotSearch: "" }));
     setExpandedProductId("");
   };
-  const matchesNeedle = (needle, values) => {
-    const normalized = needle.trim().toLowerCase();
-    if (!normalized) return true;
-    return values.some((value) => String(value ?? "").toLowerCase().includes(normalized));
-  };
+  const matchesNeedle = (needle, values) => matchesSearch(values, needle);
   const statusMatches = (lot) => {
     const status = lotStatus(lot);
     if (filters.status === "ALL") return true;
@@ -24078,11 +24063,7 @@ export function StockInventoryReport({ auditEndpoint, auditUnavailableMessage = 
     if (sortBy === "UPDATED_NEW") return String(right.last_edited_at || right.updated_at || right.created_at || "").localeCompare(String(left.last_edited_at || left.updated_at || left.created_at || ""));
     return `${left.product_name || ""}-${lotDateValue(left)}-${left.lot_name || ""}`.localeCompare(`${right.product_name || ""}-${lotDateValue(right)}-${right.lot_name || ""}`);
   });
-  const matchesText = (values) => {
-    const needle = `${filters.productSearch} ${filters.lotSearch}`.trim().toLowerCase();
-    if (!needle) return true;
-    return values.some((value) => String(value ?? "").toLowerCase().includes(needle));
-  };
+  const matchesText = (values) => matchesSearch(values, `${filters.productSearch} ${filters.lotSearch}`);
   const stockDateRangeError = validateStockDateRange(filters);
   const filteredLots = sortLots(lots.filter((lot) => {
     const status = lotStatus(lot);
@@ -29222,8 +29203,10 @@ function ExpensesModule({ canCancel = false, expenses, loadState = { status: "id
   const [filters, setFilters] = useState({ search: "", category: "", payment_mode: "", status: "", date_from: "", date_to: "" });
   const filteredExpenses = expenses.filter((expense) => {
     const status = expenseRecordStatus(expense);
-    const searchText = `${expense.category || ""} ${expense.vendor_name || ""} ${expense.paid_to || ""} ${expense.reference_number || ""} ${expense.remarks || ""}`.toLowerCase();
-    if (filters.search && !searchText.includes(filters.search.toLowerCase())) return false;
+    if (!matchesSearch({
+      primary: [expense.category, expense.vendor_name, expense.paid_to, expense.reference_number],
+      secondary: [expense.remarks],
+    }, filters.search)) return false;
     if (filters.category && expense.category !== filters.category) return false;
     if (filters.payment_mode && expense.payment_mode !== filters.payment_mode) return false;
     if (filters.status && status !== filters.status) return false;
@@ -29517,10 +29500,10 @@ function AccountsModule({ accounts, accountLedger, accountOutstanding = null, ac
       setPayment((current) => ({ ...current, payment_action: next, account_key: "", rebate_amount: "", purchase_id: "" }));
     }
   }, [canUseCustomerPayments, canUseSupplierPayments, payment.payment_action]);
-  const filteredAccounts = accounts.filter((account) =>
-    account.account_name.toLowerCase().includes(search.toLowerCase()) ||
-    String(account.mobile_number || "").includes(search)
-  );
+  const filteredAccounts = filterBySearch(accounts, search, (account) => ({
+    primary: [account.account_name, account.mobile_number],
+    secondary: [account.account_code, account.account_type],
+  }));
   const ledgerAccounts = accounts.filter((account) =>
     ledgerMode === "ANY" ||
     (ledgerMode === "CUSTOMER" && account.account_type === "CUSTOMER") ||
@@ -36309,38 +36292,46 @@ function PosBilling({ onOpenOrders = null, productPhotoIndex = null, canManualRa
 
   const posMatches = useMemo(() => {
     const query = search.trim().toLowerCase();
-    const matchesProduct = (product) => {
-      if (!query) return true;
-      // The product's own code, matched whole (local/productMaster.js). It was built into the
-      // Products list and left out of here, which is the one screen it is for: the owner typed a
-      // code at the counter and nothing came up.
-      if (matchesProductCode(product, query)) return true;
+    /*
+     * What the fruit is CALLED, apart from what its crates happen to carry (local/searchMatch.js).
+     * Typed "45", the counter wants "45 Dana Desi Kinnow" and "Kiwi 45 Pc" -- not every fruit whose
+     * rate, balance or lot date holds a 45. Those still answer when no name does.
+     */
+    const posSearchFields = (product) => {
       const lots = lotsByProduct.get(product.id) || [];
-      return [
-        product.product_name,
-        product.category,
-        product.category_name,
-        product.barcode,
-        product.unit,
-        product.selling_rate,
-        ...lots.flatMap((lot) => [
-          lotStableName(lot),
-          lot.lot_size,
-          lot.size_grade,
-          lot.unit || product.unit,
-          lotSaleRateValue(lot, product),
-          lotBalance(lot),
-          lotStatus(lot),
-          lotDateKey(lot),
-        ]),
-      ].some((value) => String(value ?? "").toLowerCase().includes(query));
+      return {
+        primary: [
+          product.product_name,
+          productCode(product),
+          product.barcode,
+          product.category,
+          product.category_name,
+          ...lots.map((lot) => lotStableName(lot)),
+        ],
+        secondary: [
+          product.unit,
+          product.selling_rate,
+          ...lots.flatMap((lot) => [
+            lot.lot_size,
+            lot.size_grade,
+            lot.unit || product.unit,
+            lotSaleRateValue(lot, product),
+            lotBalance(lot),
+            lotStatus(lot),
+            lotDateKey(lot),
+          ]),
+        ],
+      };
     };
     // Scoped here as well as at the source. `inventory` is filled by two paths -- the local snapshot,
     // which is already narrowed, and an HTTP fetch that is not -- so the shelf is re-checked at the
     // point of sale rather than trusted to have been checked upstream. Filtering an already-filtered
     // list changes nothing; failing to filter an unfiltered one sells another shop's fruit.
-    return filterSellableProducts(products, inventory, new Date(), counterScope)
-      .filter((product) => matchesProduct(product))
+    return filterBySearch(
+      filterSellableProducts(products, inventory, new Date(), counterScope),
+      query,
+      posSearchFields,
+    )
       // A typed code is an exact answer, so it leads. Without this it sat wherever the shelf order
       // put it, among everything whose name or rate merely contains those digits -- typing 7 offers
       // the ones priced 170 too, and the product actually asked for could be anywhere in the list.
@@ -36381,7 +36372,7 @@ function PosBilling({ onOpenOrders = null, productPhotoIndex = null, canManualRa
     const query = search.trim().toLowerCase();
     return sortCombos(combos.combos)
       .filter((combo) => combo.active !== false && COMBO_TAB_FOR_KIND[combo.kind] && COMBO_TYPES.includes(combo.combo_type))
-      .filter((combo) => !query || [combo.name, COMBO_KIND_LABELS[combo.kind], combo.description].some((value) => String(value || "").toLowerCase().includes(query)))
+      .filter((combo) => matchesSearch({ primary: [combo.name, COMBO_KIND_LABELS[combo.kind]], secondary: [combo.description] }, query))
       .map((combo) => ({
         key: `combo-${combo.global_id}`,
         combo,
@@ -37998,22 +37989,25 @@ function PosBilling({ onOpenOrders = null, productPhotoIndex = null, canManualRa
         const rate = lotSaleRateValue(lot, lotSelectorProduct);
         if (Number.isFinite(minRate) && minRate !== null && rate < minRate) return false;
         if (Number.isFinite(maxRate) && maxRate !== null && rate > maxRate) return false;
-        if (!query) return true;
-        return [
-          lotStableName(lot),
-          lot.lot_name,
-          lot.batch_no,
-          lot.lot_no,
-          lotSelectorProduct.product_name,
-          lot.lot_size,
-          lot.size_grade,
-          lot.unit || lotSelectorProduct.unit,
-          rate,
-          lotBalance(lot),
-          status,
-          lotDateKey(lot),
-          lot.remarks,
-        ].some((value) => String(value ?? "").trim().toLowerCase().includes(query));
+        return matchesSearch({
+          primary: [
+            lotStableName(lot),
+            lot.lot_name,
+            lot.batch_no,
+            lot.lot_no,
+            lotSelectorProduct.product_name,
+            lot.lot_size,
+            lot.size_grade,
+          ],
+          secondary: [
+            lot.unit || lotSelectorProduct.unit,
+            rate,
+            lotBalance(lot),
+            status,
+            lotDateKey(lot),
+            lot.remarks,
+          ],
+        }, query);
       })
       // Oldest first, undated last; the "Sell this first" mark is worked out from the product's own
       // lots below, not from whatever row a search left on top (local/lotPickPlan.js).
@@ -39633,16 +39627,10 @@ function SaleEditModal({ canSaleDateEdit = false, chargeTypes = [], connectivity
   const isMixedPaymentBalanced = paymentMode !== "MIXED" || Math.abs(mixedAllocated - netPayable) <= 0.01;
   const availableProducts = products.filter((product) => product.active !== false);
   const normalizedCustomerSearch = customerSearch.trim().toLowerCase();
-  const filteredCustomers = activeCustomers.filter((entry) => {
-    if (!normalizedCustomerSearch) return true;
-    return [
-      entry.customer_name,
-      entry.mobile_number,
-      entry.gst_number,
-      entry.account_code,
-      entry.notes,
-    ].filter(Boolean).join(" ").toLowerCase().includes(normalizedCustomerSearch);
-  });
+  const filteredCustomers = filterBySearch(activeCustomers, normalizedCustomerSearch, (entry) => ({
+    primary: [entry.customer_name, entry.mobile_number, entry.account_code],
+    secondary: [entry.gst_number, entry.notes],
+  }));
   const selectEditCustomer = (customerId) => {
     if (!customerId || customerId === "__WALK_IN__") {
       setCustomer(walkInCustomer ? customerFromAccount(walkInCustomer) : customerFromAccount(null));
