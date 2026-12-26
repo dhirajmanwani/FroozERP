@@ -15904,3 +15904,53 @@ tr.ledger-openable-row:focus-visible {
 .sync-failure-reason {
   overflow-wrap: anywhere;
 }
+
+/* Bought by the box or carton (local/boxPurchase.js): the tick, the three boxes, and the line that
+   says what one box and all the boxes come to. Kept to the same tokens as the bill notes so it
+   reads as part of the entry form, light and dark alike. */
+.box-purchase-row {
+  margin-bottom: var(--space-3, 12px);
+}
+
+.box-purchase-grid {
+  margin-top: var(--space-3, 12px);
+}
+
+.box-purchase-sum {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin-top: var(--space-3, 12px);
+  padding: 10px 14px;
+  border: 1px solid var(--accent-line);
+  border-left: 3px solid var(--accent);
+  border-radius: var(--radius-sm, 8px);
+  background: var(--accent-wash);
+  color: var(--ink-body);
+  font-size: 13px;
+}
+
+.box-purchase-sum strong {
+  font-size: 14px;
+  color: var(--ink-strong);
+}
+
+.box-purchase-rounding {
+  color: var(--ink-muted);
+}
+
+.box-purchase-note {
+  margin: var(--space-3, 12px) 0 0;
+  color: var(--ink-muted);
+  font-size: 13px;
+}
+
+.box-purchase-error {
+  margin: var(--space-3, 12px) 0 0;
+  padding: 10px 12px;
+  border: 1px solid var(--danger-line);
+  border-radius: var(--radius-sm, 8px);
+  background: var(--danger-soft);
+  color: var(--danger-ink);
+  font-size: 13px;
+}
