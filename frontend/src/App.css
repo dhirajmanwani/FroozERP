@@ -2727,6 +2727,50 @@ td.origin-rate {
   font-size: calc(13px * var(--font-scale));
 }
 
+/* Part cash, part online, on Accounts -> Pay supplier (local/paymentSplit.js). The boxes sit under
+   the payment's own fields and add up to one line that says what will be saved. */
+.payment-split {
+  margin-top: var(--space-3, 12px);
+  padding: 14px 16px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm, 8px);
+  background: var(--card);
+}
+
+.payment-split-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 6px 14px;
+}
+
+.payment-split-total {
+  color: var(--ink-muted);
+  font-size: 13px;
+}
+
+.payment-split-grid {
+  margin-top: 10px;
+}
+
+.payment-split-sum {
+  margin: 10px 0 0;
+  color: var(--ink-strong);
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.payment-split-error {
+  margin: 10px 0 0;
+  padding: 10px 12px;
+  border: 1px solid var(--danger-line);
+  border-radius: var(--radius-sm, 8px);
+  background: var(--danger-soft);
+  color: var(--danger-ink);
+  font-size: 13px;
+}
+
 .supplier-payment-preview {
   margin: 0 0 16px;
 }
