@@ -3237,6 +3237,13 @@ function App() {
   const [amendmentSupplierId, setAmendmentSupplierId] = useState("");
   const [selectedInvoice, setSelectedInvoice] = useState(null);
   const [selectedInvoicePrintMode, setSelectedInvoicePrintMode] = useState(null);
+  /**
+   * One ledger screen for the whole app (25 Dec 2026). The owner: "dono ka location ek hi jagah
+   * aajaye... dono jagah se ek hi screen dikhegi." Report Center's Customer Ledger and Supplier
+   * Ledger now open the Accounts ledger instead of drawing a second table of their own. The `at`
+   * stamp makes a second click on the same entry open it again.
+   */
+  const [accountLedgerFocusMode, setAccountLedgerFocusMode] = useState(null);
   // The purchase bill a Supplier Ledger row was opened on (24 Dec 2026): "loading" while it is
   // being read, so a slow read is never a screen that did nothing.
   const [ledgerPurchaseBill, setLedgerPurchaseBill] = useState({ status: "idle", bill: null });
@@ -11129,6 +11136,11 @@ function App() {
     await loadAccountLedger(accountKey);
   };
 
+  const openLedgerScreenFromReport = (mode) => {
+    setAccountLedgerFocusMode({ mode, at: Date.now() });
+    setActiveView("accounts");
+  };
+
   const openSaleForEditFromReport = async (sale) => {
     if (!canEditSales) {
       setSaleActionProblem({ title: "This bill can't be edited", message: "Your role cannot edit completed bills. Ask the Owner or an Admin." });
@@ -13281,7 +13293,10 @@ function App() {
               // The role's own permission map decides payments and the account master, not its name.
               accountPermissions={resolveAccountPermissions({ role: user.role, permissions: rolePermissionMap.get(user.role) })}
               ledgerFocusKey={accountLedgerFocusKey}
+              ledgerFocusMode={accountLedgerFocusMode}
               onLedgerLoad={loadAccountLedger}
+              onOpenPurchaseBill={openPurchaseBillFromLedger}
+              onOpenSaleView={loadInvoice}
               onPaymentsLoad={loadAccountPayments}
               // The supplier rebate slabs: a payment against a bill previews its rebate from them.
               rebateRules={purchaseRules.rebateRules}
@@ -13668,6 +13683,7 @@ function App() {
               onEditPurchase={editPurchase}
               onOpenCustomerLedger={openCustomerLedgerFromReport}
               onOpenBlankPurchaseAmendment={openBlankPurchaseAmendment}
+              onOpenLedgerScreen={openLedgerScreenFromReport}
               onOpenPurchaseAmendment={openPurchaseAmendment}
               onOpenPurchaseBill={openPurchaseBillFromLedger}
               onOpenSaleForEdit={openSaleForEditFromReport}
@@ -20779,7 +20795,7 @@ const REPORT_RANGE_LABELS = Object.freeze({
   custom: "custom dates",
 });
 
-function ReportsModule({ accounts = [], loadPackingStock = null, canCancelSales, canEditSales, canManageStock, canWhatsappSend = false, connectivityMode = CONNECTIVITY_MODES.LOCAL_ONLY, customers = [], data = {}, focusSection = null, onFocusSectionHandled, orders: ordersState = {}, onCancelPurchase, onCleanUpLeftoverGrams = null, onCompletePurchase, onEditPurchase, onOpenBlankPurchaseAmendment, onOpenCustomerLedger, onOpenLotAction, onOpenPurchaseAmendment, onOpenPurchaseBill, onOpenSaleForEdit, onOpenSaleView, onPrintSale, onCancelSale, onOpenSupplierLedger, onReload, appliedParams = null, suppliers = [], user }) {
+function ReportsModule({ accounts = [], loadPackingStock = null, canCancelSales, canEditSales, canManageStock, canWhatsappSend = false, connectivityMode = CONNECTIVITY_MODES.LOCAL_ONLY, customers = [], data = {}, focusSection = null, onFocusSectionHandled, orders: ordersState = {}, onCancelPurchase, onCleanUpLeftoverGrams = null, onCompletePurchase, onEditPurchase, onOpenBlankPurchaseAmendment, onOpenCustomerLedger, onOpenLedgerScreen, onOpenLotAction, onOpenPurchaseAmendment, onOpenPurchaseBill, onOpenSaleForEdit, onOpenSaleView, onPrintSale, onCancelSale, onOpenSupplierLedger, onReload, appliedParams = null, suppliers = [], user }) {
   // Reopening Report Center shows the range it was last loaded with, not "Today" over a year's data.
   const openingRange = appliedParams?.range || "today";
   const openingCustomRange = openingRange === "custom" && appliedParams?.date_from && appliedParams?.date_to
@@ -22777,7 +22793,22 @@ function ReportsModule({ accounts = [], loadPackingStock = null, canCancelSales,
   const activeExtraFilters = activeReportFilters(selectedReport, { salesFilters, purchaseFilters, accountReportFilters, cashBookFilters, lotFilter: inventoryLotReportFilter });
   const moreFiltersOpen = showMoreFilters || activeExtraFilters.length > 0;
   const foundReports = findReports(categories, (id) => reports[id]?.title || "", reportSearch);
-  const openReport = (reportId) => { setSearch(""); setShowMoreFilters(false); setSelectedReport(reportId); };
+  /**
+   * Customer Ledger and Supplier Ledger are one screen with Accounts' own ledger (25 Dec 2026):
+   * picking either here opens that screen, so a party's statement is never two different tables.
+   * Account Statement stays here -- it is every account over a range, not one party's ledger.
+   */
+  const LEDGER_SCREEN_REPORTS = { customerLedger: "CUSTOMER", supplierLedger: "SUPPLIER" };
+  const openReport = (reportId) => {
+    const ledgerScreenMode = LEDGER_SCREEN_REPORTS[reportId];
+    if (ledgerScreenMode && onOpenLedgerScreen) {
+      onOpenLedgerScreen(ledgerScreenMode);
+      return;
+    }
+    setSearch("");
+    setShowMoreFilters(false);
+    setSelectedReport(reportId);
+  };
   const currentReport = reports[selectedReport];
   const reportAvailability = resolveReportAvailability(selectedReport, data, { selfContained: [...Object.values(ORDER_REPORT), ...Object.values(DELIVERY_REPORT)] });
   // The ledger statements answer for themselves: loading, switched off, empty, failed, or ready.
@@ -29296,7 +29327,7 @@ function ExpensesModule({ canCancel = false, expenses, loadState = { status: "id
   );
 }
 
-function AccountsModule({ accounts, accountLedger, accountOutstanding = null, accountOutstandingError = "", accountPayments, canCancel = false, canWhatsappSend = false, accountPermissions = {}, ledgerFocusKey, onLedgerLoad, onPaymentsLoad, onReload, rebateRules = [], user }) {
+function AccountsModule({ accounts, accountLedger, accountOutstanding = null, accountOutstandingError = "", accountPayments, canCancel = false, canWhatsappSend = false, accountPermissions = {}, ledgerFocusKey, ledgerFocusMode = null, onLedgerLoad, onOpenPurchaseBill, onOpenSaleView, onPaymentsLoad, onReload, rebateRules = [], user }) {
   // A role without Customer Accounts starts on a supplier, is offered only the types it may save,
   // and cannot open a customer row for editing (local/rolePermissions.js; the server refuses anyway).
   const masterTypeOptions = accountMasterTypeOptions(accountTypes, accountPermissions);
@@ -29615,6 +29646,50 @@ function AccountsModule({ accounts, accountLedger, accountOutstanding = null, ac
       setLedgerExporting(false);
     }
   };
+  /**
+   * The same statement as an Excel sheet. The Report Center's ledgers offered this and now open
+   * this screen instead (25 Dec 2026), so the sheet had to come with them.
+   */
+  const exportLedgerExcel = () => {
+    if (!ledgerPrintRef.current) return;
+    clearLedgerNotice();
+    try {
+      const made = exportReportExcel({
+        element: ledgerPrintRef.current,
+        fileName: `${accountLedger.account?.account_name || "Account_Ledger"}_${formatFileDate(ledgerDateRange.date_from || "all")}_to_${formatFileDate(ledgerDateRange.date_to || toDateKey(new Date()))}`,
+        title: ledgerDocumentTitle,
+      });
+      if (!made) showLedgerNotice(errorNotice("There is nothing on this ledger to put in a sheet yet."));
+    } catch (error) {
+      showLedgerNotice(errorNotice(`The ledger sheet could not be made (${error?.message || String(error)}). Nothing was saved; try again.`));
+    }
+  };
+  /** A ledger row's bill: a sale opens as POS made it, a purchase as it was entered. */
+  const openLedgerRowDocument = (link) => {
+    if (!link) return;
+    if (link.kind === "SALE") onOpenSaleView?.(link.id);
+    else onOpenPurchaseBill?.(link.id);
+  };
+  const ledgerRowOpening = (row) => {
+    const link = ledgerDocumentLink(row);
+    const handler = link?.kind === "SALE" ? onOpenSaleView : link?.kind === "PURCHASE" ? onOpenPurchaseBill : null;
+    if (!link || !handler) return { link: null, props: {} };
+    return {
+      link,
+      props: {
+        className: "ledger-openable-row",
+        onClick: () => openLedgerRowDocument(link),
+        onKeyDown: (event) => {
+          if (event.key !== "Enter" && event.key !== " ") return;
+          event.preventDefault();
+          openLedgerRowDocument(link);
+        },
+        role: "button",
+        tabIndex: 0,
+        title: link.label,
+      },
+    };
+  };
   const ledgerDocumentName = `FroozERP_Ledger_${safeFileName(accountLedger.account?.account_name || accountLedger.account?.customer_name || accountLedger.account?.supplier_name || "Account")}_${formatFileDate(ledgerDateRange.date_from || "all")}_to_${formatFileDate(ledgerDateRange.date_to || toDateKey(new Date()))}.pdf`;
   const ledgerWhatsappRecipients = useMemo(() => buildWhatsappRecipients({
     accounts: accountLedger.account ? [{
@@ -29755,6 +29830,13 @@ function AccountsModule({ accounts, accountLedger, accountOutstanding = null, ac
     setLedgerMode(ledgerFocusKey.startsWith("SUPPLIER-") ? "SUPPLIER" : "ANY");
     setLedgerAccountKey(ledgerFocusKey);
   }, [ledgerFocusKey]);
+  // Arrived from Report Center's Customer Ledger or Supplier Ledger: the same screen, with that
+  // kind of account already chosen. No account is picked for him -- the list is his to choose from.
+  useEffect(() => {
+    if (!ledgerFocusMode?.mode) return;
+    setTab("ledger");
+    setLedgerMode(ledgerFocusMode.mode);
+  }, [ledgerFocusMode]);
   const savePayment = () => runPaymentSave(async () => {
     clearPaymentNotice();
     // What the server refuses, asked here first so the cursor lands on the gap.
@@ -30269,6 +30351,7 @@ function AccountsModule({ accounts, accountLedger, accountOutstanding = null, ac
             <Field label="Statement To"><input type="date" value={ledgerDateRange.date_to} onChange={(event) => setLedgerDateRange({ ...ledgerDateRange, date_to: event.target.value })} /></Field>
             <button className="secondary-button" onClick={() => window.print()}><Icon name="print" /> Print Statement</button>
             <button className="secondary-button" disabled={ledgerExporting} onClick={exportLedgerPdf}>{ledgerExporting ? "Exporting…" : "PDF Export"}</button>
+            <button className="secondary-button" disabled={ledgerExporting} onClick={exportLedgerExcel} type="button">Excel Export</button>
             <button className="whatsapp-button" disabled={!accountLedger.account || ledgerExporting || !canWhatsappSend} title={canWhatsappSend ? "" : "WhatsApp Send permission required"} onClick={() => setLedgerWhatsappOpen(true)}><Icon name="message" /> WhatsApp</button>
           </div>
           <SaveNotice notice={ledgerNotice} />
@@ -30286,19 +30369,33 @@ function AccountsModule({ accounts, accountLedger, accountOutstanding = null, ac
               <SummaryMetric label="Closing Balance" value={formatKnownFigure(ledgerBounds.closing, ledgerBalanceText)} featured />
             </div>
             <DataTable headers={markNumericColumns(["Date", "Invoice Number", "Transaction Type", "Sale Amount", "Payment Mode", "Debit", "Credit", "Balance", "Narration"])}>
-              {printableLedgerRows.map((row, index) => (
-                <tr key={`${row.date}-${row.transaction_type}-${index}`}>
-                  <td>{formatDisplayDate(row.date)}</td>
-                  <td>{row.invoice_no || MISSING_VALUE}</td>
-                  <td><span className="tag">{labelFor("transactionType", row.transaction_type)}</span>{row.side_label && <small className="cell-note">{row.side_label}</small>}</td>
-                  <td>{row.sale_amount ? currency.format(Number(row.sale_amount || 0)) : MISSING_VALUE}</td>
-                  <td>{labelFor("paymentMode", row.payment_mode)}</td>
-                  <td>{currency.format(Number(row.debit || 0))}</td>
-                  <td>{currency.format(Number(row.credit || 0))}</td>
-                  <td className="balance-cell">{ledgerBalanceText(Number(row.balance || 0))}</td>
-                  <td className="wrap-cell">{row.remarks || MISSING_VALUE}</td>
-                </tr>
-              ))}
+              {printableLedgerRows.map((row, index) => {
+                // What the row was for, one fruit a line, and the bill it opens
+                // (local/ledgerRowDetail.js). A payment or a receipt lists nothing and opens nothing.
+                const itemLines = ledgerItemLines(row);
+                const opening = ledgerRowOpening(row);
+                return (
+                  <tr key={`${row.date}-${row.transaction_type}-${index}`} {...opening.props}>
+                    <td>{formatDisplayDate(row.date)}</td>
+                    <td>{row.invoice_no || MISSING_VALUE}</td>
+                    <td><span className="tag">{labelFor("transactionType", row.transaction_type)}</span>{row.side_label && <small className="cell-note">{row.side_label}</small>}</td>
+                    <td>{row.sale_amount ? currency.format(Number(row.sale_amount || 0)) : MISSING_VALUE}</td>
+                    <td>{labelFor("paymentMode", row.payment_mode)}</td>
+                    <td>{currency.format(Number(row.debit || 0))}</td>
+                    <td>{currency.format(Number(row.credit || 0))}</td>
+                    <td className="balance-cell">{ledgerBalanceText(Number(row.balance || 0))}</td>
+                    <td className="wrap-cell">
+                      <span>{row.remarks || MISSING_VALUE}</span>
+                      {itemLines.length > 0 && (
+                        <ul className="ledger-item-lines">
+                          {itemLines.map((line, lineIndex) => <li key={`${line}-${lineIndex}`}>{line}</li>)}
+                        </ul>
+                      )}
+                      {opening.link && <small className="cell-note ledger-open-hint no-print">{opening.link.label}</small>}
+                    </td>
+                  </tr>
+                );
+              })}
               {printableLedgerRows.length === 0 && (
                 <tr><td className="empty-cell" colSpan={9}>{accountLedger.account ? "No entries for this account in these dates." : "Choose an account above to see its ledger."}</td></tr>
               )}
