@@ -135,7 +135,10 @@ const SCHEMA = `
     freight_charges NUMERIC(14,2), labour_charges NUMERIC(14,2), other_charges NUMERIC(14,2), bill_number TEXT,
     payment_reference_number TEXT, remarks TEXT, purchase_type TEXT, created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
   );
-  CREATE TABLE purchase_items (id INTEGER PRIMARY KEY, purchase_id INTEGER, product_id INTEGER, quantity NUMERIC(14,3), lot_name TEXT);
+  -- purchase_rate, basic_amount and sale_return_items are in the shared schema because every
+  -- party ledger now lists what the bill was for, so /accounts/ledger reads them too.
+  CREATE TABLE purchase_items (id INTEGER PRIMARY KEY, purchase_id INTEGER, product_id INTEGER, quantity NUMERIC(14,3), lot_name TEXT, purchase_rate NUMERIC(14,2), basic_amount NUMERIC(14,2));
+  CREATE TABLE sale_return_items (id SERIAL PRIMARY KEY, sale_return_id INTEGER, product_id INTEGER, return_quantity NUMERIC(14,3), selling_rate NUMERIC(14,2), return_amount NUMERIC(14,2));
   CREATE TABLE supplier_payments (
     id SERIAL PRIMARY KEY, supplier_id INTEGER, payment_date DATE, payment_amount NUMERIC(14,2), rebate_amount NUMERIC(14,2) DEFAULT 0,
     payment_mode TEXT, reference_number TEXT, remarks TEXT, cancelled BOOLEAN DEFAULT FALSE, branch_id INTEGER,
@@ -423,9 +426,7 @@ test("sales history carries each bill's payments, so a MIXED bill can be split b
 // Columns the wide ledger statement reads that the shared schema above does not carry.
 const LEDGER_COLUMNS = `
   ALTER TABLE purchases ADD COLUMN payment_status TEXT;
-  ALTER TABLE purchase_items ADD COLUMN purchase_rate NUMERIC(14,2);
-  ALTER TABLE purchase_items ADD COLUMN basic_amount NUMERIC(14,2);
-  CREATE TABLE sale_return_items (id SERIAL PRIMARY KEY, sale_return_id INTEGER, product_id INTEGER, return_quantity NUMERIC(14,3), selling_rate NUMERIC(14,2), return_amount NUMERIC(14,2));
+  ALTER TABLE purchases ADD COLUMN payment_timing TEXT;
 `;
 
 // Mandi Traders: opening balance 1000. Bill 300 (300, came 1 Sep, paid 10 Sep, from the shared seed);
@@ -521,6 +522,36 @@ test("ledger rows carry their items and the bill they belong to", async () => {
     // A supplier payment of its own opens no bill, because it belongs to none.
     const payment = month.ledgerReport.find((row) => row.transaction_type === "Supplier Payment" && Number(row.debit) === 200 && row.voucher_no !== "MT-301");
     if (payment) assert.equal(payment.source_type, "SUPPLIER_PAYMENT");
+  });
+});
+
+// One ledger screen for the whole app (25 Dec 2026): Accounts' own ledger, which Report Center's
+// Customer Ledger and Supplier Ledger now open, so it must carry the items and the bill as well.
+test("the Accounts ledger carries its items and the bill each row opens", async () => {
+  await withDatabase(async ({ db }) => {
+    await db.exec(LEDGER_COLUMNS + SUPPLIER_LEDGER_SEED);
+
+    const customer = await get("/accounts/ledger?account_key=CUSTOMER-5");
+    const bill = customer.ledger.find((row) => row.invoice_no === "FZ-200");
+    assert.match(bill.item_detail, /Apple 10KG @ 100/);
+    assert.equal(bill.source_type, "SALE");
+    assert.equal(Number(bill.source_id), 200, "opens the bill as POS made it");
+    const receipt = customer.ledger.find((row) => row.transaction_type === "Customer Payment");
+    assert.equal(receipt.item_detail, null, "money received is not goods");
+    assert.equal(receipt.source_type, "CUSTOMER_PAYMENT", "a receipt opens no bill");
+    const opening = customer.ledger.find((row) => row.transaction_type === "Opening Balance");
+    assert.equal(opening.source_type, undefined, "a balance brought forward is no document");
+    const credited = customer.ledger.find((row) => row.invoice_no === "RET-1");
+    assert.equal(Number(credited.source_id), 200, "a return opens the bill it was made against");
+
+    const supplier = await get("/accounts/ledger?account_key=SUPPLIER-40");
+    const purchase = supplier.ledger.find((row) => row.transaction_type === "Purchase" && row.item_detail);
+    assert.match(purchase.item_detail, /Apple 20KG @ 50/);
+    assert.equal(purchase.source_type, "PURCHASE");
+    assert.equal(Number(purchase.source_id), 301, "opens the purchase entry it was made on");
+    const paid = supplier.ledger.find((row) => row.transaction_type === "Supplier Payment");
+    assert.equal(paid.item_detail, null);
+    assert.equal(paid.source_type, "SUPPLIER_PAYMENT");
   });
 });
 

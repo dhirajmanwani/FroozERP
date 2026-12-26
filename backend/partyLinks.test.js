@@ -290,7 +290,7 @@ const SCHEMA = `
     other_charges_amount NUMERIC(14,2) DEFAULT 0,
     sale_status TEXT DEFAULT 'COMPLETED', payment_mode TEXT, branch_id INTEGER, created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
   );
-  CREATE TABLE sale_items (id INTEGER PRIMARY KEY, sale_id INTEGER, product_id INTEGER, quantity NUMERIC(14,3), selling_rate NUMERIC(14,2));
+  CREATE TABLE sale_items (id INTEGER PRIMARY KEY, sale_id INTEGER, product_id INTEGER, quantity NUMERIC(14,3), selling_rate NUMERIC(14,2), amount NUMERIC(14,2));
   CREATE TABLE inventory_batches (
     id INTEGER PRIMARY KEY, product_id INTEGER, branch_id INTEGER, remaining_qty NUMERIC(14,3), purchase_rate NUMERIC(14,2),
     effective_cost_per_unit NUMERIC(14,4), batch_status TEXT, lot_name TEXT, created_at TIMESTAMP DEFAULT '2026-08-01'
@@ -309,7 +309,9 @@ const SCHEMA = `
     freight_charges NUMERIC(14,2), labour_charges NUMERIC(14,2), other_charges NUMERIC(14,2), bill_number TEXT,
     payment_reference_number TEXT, payment_timing TEXT, remarks TEXT, purchase_type TEXT, created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
   );
-  CREATE TABLE purchase_items (id INTEGER PRIMARY KEY, purchase_id INTEGER, product_id INTEGER, quantity NUMERIC(14,3), lot_name TEXT);
+  CREATE TABLE purchase_items (id INTEGER PRIMARY KEY, purchase_id INTEGER, product_id INTEGER, quantity NUMERIC(14,3), lot_name TEXT, purchase_rate NUMERIC(14,2), basic_amount NUMERIC(14,2));
+  -- A party ledger lists what each bill was for, so it reads the return's items too.
+  CREATE TABLE sale_return_items (id SERIAL PRIMARY KEY, sale_return_id INTEGER, product_id INTEGER, return_quantity NUMERIC(14,3), selling_rate NUMERIC(14,2), return_amount NUMERIC(14,2));
   CREATE TABLE party_links (
     id SERIAL PRIMARY KEY, company_id INTEGER NOT NULL, customer_id INTEGER NOT NULL REFERENCES customers(id),
     supplier_id INTEGER NOT NULL REFERENCES suppliers(id), created_by INTEGER, created_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP,
