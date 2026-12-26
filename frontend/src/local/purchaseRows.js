@@ -401,14 +401,21 @@ export const billsBySupplier = (bills = [], { amountOf = () => 0, dateOf = (valu
  * unknown, not zero, and an unknown never blocks: this note says what is so, and nothing a bill
  * cannot say. The server still refuses on save, which is where the authority belongs.
  */
-export const purchaseEditRefusal = (bill, { itemCount = 1 } = {}) => {
+// `itemCount` is still taken, and both callers still pass it: the count was the one thing that
+// decided this answer until today, and the next reason to refuse an edit is likely to need it
+// again. Named with the underscore lint asks for on an argument nothing reads.
+export const purchaseEditRefusal = (bill, { itemCount: _itemCount = 1 } = {}) => {
   if (upperText(bill?.purchase_status) === "CANCELLED") {
     return "This bill is cancelled. Nothing on it can be changed — enter a fresh purchase instead.";
   }
-  const billStatus = upperText(bill?.purchase_bill_status) || "BILL_COMPLETED";
-  if (Number(itemCount) > 1 && billStatus === "BILL_PENDING") {
-    return "Use Bill received to correct each fruit or take one off.";
-  }
+  // A pending arrival with several fruits used to be sent to "Bill received" here, because Edit
+  // once rewrote a bill as a single line and would have taken the other fruits off it. That has
+  // not been true since 11 Dec 2026: `editPurchase` prepares one line per fruit and the save goes
+  // to the lines route, which the server corrects as a pending arrival
+  // (`rewritePendingArrivalLines`) without completing it. The grey button was the last thing still
+  // standing in the way -- and "Bill received" is no answer when the bill has not come (owner,
+  // 26 Dec 2026: "edit bill hi band tha", on a 6-fruit pending bill whose fruit he needed to move
+  // to another supplier).
   const payments = bill?.active_bill_payments;
   const known = payments !== null && payments !== undefined && payments !== "" && Number.isFinite(Number(payments));
   if (known && Number(payments) > 0) {

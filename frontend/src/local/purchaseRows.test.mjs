@@ -263,12 +263,12 @@ test("why a purchase bill cannot be corrected, and when it can", async () => {
   assert.match(purchaseEditRefusal({ purchase_status: "CANCELLED" }), /cancelled/i);
   assert.match(purchaseEditRefusal({ purchase_status: "CANCELLED" }), /fresh purchase/i, "and it names the way out");
 
-  // A pending arrival carrying several fruits: Edit rewrites a bill as one line, so running it
-  // there would take the other fruits off the bill. A real constraint, not an oversight.
-  assert.match(
-    purchaseEditRefusal({ purchase_bill_status: "BILL_PENDING" }, { itemCount: 2 }),
-    /Bill received/,
-  );
+  // A pending arrival with several fruits was sent to "Bill received" while Edit still rewrote a
+  // bill as one line. Since 11 Dec 2026 it prepares one line per fruit and the server corrects the
+  // arrival without completing it, so the grey button was only stale -- and "Bill received" is no
+  // answer when the bill has not come (owner, 26 Dec 2026: "edit bill hi band tha").
+  assert.equal(purchaseEditRefusal({ purchase_bill_status: "BILL_PENDING" }, { itemCount: 2 }), "");
+  assert.equal(purchaseEditRefusal({ purchase_bill_status: "BILL_PENDING" }, { itemCount: 6 }), "");
   // One fruit on a pending arrival is fine, and so is a COMPLETED bill with several -- that block
   // was retired on purpose and must not creep back.
   assert.equal(purchaseEditRefusal({ purchase_bill_status: "BILL_PENDING" }, { itemCount: 1 }), "");
@@ -278,6 +278,11 @@ test("why a purchase bill cannot be corrected, and when it can", async () => {
   // A payment in Accounts: the server refuses that save, so it is said before the press.
   assert.match(purchaseEditRefusal({ active_bill_payments: 1 }), /payment in Accounts/);
   assert.match(purchaseEditRefusal({ active_bill_payments: "2" }), /payment in Accounts/);
+  assert.match(
+    purchaseEditRefusal({ purchase_bill_status: "BILL_PENDING", active_bill_payments: 1 }, { itemCount: 6 }),
+    /payment in Accounts/,
+    "opening a pending arrival did not open the one door that must stay shut",
+  );
   assert.equal(purchaseEditRefusal({ active_bill_payments: 0 }), "", "no payment is not a reason");
 
   // Missing is unknown, not zero: the rows this computer lists while offline carry no count, and an
