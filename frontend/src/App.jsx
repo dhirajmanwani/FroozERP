@@ -207,7 +207,7 @@ import { CLOUD_CALL_REFUSAL_CODES, createCloudCallGuard, createCloudCallRefusalE
 import { UNKNOWN_COUNTER_SCOPE, counterMaySell, resolveCounterScope } from "./local/locationScope";
 import { applyChargesToTotals, buildChargesForBill } from "./local/otherCharges";
 import { decideManualBillRebate, decidePaidNowRebate, paidNowAmountDue, readManualRebate, rebateExplanation, settleBillManualRebate, settleBillRebate } from "./local/purchaseRebate";
-import { describeSplitPayment, emptySplitPayment, readSplitPayment, splitPaymentRows } from "./local/paymentSplit";
+import { describeSplitPayment, emptySplitPayment, readSplitPayment, supplierSplitRows } from "./local/paymentSplit";
 import { dayBillChoices, dayOfChoice, dayPaymentFields, dayPaymentReceipt, describeDayPreview, describeJoinResult, isDayChoice, joinableDayGroups, readRebateBox } from "./local/supplierDayPay";
 import { rebateFormulaPreview } from "./local/rebateFormula";
 import { ledgerDocumentLink, ledgerItemLines, mergeLedgerSources } from "./local/ledgerRowDetail";
@@ -30619,7 +30619,7 @@ function AccountsModule({ accounts, accountLedger, accountOutstanding = null, ac
                 <span className="payment-split-total">{`Has to add up to ${currency.format(Number(payment.amount || 0))}`}</span>
               </div>
               <div className="form-grid payment-split-grid">
-                {splitPaymentRows(paymentSplit).map((row) => (
+                {supplierSplitRows(paymentSplit).map((row) => (
                   <Field key={row.mode} label={row.label}>
                     <input
                       aria-invalid={splitRead?.errorMode === row.mode ? "true" : undefined}

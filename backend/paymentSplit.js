@@ -40,7 +40,7 @@ const readAmount = (value) => {
 };
 
 /** The boxes to draw, in a fixed order, each with what is typed in it now. */
-const splitPaymentRows = (split = {}) => SPLIT_PAYMENT_MODES.map((mode) => ({
+const supplierSplitRows = (split = {}) => SPLIT_PAYMENT_MODES.map((mode) => ({
   mode,
   label: splitModeLabel(mode),
   value: String(split?.[mode] ?? ""),
@@ -88,7 +88,7 @@ module.exports = {
   SPLIT_PAYMENT_MODES,
   splitModeLabel,
   emptySplitPayment,
-  splitPaymentRows,
+  supplierSplitRows,
   readSplitPayment,
   describeSplitPayment,
 };

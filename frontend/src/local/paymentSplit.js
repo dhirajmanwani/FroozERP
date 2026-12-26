@@ -48,8 +48,12 @@ const readAmount = (value) => {
   return { amount: roundMoney(amount), blank: false };
 };
 
-/** The boxes to draw, in a fixed order, each with what is typed in it now. */
-export const splitPaymentRows = (split = {}) => SPLIT_PAYMENT_MODES.map((mode) => ({
+/**
+ * The boxes to draw, in a fixed order, each with what is typed in it now. Named for the supplier
+ * side on purpose: the POS payment dialog has a split of its own in `posPaymentConfirmation.js`,
+ * and App.jsx imports both.
+ */
+export const supplierSplitRows = (split = {}) => SPLIT_PAYMENT_MODES.map((mode) => ({
   mode,
   label: splitModeLabel(mode),
   value: String(split?.[mode] ?? ""),

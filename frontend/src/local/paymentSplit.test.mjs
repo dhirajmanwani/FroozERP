@@ -7,7 +7,7 @@ import {
   emptySplitPayment,
   readSplitPayment,
   splitModeLabel,
-  splitPaymentRows,
+  supplierSplitRows,
   SPLIT_PAYMENT_MODES,
 } from "./paymentSplit.js";
 
@@ -66,7 +66,7 @@ test("paise add up: 3333.33 + 3333.33 + 3333.34 clears 10000", () => {
 
 test("the boxes to draw are the four supplier modes, with what is typed in them", () => {
   assert.deepEqual(SPLIT_PAYMENT_MODES, ["CASH", "UPI", "BANK_TRANSFER", "CHEQUE"]);
-  assert.deepEqual(splitPaymentRows({ CASH: "500" }), [
+  assert.deepEqual(supplierSplitRows({ CASH: "500" }), [
     { mode: "CASH", label: "Cash", value: "500" },
     { mode: "UPI", label: "UPI", value: "" },
     { mode: "BANK_TRANSFER", label: "Bank Transfer", value: "" },
