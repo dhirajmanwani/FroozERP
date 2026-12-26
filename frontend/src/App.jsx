@@ -207,6 +207,7 @@ import { CLOUD_CALL_REFUSAL_CODES, createCloudCallGuard, createCloudCallRefusalE
 import { UNKNOWN_COUNTER_SCOPE, counterMaySell, resolveCounterScope } from "./local/locationScope";
 import { applyChargesToTotals, buildChargesForBill } from "./local/otherCharges";
 import { decideManualBillRebate, decidePaidNowRebate, paidNowAmountDue, readManualRebate, rebateExplanation, settleBillManualRebate, settleBillRebate } from "./local/purchaseRebate";
+import { describeSplitPayment, emptySplitPayment, readSplitPayment, splitPaymentRows } from "./local/paymentSplit";
 import { dayBillChoices, dayOfChoice, dayPaymentFields, dayPaymentReceipt, describeDayPreview, describeJoinResult, isDayChoice, joinableDayGroups, readRebateBox } from "./local/supplierDayPay";
 import { rebateFormulaPreview } from "./local/rebateFormula";
 import { ledgerDocumentLink, ledgerItemLines, mergeLedgerSources } from "./local/ledgerRowDetail";
@@ -29462,6 +29463,9 @@ function AccountsModule({ accounts, accountLedger, accountOutstanding = null, ac
     // from the days since the bill's arrival (local/purchaseRebate.js). "" = a general payment.
     purchase_id: "",
   });
+  // Part cash, part online (26 Dec 2026). Mode "SPLIT" opens these boxes; they are never sent on
+  // their own, only as `payment_splits` beside the amount they have to add up to.
+  const [paymentSplit, setPaymentSplit] = useState(emptySplitPayment);
   const [editingPaymentKey, setEditingPaymentKey] = useState("");
   // The saved payment being edited, when it was made against a bill: its amount, date, supplier
   // and rebate are fixed (the server refuses to change them).
@@ -29514,7 +29518,8 @@ function AccountsModule({ accounts, accountLedger, accountOutstanding = null, ac
   useEffect(() => {
     const next = allowedPaymentAction(payment.payment_action, { customerPayments: canUseCustomerPayments, supplierPayments: canUseSupplierPayments });
     if (next && next !== payment.payment_action) {
-      setPayment((current) => ({ ...current, payment_action: next, account_key: "", rebate_amount: "", purchase_id: "" }));
+      setPaymentSplit(emptySplitPayment());
+      setPayment((current) => ({ ...current, payment_action: next, account_key: "", rebate_amount: "", purchase_id: "", payment_mode: current.payment_mode === "SPLIT" ? "CASH" : current.payment_mode }));
     }
   }, [canUseCustomerPayments, canUseSupplierPayments, payment.payment_action]);
   const filteredAccounts = accounts.filter((account) =>
@@ -29579,6 +29584,15 @@ function AccountsModule({ accounts, accountLedger, accountOutstanding = null, ac
   // The rebate box: empty = automatic; a number = that rebate (Owner/Admin, against a bill or a day).
   const rebateBoxShown = canTypeRebate && isSupplierPayment && Boolean(selectedBill || dayChoice);
   const rebateBox = rebateBoxShown ? readRebateBox(payment.manual_rebate) : { send: false, amount: null, error: "" };
+  // A split is offered only where it means something: paying a supplier, a fresh payment, and not a
+  // whole day's bills (those clear together as one amount) or a rebate entry, which moves no money.
+  const splitOffered = isSupplierPayment
+    && payment.payment_action === "PAY_SUPPLIER"
+    && !dayChoice
+    && !editingPaymentKey
+    && !linkedPaymentEdit;
+  const splitChosen = splitOffered && payment.payment_mode === "SPLIT";
+  const splitRead = splitChosen ? readSplitPayment({ split: paymentSplit, total: Number(payment.amount || 0) }) : null;
   // The automatic rebate on a payment against a bill: earned only by the payment that clears it.
   const billPreview = selectedBill && !rebateBox.send
     ? settleBillRebate({ rules: billRebateRules(selectedBill), bill: selectedBill, paymentDate: payment.payment_date, paymentAmount: payment.amount, money: paymentMoney })
@@ -29971,6 +29985,12 @@ function AccountsModule({ accounts, accountLedger, accountOutstanding = null, ac
       focusField(field, { scroll: false });
       return;
     }
+    if (splitChosen && splitRead?.error) {
+      const field = splitRead.errorMode ? `payment-split-${splitRead.errorMode.toLowerCase()}` : "payment-mode";
+      showPaymentNotice(errorNotice(splitRead.error, field));
+      focusField(field, { scroll: false });
+      return;
+    }
     const wasEditing = Boolean(editingPaymentKey);
     const savedWords = `${currency.format(Number(payment.amount || 0))} ${isSupplierPayment ? "to" : "from"} ${selectedPaymentAccount?.account_name || "the account"}`;
     try {
@@ -29987,6 +30007,13 @@ function AccountsModule({ accounts, accountLedger, accountOutstanding = null, ac
         ...(dayData ? dayPaymentFields({ preview: dayData, rebateBox: payment.manual_rebate }) : {}),
         // The rebate typed by the Owner or an Admin instead of the automatic one.
         ...(selectedBill && rebateBox.send ? { manual_rebate: rebateBox.amount } : {}),
+        // Part cash, part online: one row per mode, so the mode sent is the first part's.
+        ...(splitChosen && splitRead?.rows.length
+          ? {
+            payment_mode: splitRead.rows[0].mode,
+            payment_splits: splitRead.rows.reduce((all, row) => ({ ...all, [row.mode]: row.amount }), {}),
+          }
+          : {}),
         branch_id: user.branch_id,
         created_by: user.id,
         edited_by: user.id,
@@ -30021,7 +30048,8 @@ function AccountsModule({ accounts, accountLedger, accountOutstanding = null, ac
       });
       setEditingPaymentKey("");
       setLinkedPaymentEdit(null);
-      setPayment((current) => ({ ...current, amount: "", rebate_amount: "", manual_rebate: "", reference_number: "", remarks: "", purchase_id: "" }));
+      setPaymentSplit(emptySplitPayment());
+      setPayment((current) => ({ ...current, amount: "", rebate_amount: "", manual_rebate: "", reference_number: "", remarks: "", purchase_id: "", payment_mode: current.payment_mode === "SPLIT" ? "CASH" : current.payment_mode }));
       // The bill just paid has less open, or none.
       setOpenBillsReload((count) => count + 1);
       const refresh = await onReload().then(() => "", (error) => getErrorMessage(error, "the list did not refresh"));
@@ -30048,6 +30076,8 @@ function AccountsModule({ accounts, accountLedger, accountOutstanding = null, ac
       remarks: row.remarks || "",
       purchase_id: againstBill ? String(row.purchase_id) : "",
     });
+    // A saved payment is one row with one mode, so editing it is never a split.
+    setPaymentSplit(emptySplitPayment());
     setTab("payments");
   };
   const cancelPayment = async (row) => {
@@ -30511,7 +30541,10 @@ function AccountsModule({ accounts, accountLedger, accountOutstanding = null, ac
         <ModuleCard eyebrow="Payments" onChange={clearPaymentNotice} title={editingPaymentKey ? "Edit payment" : "Record a payment"} subtitle="Receive customer payments, pay suppliers, or record supplier rebates.">
           <div className="form-grid">
             <Field label="Payment Action">
-              <select disabled={Boolean(linkedPaymentEdit)} value={payment.payment_action} onChange={(event) => setPayment({ ...payment, payment_action: event.target.value, account_key: "", rebate_amount: "", purchase_id: "" })}>
+              <select disabled={Boolean(linkedPaymentEdit)} value={payment.payment_action} onChange={(event) => {
+                setPaymentSplit(emptySplitPayment());
+                setPayment({ ...payment, payment_action: event.target.value, account_key: "", rebate_amount: "", purchase_id: "", payment_mode: payment.payment_mode === "SPLIT" ? "CASH" : payment.payment_mode });
+              }}>
                 {paymentActionOptions.map(([value, label]) => <option key={value} value={value}>{label}</option>)}
               </select>
             </Field>
@@ -30561,13 +30594,50 @@ function AccountsModule({ accounts, accountLedger, accountOutstanding = null, ac
             {/* Typed by hand only for a general payment; against a bill it is worked out below. */}
             {isSupplierPayment && !selectedBill && !dayChoice && !linkedPaymentEdit && <Field label="Rebate Received"><input min="0" step="0.01" type="number" value={payment.rebate_amount} onChange={(event) => setPayment({ ...payment, rebate_amount: event.target.value })} /></Field>}
             <Field label="Payment Mode">
-              <select value={payment.payment_mode} onChange={(event) => setPayment({ ...payment, payment_mode: event.target.value })}>
+              <select
+                id="payment-mode"
+                value={payment.payment_mode}
+                onChange={(event) => {
+                  const mode = event.target.value;
+                  // Opening the split puts the whole amount in Cash, so only the part that moves
+                  // has to be typed.
+                  if (mode === "SPLIT") setPaymentSplit({ ...emptySplitPayment(), CASH: String(payment.amount || "") });
+                  setPayment({ ...payment, payment_mode: mode });
+                }}
+              >
                 {supplierPaymentModes.map(([value, label]) => <option key={value} value={value}>{label}</option>)}
+                {splitOffered && <option value="SPLIT">Part cash, part online…</option>}
               </select>
             </Field>
             <Field label="Reference Number"><input value={payment.reference_number} onChange={(event) => setPayment({ ...payment, reference_number: event.target.value })} /></Field>
             <Field label="Remarks"><textarea value={payment.remarks} onChange={(event) => setPayment({ ...payment, remarks: event.target.value })} /></Field>
           </div>
+          {splitChosen && (
+            <div className="payment-split">
+              <div className="payment-split-head">
+                <span className="eyebrow">How this payment was made</span>
+                <span className="payment-split-total">{`Has to add up to ${currency.format(Number(payment.amount || 0))}`}</span>
+              </div>
+              <div className="form-grid payment-split-grid">
+                {splitPaymentRows(paymentSplit).map((row) => (
+                  <Field key={row.mode} label={row.label}>
+                    <input
+                      aria-invalid={splitRead?.errorMode === row.mode ? "true" : undefined}
+                      id={`payment-split-${row.mode.toLowerCase()}`}
+                      min="0"
+                      step="0.01"
+                      type="number"
+                      value={row.value}
+                      onChange={(event) => setPaymentSplit({ ...paymentSplit, [row.mode]: event.target.value })}
+                    />
+                  </Field>
+                ))}
+              </div>
+              {splitRead?.error
+                ? <p className="payment-split-error" role="alert">{splitRead.error}</p>
+                : <p className="payment-split-sum" role="status">{describeSplitPayment(splitRead?.rows || [], { money: (value) => currency.format(value) })}</p>}
+            </div>
+          )}
           {billRebateNote && <p className={billRebateNote.isError ? "form-note stock-low" : "form-note"} role="status">{billRebateNote.text}</p>}
           {linkedPaymentEdit && (
             <p className="form-note">

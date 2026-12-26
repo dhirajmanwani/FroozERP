@@ -101,6 +101,7 @@ const {
 } = require("./saleRateUpdate");
 const discountRules = require("./discounts");
 const purchaseRebate = require("./purchaseRebate");
+const paymentSplit = require("./paymentSplit");
 const salesMandiTaxRules = require("./salesMandiTax");
 const rebateFormula = require("./rebateFormula");
 const capitalEntries = require("./capitalEntries");
@@ -21863,6 +21864,7 @@ const recordSupplierPayment = async ({
   remarks,
   purchaseId,
   manualRebate = null,
+  paymentGroupId = null,
 }) => {
   if (!purchaseId) {
     // A payment not tied to a bill was written with no transaction around it at all. It has one
@@ -21875,14 +21877,14 @@ const recordSupplierPayment = async ({
         `
         INSERT INTO supplier_payments (
           supplier_id, payment_date, payment_amount, rebate_amount, payment_mode,
-          reference_number, remarks, branch_id, created_by
+          reference_number, remarks, branch_id, created_by, payment_group_id
         )
-        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
         RETURNING *
         `,
         [
           supplierId, settledDate, paymentAmount, rebateAmount, paymentMode,
-          referenceNumber, remarks, branchId, actorId,
+          referenceNumber, remarks, branchId, actorId, paymentGroupId,
         ]
       );
       const posting = await postSupplierPaymentEntry(looseClient, {
@@ -22001,15 +22003,17 @@ const recordSupplierPayment = async ({
         INSERT INTO supplier_payments (
           supplier_id, payment_date, payment_amount, rebate_amount, payment_mode,
           reference_number, remarks, branch_id, created_by,
-          purchase_id, rebate_days, rebate_percent, rebate_rule_name, rebate_formula, rebate_manual
+          purchase_id, rebate_days, rebate_percent, rebate_rule_name, rebate_formula, rebate_manual,
+          payment_group_id
         )
-        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, NULL, TRUE)
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, NULL, TRUE, $14)
         RETURNING *
         `,
         [
           supplierId, paymentDate, roundCurrency(paymentAmount), manualDecision.rebateAmount, paymentMode,
           referenceNumber, remarks, branchId, actorId,
           bill.id, manualDecision.days, manualDecision.percent, purchaseRebate.MANUAL_REBATE_RULE_NAME,
+          paymentGroupId,
         ]
       );
       const manualPostingRefusal = await postBillPaymentOrRefuse(client, {
@@ -22059,9 +22063,10 @@ const recordSupplierPayment = async ({
       INSERT INTO supplier_payments (
         supplier_id, payment_date, payment_amount, rebate_amount, payment_mode,
         reference_number, remarks, branch_id, created_by,
-        purchase_id, rebate_days, rebate_percent, rebate_rule_name, rebate_formula
+        purchase_id, rebate_days, rebate_percent, rebate_rule_name, rebate_formula,
+        payment_group_id
       )
-      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
+      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)
       RETURNING *
       `,
       [
@@ -22071,6 +22076,7 @@ const recordSupplierPayment = async ({
         earned ? String(decision.rule.rule_name || "").slice(0, 120) || null : null,
         // The slab formula that decided it; rebate_percent is then its effective percent.
         earned ? decision.formula || null : null,
+        paymentGroupId,
       ]
     );
     const postingRefusal = await postBillPaymentOrRefuse(client, {
@@ -22090,6 +22096,105 @@ const recordSupplierPayment = async ({
   } catch (error) {
     await client.query("ROLLBACK").catch(() => {});
     throw error;
+  } finally {
+    client.release();
+  }
+};
+
+/**
+ * One supplier payment made in more than one way: part cash, part online (26 Dec 2026). The owner's
+ * ask was "aada cash aada online", which until now meant typing two payments by hand.
+ *
+ * It is saved as exactly those payments: one ordinary `supplier_payments` row per mode, sharing a
+ * `payment_group_id` as a day payment's rows do, so cancelling either half cancels the whole
+ * payment and every report reads each part in its own book -- cash in the cash book, UPI and bank
+ * in the bank. No column and no migration: `paymentSplit.js` only checks that the parts add up to
+ * the amount, and `recordSupplierPayment` writes each part exactly as it writes a single payment.
+ *
+ * Order matters against a bill. The parts are written in turn, so the earlier ones are part
+ * payments that earn nothing and the last one clears the bill and earns the rebate -- the same
+ * money as paying it in one go, because the rebate counts days from arrival, not parts.
+ *
+ * Each part is its own transaction, so a part can fail after an earlier one is written. Rather than
+ * leave half a payment standing, the parts already written are cancelled (reason naming this), and
+ * the refusal from the failed part is returned. If even that clean-up fails, the reply says plainly
+ * which parts stand, because silently reporting a failure that took money would be worse.
+ *
+ * @returns {Promise<{status: number, body: object}>}
+ */
+const recordSupplierPaymentSplit = async ({ splitRows, rebateAmount, manualRebate = null, ...common }) => {
+  const paymentGroupId = crypto.randomUUID();
+  const written = [];
+  for (const [index, row] of splitRows.entries()) {
+    const last = index === splitRows.length - 1;
+    let recorded;
+    try {
+      recorded = await recordSupplierPayment({
+        ...common,
+        paymentAmount: row.amount,
+        // A rebate typed by hand belongs to the part that clears the bill, and a rebate received on
+        // a payment with no bill is one figure for the whole payment, so it rides the first part.
+        rebateAmount: index === 0 ? rebateAmount : 0,
+        manualRebate: last ? manualRebate : null,
+        paymentMode: row.mode,
+        paymentGroupId,
+      });
+    } catch (error) {
+      recorded = { status: 500, body: { code: "SPLIT_PAYMENT_FAILED", message: error?.message || "This part of the payment could not be saved." } };
+    }
+    if (recorded.status >= 400) {
+      const undone = await undoSplitPayment(paymentGroupId, written.length);
+      return {
+        status: recorded.status,
+        body: {
+          ...recorded.body,
+          code: recorded.body?.code || "SPLIT_PAYMENT_FAILED",
+          message: undone.ok
+            ? `${paymentSplit.splitModeLabel(row.mode)} part: ${recorded.body?.message || "this part could not be saved"} Nothing was saved, so enter the payment again.`
+            : `${paymentSplit.splitModeLabel(row.mode)} part: ${recorded.body?.message || "this part could not be saved"} The ${written.length === 1 ? "other part" : "other parts"} could NOT be undone and still stand: ${written.map((part) => `${paymentSplit.splitModeLabel(part.payment_mode)} ${roundCurrency(Number(part.payment_amount))}`).join(", ")}. Cancel them in Accounts before entering this payment again.`,
+          split_payment_group_id: paymentGroupId,
+          split_parts_standing: undone.ok ? [] : written.map((part) => part.id),
+        },
+      };
+    }
+    written.push(recorded.body);
+  }
+  const total = roundCurrency(written.reduce((sum, part) => sum + Number(part.payment_amount || 0), 0));
+  const rebateTotal = roundCurrency(written.reduce((sum, part) => sum + Number(part.rebate_amount || 0), 0));
+  const settling = written[written.length - 1];
+  return {
+    status: 201,
+    body: {
+      ...settling,
+      payment_group_id: paymentGroupId,
+      payments: written,
+      split: written.map((part) => ({ mode: part.payment_mode, amount: roundCurrency(Number(part.payment_amount || 0)) })),
+      total_paid: total,
+      total_rebate: rebateTotal,
+    },
+  };
+};
+
+/**
+ * Takes back the parts of a split that were already written, when a later part was refused. Its own
+ * transaction, because each part had one of its own.
+ */
+const undoSplitPayment = async (paymentGroupId, writtenCount) => {
+  if (writtenCount === 0) return { ok: true };
+  const client = await pool.connect();
+  try {
+    await client.query("BEGIN");
+    await cancelSupplierPaymentGroup(client, {
+      groupId: paymentGroupId,
+      cancelledBy: null,
+      reason: "Another part of this split payment could not be saved, so the whole payment was taken back.",
+    });
+    await client.query("COMMIT");
+    return { ok: true };
+  } catch (error) {
+    await client.query("ROLLBACK").catch(() => {});
+    console.error("Could not undo a part-saved split payment", error);
+    return { ok: false };
   } finally {
     client.release();
   }
@@ -22309,6 +22414,27 @@ const cancelSupplierPaymentGroup = async (client, { groupId, cancelledBy, reason
     cancelled.push(updated);
   }
   return cancelled;
+};
+
+/**
+ * The split a supplier payment request carries, if any (26 Dec 2026). `payment_splits` is an object
+ * of mode to amount, e.g. `{ "CASH": "5000", "UPI": "5000" }`; the parts must add up to the amount
+ * being paid. Shared by `POST /accounts/payments` and `POST /supplier-payments`, so the two take a
+ * split the same way, and checked here with the same rules the screen used to show it.
+ *
+ * @returns {{rows: {mode: string, amount: number}[]|null} | {error: {status: number, body: object}}}
+ */
+const readSupplierPaymentSplit = (body = {}, { total } = {}) => {
+  const given = body.payment_splits;
+  if (given === undefined || given === null) return { rows: null };
+  if (typeof given !== "object" || Array.isArray(given)) {
+    return { error: { status: 400, body: { code: "SPLIT_PAYMENT_INVALID", message: "Enter the split again." } } };
+  }
+  const read = paymentSplit.readSplitPayment({ split: given, total });
+  if (read.error) {
+    return { error: { status: 400, body: { code: "SPLIT_PAYMENT_INVALID", message: read.error, split_mode: read.errorMode || null } } };
+  }
+  return { rows: read.rows };
 };
 
 /**
@@ -23683,7 +23809,16 @@ app.post("/accounts/payments", async (req, res) => {
       if (!purchaseId && supplierPaymentAmount + supplierRebateAmount <= 0) {
         return res.status(400).json({ message: "Enter payment amount or rebate amount" });
       }
-      const recorded = await recordSupplierPayment({
+      // Part cash, part online (26 Dec 2026): the same payment, written one row per mode.
+      const split = readSupplierPaymentSplit(req.body, { total: supplierPaymentAmount });
+      if (split.error) return res.status(split.error.status).json(split.error.body);
+      if (split.rows && action !== "PAY_SUPPLIER") {
+        return res.status(400).json({
+          code: "SPLIT_PAYMENT_NEEDS_PAYMENT",
+          message: "A rebate entry has no payment to split. Record the rebate on its own.",
+        });
+      }
+      const paymentCommon = {
         supplierId: sourceId,
         companyId: req.auth.companyId,
         branchId: req.auth.branchId,
@@ -23698,7 +23833,10 @@ app.post("/accounts/payments", async (req, res) => {
         remarks: nullableText(req.body.remarks),
         purchaseId,
         manualRebate,
-      });
+      };
+      const recorded = split.rows
+        ? await recordSupplierPaymentSplit({ ...paymentCommon, splitRows: split.rows })
+        : await recordSupplierPayment(paymentCommon);
       return res.status(recorded.status).json(recorded.body);
     }
     return res.status(400).json({ message: "Selected account type does not match payment action" });
@@ -29078,7 +29216,10 @@ app.post("/supplier-payments", async (req, res) => {
       });
       return res.status(recordedGroup.status).json(recordedGroup.body);
     }
-    const recorded = await recordSupplierPayment({
+    // Part cash, part online (26 Dec 2026), taken exactly as /accounts/payments takes it.
+    const split = readSupplierPaymentSplit(req.body, { total: paymentAmount });
+    if (split.error) return res.status(split.error.status).json(split.error.body);
+    const paymentCommon = {
       supplierId,
       companyId: req.auth.companyId,
       branchId,
@@ -29091,7 +29232,10 @@ app.post("/supplier-payments", async (req, res) => {
       remarks: nullableText(req.body.remarks),
       purchaseId,
       manualRebate,
-    });
+    };
+    const recorded = split.rows
+      ? await recordSupplierPaymentSplit({ ...paymentCommon, splitRows: split.rows })
+      : await recordSupplierPayment(paymentCommon);
     return res.status(recorded.status).json(recorded.body);
   } catch (error) {
     console.error(error);
