@@ -150,7 +150,7 @@ import { POS_TAB_LIMIT, canOpenPosTab, closePosTab, emptyPosBillDraft, finishPos
 import { canRetireDeviceId, normalizeMachineFingerprint, previousIdsNote, retireDeviceConfirmText, waitingIdsNote } from "./local/deviceBoxes";
 import { DASHBOARD_BLOCKS, DEFAULT_DASHBOARD_ORDER, dashboardDropIndex, isDefaultDashboardOrder, moveDashboardBlock, nudgeDashboardBlock, readDashboardOrder, writeDashboardOrder } from "./local/dashboardLayout";
 import { PRICE_LIST_SHARE_ROUTE, PRICE_LIST_SHARE_TIMEOUT_MS, PRICE_LIST_STATUS, buildPriceList, buildPriceListHeader, choosePriceListShareRoute, parseWhatsappGroupInvite, priceListCaption, priceListCopySaveOutcome, priceListFileName, priceListGroupLink, priceListBaseline, priceListGroupOutcome, priceListSinceLabel, readLastPreparedOn, readPriceListRateDays, rememberPriceListRates, withPriceListChanges, localDateString as priceListToday, readPriceListGroup, readPriceListSchedule, shouldPreparePriceList, writeLastPreparedOn, writePriceListGroup, writePriceListSchedule } from "./local/dailyPriceList";
-import { buildPosPayments, buildUpiPayload, creditPartAmount, describePaymentConfirmation, emptyMixedPayments, invoiceUpiNote, resolveInvoiceUpiQr } from "./local/posPaymentConfirmation";
+import { buildPosPayments, buildUpiPayload, creditPartAmount, describePaymentConfirmation, emptyMixedPayments, invoiceUpiNote, paymentModeSwitch, resolveInvoiceUpiQr } from "./local/posPaymentConfirmation";
 import { buildCustomerContacts, isBillableMobile, matchCustomerContacts, partCreditCustomerRequirement } from "./local/posCustomerContacts";
 import { buildOrderNotifications } from "./local/orderNotifications";
 import { COUNTER_STOCK, buildReservedIndex, describeCounterStock, reservedForProduct, reservedNote } from "./local/reservedStock";
@@ -396,14 +396,15 @@ import {
 } from "./local/paymentsDue";
 import {
   SALE_CHANGE_APPROVAL_MODE,
-  SALE_CHANGE_REASONS,
   SALE_CHANGE_REASON_CODE,
   approvalErrorCode,
   composeSaleChangeReason,
   describeApprovalError,
   resolveSaleChangeApprovalRoute,
   saleChangeNeedsApproval,
+  saleChangeReasonOptions,
 } from "./local/saleChangeReason";
+import { describeSaleEdit } from "./local/saleEditSummary";
 import {
   SALE_CHANGES_UNREADABLE_KEY,
   SALE_CHANGE_DIGEST_STATUS,
@@ -886,7 +887,7 @@ const requestSaleChangeApproval = async (user, { action, saleRef, reason, approv
 const EMPTY_SALE_CHANGE_FORM = Object.freeze({ reasonCode: "", otherText: "", approverUsername: "", approverPassword: "" });
 /** What still stops the cancel or edit, as one line, or "" when it can go. */
 const saleChangeFormProblem = (form, route) => {
-  const composed = composeSaleChangeReason({ code: form?.reasonCode, otherText: form?.otherText });
+  const composed = composeSaleChangeReason({ code: form?.reasonCode, otherText: form?.otherText, autoText: form?.autoText });
   if (!composed.ok) return composed.message;
   if (route?.mode === SALE_CHANGE_APPROVAL_MODE.REFUSED) return route.message;
   if (route?.mode === SALE_CHANGE_APPROVAL_MODE.CLOUD && (!String(form?.approverUsername || "").trim() || !form?.approverPassword)) {
@@ -39118,6 +39119,17 @@ function PosBilling({ onOpenOrders = null, productPhotoIndex = null, canManualRa
       {paymentConfirm && (
         <PosPaymentConfirmModal
           draft={paymentConfirm}
+          onChangeMode={(mode) => {
+            // Changed here, before anything is saved: the till's own mode moves with it, so the
+            // bill, the print and the next cart all agree.
+            const rebuilt = buildPosPayments({ paymentMode: mode, mixedPayments, total: paymentConfirm.total });
+            if (rebuilt.error) {
+              showCheckoutNotice(errorNotice(rebuilt.error));
+              return;
+            }
+            setPaymentMode(mode);
+            setPaymentConfirm((current) => (current ? { ...current, paymentMode: mode, payments: rebuilt.payments } : current));
+          }}
           onClose={() => {
             // "Not yet": the cart stays, and the keyboard is back on the search box.
             setPaymentConfirm(null);
@@ -39280,8 +39292,11 @@ function DiscountApprovalModal({ draft, onChange, onClose, onConfirm }) {
  * and renders the QR locally with the bundled `qrcode` package, so it works offline and in Local
  * Only with no request at all. Closing it ("Not yet") leaves the cart exactly as it was.
  */
-function PosPaymentConfirmModal({ draft, onClose, onPaid, paymentSettings = {} }) {
+function PosPaymentConfirmModal({ draft, onChangeMode = () => {}, onClose, onPaid, paymentSettings = {} }) {
   const upiId = String(paymentSettings.business_upi_id || "").trim();
+  // How the bill is being paid, asked here because at Checkout it is often still the mode the
+  // last bill left behind (local/posPaymentConfirmation.js).
+  const modeSwitch = paymentModeSwitch({ paymentMode: draft.paymentMode, payments: draft.payments });
   const view = describePaymentConfirmation({
     paymentMode: draft.paymentMode,
     payments: draft.payments,
@@ -39327,6 +39342,22 @@ function PosPaymentConfirmModal({ draft, onClose, onPaid, paymentSettings = {} }
             onPaid();
           }}
         >
+          {modeSwitch.switchable && (
+            <div className="pos-paid-modes" role="group" aria-label="How the customer is paying">
+              {modeSwitch.modes.map((option) => (
+                <button
+                  aria-pressed={option.current}
+                  className={option.current ? "pos-paid-mode is-current" : "pos-paid-mode"}
+                  key={option.mode}
+                  onClick={() => onChangeMode(option.mode)}
+                  type="button"
+                >
+                  {option.label}
+                </button>
+              ))}
+            </div>
+          )}
+          {!modeSwitch.switchable && modeSwitch.note && <p className="pos-paid-mode-note">{modeSwitch.note}</p>}
           <ul className="pos-paid-rows">
             {view.rows.map((row) => (
               <li key={row.mode}><span>{row.label}</span><strong>{currency.format(row.amount)}</strong></li>
@@ -39367,12 +39398,15 @@ function TotalLine({ label, muted, total, value }) {
  */
 function SaleChangeReasonPicker({ disabled = false, form, label, onChange }) {
   const other = form.reasonCode === SALE_CHANGE_REASON_CODE.OTHER;
+  // With a change to describe, that sentence is the first option and the one already chosen, so an
+  // edit normally needs no typing at all (local/saleEditSummary.js).
+  const options = saleChangeReasonOptions({ autoText: form.autoText });
   return (
     <>
       <Field label={label}>
         <select disabled={disabled} value={form.reasonCode || ""} onChange={(event) => onChange({ reasonCode: event.target.value })}>
           <option value="">Choose a reason</option>
-          {SALE_CHANGE_REASONS.map((reason) => <option key={reason.code} value={reason.code}>{reason.label}</option>)}
+          {options.map((reason) => <option key={reason.code} value={reason.code}>{reason.label}</option>)}
         </select>
       </Field>
       {other && (
@@ -39522,7 +39556,7 @@ function SaleEditModal({ canSaleDateEdit = false, chargeTypes = [], connectivity
     return draft;
   })();
   const reopensAsPartCredit = Number(initialMixedPayments.CREDIT || 0) > 0;
-  const [items, setItems] = useState(() => (invoice.items || []).map((item) => ({
+  const initialItems = (invoice.items || []).map((item) => ({
     id: item.id || item.sale_item_id,
     product_id: item.product_id,
     product_name: item.product_name,
@@ -39542,12 +39576,15 @@ function SaleEditModal({ canSaleDateEdit = false, chargeTypes = [], connectivity
     product_slab_type: item.product_slab_type || null,
     product_slab_value: item.product_slab_value || 0,
     product_slab_min_qty: item.product_slab_min_qty ?? null,
-  })));
+  }));
+  const [items, setItems] = useState(() => initialItems);
   const [customer, setCustomer] = useState(initialCustomer);
   const [customerSearch, setCustomerSearch] = useState("");
-  const [paymentMode, setPaymentMode] = useState(invoice.payment_mode === "MIXED" || invoicePayments.length > 1 || reopensAsPartCredit ? "MIXED" : invoice.payment_mode || "CASH");
+  const initialPaymentMode = invoice.payment_mode === "MIXED" || invoicePayments.length > 1 || reopensAsPartCredit ? "MIXED" : invoice.payment_mode || "CASH";
+  const [paymentMode, setPaymentMode] = useState(initialPaymentMode);
   const [mixedPayments, setMixedPayments] = useState(initialMixedPayments);
-  const [billDate, setBillDate] = useState(toDateKey(invoice.sale_date || invoice.transaction_date || new Date()));
+  const initialBillDate = toDateKey(invoice.sale_date || invoice.transaction_date || new Date());
+  const [billDate, setBillDate] = useState(initialBillDate);
   const [invoiceDiscount, setInvoiceDiscount] = useState(invoice.invoice_discount_amount || 0);
   /*
    * The charges already on the bill, reopened as selections.
@@ -39575,8 +39612,35 @@ function SaleEditModal({ canSaleDateEdit = false, chargeTypes = [], connectivity
     setChangeForm((current) => ({ ...current, ...patch }));
     setChangeError("");
   };
+  /*
+   * The edit reason writes itself (owner, 26 Dec 2026). What is on screen now against what the
+   * bill was when it opened, in words -- "Payment changed from UPI to Cash" -- offered as the
+   * reason already chosen. Any of the fixed reasons can still be picked instead, and with nothing
+   * changed yet there is nothing to offer, so the picker stays as it was (local/saleEditSummary.js).
+   */
+  const editSummary = describeSaleEdit(
+    {
+      paymentMode: initialPaymentMode,
+      customerName: initialCustomer.name,
+      billDate: initialBillDate,
+      invoiceDiscount: invoice.invoice_discount_amount || 0,
+      items: initialItems,
+    },
+    {
+      paymentMode,
+      customerName: customer.name,
+      billDate,
+      invoiceDiscount,
+      items,
+    },
+  );
+  const reasonForm = {
+    ...changeForm,
+    autoText: editSummary,
+    reasonCode: changeForm.reasonCode || (editSummary ? SALE_CHANGE_REASON_CODE.WHAT_CHANGED : ""),
+  };
   const approvalRoute = resolveSaleChangeRoute({ user, offlineMode, connectivityMode });
-  const changeProblem = saleChangeFormProblem(changeForm, approvalRoute);
+  const changeProblem = saleChangeFormProblem(reasonForm, approvalRoute);
   const [saving, setSaving] = useState(false);
   const canChangeRate = ["Owner", "Admin"].includes(user.role);
   // The same five boxes as the till, credit included: a part-credit bill has to be able to keep
@@ -39717,7 +39781,7 @@ function SaleEditModal({ canSaleDateEdit = false, chargeTypes = [], connectivity
       setChangeError(COMBO_EDIT_REFUSAL);
       return;
     }
-    const composed = composeSaleChangeReason({ code: changeForm.reasonCode, otherText: changeForm.otherText });
+    const composed = composeSaleChangeReason({ code: reasonForm.reasonCode, otherText: reasonForm.otherText, autoText: editSummary });
     if (!composed.ok) {
       setChangeError(composed.message);
       return;
@@ -39762,7 +39826,7 @@ function SaleEditModal({ canSaleDateEdit = false, chargeTypes = [], connectivity
     // Decided before anything is written or sent. REFUSED (offline, Local Only, cloud gate closed)
     // makes no request at all.
     const route = resolveSaleChangeRoute({ user, offlineMode, connectivityMode });
-    const problem = saleChangeFormProblem(changeForm, route);
+    const problem = saleChangeFormProblem(reasonForm, route);
     if (problem) {
       setChangeError(problem);
       return;
@@ -39965,7 +40029,7 @@ function SaleEditModal({ canSaleDateEdit = false, chargeTypes = [], connectivity
             </Field>
             <Field label="Bill Discount"><input min="0" step="0.01" type="number" value={invoiceDiscount} onChange={(event) => setInvoiceDiscount(event.target.value)} /></Field>
             <Field label="Customer Notes"><textarea readOnly value={customer.notes || ""} /></Field>
-            <SaleChangeReasonPicker disabled={saving} form={changeForm} label="Edit Reason" onChange={updateChangeForm} />
+            <SaleChangeReasonPicker disabled={saving} form={reasonForm} label="Edit Reason" onChange={updateChangeForm} />
           </div>
           <SaleChangeApprovalFields disabled={saving} form={changeForm} onChange={updateChangeForm} route={approvalRoute} />
           {changeError && <div className="error-banner" role="alert">{changeError}</div>}

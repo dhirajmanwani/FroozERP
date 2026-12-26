@@ -5173,6 +5173,43 @@ tbody tr:has(> .empty-cell):hover {
   gap: 14px;
 }
 
+/* How the customer is paying, asked on the same dialog: four plain chips, the current one filled.
+   Switching is a change of mind at the counter, not a form, so there is no label above them. */
+.pos-paid-modes {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.pos-paid-mode {
+  flex: 1 1 auto;
+  min-width: 84px;
+  padding: 9px 12px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+  background: var(--card);
+  color: var(--ink-body);
+  font: inherit;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.pos-paid-mode:hover {
+  border-color: var(--accent-line-strong);
+}
+
+.pos-paid-mode.is-current {
+  border-color: var(--accent);
+  background: var(--accent-wash);
+  color: var(--ink-strong);
+}
+
+.pos-paid-mode-note {
+  margin: 0;
+  color: var(--ink-muted);
+  font-size: 13px;
+}
+
 .pos-paid-rows {
   display: grid;
   gap: 6px;

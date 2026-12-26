@@ -3,13 +3,16 @@ import assert from "node:assert/strict";
 
 import {
   DEFAULT_UPI_PAYEE_NAME,
+  PAYMENT_CONFIRM_SWITCH_MODES,
   PAYMENT_MISMATCH_ERROR,
   PAYMENT_TOTAL_UNREADABLE_ERROR,
   buildPosPayments,
   buildUpiPayload,
   describePaymentConfirmation,
+  emptyMixedPayments,
   formatRupees,
   invoiceUpiNote,
+  paymentModeSwitch,
   resolveInvoiceUpiQr,
   upiQrAmount,
 } from "./posPaymentConfirmation.js";
@@ -362,4 +365,25 @@ test("the bill header keeps its close button in view: own row, sticky, actions w
   assert.match(appCss, /\.invoice-toolbar-bill \{[^}]*position: sticky;/);
   assert.match(appCss, /\.invoice-actions-bill \{[^}]*flex-wrap: wrap;/);
   assert.match(appCss, /table:not\(\.bill-table\)/, "large text must not force the bill table to 920px");
+});
+
+test("the payment dialog can switch a plain bill's mode, and never a credit one", () => {
+  const cash = paymentModeSwitch({ paymentMode: "CASH", payments: [{ mode: "CASH", amount: 500 }] });
+  assert.equal(cash.switchable, true);
+  assert.deepEqual(cash.modes.map((option) => option.mode), [...PAYMENT_CONFIRM_SWITCH_MODES]);
+  assert.deepEqual(cash.modes.filter((option) => option.current).map((option) => option.mode), ["CASH"]);
+
+  const credit = paymentModeSwitch({ paymentMode: "CREDIT", payments: [{ mode: "CREDIT", amount: 500 }] });
+  assert.equal(credit.switchable, false);
+  assert.match(credit.note, /Not yet/);
+
+  const part = paymentModeSwitch({ paymentMode: "MIXED", payments: [{ mode: "CASH", amount: 300 }, { mode: "CREDIT", amount: 200 }] });
+  assert.equal(part.switchable, false);
+  assert.deepEqual(part.modes, []);
+});
+
+test("switching the mode rebuilds the payment rows for the same total", () => {
+  const switched = buildPosPayments({ paymentMode: "UPI", mixedPayments: emptyMixedPayments(), total: 456 });
+  assert.equal(switched.error, null);
+  assert.deepEqual(switched.payments, [{ mode: "UPI", amount: 456 }]);
 });

@@ -153,6 +153,15 @@ test("a cancelled bill says so, with its reason", () => {
   assert.equal(buildInvoiceLayout(serverSale(), settings).meta.status, "");
 });
 
+test("an edited bill says it was edited, and never why", () => {
+  const layout = buildInvoiceLayout(
+    serverSale({ sale_status: "EDITED", edit_reason: "Payment mode changed from UPI to Cash" }),
+    settings,
+  );
+  assert.equal(layout.meta.status, "Edited");
+  assert.equal(layout.meta.statusNote, "");
+});
+
 // ---------------------------------------------------------------------------------------------
 // Lines
 // ---------------------------------------------------------------------------------------------

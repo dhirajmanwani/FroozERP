@@ -541,9 +541,11 @@ export const buildInvoiceLayout = (sale = {}, settings = {}, options = {}) => {
 
   const status = text(safeSale.sale_status || safeSale.status).toUpperCase();
   const statusLabel = STATUS_LABELS[status] || "";
-  const statusNote = status === "CANCELLED"
-    ? text(safeSale.cancellation_reason)
-    : status === "EDITED" ? text(safeSale.edit_reason) : "";
+  // The customer's copy says the bill was edited, never WHY (owner, 26 Dec 2026: "bill edit krte
+  // he toh vo edit q hua he vo receipt me dikh rha he, esa nhi hona chahiye"). The reason is the
+  // shop's own record and stays in the Edited Bills report and the bill's history. A cancelled
+  // bill keeps its reason: the customer is being told their bill no longer stands.
+  const statusNote = status === "CANCELLED" ? text(safeSale.cancellation_reason) : "";
 
   const addressLines = text(safeSettings.address).split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
   const phone = text(safeSettings.phone_number);

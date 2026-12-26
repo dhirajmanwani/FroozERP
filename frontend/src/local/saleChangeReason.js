@@ -25,6 +25,9 @@
 import { plainServerMessage } from "./plainServerMessage.js";
 
 export const SALE_CHANGE_REASON_CODE = Object.freeze({
+  // The change itself, in words, worked out from what was edited (local/saleEditSummary.js). Only
+  // offered when something has changed, and only on an edit -- a cancel changes nothing to describe.
+  WHAT_CHANGED: "WHAT_CHANGED",
   WRONG_ITEM_OR_RATE: "WRONG_ITEM_OR_RATE",
   CUSTOMER_REFUSED: "CUSTOMER_REFUSED",
   DUPLICATE_BILL: "DUPLICATE_BILL",
@@ -53,13 +56,32 @@ const reasonByCode = (code) => SALE_CHANGE_REASONS.find((reason) => reason.code 
  * @param {{code?: string, otherText?: string}} choice
  * @returns {{ok: true, reason: string} | {ok: false, message: string}}
  */
-export const composeSaleChangeReason = ({ code, otherText } = {}) => {
-  const picked = reasonByCode(text(code));
+export const composeSaleChangeReason = ({ code, otherText, autoText } = {}) => {
+  const wanted = text(code);
+  if (wanted === SALE_CHANGE_REASON_CODE.WHAT_CHANGED) {
+    // Stored as the sentence itself, so the Edited Bills report reads "Payment changed from UPI to
+    // Cash" with no prefix in front of it. Read back by `parseSaleChangeReason` as Other with that
+    // text, which is what any reason written outside the fixed list has always done.
+    const described = text(autoText);
+    if (!described) return { ok: false, message: "Nothing has changed on this bill yet." };
+    return { ok: true, reason: described };
+  }
+  const picked = reasonByCode(wanted);
   if (!picked) return { ok: false, message: "Choose a reason." };
   if (picked.code !== SALE_CHANGE_REASON_CODE.OTHER) return { ok: true, reason: picked.label };
   const typed = text(otherText);
   if (!typed) return { ok: false, message: "Type the reason for Other." };
   return { ok: true, reason: `${OTHER_PREFIX} ${typed}` };
+};
+
+/**
+ * The reasons a picker offers. With `autoText` -- the change in words -- that sentence leads the
+ * list as its own option, so the person sees exactly what will be stored before choosing it.
+ */
+export const saleChangeReasonOptions = ({ autoText = "" } = {}) => {
+  const described = text(autoText);
+  if (!described) return SALE_CHANGE_REASONS;
+  return [{ code: SALE_CHANGE_REASON_CODE.WHAT_CHANGED, label: described }, ...SALE_CHANGE_REASONS];
 };
 
 /**

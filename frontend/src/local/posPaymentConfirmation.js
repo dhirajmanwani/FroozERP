@@ -244,6 +244,45 @@ export const creditPartAmount = (payments) => {
  * UPI part when a UPI ID is configured, else null; when UPI is due but cannot be shown, `note` says
  * why. `rows` lists every payment row with its label.
  */
+/** The single modes the payment dialog can switch a bill to, in the order it shows them. */
+export const PAYMENT_CONFIRM_SWITCH_MODES = Object.freeze(["CASH", "UPI", "CARD", "BANK_TRANSFER"]);
+
+/**
+ * Can the payment be changed from the confirmation dialog, and to what?
+ *
+ * Owner, 26 Dec 2026: "bill banate waqt kabhi kabhi checkout kar lete hain toh yaad nahi rehta ki
+ * cash se UPI switch karna hota hai" -- the mode is chosen before the cart is finished and
+ * remembered too late. So the dialog that already asks "has the customer paid?" also says how, and
+ * lets it be changed there, before anything is saved.
+ *
+ * A credit or part-credit bill is NOT switched here: what stays on the customer's account is a
+ * split, not a mode, and quietly turning it into a paid bill at the last press is exactly the
+ * mistake this is meant to prevent. The dialog says to go back for those.
+ */
+export const paymentModeSwitch = ({ paymentMode, payments } = {}) => {
+  const mode = modeOf(paymentMode);
+  const credit = creditPortion(payments);
+  const isCredit = mode === "CREDIT" || credit.unreadable || credit.paise > 0;
+  if (isCredit || mode === "MIXED") {
+    return Object.freeze({
+      switchable: false,
+      current: mode,
+      modes: Object.freeze([]),
+      note: "This bill keeps part on the customer's account. Press Not yet to change how it is paid.",
+    });
+  }
+  return Object.freeze({
+    switchable: true,
+    current: mode,
+    modes: Object.freeze(PAYMENT_CONFIRM_SWITCH_MODES.map((value) => Object.freeze({
+      mode: value,
+      label: labelFor("paymentMode", value),
+      current: value === mode,
+    }))),
+    note: "",
+  });
+};
+
 export const describePaymentConfirmation = ({ paymentMode, payments, total, upiConfigured } = {}) => {
   const mode = modeOf(paymentMode);
   const rows = Object.freeze(liveRows(payments).map((row) => Object.freeze({
