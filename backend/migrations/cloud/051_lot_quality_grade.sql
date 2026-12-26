@@ -1,0 +1,37 @@
+-- 051: `inventory_batches.quality_grade` -- how good this particular lot is.
+--
+-- 25 Dec 2026, the owner: "har lot ka rate aur quality thdi different hoti he. Koi lot achaa hota
+-- he kisi ka aur kisi ka lot thda halka aa jata he." Then, asked how the app would know:
+-- "ye app ko kese pta chalega?" -- it cannot, and nothing here tries to guess. Whoever takes the
+-- stock in taps one of three words once, and it can be corrected afterwards for a lot already on
+-- the shelf. The counter then shows rate *and* quality on each lot, so the hurried tap on
+-- whichever lot sat on top is at least an informed one.
+--
+-- ## Why nullable, with no default
+--
+-- Blank is a real, distinct answer: "nobody has said". Every lot already in the cloud arrived before
+-- anyone was asked, so a default of 'FAIR' would be the app inventing a grade for several thousand
+-- crates nobody graded -- which is exactly the guess the owner's question rules out. A light crate
+-- sold as an average one is the failure this column exists to prevent, so the absence of a grade
+-- must stay legible as absence. `frontend/src/local/lotQuality.js` and `backend/lotQuality.js`
+-- both read a blank as "not set" rather than as any of the three.
+--
+-- ## Why no CHECK constraint
+--
+-- The three codes are GOOD, FAIR and LIGHT, and the server refuses anything else with a 400 that
+-- names the field and the three values (`readLotQualityGrade`). A CHECK would be a second,
+-- duplicate statement of that list on a live shop's table: a fourth word added here later would
+-- then need a migration that rewrites a constraint under the shop's feet, and any row already
+-- stored in a retired spelling would block it. VARCHAR(20) matches `lot_name`/`lot_size`, the two
+-- columns beside it that this one is read with.
+--
+-- The `inventory_lot` publication trigger (migration 011) builds its payload with `TO_JSONB(lot)`
+-- and `syncReferenceBootstrap.js` does the same, so this column reaches every counter -- on the
+-- incremental feed and in a fresh device's bootstrap -- without either of them naming it.
+--
+-- Declared in both startup paths (`initializeDatabase` and `ensureProductEntrySchema`); this file
+-- is what carries it to the hosted database, where the startup bootstrap is hard-off. Forward-only
+-- and safe to re-run: the runner replays this whole list every time. Never edit once applied.
+
+-- Exactly the statement from both startup paths, so the three cannot drift.
+ALTER TABLE inventory_batches ADD COLUMN IF NOT EXISTS quality_grade VARCHAR(20);

@@ -34,10 +34,15 @@ const withLotDatabase = async (run) => {
         id INTEGER PRIMARY KEY, product_id INTEGER, branch_id INTEGER, company_id INTEGER,
         operational_location_id INTEGER, remaining_qty NUMERIC(14,3), effective_cost_per_unit NUMERIC(14,2),
         purchase_rate NUMERIC(14,2), purchase_bill_status TEXT, temporary_sale_rate NUMERIC(14,2),
+        -- "Alag bechna hai" (25 Dec 2026). Here because the lot query reads it: a line with no lot
+        -- may not take a lot kept out of the mixed pile. These bills all name their lot, so the mark
+        -- changes nothing about what they draw -- the column is in the fixture because it is in the
+        -- real table, and a fixture missing it makes the query fail rather than answer.
+        sell_separately BOOLEAN NOT NULL DEFAULT FALSE,
         lot_name TEXT, lot_size NUMERIC, batch_status TEXT, purchase_date DATE, created_at TIMESTAMP
       );
       INSERT INTO inventory_batches VALUES
-        (${LOT_ID}, ${PRODUCT_ID}, 1, 1, 1, 7, 60, 60, 'BILL_COMPLETED', 0, 'LOT-16', 10, 'ACTIVE', '2026-09-20', '2026-09-20');
+        (${LOT_ID}, ${PRODUCT_ID}, 1, 1, 1, 7, 60, 60, 'BILL_COMPLETED', 0, FALSE, 'LOT-16', 10, 'ACTIVE', '2026-09-20', '2026-09-20');
     `);
     const lotQueries = [];
     const client = {

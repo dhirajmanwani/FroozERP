@@ -154,6 +154,9 @@ const purchaseBillJoin = require("./purchaseBillJoin");
 const supplierDayPayment = require("./supplierDayPayment");
 const purchaseSearch = require("./purchaseSearch");
 const { billOwnedLotRefusal, billOwnedQuantityRefusal, lotHasPurchaseBill } = require("./purchaseLotEdit");
+const { readLotQualityGrade, lotQualityGradeSent } = require("./lotQuality");
+const { readSellSeparately, sellSeparatelySent } = require("./lotSellSeparately");
+const { looseLineSellingRate } = require("./looseSaleRate");
 const partyLinkRules = require("./partyLinks");
 const saleReturnRules = require("./saleReturns");
 const {
@@ -1358,7 +1361,11 @@ const LOT_DISCOUNT_TYPES = new Set(["FIXED_AMOUNT", "PERCENTAGE", "SPECIAL_RATE"
 const ROUNDING_RULES = new Set(["NEAREST_RUPEE", "ROUND_UP_5", "ROUND_UP_10", "NO_ROUND"]);
 const SALE_STATUSES = new Set(["COMPLETED", "EDITED", "CANCELLED"]);
 const REFUND_TYPES = new Set(["CASH_REFUND", "UPI_REFUND", "CREDIT_NOTE", "FUTURE_ADJUSTMENT"]);
-const WASTE_TYPES = new Set(["DAAGI", "SAMPLING", "PERSONAL_USE", "OTHER"]);
+// WEIGHING_DIFFERENCE is the shop's "tol ka farak": the few grams a lot is left holding once the
+// basket is empty, written off by the auto-close below rather than standing in stock for ever. It
+// is a real waste type like any other -- it can be entered by hand, it is cancellable, and it shows
+// in the waste reports and the P&L -- but in practice the system writes it.
+const WASTE_TYPES = new Set(["DAAGI", "SAMPLING", "PERSONAL_USE", "OTHER", "WEIGHING_DIFFERENCE"]);
 const PURCHASE_BILL_STATUSES = new Set(["BILL_PENDING", "BILL_COMPLETED"]);
 const PRODUCT_UNITS = new Set(["KG", "BOX", "PIECE", "DOZEN"]);
 const PERMISSION_KEYS = [
@@ -1418,7 +1425,26 @@ const normalizePaymentMode = (value) => String(value || "").trim().toUpperCase()
 const normalizeDiscountType = (value) => String(value || "FLAT_AMOUNT").toUpperCase();
 const normalizeDiscountPaymentMode = (value) => String(value || "ALL").trim().toUpperCase();
 const normalizeRefundType = (value) => String(value || "CASH_REFUND").trim().toUpperCase();
+// Unchanged default: a request that names no type is DAAGI, as it always has been. The new
+// WEIGHING_DIFFERENCE is never a default -- it is what the auto-close writes, by name.
 const normalizeWasteType = (value) => String(value || "DAAGI").trim().toUpperCase();
+
+/**
+ * A waste type in words, for anything a person reads.
+ *
+ * Only WEIGHING_DIFFERENCE is translated. The older four have been reaching the day book and the
+ * reports as their stored text since they were written and the shop reads them that way, so
+ * rewording them here would change what every existing narration says; `wasteTypeWordsSql` keeps
+ * the same rule in SQL. A type nobody has named stays itself rather than becoming "Other", because
+ * a label that hides an unknown value is how an enum silently becomes wrong.
+ */
+const WASTE_TYPE_WORDS = Object.freeze({
+  WEIGHING_DIFFERENCE: "Tol ka farak (weighing difference)",
+});
+const wasteTypeInWords = (value) => WASTE_TYPE_WORDS[normalizeWasteType(value)] || String(value || "").trim();
+const wasteTypeWordsSql = (column) =>
+  `CASE WHEN UPPER(TRIM(COALESCE(${column}, ''))) = 'WEIGHING_DIFFERENCE'`
+  + ` THEN '${WASTE_TYPE_WORDS.WEIGHING_DIFFERENCE}' ELSE ${column} END`;
 const normalizeProductUnit = (value) => {
   const unit = String(value || "").trim().toUpperCase();
   return PRODUCT_UNITS.has(unit) ? unit : unit;
@@ -2455,6 +2481,16 @@ const initializeDatabase = async () => {
     ALTER TABLE inventory_batches ADD COLUMN IF NOT EXISTS temporary_sale_rate NUMERIC(14, 2) DEFAULT 0;
     ALTER TABLE inventory_batches ADD COLUMN IF NOT EXISTS lot_name VARCHAR(120);
     ALTER TABLE inventory_batches ADD COLUMN IF NOT EXISTS lot_size VARCHAR(120);
+    -- How good this lot is: GOOD, FAIR, LIGHT, or nothing at all (25 Dec 2026). Nullable with no
+    -- default on purpose -- a lot nobody graded must keep saying so rather than claiming to be
+    -- average. Both startup paths and migrations/cloud/051_lot_quality_grade.sql carry it.
+    ALTER TABLE inventory_batches ADD COLUMN IF NOT EXISTS quality_grade VARCHAR(20);
+    -- "Alag bechna hai" (25 Dec 2026): this lot is kept out of the mixed pile and sold at its own
+    -- rate, so no ordinary loose line may take its stock. NOT NULL DEFAULT FALSE because FALSE is
+    -- what every existing row *is* -- there was no mark and no screen for it, so every crate in the
+    -- shop has been sold as part of the pile. Both startup paths and
+    -- migrations/cloud/052_lot_sell_separately.sql carry it.
+    ALTER TABLE inventory_batches ADD COLUMN IF NOT EXISTS sell_separately BOOLEAN NOT NULL DEFAULT FALSE;
     ALTER TABLE inventory_batches ADD COLUMN IF NOT EXISTS stock_source VARCHAR(40) DEFAULT 'PURCHASE';
     ALTER TABLE inventory_batches ADD COLUMN IF NOT EXISTS remarks TEXT;
     ALTER TABLE inventory_batches ADD COLUMN IF NOT EXISTS unit VARCHAR(30);
@@ -3252,6 +3288,16 @@ const initializeDatabase = async () => {
     ALTER TABLE waste_entries ADD COLUMN IF NOT EXISTS cancelled_at TIMESTAMP;
     ALTER TABLE waste_entries ADD COLUMN IF NOT EXISTS cancellation_reason TEXT;
     UPDATE waste_entries SET waste_status = 'ACTIVE' WHERE waste_status IS NULL;
+    -- A lot that a sale all but emptied, closed by the system (25 Dec 2026). When a bill leaves
+    -- under LOT_AUTO_CLOSE_MAX_KG in a lot of a product sold by the kilo, the lot's balance goes to
+    -- zero and the grams become a WEIGHING_DIFFERENCE entry here. auto_close_sale_id is the bill
+    -- that did it, and is what makes it reversible: an edit, a cancel or a sale return finds the
+    -- entry by that bill and puts the lot back exactly. NULL on every hand-entered waste.
+    ALTER TABLE waste_entries ADD COLUMN IF NOT EXISTS auto_close_sale_id INTEGER REFERENCES sales(id);
+    ALTER TABLE waste_entries ADD COLUMN IF NOT EXISTS auto_closed_lot_id INTEGER REFERENCES inventory_batches(id);
+    CREATE INDEX IF NOT EXISTS waste_entries_auto_close_sale_idx
+      ON waste_entries (auto_close_sale_id)
+      WHERE auto_close_sale_id IS NOT NULL;
 
     CREATE TABLE IF NOT EXISTS role_permission_settings (
       role_name VARCHAR(80) PRIMARY KEY,
@@ -7825,13 +7871,409 @@ const saleHasReturns = async (client, saleId) => {
   return result.rows.length > 0;
 };
 
+/**
+ * The few grams a lot may be left holding before the system closes it.
+ *
+ * A 10 kg papaya lot sells 9.970 kg: the basket is empty, there is nothing left to weigh out of it,
+ * and 0.030 kg stands in stock, in POS and in the valuation for ever. The owner: "thda thda ekdum
+ * minimal count krta he". Under this figure the lot closes itself and the leftover is written off
+ * as a weighing difference ("tol ka farak") at cost. 300 g is left alone: that is fruit.
+ *
+ * One number, no setting and no UI control. The frontend keeps the same number in
+ * `frontend/src/local/lotAutoClose.js` so a counter can grey the lot out without asking the cloud;
+ * the two must be changed together, and this one is what actually decides.
+ */
+const LOT_AUTO_CLOSE_MAX_KG = 0.05;
+
+/**
+ * What a tiny-leftover close needs off a lot row, and what makes a lot one.
+ *
+ * Two callers read exactly this: the sale-triggered close below, and the one-time sweep
+ * (`closeTinyLeftoverLotsHandler`) that clears the leftovers already sitting in the shop's old
+ * lots. The conditions are the rule itself and must not drift between the two -- a sweep that
+ * closed a lot the bill path would have left alone would be a second, quieter rule. `p` is
+ * `products`, joined by every caller, because the unit comes from the product and never from
+ * `inventory_batches.unit`, which is NULL on old rows.
+ */
+const TINY_LEFTOVER_LOT_COLUMNS = `
+      ib.id,
+      ib.global_id,
+      ib.product_id,
+      ib.remaining_qty,
+      ib.branch_id,
+      ib.company_id,
+      ib.operational_location_id,
+      ib.entity_version,
+      COALESCE(NULLIF(TRIM(ib.lot_name), ''), ib.batch_no) AS lot_name,
+      COALESCE(ib.effective_cost_per_unit, ib.purchase_rate) AS cost_per_unit`;
+
+/** `maxQuantityParam` is the placeholder the caller bound `LOT_AUTO_CLOSE_MAX_KG` to (`$1`, `$2`). */
+const tinyLeftoverLotConditions = (maxQuantityParam) => `
+      ib.remaining_qty > 0
+      AND ib.remaining_qty <= ${maxQuantityParam}
+      -- Sold out of, not arrived tiny. Closing a fresh tiny lot would refuse its purchase's cancel
+      -- for ever, because purchase_qty - remaining_qty is what this backend reads as "already
+      -- used".
+      AND ib.remaining_qty < ib.purchase_qty
+      AND UPPER(TRIM(COALESCE(p.unit, ''))) = 'KG'
+      AND COALESCE(ib.batch_status, 'ACTIVE') <> 'CANCELLED'`;
+
+/**
+ * Closes one lot's leftover grams: the whole write, for both callers.
+ *
+ * The lot must already be read and locked by the caller, with `TINY_LEFTOVER_LOT_COLUMNS`. This
+ * writes, in order: the lot's balance to 0 with `waste_qty` up, the WEIGHING_DIFFERENCE waste entry
+ * at landed cost carrying the lot trail `lotHistory.js` reads and a waste cancel requires, the
+ * `stock_transactions` OUT row the stock reports need, the sync change, and the ledger posting.
+ *
+ * `saleId` is the bill that emptied it, or NULL when nobody's bill did -- the sweep's entries carry
+ * no `auto_close_sale_id`, so a bill's edit or cancel never reverses somebody else's clean-up.
+ *
+ * Returns `{ closed }`, or `{ error }` on a refused ledger posting for the caller to fail the whole
+ * operation with, or `{ skipped: true }` when the row holds nothing to close.
+ */
+const closeTinyLotLeftover = async (client, lot, {
+  saleId = null,
+  // Appended to the entry's remarks, so the reports say in plain words why the lot closed.
+  reasonSuffix = "",
+  postingEvent,
+  createdBy = null,
+  syncContext = null,
+  branchId = null,
+  companyId = null,
+  operationalLocationId = null,
+  counterId = null,
+  transactionDate = null,
+  idempotencyKey = null,
+} = {}) => {
+  // Quantities carry 3 decimals in this app; money rounds to 2.
+  const leftover = Math.round(Number(lot.remaining_qty || 0) * 1000) / 1000;
+  if (!(leftover > 0)) return { skipped: true };
+  const costAmount = roundCurrency(leftover * Number(lot.cost_per_unit || 0));
+  const lotBranchId = parsePositiveInteger(lot.branch_id) || parsePositiveInteger(branchId) || null;
+  const lotCompanyId = lot.company_id ?? companyId ?? null;
+  const lotLocationId = lot.operational_location_id ?? operationalLocationId ?? null;
+  const wasteDate = transactionDate || toDateKey(new Date());
+  await client.query(
+    "UPDATE inventory_batches SET remaining_qty = 0, waste_qty = COALESCE(waste_qty, 0) + $1 WHERE id = $2",
+    [leftover, lot.id]
+  );
+  // The same shape as the waste route's own trail: `lotHistory.js` reads it, and a cancel is
+  // refused without it.
+  const lotAllocations = [{
+    inventory_batch_id: lot.id,
+    inventory_batch_global_id: lot.global_id || null,
+    lot_name: lot.lot_name || null,
+    quantity: leftover,
+    cost_amount: costAmount,
+  }];
+  // Short enough to read whole in the waste register's Notes column, where a long line is cut
+    // off at the edge. Grams, not "0.035 kg", because grams is how the shop says it.
+    const remarks = `Lot ${lot.lot_name || lot.id} closed with ${Math.round(leftover * 1000)} g left${reasonSuffix}`;
+  const entryResult = await client.query(
+    `
+    INSERT INTO waste_entries (
+      product_id, waste_date, quantity, waste_type, remarks,
+      cost_amount, branch_id, counter_id, created_by, company_id, operational_location_id,
+      lot_allocations, auto_close_sale_id, auto_closed_lot_id
+    )
+    VALUES ($1,$2,$3,'WEIGHING_DIFFERENCE',$4,$5,$6,$7,$8,$9,$10,$11::jsonb,$12,$13)
+    RETURNING *
+    `,
+    [
+      lot.product_id,
+      wasteDate,
+      leftover,
+      remarks,
+      costAmount,
+      lotBranchId,
+      parsePositiveInteger(counterId) || null,
+      parsePositiveInteger(createdBy) || null,
+      lotCompanyId,
+      lotLocationId,
+      JSON.stringify(lotAllocations),
+      parsePositiveInteger(saleId) || null,
+      lot.id,
+    ]
+  );
+  const wasteEntry = entryResult.rows[0];
+  // Without this the stock-movement and stock-flow reports would show the lot emptying by less
+  // than it actually did.
+  await client.query(
+    `
+    INSERT INTO stock_transactions (
+      product_id, quantity, transaction_type, remarks, user_id, branch_id,
+      company_id, operational_location_id
+    )
+    VALUES ($1,$2,'OUT',$3,$4,$5,$6,$7)
+    `,
+    [lot.product_id, leftover, remarks, parsePositiveInteger(createdBy) || null, lotBranchId, lotCompanyId, lotLocationId]
+  );
+  if (syncContext) {
+    await logSyncChange(client, {
+      branchId: syncContext.branchId ?? lotBranchId,
+      operationalLocationId: syncContext.operationalLocationId ?? null,
+      assignmentGeneration: syncContext.assignmentGeneration ?? null,
+      entityType: "waste_entry",
+      entityId: String(wasteEntry.id),
+      operationType: "UPSERT",
+      version: 1,
+      payload: wasteEntry,
+    });
+    // The lot's own change needs no call here: migration 011's
+    // `froozerp_publish_inventory_lot_sync` trigger publishes every `inventory_batches` update,
+    // and it is the only mechanism that publishes an inventory-lot change -- a second row for the
+    // same lot and version would be noise, and a hand-made entity id where the lot has no
+    // `global_id` would be a row no counter can apply.
+  }
+  // A distinct source event per lot: one operation key is already spent on the document that
+  // triggered it, and two lots closed together are two documents. A cost that rounds to zero posts
+  // nothing (`wasteEntryLines`) and that is a legitimate no-op, not a failure -- `postWasteEntry`
+  // answers `skipped`, which has no `error`, and the waste row stands with cost 0.00 either way.
+  const posting = await postWasteEntry(client, {
+    wasteEntry,
+    event: postingEvent,
+    context: {
+      companyId: lotCompanyId,
+      branchId: lotBranchId,
+      operationalLocationId: lotLocationId,
+      transactionDate: toDateKey(wasteEntry.waste_date),
+      createdBy: parsePositiveInteger(createdBy) || null,
+      idempotencyKey: idempotencyKey ? `${idempotencyKey}:${postingEvent}` : null,
+      narration: remarks,
+    },
+  });
+  if (posting.error) return { error: posting.error, code: posting.code || LEDGER_POSTING_FAILED, posted: false };
+  return {
+    closed: {
+      lotId: lot.id,
+      lotName: lot.lot_name || null,
+      productId: lot.product_id,
+      wasteEntryId: wasteEntry.id,
+      quantity: leftover,
+      costAmount,
+    },
+  };
+};
+
+/**
+ * Lots a bill all but emptied, closed inside that bill's own transaction.
+ *
+ * Called by both FIFO engines -- `createSaleHandler` (the browser bill) and the four paths that go
+ * through `buildSalePayload` (sync of an offline bill, offline bill edit, browser bill edit) --
+ * after their deductions and after `sale_batch_allocations` is written, which is where the lots a
+ * bill touched are recorded. Reading the lots from the allocations rather than from each engine's
+ * own loop is what keeps this one function instead of two: the two engines filter lots differently
+ * and would have drifted apart.
+ *
+ * Every condition is re-read from the row, locked, inside the transaction:
+ *
+ * - `remaining_qty > 0` and `<= LOT_AUTO_CLOSE_MAX_KG`: there is something left, and it is grams.
+ * - the unit comes from `products`, never from `inventory_batches.unit`, which is NULL on old rows.
+ *   Only KG. A box, a piece or a dozen is counted, not weighed, and 0.03 of one is not a weighing
+ *   difference -- it is a figure somebody should look at.
+ * - the lot is not CANCELLED.
+ * - `remaining_qty < purchase_qty`: the lot has actually sold something. A lot that *arrived*
+ *   holding under 50 g must not be closed, because `purchase_qty - remaining_qty` is what this
+ *   backend reads as "already used" (`lotUsage`), and closing a fresh tiny lot would refuse that
+ *   purchase's cancel for ever.
+ *
+ * The leftover is not deleted: it becomes a `waste_entries` row of type WEIGHING_DIFFERENCE at
+ * landed cost, with the same lot trail every waste entry carries, so it shows as a small loss in
+ * the waste reports and the P&L and can be undone. `auto_close_sale_id` is how
+ * `reverseAutoClosedLotsForSale` finds it again when the bill is edited, cancelled or returned.
+ *
+ * Returns `{ error }` on a refused ledger posting, exactly as the other posting call sites do, so
+ * the caller fails the bill with it rather than committing a bill whose books disagree.
+ */
+const autoCloseEmptiedLotsForSale = async (client, {
+  saleId,
+  saleReference = null,
+  createdBy = null,
+  // `{ branchId, operationalLocationId, assignmentGeneration }`, or null where the path has no sync
+  // context. Spelled this way, not as the v3 context's own snake_case keys, because the two engines
+  // carry it differently -- `req.v3OperationalContext` (snake_case) and the sync push's `context`
+  // (camelCase) -- and one helper cannot read both.
+  syncContext = null,
+  branchId = null,
+  companyId = null,
+  operationalLocationId = null,
+  counterId = null,
+  transactionDate = null,
+  idempotencyKey = null,
+} = {}) => {
+  const sale = parsePositiveInteger(saleId);
+  if (!sale) return { closed: [] };
+  const lotsResult = await client.query(
+    `
+    SELECT
+${TINY_LEFTOVER_LOT_COLUMNS}
+    FROM inventory_batches ib
+    JOIN products p ON p.id = ib.product_id
+    WHERE ib.id IN (
+        SELECT DISTINCT sba.inventory_batch_id
+        FROM sale_batch_allocations sba
+        JOIN sale_items si ON si.id = sba.sale_item_id
+        WHERE si.sale_id = $1
+      )
+      AND ${tinyLeftoverLotConditions("$2").trim()}
+    ORDER BY ib.id
+    FOR UPDATE OF ib
+    `,
+    [sale, LOT_AUTO_CLOSE_MAX_KG]
+  );
+  const closed = [];
+  for (const lot of lotsResult.rows) {
+    const result = await closeTinyLotLeftover(client, lot, {
+      saleId: sale,
+      reasonSuffix: saleReference ? ` after ${saleReference}` : "",
+      postingEvent: `AUTO_CLOSE:${lot.id}`,
+      createdBy,
+      syncContext,
+      branchId,
+      companyId,
+      operationalLocationId,
+      counterId,
+      transactionDate,
+      idempotencyKey,
+    });
+    if (result.error) return result;
+    if (result.closed) {
+      closed.push({
+        lotId: result.closed.lotId,
+        wasteEntryId: result.closed.wasteEntryId,
+        quantity: result.closed.quantity,
+        costAmount: result.closed.costAmount,
+      });
+    }
+  }
+  return { closed };
+};
+
+/**
+ * Undoes a bill's auto-close, because the bill is being edited, cancelled or returned against.
+ *
+ * The rule this keeps: after any edit, cancel or return, `remaining_qty` must come back to exactly
+ * what it would have been had the auto-close never happened. So the leftover goes back on the lot
+ * before anything else is added back, the waste entry is marked CANCELLED with a reason in plain
+ * words, and its ledger entry is reversed -- the same three things `cancelWasteEntryHandler` does.
+ *
+ * It does not ask for the `waste_management` permission or a typed reason, which that handler does
+ * require: this is the system taking back its own entry, not a person correcting one. The lot trail
+ * is the system's own and is read, not guessed, exactly as there.
+ *
+ * Returns `{ error }` on a refused ledger reversal, for the caller to fail the operation with.
+ */
+const reverseAutoClosedLotsForSale = async (client, saleId, {
+  userId = null,
+  reason = "Bill changed, the lot was opened again",
+  companyId = null,
+  syncContext = null,
+} = {}) => {
+  const sale = parsePositiveInteger(saleId);
+  if (!sale) return { reversed: [] };
+  // The column arrived with migration 049. A device or a cloud that has not had it applied has no
+  // auto-closed entries to reverse either, and must not have its bill cancel taken down by a
+  // missing column -- the probe is a catalogue read, never a failed query inside the transaction.
+  const columnAvailable = await client.query(
+    `SELECT 1 FROM information_schema.columns
+     WHERE table_schema = 'public' AND table_name = 'waste_entries' AND column_name = 'auto_close_sale_id'
+     LIMIT 1`
+  );
+  if (columnAvailable.rows.length === 0) return { reversed: [] };
+  const entriesResult = await client.query(
+    `SELECT * FROM waste_entries
+     WHERE auto_close_sale_id = $1
+       AND COALESCE(waste_status, 'ACTIVE') <> 'CANCELLED'
+     ORDER BY id
+     FOR UPDATE`,
+    [sale]
+  );
+  const reversed = [];
+  for (const entry of entriesResult.rows) {
+    const allocations = Array.isArray(entry.lot_allocations) ? entry.lot_allocations : [];
+    for (const allocation of allocations) {
+      const lotId = parsePositiveInteger(allocation?.inventory_batch_id);
+      const quantity = Number(allocation?.quantity || 0);
+      if (!lotId || !(quantity > 0)) continue;
+      await client.query(
+        // GREATEST keeps `waste_qty` off a negative if it was adjusted by hand meanwhile; the stock
+        // itself is restored exactly, because that is the number the shop counts.
+        "UPDATE inventory_batches SET remaining_qty = remaining_qty + $1, waste_qty = GREATEST(COALESCE(waste_qty, 0) - $1, 0) WHERE id = $2",
+        [quantity, lotId]
+      );
+    }
+    await client.query(
+      `
+      INSERT INTO stock_transactions (
+        product_id, quantity, transaction_type, remarks, user_id, branch_id,
+        company_id, operational_location_id
+      )
+      VALUES ($1,$2,'IN',$3,$4,$5,$6,$7)
+      `,
+      [
+        entry.product_id,
+        entry.quantity,
+        `${wasteTypeInWords("WEIGHING_DIFFERENCE")} reversed: ${reason}`,
+        parsePositiveInteger(userId) || null,
+        entry.branch_id,
+        entry.company_id || null,
+        entry.operational_location_id || null,
+      ]
+    );
+    const updated = await client.query(
+      `
+      UPDATE waste_entries
+      SET waste_status = 'CANCELLED', cancelled_by = $2, cancelled_at = CURRENT_TIMESTAMP,
+          cancellation_reason = $3
+      WHERE id = $1
+      RETURNING *
+      `,
+      [entry.id, parsePositiveInteger(userId) || null, reason]
+    );
+    if (syncContext) {
+      await logSyncChange(client, {
+        branchId: syncContext.branchId ?? entry.branch_id,
+        operationalLocationId: syncContext.operationalLocationId ?? null,
+        assignmentGeneration: syncContext.assignmentGeneration ?? null,
+        entityType: "waste_entry",
+        entityId: String(entry.id),
+        operationType: "UPSERT",
+        version: 2,
+        payload: updated.rows[0],
+      });
+    }
+    const posting = await reverseWasteEntry(client, {
+      wasteEntryId: entry.id,
+      reason: `Lot auto-close reversed: ${reason}`,
+      context: {
+        companyId: entry.company_id ?? companyId ?? null,
+        createdBy: parsePositiveInteger(userId) || null,
+      },
+    });
+    if (posting.error) return { error: posting.error, code: posting.code || LEDGER_POSTING_FAILED, posted: false };
+    reversed.push({ wasteEntryId: entry.id, quantity: Number(entry.quantity || 0) });
+  }
+  return { reversed };
+};
+
 /*
  * Puts a bill's stock back. Quantity a sale return already put back is skipped, by the same rule
  * the return used (a line's allocations are consumed in id order -- see saleReturns.js). Edit and
  * cancel refuse a bill with returns (SALE_HAS_RETURNS) before reaching here, so this is the second
  * line of defence: any other caller must not add returned stock a second time.
  */
-const restoreSaleInventory = async (client, saleId, userId, reason, transactionType = "IN") => {
+const restoreSaleInventory = async (client, saleId, userId, reason, transactionType = "IN", options = {}) => {
+  // Before a single unit goes back: undo any auto-close this bill made, so the leftover is stock
+  // again and not counted both as a loss and as stock. Returned to the caller rather than thrown,
+  // because a refused ledger reversal must fail the edit or cancel, not half-finish it.
+  const autoCloseReversal = await reverseAutoClosedLotsForSale(client, saleId, {
+    userId,
+    reason: options.autoCloseReason || "Bill changed, the lot was opened again",
+    companyId: options.companyId ?? null,
+    syncContext: options.syncContext ?? null,
+  });
+  if (autoCloseReversal.error) return autoCloseReversal;
   const allocationsResult = await client.query(
     `
     SELECT
@@ -7887,6 +8329,7 @@ const restoreSaleInventory = async (client, saleId, userId, reason, transactionT
       ]
     );
   }
+  return autoCloseReversal;
 };
 
 const insertCustomerLedgerEntry = async (
@@ -8486,6 +8929,23 @@ const buildSalePayload = async (
     if (requestedItem.inventoryBatchId) {
       batchParams.push(requestedItem.inventoryBatchId);
       batchFilter = `AND id = $${batchParams.length}`;
+    } else {
+      /*
+       * A line of loose fruit off the mixed pile: no lot was named, because nobody at the counter
+       * can know which lot a kilo came from (25 Dec 2026). It may take any lot of this fruit
+       * *except* one marked "alag bechna hai" -- a crate kept aside and sold at its own rate, which
+       * has its own button and is billed only by naming it.
+       *
+       * The filter sits in the query rather than in the loop below on purpose: `availableStock` is
+       * summed from these same rows, so the "Available quantity" a refusal quotes counts only what
+       * this button may actually sell. Filtering later would leave a cashier told there are 40 kg
+       * and refused at 12 -- sent after fruit that is sitting on the shelf but is not theirs to sell
+       * on that button, which is worse than a plain "out of stock".
+       *
+       * The device skips the same lots in its own offline allocation. A cloud that did not would
+       * take stock the device did not, and the next pull would bring the wrong shelf down.
+       */
+      batchFilter = "AND COALESCE(sell_separately, FALSE) = FALSE";
     }
     const batchesResult = await client.query(
       `
@@ -8495,6 +8955,7 @@ const buildSalePayload = async (
         COALESCE(effective_cost_per_unit, purchase_rate) AS purchase_rate,
         COALESCE(purchase_bill_status, 'BILL_COMPLETED') AS purchase_bill_status,
         COALESCE(temporary_sale_rate, 0) AS temporary_sale_rate,
+        COALESCE(sell_separately, FALSE) AS sell_separately,
         lot_name,
         lot_size
       FROM inventory_batches
@@ -8526,10 +8987,26 @@ const buildSalePayload = async (
       };
     }
 
+    /*
+     * The rate before any override, discount, combo or zero-rate rule below touches it.
+     *
+     *   - a line that NAMES a lot bills at that lot's own `temporary_sale_rate`, exactly as it
+     *     always has -- marked or not, that is the rate the lot is kept aside at;
+     *   - a line with NO lot is a kilo off the mixed pile, and the pile sells at one rate. Which
+     *     rate that is lives in `backend/looseSaleRate.js` and nowhere else; today it is the newest
+     *     eligible lot's. The owner may well change that, so it is one small function with its own
+     *     tests, and `batchesResult.rows` -- oldest first, and already without any kept-aside lot --
+     *     is the only input it gets, so the rate can never come from a lot this line cannot take.
+     *
+     * Nothing downstream knows which branch answered: `defaultSellingRate` is compared against the
+     * billed rate to decide `manualRateOverride`, and that comparison is unchanged.
+     */
     const defaultSellingRate = Number(
-      requestedItem.inventoryBatchId && Number(batchesResult.rows[0]?.temporary_sale_rate || 0) > 0
-        ? batchesResult.rows[0].temporary_sale_rate
-        : product.selling_rate
+      requestedItem.inventoryBatchId
+        ? (Number(batchesResult.rows[0]?.temporary_sale_rate || 0) > 0
+          ? batchesResult.rows[0].temporary_sale_rate
+          : product.selling_rate)
+        : looseLineSellingRate(batchesResult.rows, product.selling_rate)
     );
     const hasRequestedRate = requestedItem.requestedRate !== null && requestedItem.requestedRate !== undefined;
     const sellingRate = hasRequestedRate ? Number(requestedItem.requestedRate) : defaultSellingRate;
@@ -14141,6 +14618,23 @@ const processPosSaleFoundationOperation = async (client, operation, context) => 
     );
   }
 
+  // The same auto-close as a bill rung in the browser: a counter that was offline must not leave
+  // grams standing in a lot the cloud can see are finished.
+  const syncAutoClose = await autoCloseEmptiedLotsForSale(client, {
+    saleId: sale.id,
+    saleReference: `invoice ${invoiceNo}`,
+    createdBy: context.user.id,
+    syncContext: { branchId: context.branchId, operationalLocationId: context.operationalLocationId, assignmentGeneration: context.assignmentGeneration },
+    branchId: context.branchId,
+    companyId: context.companyId ?? null,
+    operationalLocationId: context.operationalLocationId ?? null,
+    transactionDate,
+    idempotencyKey: operation.operation_id || null,
+  });
+  if (syncAutoClose.error) {
+    return rejectOperation(operation, syncAutoClose.code || LEDGER_POSTING_FAILED, syncAutoClose.error);
+  }
+
   for (const payment of salePayload.payments.filter((entry) => entry.mode !== "CREDIT")) {
     await insertSalePaymentAllocation(client, {
       saleId: sale.id,
@@ -14300,7 +14794,14 @@ const processPosSaleEditOperation = async (client, operation, context) => {
       status: "conflict",
     };
   }
-  await restoreSaleInventory(client, currentSale.id, editor.id, "Offline edit reversal for invoice", "IN");
+  const offlineEditAutoCloseReversal = await restoreSaleInventory(client, currentSale.id, editor.id, "Offline edit reversal for invoice", "IN", {
+    companyId: context.companyId ?? null,
+    syncContext: { branchId: context.branchId, operationalLocationId: context.operationalLocationId, assignmentGeneration: context.assignmentGeneration },
+    autoCloseReason: "Bill changed, the lot was opened again",
+  });
+  if (offlineEditAutoCloseReversal?.error) {
+    return rejectOperation(operation, offlineEditAutoCloseReversal.code || LEDGER_POSTING_FAILED, offlineEditAutoCloseReversal.error);
+  }
   await client.query("DELETE FROM sale_batch_allocations WHERE sale_item_id IN (SELECT id FROM sale_items WHERE sale_id = $1)", [currentSale.id]);
   await client.query("DELETE FROM sale_items WHERE sale_id = $1", [currentSale.id]);
   await client.query("DELETE FROM sale_payments WHERE sale_id = $1", [currentSale.id]);
@@ -14473,6 +14974,23 @@ const processPosSaleEditOperation = async (client, operation, context) => {
     );
   }
 
+  // The edited bill's own lots, re-judged: the edit reversal above opened any lot the bill had
+  // closed, so this closes whatever the new lines leave holding grams.
+  const offlineEditAutoClose = await autoCloseEmptiedLotsForSale(client, {
+    saleId: currentSale.id,
+    saleReference: `invoice ${updatedSale.invoice_no}`,
+    createdBy: editor.id,
+    syncContext: { branchId: context.branchId, operationalLocationId: context.operationalLocationId, assignmentGeneration: context.assignmentGeneration },
+    branchId: salePayload.branchId,
+    companyId: context.companyId ?? null,
+    operationalLocationId: context.operationalLocationId ?? null,
+    transactionDate: requestedSaleDate,
+    idempotencyKey: operation.operation_id || null,
+  });
+  if (offlineEditAutoClose.error) {
+    return rejectOperation(operation, offlineEditAutoClose.code || LEDGER_POSTING_FAILED, offlineEditAutoClose.error);
+  }
+
   // CREDIT is not money received, exactly as on a new bill: a CREDIT row here made an edited credit
   // bill read as paid.
   for (const payment of salePayload.payments.filter((entry) => entry.mode !== "CREDIT")) {
@@ -14592,7 +15110,14 @@ const processPosSaleCancelOperation = async (client, operation, context) => {
   const approval = await authorizeSaleChange(client, { actor: canceller, action: "cancel", approvalId, sale: currentSale, companyId: context.companyId, branchId: context.branchId, deviceId: context.deviceId, viaSync: true });
   if (!approval.ok) return rejectOperation(operation, "AUTHORIZATION_ERROR", approval.message);
   const oldSnapshot = await getSaleSnapshot(client, currentSale.id);
-  await restoreSaleInventory(client, currentSale.id, canceller.id, "Offline cancellation reversal for invoice", "IN");
+  const offlineCancelAutoCloseReversal = await restoreSaleInventory(client, currentSale.id, canceller.id, "Offline cancellation reversal for invoice", "IN", {
+    companyId: context.companyId ?? null,
+    syncContext: { branchId: context.branchId, operationalLocationId: context.operationalLocationId, assignmentGeneration: context.assignmentGeneration },
+    autoCloseReason: "Bill cancelled, the lot was opened again",
+  });
+  if (offlineCancelAutoCloseReversal?.error) {
+    return rejectOperation(operation, offlineCancelAutoCloseReversal.code || LEDGER_POSTING_FAILED, offlineCancelAutoCloseReversal.error);
+  }
   // Frooz Pack: the bill's packing back into the counts, once. Never refuses the cancel.
   await froozPack.restoreSalePacking(client, { saleId: currentSale.id, companyId: context.companyId, actorId: canceller.id }, froozPackDeps());
   await client.query("DELETE FROM sale_batch_allocations WHERE sale_item_id IN (SELECT id FROM sale_items WHERE sale_id = $1)", [currentSale.id]);
@@ -18691,6 +19216,14 @@ const ensureProductEntrySchema = async (client = pool) => {
     ALTER TABLE inventory_batches ADD COLUMN IF NOT EXISTS temporary_sale_rate NUMERIC(14, 2) DEFAULT 0;
     ALTER TABLE inventory_batches ADD COLUMN IF NOT EXISTS lot_name VARCHAR(120);
     ALTER TABLE inventory_batches ADD COLUMN IF NOT EXISTS lot_size VARCHAR(120);
+    -- The second of the two startup paths. See the matching line in initializeDatabase for why a
+    -- lot's quality grade is nullable with no default; adding it to one path and not the other
+    -- makes the outcome depend on which path ran first.
+    ALTER TABLE inventory_batches ADD COLUMN IF NOT EXISTS quality_grade VARCHAR(20);
+    -- The second of the two startup paths. See the matching line in initializeDatabase for why the
+    -- "alag bechna hai" mark is NOT NULL DEFAULT FALSE; adding it to one path and not the other
+    -- makes the outcome depend on which path ran first.
+    ALTER TABLE inventory_batches ADD COLUMN IF NOT EXISTS sell_separately BOOLEAN NOT NULL DEFAULT FALSE;
     ALTER TABLE inventory_batches ADD COLUMN IF NOT EXISTS stock_source VARCHAR(40) DEFAULT 'PURCHASE';
     ALTER TABLE inventory_batches ADD COLUMN IF NOT EXISTS remarks TEXT;
     ALTER TABLE inventory_batches ADD COLUMN IF NOT EXISTS global_id VARCHAR(180);
@@ -19518,6 +20051,13 @@ const stockInventorySelectSql = `
     ib.batch_no,
     ib.lot_name,
     ib.lot_size,
+    -- How good this lot is (25 Dec 2026). NULL means nobody set it, and travels as NULL: the
+    -- screens show nothing rather than a dash that would read like a grade of its own.
+    ib.quality_grade,
+    -- "Alag bechna hai" (25 Dec 2026): TRUE when this lot is kept out of the mixed pile and sold at
+    -- its own rate. The stock screens are where the mark is set and cleared, so they must be able
+    -- to read back what is actually stored rather than what was last sent.
+    ib.sell_separately,
     ib.batch_status,
     ib.stock_source,
     ib.purchase_qty,
@@ -19630,7 +20170,21 @@ const updateInventoryLotHandler = async (req, res) => {
     const purchaseRate = parsePositiveNumber(req.body.purchase_rate || req.body.opening_cost);
     const saleRate = parsePositiveNumber(req.body.sale_rate);
     const reason = cleanText(req.body.reason || "Opening stock lot edited");
+    // Changing a lot's quality after it is on the shelf (25 Dec 2026). Whoever took the stock in
+    // tapped one of three words; this is how a wrong tap, or a crate that turned out lighter than
+    // it looked, is corrected without touching anything the bill owns. Read before the role gate so
+    // an unreadable grade is still refused as a 403 rather than a 400 for a caller who may not edit
+    // lots at all -- the permission answer comes first either way.
+    const qualityGrade = readLotQualityGrade(req.body.quality_grade);
+    const qualityGradeGiven = lotQualityGradeSent(req.body.quality_grade);
+    // Setting or clearing "alag bechna hai" on a lot already on the shelf (25 Dec 2026): the crate
+    // the owner decides mid-morning to keep aside and sell at its own rate, and the one he decides
+    // to tip back into the pile. Read beside the grade, before the role gate, for the same reason.
+    const sellSeparately = readSellSeparately(req.body.sell_separately);
+    const sellSeparatelyGiven = sellSeparatelySent(req.body.sell_separately);
     if (!manager) return res.status(403).json({ message: "Only Owner or Admin can edit opening stock lots" });
+    if (qualityGrade.error) return res.status(400).json(qualityGrade.error);
+    if (sellSeparately.error) return res.status(400).json(sellSeparately.error);
     if (!lotId) return res.status(400).json({ message: "Enter valid lot details and cost rate" });
     await client.query("BEGIN");
     const replay = await beginV3BusinessOperation(client, req, "inventory_lot");
@@ -19665,15 +20219,58 @@ const updateInventoryLotHandler = async (req, res) => {
     }
     let updateResult;
     let quantityDiff = 0;
-    if (lotHasPurchaseBill(lot)) {
-      // Only what is the lot's own: the sale price and the notes. The bill's figures stay as the
-      // bill wrote them.
+    // A mark and nothing else: "this lot turned out lighter than it looked", or "keep this crate
+    // aside and sell it at its own rate", from the stock screen, about a lot that is otherwise
+    // exactly as it was. Both marks, together, because the stock screen shows them side by side and
+    // a request may carry either or both.
+    //
+    // It needs its own branch because both branches below rewrite the lot from a full edit form.
+    // The opening-stock branch refuses a request with no cost rate and takes the notes from the
+    // body, so a request carrying only a grade would be answered "Enter valid lot details and cost
+    // rate" -- or, had the cost been sent, would silently clear the notes. Neither is an answer to
+    // what was asked. Written as "the body names nothing else this handler changes" rather than as
+    // a list of what it does name, so a field added to the edit form later cannot quietly start
+    // being ignored here.
+    const lotMarksOnly = (qualityGradeGiven || sellSeparatelyGiven) && [
+      "purchase_rate", "opening_cost", "sale_rate", "purchase_qty",
+      "supplier_id", "supplier_name", "lot_name", "lot_number",
+      "lot_size", "size_grade", "size", "opening_stock_date", "purchase_date", "remarks",
+    ].every((field) => req.body[field] === undefined);
+    if (lotMarksOnly) {
+      // Each mark written only if this request named it, so "keep it aside" from a screen that does
+      // not show quality cannot blank the grade, and a regrade cannot tip a kept-aside crate back
+      // into the pile.
       updateResult = await client.query(
         `UPDATE inventory_batches
-         SET temporary_sale_rate = COALESCE($1, temporary_sale_rate), remarks = $2
+         SET quality_grade = CASE WHEN $3::BOOLEAN THEN $1::VARCHAR ELSE quality_grade END,
+             sell_separately = CASE WHEN $4::BOOLEAN THEN $5::BOOLEAN ELSE sell_separately END
+         WHERE id = $2
+         RETURNING *`,
+        [qualityGrade.value, lotId, qualityGradeGiven, sellSeparatelyGiven, sellSeparately.value]
+      );
+    } else if (lotHasPurchaseBill(lot)) {
+      // Only what is the lot's own: the sale price, the notes and the quality. The bill's figures
+      // stay as the bill wrote them.
+      //
+      // The quality is the lot's own and not the bill's, deliberately -- unlike `lot_size`, which
+      // `billOwnedLotRefusal` sends back to the bill as "grade". `lot_size` is the size the
+      // supplier billed; the quality is what the crates turned out to be when they were opened, and
+      // nobody can see that on a bill. Changing it rewrites no money, no supplier account and no
+      // report, so there is nothing for an edit on the bill to keep in step with.
+      updateResult = await client.query(
+        `UPDATE inventory_batches
+         SET temporary_sale_rate = COALESCE($1, temporary_sale_rate), remarks = $2,
+             quality_grade = CASE WHEN $4::BOOLEAN THEN $5::VARCHAR ELSE quality_grade END,
+             -- The mark is the lot's own too, and on no bill: whether a crate is kept aside is a
+             -- decision about selling it, not a figure the supplier billed.
+             sell_separately = CASE WHEN $6::BOOLEAN THEN $7::BOOLEAN ELSE sell_separately END
          WHERE id = $3
          RETURNING *`,
-        [saleRate || null, req.body.remarks === undefined ? lot.remarks : nullableText(req.body.remarks), lotId]
+        [
+          saleRate || null, req.body.remarks === undefined ? lot.remarks : nullableText(req.body.remarks), lotId,
+          qualityGradeGiven, qualityGrade.value,
+          sellSeparatelyGiven, sellSeparately.value,
+        ]
       );
     } else {
       if (!purchaseRate) {
@@ -19711,6 +20308,8 @@ const updateInventoryLotHandler = async (req, res) => {
             gross_amount = $8, net_payable = $8,
             balance_amount = 0, temporary_sale_rate = COALESCE($9, temporary_sale_rate),
             purchase_date = $10, remarks = $11,
+            quality_grade = CASE WHEN $13::BOOLEAN THEN $14::VARCHAR ELSE quality_grade END,
+            sell_separately = CASE WHEN $15::BOOLEAN THEN $16::BOOLEAN ELSE sell_separately END,
             batch_status = CASE
               WHEN COALESCE(batch_status, 'ACTIVE') = 'CANCELLED' THEN batch_status
               WHEN $6::numeric > 0 THEN 'ACTIVE'
@@ -19722,7 +20321,8 @@ const updateInventoryLotHandler = async (req, res) => {
         [
           lotName, lotSize, supplierId || null, supplierName,
           requestedPurchaseQty, nextRemainingQty, purchaseRate, netPayable, saleRate || null,
-          purchaseDate, remarks, lotId,
+          purchaseDate, remarks, lotId, qualityGradeGiven, qualityGrade.value,
+          sellSeparatelyGiven, sellSeparately.value,
         ]
       );
       if (quantityDiff !== 0) {
@@ -20041,6 +20641,264 @@ const adjustInventoryLotHandler = async (req, res) => {
 };
 app.post(["/inventory-lots/:lotId/adjust", "/lots/:lotId/adjust-stock"], adjustInventoryLotHandler);
 app.post("/api/v3/inventory-lots/:lotId/adjust", rateLimitSyncRequest, v3WriteAdapter(adjustInventoryLotHandler));
+
+/*
+ * ---------------------------------------------------------------------------------------------
+ * The leftovers that are already there (25 Dec 2026)
+ *
+ * The auto-close above only fires when a *new* bill touches a lot. Every lot the shop sold out of
+ * before that rule existed is still holding its few grams -- "thda thda ekdum minimal count krta
+ * he" -- and no bill is ever going to touch those lots again, so the owner would keep seeing them
+ * in stock and in the valuation for ever.
+ *
+ * So: one press, one sweep. `GET /lots/tiny-leftovers` says what would happen and writes nothing;
+ * `POST /lots/close-tiny-leftovers` does it, every qualifying lot in one transaction, writing
+ * exactly the rows a bill-triggered close writes -- same helper, not a copy.
+ *
+ * Two things are deliberately different from the bill path:
+ *
+ * - `auto_close_sale_id` stays NULL. No bill did this, and an entry pinned to a bill would be
+ *   reversed the day that bill was edited, taking back a clean-up it had nothing to do with.
+ * - the remarks say, in plain words, that this was a clean-up of old leftovers, so the waste
+ *   register and the day book read sensibly instead of naming a bill that does not exist.
+ *
+ * Owner/Admin only, the same check the neighbouring lot routes make, and the shop is the session's
+ * own: a sweep is a write-off in that shop's P&L.
+ * ---------------------------------------------------------------------------------------------
+ */
+
+/** Appended to each swept entry's remarks. The reports have to read as what it was. */
+const TINY_LEFTOVER_CLEANUP_REASON = ", in the clean-up of old leftovers (no bill)";
+
+/**
+ * Every lot in one shop that qualifies for a tiny-leftover close, by the same conditions the
+ * bill-triggered close applies. `lock` is true on the sweep itself and false on the dry run, which
+ * must not hold a row lock while somebody reads a screen.
+ */
+const readTinyLeftoverLots = async (client, {
+  branchId,
+  companyId = null,
+  operationalLocationId = null,
+  lock = false,
+}) => {
+  const result = await client.query(
+    `
+    SELECT
+${TINY_LEFTOVER_LOT_COLUMNS},
+      p.product_name,
+      p.unit
+    FROM inventory_batches ib
+    JOIN products p ON p.id = ib.product_id
+    WHERE ib.branch_id = $2
+      AND ($3::INTEGER IS NULL OR (
+        ib.company_id = $3 AND ib.operational_location_id = $4
+      ))
+      AND ${tinyLeftoverLotConditions("$1").trim()}
+    ORDER BY ib.id
+    ${lock ? "FOR UPDATE OF ib" : ""}
+    `,
+    [LOT_AUTO_CLOSE_MAX_KG, branchId, companyId, operationalLocationId]
+  );
+  return result.rows;
+};
+
+/** The most lots a dry run lists by name. The counts and the totals always cover every one. */
+const TINY_LEFTOVER_PREVIEW_LIMIT = 50;
+
+/**
+ * One lot's line for the screen. The value is rounded per lot, exactly as the waste entry's own
+ * `cost_amount` is, so the total the screen adds up is the total that gets written.
+ */
+const tinyLeftoverLine = (lot) => {
+  const quantity = Math.round(Number(lot.remaining_qty || 0) * 1000) / 1000;
+  return {
+    lot_id: lot.id,
+    lot_global_id: lot.global_id || null,
+    lot_name: lot.lot_name || null,
+    product_id: lot.product_id,
+    product_name: lot.product_name || null,
+    quantity,
+    grams: Math.round(quantity * 1000),
+    value: roundCurrency(quantity * Number(lot.cost_per_unit || 0)),
+  };
+};
+
+const summariseTinyLeftovers = (lines) => ({
+  lot_count: lines.length,
+  total_quantity: Math.round(lines.reduce((sum, line) => sum + line.quantity, 0) * 1000) / 1000,
+  total_value: roundCurrency(lines.reduce((sum, line) => sum + line.value, 0)),
+});
+
+/**
+ * What the screen says before and after. Never a bare zero: a sweep that found nothing says so in
+ * words, because `0` beside a stock figure reads as a failure (CLAUDE.md).
+ */
+const tinyLeftoverWords = (summary, done) => {
+  if (summary.lot_count === 0) {
+    return done
+      ? "No lot was holding leftover grams, so nothing was closed. Your stock is unchanged."
+      : "No lot is holding leftover grams right now. There is nothing to clean up.";
+  }
+  const lots = summary.lot_count === 1 ? "1 lot" : `${summary.lot_count} lots`;
+  const quantity = `${summary.total_quantity.toFixed(3)} kg`;
+  const value = `₹${summary.total_value.toFixed(2)}`;
+  return done
+    ? `${lots} closed. ${quantity}, worth ${value}, written off as ${wasteTypeInWords("WEIGHING_DIFFERENCE")}.`
+    : `${lots} holding ${quantity} in all, worth ${value}. Closing them writes the grams off as ${wasteTypeInWords("WEIGHING_DIFFERENCE")} and takes the lots out of POS.`;
+};
+
+/**
+ * Which shop a sweep is for: `req.auth`'s own, never one named in the body or the query, which is
+ * refused rather than obeyed the same way the waste route refuses one. A sweep is a write-off in
+ * that shop's P&L, and `req.auth` is the only identity (CLAUDE.md).
+ *
+ * The Owner/Admin check is deliberately *not* in here. It sits in each handler, spelled
+ * `requireRateManager(req.auth.userId, client)` as the lot routes beside it spell it, because a
+ * guard a reader cannot see at the handler is a guard the next edit removes --
+ * `masterDataAuthorization.test.js` reports a write route whose own body has no permission check,
+ * and it is right to.
+ */
+const tinyLeftoverShop = (req, res) => {
+  const branchId = parsePositiveInteger(req.auth.branchId);
+  const named = req.body?.branch_id ?? req.query?.branch_id;
+  const namedBranchId = named === undefined || named === null || named === "" ? null : parsePositiveInteger(named);
+  if (namedBranchId && branchId && namedBranchId !== branchId) {
+    res.status(403).json({
+      code: "LOT_CLEANUP_OTHER_SHOP",
+      message: "Leftover lots can only be closed for the shop you are signed in to.",
+    });
+    return null;
+  }
+  if (!branchId) {
+    res.status(400).json({
+      code: "LOT_CLEANUP_NO_SHOP",
+      message: "This session is not signed in to a shop, so its leftover lots cannot be read.",
+    });
+    return null;
+  }
+  return { branchId };
+};
+
+/** The one refusal both halves answer with, so the screen sees the same words either way. */
+const refuseLotCleanup = (res) => res.status(403).json({
+  code: "LOT_CLEANUP_PERMISSION_REQUIRED",
+  message: "Only Owner or Admin can close leftover lots.",
+});
+
+/** The dry run. Reads, counts and values; writes nothing. */
+const listTinyLeftoverLotsHandler = async (req, res) => {
+  const client = await pool.connect();
+  try {
+    const manager = await requireRateManager(req.auth.userId, client);
+    if (!manager) return refuseLotCleanup(res);
+    const shop = tinyLeftoverShop(req, res);
+    if (!shop) return;
+    const context = req.v3OperationalContext;
+    const lots = await readTinyLeftoverLots(client, {
+      branchId: shop.branchId,
+      companyId: context?.company_id || null,
+      operationalLocationId: context?.operational_location_id || null,
+    });
+    const lines = lots.map(tinyLeftoverLine);
+    const summary = summariseTinyLeftovers(lines);
+    return res.json({
+      ...summary,
+      max_quantity_per_lot: LOT_AUTO_CLOSE_MAX_KG,
+      nothing_to_close: summary.lot_count === 0,
+      lots: lines.slice(0, TINY_LEFTOVER_PREVIEW_LIMIT),
+      more_lots: Math.max(0, lines.length - TINY_LEFTOVER_PREVIEW_LIMIT),
+      message: tinyLeftoverWords(summary, false),
+    });
+  } catch (error) {
+    console.error(error);
+    return res.status(500).json({
+      code: "LOT_CLEANUP_PREVIEW_FAILED",
+      message: "Could not read which lots are holding leftover grams. Nothing has been changed.",
+    });
+  } finally {
+    client.release();
+  }
+};
+
+/** The sweep itself: every qualifying lot of this shop, closed in one transaction. */
+const closeTinyLeftoverLotsHandler = async (req, res) => {
+  const client = await pool.connect();
+  try {
+    const manager = await requireRateManager(req.auth.userId, client);
+    if (!manager) return refuseLotCleanup(res);
+    const shop = tinyLeftoverShop(req, res);
+    if (!shop) return;
+    await client.query("BEGIN");
+    const replay = await beginV3BusinessOperation(client, req, "lot_leftover_cleanup");
+    if (replay) return sendV3Replay(client, res, replay);
+    const context = req.v3OperationalContext;
+    const cleanupDate = saleReturnRules.indiaBusinessDateKey();
+    const lots = await readTinyLeftoverLots(client, {
+      branchId: shop.branchId,
+      companyId: context?.company_id || null,
+      operationalLocationId: context?.operational_location_id || null,
+      lock: true,
+    });
+    const lines = [];
+    for (const lot of lots) {
+      const result = await closeTinyLotLeftover(client, lot, {
+        // No bill did this, so no bill may take it back. See the section note.
+        saleId: null,
+        reasonSuffix: TINY_LEFTOVER_CLEANUP_REASON,
+        postingEvent: `LOT_CLEANUP:${lot.id}`,
+        createdBy: manager.id,
+        syncContext: context
+          ? {
+            branchId: context.branch_id,
+            operationalLocationId: context.operational_location_id,
+            assignmentGeneration: context.assignment_generation,
+          }
+          : null,
+        branchId: shop.branchId,
+        companyId: context?.company_id || null,
+        operationalLocationId: context?.operational_location_id || null,
+        transactionDate: cleanupDate,
+        idempotencyKey: v3OperationKey(req) || null,
+      });
+      if (result.error) return rejectLedgerPosting(client, res, result);
+      if (!result.closed) continue;
+      lines.push({ ...tinyLeftoverLine(lot), waste_entry_id: result.closed.wasteEntryId });
+    }
+    const summary = summariseTinyLeftovers(lines);
+    const payload = {
+      ...summary,
+      closed_lot_count: summary.lot_count,
+      max_quantity_per_lot: LOT_AUTO_CLOSE_MAX_KG,
+      nothing_to_close: summary.lot_count === 0,
+      cleanup_date: cleanupDate,
+      lots: lines,
+      message: tinyLeftoverWords(summary, true),
+    };
+    await completeV3BusinessOperation(
+      client,
+      req,
+      "lot_leftover_cleanup",
+      `lot-leftover-cleanup:${shop.branchId}:${v3OperationKey(req) || cleanupDate}`,
+      payload,
+      200
+    );
+    await client.query("COMMIT");
+    return res.json(payload);
+  } catch (error) {
+    await client.query("ROLLBACK");
+    console.error(error);
+    return res.status(500).json({
+      code: "LOT_CLEANUP_FAILED",
+      message: "Could not close the leftover lots. Nothing has been changed.",
+    });
+  } finally {
+    client.release();
+  }
+};
+app.get("/lots/tiny-leftovers", listTinyLeftoverLotsHandler);
+app.get("/api/v3/lots/tiny-leftovers", rateLimitSyncRequest, v3ReadAdapter(listTinyLeftoverLotsHandler));
+app.post("/lots/close-tiny-leftovers", closeTinyLeftoverLotsHandler);
+app.post("/api/v3/lots/close-tiny-leftovers", rateLimitSyncRequest, v3WriteAdapter(closeTinyLeftoverLotsHandler));
 
 const deactivateInventoryLotHandler = async (req, res) => {
   const client = await pool.connect();
@@ -20580,6 +21438,12 @@ app.get("/sale-rates", async (req, res) => {
         COALESCE(NULLIF(ib.temporary_sale_rate, 0), p.selling_rate) AS selling_rate,
         ib.lot_name,
         ib.lot_size,
+        -- The rate list names the lot it is repricing, and quality is half of why one lot is
+        -- priced differently from the next, so it is shown beside the rate.
+        ib.quality_grade,
+        -- Beside the rate for the same reason the quality is: a lot kept aside is priced on its own
+        -- and the rate list is where that price is set.
+        ib.sell_separately,
         p.selling_rate_updated_at,
         u.full_name AS updated_by_name,
         COALESCE(ib.remaining_qty, stock.current_stock, 0) AS current_stock,
@@ -26042,6 +26906,8 @@ app.get("/reports/balance-sheet/details/:lineKey", async (req, res) => {
           p.product_name,
           COALESCE(ib.lot_name, ib.batch_no) AS lot,
           ib.lot_size,
+          ib.quality_grade,
+          ib.sell_separately,
           ib.remaining_qty AS quantity,
           COALESCE(ib.effective_cost_per_unit, ib.purchase_rate, 0) AS cost_rate,
           ib.remaining_qty * COALESCE(ib.effective_cost_per_unit, ib.purchase_rate, 0) AS value,
@@ -26377,7 +27243,7 @@ app.get("/reports/day-book", async (req, res) => {
           '' AS payment_mode,
           we.cost_amount AS debit,
           0::NUMERIC AS credit,
-          COALESCE(we.remarks, we.waste_type) AS narration
+          COALESCE(we.remarks, ${wasteTypeWordsSql("we.waste_type")}) AS narration
         FROM waste_entries we
         JOIN products p ON p.id = we.product_id
         WHERE we.branch_id = $3 AND we.waste_date BETWEEN $1 AND $2 AND COALESCE(we.waste_status, 'ACTIVE') <> 'CANCELLED'
@@ -26797,6 +27663,8 @@ app.get("/reports/summary", async (req, res) => {
           p.unit,
           ib.lot_name,
           ib.lot_size,
+          ib.quality_grade,
+          ib.sell_separately,
           ib.stock_source,
           ib.purchase_qty,
           ib.remaining_qty,
@@ -27207,8 +28075,8 @@ app.get("/reports/summary", async (req, res) => {
             we.cost_amount AS debit,
             0::NUMERIC AS credit,
             'ACTIVE' AS status,
-            COALESCE(we.remarks, we.waste_type) AS remarks,
-            p.product_name || ' ' || TRIM(TRAILING '.' FROM TRIM(TRAILING '0' FROM we.quantity::TEXT)) || COALESCE(p.unit, '') || ' wasted: ' || we.waste_type AS narration,
+            COALESCE(we.remarks, ${wasteTypeWordsSql("we.waste_type")}) AS remarks,
+            p.product_name || ' ' || TRIM(TRAILING '.' FROM TRIM(TRAILING '0' FROM we.quantity::TEXT)) || COALESCE(p.unit, '') || ' wasted: ' || ${wasteTypeWordsSql("we.waste_type")} AS narration,
             NULL::TEXT AS item_detail,
             NULL::TEXT AS source_type,
             NULL::INT AS source_id
@@ -28616,6 +29484,8 @@ const readPurchaseEntryPayload = (body, actorUserId) => {
   // it. `manualRebateSent` tells an edit from an older app (no key: a stored typed rebate is kept)
   // from one that emptied the box (back to automatic).
   const manualRebate = purchaseRebate.readManualRebate(body.manual_rebate_amount);
+  const qualityGrade = readLotQualityGrade(body.quality_grade);
+  const sellSeparately = readSellSeparately(body.sell_separately);
   const purchaseType = String(body.purchase_type || "CREDIT").trim().toUpperCase();
   const purchaseBillStatus = String(body.purchase_bill_status || "BILL_COMPLETED").trim().toUpperCase();
   const paymentDateText = body.payment_date === null || body.payment_date === undefined ? "" : String(body.payment_date).trim();
@@ -28667,6 +29537,23 @@ const readPurchaseEntryPayload = (body, actorUserId) => {
     billDate: isDateInput(body.bill_date) ? body.bill_date : null,
     lotName: nullableText(body.lot_name || body.lot_number),
     lotSize: nullableText(body.lot_size || body.size_grade || body.size),
+    // How good this lot is: GOOD, FAIR or LIGHT, blank for "nobody has said" (25 Dec 2026).
+    // `qualityGradeSent` tells a screen that never mentions quality -- an older app, or the evening
+    // rate entry -- from one that cleared the box, so a repricing cannot wipe a grade somebody set
+    // when the crates arrived. An unreadable value is refused in `validatePurchaseEntry` rather
+    // than rounded to the nearest grade.
+    qualityGrade: qualityGrade.value,
+    qualityGradeSent: lotQualityGradeSent(body.quality_grade),
+    qualityGradeError: qualityGrade.error,
+    // "Alag bechna hai": this lot is kept out of the mixed pile and sold at its own rate (25 Dec
+    // 2026). Read with exactly the `...Sent` rule above and for the same reason -- an evening rate
+    // entry, or an older app, mentions no mark and must leave the one somebody set alone, while a
+    // cleared tick puts the lot back into the pile. An unreadable value is refused in
+    // `validatePurchaseEntry` rather than read as "in the pile", which would quietly sell a crate
+    // the owner had set aside at the pile's rate.
+    sellSeparately: sellSeparately.value,
+    sellSeparatelySent: sellSeparatelySent(body.sell_separately),
+    sellSeparatelyError: sellSeparately.error,
     unit: nullableText(body.unit),
     originType: nullableText(body.origin_type) ? String(body.origin_type).trim().toUpperCase() : null,
     branchId: parsePositiveInteger(body.branch_id),
@@ -28816,6 +29703,15 @@ const resolveSupplierForPurchase = async (client, { companyId, name }) => {
 
 const validatePurchaseEntry = (entry) => {
   if (!entry.supplierId) return "Please select supplier";
+  // Before anything else about the goods: a quality grade this server does not recognise is
+  // refused outright, never stored as blank and never nudged to the nearest of the three. An
+  // arrival saved with the grade silently dropped reads at the counter as a lot nobody graded,
+  // which is precisely the state the grade exists to end.
+  if (entry.qualityGradeError) return entry.qualityGradeError.message;
+  // Same place, same reasoning, for the "sell separately" mark: a value this server cannot read is
+  // refused by name rather than stored as "in the pile", because that is the reading that loses a
+  // crate the owner had set aside.
+  if (entry.sellSeparatelyError) return entry.sellSeparatelyError.message;
   if (!PURCHASE_BILL_STATUSES.has(entry.purchaseBillStatus)) return "Select a valid purchase bill status";
   if (entry.purchaseBillStatus === "BILL_PENDING") {
     if (!entry.productId) return "Please select product";
@@ -29239,6 +30135,12 @@ const insertOpeningStockLot = async (client, { product, lot, actorId, branchId, 
   const purchaseRate = parsePositiveNumber(lot.purchase_rate || lot.opening_cost);
   const saleRate = parsePositiveNumber(lot.sale_rate) || Number(product.selling_rate || 0);
   const lotSize = nullableText(lot.lot_size || lot.size_grade || lot.size);
+  // GOOD, FAIR, LIGHT, or nothing. Refused rather than dropped: an opening lot saved with the grade
+  // silently discarded reads at the counter as a lot nobody graded.
+  const qualityGrade = readLotQualityGrade(lot.quality_grade);
+  // "Alag bechna hai": an opening lot can be the crate kept aside from the start. Refused rather
+  // than read as "in the pile", for the same reason the grade is refused rather than dropped.
+  const sellSeparately = readSellSeparately(lot.sell_separately);
   let lotName = cleanText(lot.lot_name || lot.lot_number);
   if (!lotName) {
     const countResult = await client.query(
@@ -29252,6 +30154,8 @@ const insertOpeningStockLot = async (client, { product, lot, actorId, branchId, 
   const supplierName = nullableText(lot.supplier_name);
   const remarks = nullableText(lot.remarks) || "Opening stock";
   const allowDuplicateLot = lot.allow_duplicate_lot === true || lot.allow_duplicate_lot === "true";
+  if (qualityGrade.error) return { error: qualityGrade.error.message };
+  if (sellSeparately.error) return { error: sellSeparately.error.message };
   if (!quantity) return { error: "Please enter lot quantity." };
   if (!purchaseRate) return { error: "Please enter opening stock rate." };
   if (!saleRate || saleRate <= 0) return { error: "Please enter sale rate." };
@@ -29281,10 +30185,10 @@ const insertOpeningStockLot = async (client, { product, lot, actorId, branchId, 
     INSERT INTO inventory_batches (
       global_id, product_id, batch_no, purchase_qty, remaining_qty, purchase_rate, effective_cost_per_unit,
       supplier_id, supplier_name, branch_id, gross_amount, net_payable, balance_amount,
-      batch_status, purchase_bill_status, temporary_sale_rate, lot_name, lot_size,
-      stock_source, remarks, purchase_date, company_id, operational_location_id
+      batch_status, purchase_bill_status, temporary_sale_rate, lot_name, lot_size, quality_grade,
+      sell_separately, stock_source, remarks, purchase_date, company_id, operational_location_id
     )
-    VALUES ($14, $1, $2, $3, $3, $4, $4, $5, $6, $7, $8, $8, 0, 'ACTIVE', 'BILL_COMPLETED', $9, $10, $11, 'OPENING_STOCK', $12, $13, $15, $16)
+    VALUES ($14, $1, $2, $3, $3, $4, $4, $5, $6, $7, $8, $8, 0, 'ACTIVE', 'BILL_COMPLETED', $9, $10, $11, $17, $18, 'OPENING_STOCK', $12, $13, $15, $16)
     RETURNING *
     `,
     [
@@ -29293,6 +30197,8 @@ const insertOpeningStockLot = async (client, { product, lot, actorId, branchId, 
       `lot-${crypto.randomUUID()}`,
       operationalContext?.company_id || null,
       operationalContext?.operational_location_id || null,
+      qualityGrade.value,
+      sellSeparately.value,
     ]
   );
   await client.query(
@@ -29339,6 +30245,8 @@ const insertOpeningStockLot = async (client, { product, lot, actorId, branchId, 
         supplier_name: supplierName,
         lot_name: lotName,
         lot_size: lotSize,
+        quality_grade: qualityGrade.value,
+        sell_separately: sellSeparately.value,
         quantity,
         cost_rate: purchaseRate,
         sale_rate: saleRate,
@@ -29540,6 +30448,14 @@ app.get("/purchases", async (req, res) => {
         ib.batch_no,
         ib.lot_name,
         ib.lot_size,
+        -- Read back so the bill's edit screen can show the grade the crates were given and send it
+        -- again unchanged. A screen that cannot see it would have to send nothing, and a bill saved
+        -- with no quality field leaves the stored grade alone -- but then the owner cannot correct
+        -- it from the only screen that shows the lot's own figures either.
+        ib.quality_grade,
+        -- Read back beside the grade, and for the same reason: the bill's edit screen is one of the
+        -- places the mark can be set, so it must be able to send back what is stored unchanged.
+        ib.sell_separately,
         ib.stock_source,
         ib.purchase_qty AS batch_purchase_qty,
         ib.remaining_qty AS batch_remaining_qty,
@@ -29685,14 +30601,15 @@ app.post("/purchase", async (req, res) => {
           product_id, batch_no, purchase_qty, remaining_qty, purchase_rate, effective_cost_per_unit,
           supplier_id, supplier_name, branch_id, gross_amount, net_payable, balance_amount,
           purchase_id, batch_status, purchase_bill_status, temporary_sale_rate, lot_name, lot_size,
-          unit, origin_type
+          quality_grade, sell_separately, unit, origin_type
         )
-        VALUES ($1, $2, $3, $3, $4, $4, $5, $6, $7, 0, 0, 0, $8, 'ACTIVE', 'BILL_PENDING', $9, $10, $11, $12, $13)
+        VALUES ($1, $2, $3, $3, $4, $4, $5, $6, $7, 0, 0, 0, $8, 'ACTIVE', 'BILL_PENDING', $9, $10, $11, $14, $15, $12, $13)
         `,
         [
           entry.productId, batchNo, entry.quantity, provisionalCost, arrival.supplier.id,
           arrival.supplier.supplier_name, entry.branchId, purchase.id, entry.temporarySaleRate,
-          entry.lotName, entry.lotSize, itemUnit, itemOriginType,
+          entry.lotName, entry.lotSize, itemUnit, itemOriginType, entry.qualityGrade,
+          entry.sellSeparately,
         ]
       );
       await client.query(
@@ -29781,9 +30698,10 @@ app.post("/purchase", async (req, res) => {
         product_id, batch_no, purchase_qty, remaining_qty, purchase_rate, effective_cost_per_unit,
         supplier_id, supplier_name, branch_id, mandi_tax_amount, freight_charges, labour_charges,
         other_charges, gross_amount, rebate_amount, net_payable, payment_timing, balance_amount,
-        purchase_id, batch_status, purchase_bill_status, lot_name, lot_size, unit, origin_type
+        purchase_id, batch_status, purchase_bill_status, lot_name, lot_size, quality_grade,
+        sell_separately, unit, origin_type
       )
-      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, 'ACTIVE', 'BILL_COMPLETED', $20, $21, $22, $23)
+      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, 'ACTIVE', 'BILL_COMPLETED', $20, $21, $24, $25, $22, $23)
       `,
       [
         entry.productId,
@@ -29809,6 +30727,8 @@ app.post("/purchase", async (req, res) => {
         entry.lotSize,
         itemUnit,
         itemOriginType,
+        entry.qualityGrade,
+        entry.sellSeparately,
       ]
     );
 
@@ -30027,6 +30947,14 @@ const createPurchaseBillHandler = async (req, res) => {
           origin_type: item.origin_type,
           lot_name: item.lot_name,
           lot_size: item.lot_size,
+          // Per fruit, because each fruit of one arrival is its own lot and the crates of one are
+          // not the crates of another. A quality typed once for the whole arrival (the one-fruit
+          // form) still applies: the item's own value wins only when the item sent one.
+          quality_grade: item.quality_grade !== undefined ? item.quality_grade : req.body.quality_grade,
+          // And the same per fruit for "alag bechna hai": one fruit of an arrival can be the crate
+          // kept aside while the rest go into their piles, so the item's own mark wins when the item
+          // sent one and the bill's applies otherwise.
+          sell_separately: item.sell_separately !== undefined ? item.sell_separately : req.body.sell_separately,
           remarks: cleanText(item.remarks) || baseEntry.remarks,
           paid_amount: 0,
           purchase_type: baseEntry.purchaseBillStatus === "BILL_COMPLETED" ? "CREDIT" : "PENDING_BILL",
@@ -30212,10 +31140,10 @@ const createPurchaseBillHandler = async (req, res) => {
              product_id, batch_no, purchase_qty, remaining_qty, purchase_rate, effective_cost_per_unit,
              supplier_id, supplier_name, branch_id, gross_amount, net_payable, balance_amount,
              purchase_id, batch_status, purchase_bill_status, temporary_sale_rate, lot_name, lot_size,
-             stock_source, remarks, purchase_date, unit, origin_type,
+             quality_grade, sell_separately, stock_source, remarks, purchase_date, unit, origin_type,
              company_id, operational_location_id, global_id
            ) VALUES (
-             $1,$2,$3,$3,$4,$4,$5,$6,$7,0,0,0,$8,'ACTIVE','BILL_PENDING',$9,$10,$11,
+             $1,$2,$3,$3,$4,$4,$5,$6,$7,0,0,0,$8,'ACTIVE','BILL_PENDING',$9,$10,$11,$19,$20,
              'PURCHASE',$12,$13,$14,$15,$16,$17,$18
            ) RETURNING *`,
           [
@@ -30223,7 +31151,7 @@ const createPurchaseBillHandler = async (req, res) => {
             supplier.supplier_name, receivedAt.branchId, purchase.id, entry.temporarySaleRate,
             entry.lotName, entry.lotSize, entry.remarks, baseEntry.purchaseDate, itemUnit,
             itemOriginType, context?.company_id || null, receivedAt.locationId,
-            entry.lotGlobalId,
+            entry.lotGlobalId, entry.qualityGrade, entry.sellSeparately,
           ]
         );
         await client.query(
@@ -30509,11 +31437,12 @@ const createPurchaseBillHandler = async (req, res) => {
              product_id, batch_no, purchase_qty, remaining_qty, purchase_rate, effective_cost_per_unit,
              supplier_id, supplier_name, branch_id, mandi_tax_amount, freight_charges, labour_charges,
              other_charges, gross_amount, rebate_amount, net_payable, payment_timing, balance_amount,
-             purchase_id, batch_status, purchase_bill_status, lot_name, lot_size, stock_source, remarks,
+             purchase_id, batch_status, purchase_bill_status, lot_name, lot_size, quality_grade,
+             sell_separately, stock_source, remarks,
              purchase_date, unit, origin_type, company_id, operational_location_id, global_id
            ) VALUES (
              $1,$2,$3,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,'ACTIVE',
-             'BILL_COMPLETED',$19,$20,'PURCHASE',$21,$22,$23,$24,$25,$26,$27
+             'BILL_COMPLETED',$19,$20,$28,$29,'PURCHASE',$21,$22,$23,$24,$25,$26,$27
            ) RETURNING *`,
           [
             entry.productId, batchNo, entry.quantity, entry.purchaseRate, financials.effectiveCostPerUnit,
@@ -30522,7 +31451,7 @@ const createPurchaseBillHandler = async (req, res) => {
             financials.grossAmount, financials.rebateAmount, financials.netPayable, rebateRule.rule_name,
             financials.balanceAmount, purchase.id, entry.lotName, entry.lotSize, entry.remarks,
             baseEntry.purchaseDate, itemUnit, itemOriginType, context?.company_id || null,
-            receivedAt.locationId, entry.lotGlobalId,
+            receivedAt.locationId, entry.lotGlobalId, entry.qualityGrade, entry.sellSeparately,
           ]
         );
         await client.query(
@@ -30796,6 +31725,12 @@ const updatePurchaseHandler = async (req, res) => {
         `,
         [entry.productId, entry.quantity, provisionalCost, roundCurrency(entry.quantity * provisionalCost), oldItem.id, entry.lotName, entry.lotSize]
       );
+      // `quality_grade` is written only when the request mentioned it. Every other field here is
+      // rewritten from the form, which is right for the bill's own figures -- but the quality is a
+      // judgement somebody made at the crates, not a number on the bill, and the evening rate entry
+      // and older apps send no quality at all. Rewriting it unconditionally would wipe a grade set
+      // at arrival every time the bill was priced again. Sending `quality_grade: ""` still clears
+      // it, so the tick is not a one-way door.
       const batchUpdateResult = await client.query(
         `
         UPDATE inventory_batches
@@ -30803,7 +31738,14 @@ const updatePurchaseHandler = async (req, res) => {
             purchase_rate = $4, effective_cost_per_unit = $4,
             supplier_id = $5, supplier_name = $6, branch_id = COALESCE(branch_id, $7),
             purchase_bill_status = 'BILL_PENDING', temporary_sale_rate = $8,
-            lot_name = $10, lot_size = $11, remarks = $12, purchase_date = $13
+            lot_name = $10, lot_size = $11, remarks = $12, purchase_date = $13,
+            quality_grade = CASE WHEN $14::BOOLEAN THEN $15::VARCHAR ELSE quality_grade END,
+          -- The "alag bechna hai" mark rides the same "did the request name the key" rule as the
+          -- grade above, and for the same reason: this statement rewrites the lot's whole row every
+          -- time the bill is priced again, and the pricing screens mention no mark. A request that
+          -- says nothing leaves it where somebody put it; a request that sends the mark as false
+          -- puts the lot back into the pile, so the tick is not a one-way door.
+            sell_separately = CASE WHEN $16::BOOLEAN THEN $17::BOOLEAN ELSE sell_separately END
         WHERE id = $9
         RETURNING *
         `,
@@ -30811,6 +31753,8 @@ const updatePurchaseHandler = async (req, res) => {
           entry.productId, entry.quantity, nextRemainingForPending, provisionalCost,
           arrival.supplier.id, arrival.supplier.supplier_name, entry.branchId,
           entry.temporarySaleRate, batch.id, entry.lotName, entry.lotSize, entry.remarks, entry.purchaseDate,
+          entry.qualityGradeSent, entry.qualityGrade,
+          entry.sellSeparatelySent, entry.sellSeparately,
         ]
       );
       await client.query(
@@ -30968,7 +31912,14 @@ const updatePurchaseHandler = async (req, res) => {
           gross_amount = $14, rebate_amount = $15, net_payable = $16,
           payment_timing = $17, balance_amount = $18, batch_status = 'ACTIVE',
           purchase_bill_status = 'BILL_COMPLETED', lot_name = $20, lot_size = $21,
-          stock_source = 'PURCHASE', remarks = $22, purchase_date = $23
+          stock_source = 'PURCHASE', remarks = $22, purchase_date = $23,
+          quality_grade = CASE WHEN $24::BOOLEAN THEN $25::VARCHAR ELSE quality_grade END,
+          -- The "alag bechna hai" mark rides the same "did the request name the key" rule as the
+          -- grade above, and for the same reason: this statement rewrites the lot's whole row every
+          -- time the bill is priced again, and the pricing screens mention no mark. A request that
+          -- says nothing leaves it where somebody put it; a request that sends the mark as false
+          -- puts the lot back into the pile, so the tick is not a one-way door.
+          sell_separately = CASE WHEN $26::BOOLEAN THEN $27::BOOLEAN ELSE sell_separately END
       WHERE id = $19
       RETURNING *
       `,
@@ -30979,6 +31930,8 @@ const updatePurchaseHandler = async (req, res) => {
         financials.grossAmount, financials.rebateAmount, financials.netPayable,
         rebateRule.rule_name, financials.balanceAmount, batch.id,
         entry.lotName, entry.lotSize, entry.remarks, entry.purchaseDate,
+        entry.qualityGradeSent, entry.qualityGrade,
+        entry.sellSeparatelySent, entry.sellSeparately,
       ]
     );
     const editedCharges = editCharges ? await replacePurchaseCharges(client, purchaseId, editCharges) : null;
@@ -31318,6 +32271,13 @@ const rewritePendingArrivalLines = async (client, { req, purchaseId, oldPurchase
       origin_type: item.origin_type,
       lot_name: line.lot_name !== undefined ? line.lot_name : (lot.lot_name || item.lot_name),
       lot_size: line.lot_size !== undefined ? line.lot_size : (lot.lot_size || item.lot_size),
+      // The line's own quality when it sent one, else the lot's as stored: an edit screen that
+      // does not show quality must not take a grade off the crates it is not talking about.
+      quality_grade: line.quality_grade !== undefined ? line.quality_grade : lot.quality_grade,
+      // Likewise the "sell separately" mark: the line's own when it sent one, else the lot's as
+      // stored, so an edit screen that does not show the mark cannot put a kept-aside crate back
+      // into the pile.
+      sell_separately: line.sell_separately !== undefined ? line.sell_separately : lot.sell_separately,
       remarks: lot.remarks,
     }, req.auth.userId);
     const validationMessage = validatePurchaseEntry(entry);
@@ -31379,10 +32339,19 @@ const rewritePendingArrivalLines = async (client, { req, purchaseId, oldPurchase
     const lotResult = await client.query(
       `UPDATE inventory_batches
        SET purchase_qty = $1, remaining_qty = $2, purchase_rate = $3, effective_cost_per_unit = $3,
-           purchase_bill_status = 'BILL_PENDING', lot_name = $4, lot_size = $5
+           purchase_bill_status = 'BILL_PENDING', lot_name = $4, lot_size = $5,
+           quality_grade = CASE WHEN $7::BOOLEAN THEN $8::VARCHAR ELSE quality_grade END,
+          -- The "alag bechna hai" mark rides the same "did the request name the key" rule as the
+          -- grade above, and for the same reason: this statement rewrites the lot's whole row every
+          -- time the bill is priced again, and the pricing screens mention no mark. A request that
+          -- says nothing leaves it where somebody put it; a request that sends the mark as false
+          -- puts the lot back into the pile, so the tick is not a one-way door.
+           sell_separately = CASE WHEN $9::BOOLEAN THEN $10::BOOLEAN ELSE sell_separately END
        WHERE id = $6
        RETURNING *`,
-      [entry.quantity, nextRemaining, expectedRate, entry.lotName, entry.lotSize, lot.id]
+      [entry.quantity, nextRemaining, expectedRate, entry.lotName, entry.lotSize, lot.id,
+        entry.qualityGradeSent, entry.qualityGrade,
+        entry.sellSeparatelySent, entry.sellSeparately]
     );
     savedLots.push(lotResult.rows[0]);
     if (entry.quantity !== oldQuantity) {
@@ -31491,6 +32460,10 @@ const rewritePurchaseBillLines = async (client, { req, purchaseId, oldPurchase, 
       origin_type: item.origin_type,
       lot_name: line.lot_name !== undefined ? line.lot_name : (lot.lot_name || item.lot_name),
       lot_size: line.lot_size !== undefined ? line.lot_size : (lot.lot_size || item.lot_size),
+      // As on the arrival-edit path above: the line's quality when it sent one, else the stored one.
+      quality_grade: line.quality_grade !== undefined ? line.quality_grade : lot.quality_grade,
+      // As on the arrival-edit path above: the line's mark when it sent one, else the stored one.
+      sell_separately: line.sell_separately !== undefined ? line.sell_separately : lot.sell_separately,
       remarks: lot.remarks || baseEntry.remarks,
     }, req.auth.userId);
     const validationMessage = validatePurchaseEntry(entry);
@@ -31631,7 +32604,14 @@ const rewritePurchaseBillLines = async (client, { req, purchaseId, oldPurchase, 
           gross_amount = $12, rebate_amount = $13, net_payable = $14,
           payment_timing = $15, balance_amount = $16, purchase_bill_status = 'BILL_COMPLETED',
           temporary_sale_rate = 0, lot_name = $18, lot_size = $19,
-          stock_source = 'PURCHASE', purchase_date = $20
+          stock_source = 'PURCHASE', purchase_date = $20,
+          quality_grade = CASE WHEN $21::BOOLEAN THEN $22::VARCHAR ELSE quality_grade END,
+          -- The "alag bechna hai" mark rides the same "did the request name the key" rule as the
+          -- grade above, and for the same reason: this statement rewrites the lot's whole row every
+          -- time the bill is priced again, and the pricing screens mention no mark. A request that
+          -- says nothing leaves it where somebody put it; a request that sends the mark as false
+          -- puts the lot back into the pile, so the tick is not a one-way door.
+          sell_separately = CASE WHEN $23::BOOLEAN THEN $24::BOOLEAN ELSE sell_separately END
       WHERE id = $17
       RETURNING *
       `,
@@ -31641,6 +32621,8 @@ const rewritePurchaseBillLines = async (client, { req, purchaseId, oldPurchase, 
         entry.freightCharges, entry.labourCharges, entry.otherCharges, financials.grossAmount,
         financials.rebateAmount, financials.netPayable, rebateRule.rule_name, financials.balanceAmount, lot.id,
         entry.lotName, entry.lotSize, baseEntry.purchaseDate,
+        entry.qualityGradeSent, entry.qualityGrade,
+        entry.sellSeparatelySent, entry.sellSeparately,
       ]
     );
     updatedLots.push(lotResult.rows[0]);
@@ -31994,7 +32976,14 @@ const completePurchaseBillHandler = async (req, res) => {
           gross_amount = $13, rebate_amount = $14, net_payable = $15,
           payment_timing = $16, balance_amount = $17, purchase_bill_status = 'BILL_COMPLETED',
           temporary_sale_rate = 0, lot_name = $19, lot_size = $20,
-          stock_source = 'PURCHASE', remarks = $21, purchase_date = $22
+          stock_source = 'PURCHASE', remarks = $21, purchase_date = $22,
+          quality_grade = CASE WHEN $23::BOOLEAN THEN $24::VARCHAR ELSE quality_grade END,
+          -- The "alag bechna hai" mark rides the same "did the request name the key" rule as the
+          -- grade above, and for the same reason: this statement rewrites the lot's whole row every
+          -- time the bill is priced again, and the pricing screens mention no mark. A request that
+          -- says nothing leaves it where somebody put it; a request that sends the mark as false
+          -- puts the lot back into the pile, so the tick is not a one-way door.
+          sell_separately = CASE WHEN $25::BOOLEAN THEN $26::BOOLEAN ELSE sell_separately END
       WHERE id = $18
       RETURNING *
       `,
@@ -32004,6 +32993,8 @@ const completePurchaseBillHandler = async (req, res) => {
         entry.freightCharges, entry.labourCharges, entry.otherCharges, financials.grossAmount,
         financials.rebateAmount, financials.netPayable, rebateRule.rule_name, financials.balanceAmount, batch.id,
         entry.lotName, entry.lotSize, entry.remarks, entry.purchaseDate,
+        entry.qualityGradeSent, entry.qualityGrade,
+        entry.sellSeparatelySent, entry.sellSeparately,
       ]
     );
     const completedCharges = await replacePurchaseCharges(client, purchaseId, pricedCharges.lines);
@@ -32998,6 +33989,13 @@ const createSaleHandler = async (req, res) => {
       if (requestedItem.inventoryBatchId) {
         batchParams.push(requestedItem.inventoryBatchId);
         batchFilter = `AND id = $${batchParams.length}`;
+      } else {
+        // The browser's own billing path, kept in step with `buildSalePayload` above: a line with no
+        // lot is a kilo off the mixed pile and may not take a lot marked "alag bechna hai". In the
+        // query, not the loop, so the `available_stock` the refusal below quotes counts only what
+        // this line may actually sell. The two paths disagreeing would mean the same bill allocating
+        // differently depending on whether it was typed in the browser or pushed from a counter.
+        batchFilter = "AND COALESCE(sell_separately, FALSE) = FALSE";
       }
       const batchesResult = await client.query(
         `
@@ -33007,6 +34005,7 @@ const createSaleHandler = async (req, res) => {
           COALESCE(effective_cost_per_unit, purchase_rate) AS purchase_rate,
           COALESCE(purchase_bill_status, 'BILL_COMPLETED') AS purchase_bill_status,
           COALESCE(temporary_sale_rate, 0) AS temporary_sale_rate,
+          COALESCE(sell_separately, FALSE) AS sell_separately,
           lot_name,
           lot_size
           FROM inventory_batches
@@ -33032,9 +34031,14 @@ const createSaleHandler = async (req, res) => {
         await client.query("ROLLBACK");
         return res.status(409).json({ message: "Selected lot does not have enough stock." });
       }
-      const defaultSellingRate = Number(requestedItem.inventoryBatchId && Number(batchesResult.rows[0]?.temporary_sale_rate || 0) > 0
-        ? batchesResult.rows[0].temporary_sale_rate
-        : product.selling_rate);
+      // The same two branches as `buildSalePayload`, and the same single place the pile's rate is
+      // decided (`backend/looseSaleRate.js`): a named lot bills at its own rate, a loose line at the
+      // pile's.
+      const defaultSellingRate = Number(requestedItem.inventoryBatchId
+        ? (Number(batchesResult.rows[0]?.temporary_sale_rate || 0) > 0
+          ? batchesResult.rows[0].temporary_sale_rate
+          : product.selling_rate)
+        : looseLineSellingRate(batchesResult.rows, product.selling_rate));
       // A line that claims a lot discount gets it only when the lot has that discount running on
       // the bill date, in this branch, with the same id, type and value. A POS that has not
       // picked up a stopped or changed discount is told so, and reloads; the claim used to be
@@ -33505,6 +34509,23 @@ const createSaleHandler = async (req, res) => {
         ]
       );
     }
+
+    // Any lot this bill left holding grams closes itself here, inside the bill's own transaction:
+    // the allocations above are what say which lots it touched, and a rolled-back bill rolls the
+    // close back with it.
+    const autoClose = await autoCloseEmptiedLotsForSale(client, {
+      saleId: sale.id,
+      saleReference: `invoice ${invoiceNo}`,
+      createdBy: parsedCreatedBy,
+      syncContext: context ? { branchId: context.branch_id, operationalLocationId: context.operational_location_id, assignmentGeneration: context.assignment_generation } : null,
+      branchId: parsedBranchId,
+      companyId: context?.company_id ?? req.auth.companyId ?? null,
+      operationalLocationId: context?.operational_location_id ?? null,
+      counterId: context?.counter_id ?? null,
+      transactionDate,
+      idempotencyKey: v3OperationKey(req) || null,
+    });
+    if (autoClose.error) return rejectLedgerPosting(client, res, autoClose);
 
     for (const payment of parsedPayments.filter((entry) => entry.mode !== "CREDIT")) {
       await insertSalePaymentAllocation(client, {
@@ -34260,6 +35281,16 @@ const createSaleReturnHandler = async (req, res) => {
       ]
     );
     const saleReturn = returnResult.rows[0];
+    // Before anything comes back into a lot: undo any auto-close this bill made. Without it the few
+    // grams would be counted twice over -- once as a weighing-difference loss, and once as the
+    // stock the return has just put back on a lot that was closed holding nothing.
+    const returnAutoCloseReversal = await reverseAutoClosedLotsForSale(client, saleId, {
+      userId: createdBy,
+      reason: `Stock returned on invoice ${sale.invoice_no || saleId}, the lot was opened again`,
+      companyId: sale.company_id ?? context?.company_id ?? req.auth.companyId ?? null,
+      syncContext: context ? { branchId: sale.branch_id, operationalLocationId: sale.operational_location_id || null, assignmentGeneration: context.assignment_generation } : null,
+    });
+    if (returnAutoCloseReversal.error) return rejectLedgerPosting(client, res, returnAutoCloseReversal);
     let totalReturnAmount = 0;
     let totalCostAmount = 0;
     for (const requested of items) {
@@ -35179,7 +36210,14 @@ const updateSaleHandler = async (req, res) => {
       await client.query("ROLLBACK");
       return res.status(409).json({ ...COMBO_BILL_EDIT_REFUSAL });
     }
-    await restoreSaleInventory(client, saleId, editor.id, "Edit reversal for invoice", "IN");
+    // Puts the bill's stock back, and first undoes any lot this bill auto-closed, so the leftover
+    // is stock again rather than a loss that stands while the lot is refilled.
+    const editAutoCloseReversal = await restoreSaleInventory(client, saleId, editor.id, "Edit reversal for invoice", "IN", {
+      companyId: editCompanyId,
+      syncContext: context ? { branchId: context.branch_id, operationalLocationId: context.operational_location_id, assignmentGeneration: context.assignment_generation } : null,
+      autoCloseReason: "Bill changed, the lot was opened again",
+    });
+    if (editAutoCloseReversal?.error) return rejectLedgerPosting(client, res, editAutoCloseReversal);
     await client.query("DELETE FROM sale_batch_allocations WHERE sale_item_id IN (SELECT id FROM sale_items WHERE sale_id = $1)", [saleId]);
     await client.query("DELETE FROM sale_items WHERE sale_id = $1", [saleId]);
     await client.query("DELETE FROM sale_payments WHERE sale_id = $1", [saleId]);
@@ -35369,6 +36407,22 @@ const updateSaleHandler = async (req, res) => {
       );
     }
 
+    // As on the offline edit: the reversal above opened any lot this bill had closed, and the new
+    // lines are judged afresh.
+    const editAutoClose = await autoCloseEmptiedLotsForSale(client, {
+      saleId,
+      saleReference: `invoice ${updatedSale.invoice_no}`,
+      createdBy: editor.id,
+      syncContext: context ? { branchId: context.branch_id, operationalLocationId: context.operational_location_id, assignmentGeneration: context.assignment_generation } : null,
+      branchId: salePayload.branchId,
+      companyId: editCompanyId,
+      operationalLocationId: context?.operational_location_id ?? null,
+      counterId: context?.counter_id ?? null,
+      transactionDate: requestedSaleDate,
+      idempotencyKey: v3OperationKey(req) || null,
+    });
+    if (editAutoClose.error) return rejectLedgerPosting(client, res, editAutoClose);
+
     // CREDIT is not money received, exactly as on a new bill: a CREDIT row here made an edited
     // credit bill read as paid.
     for (const payment of salePayload.payments.filter((entry) => entry.mode !== "CREDIT")) {
@@ -35523,7 +36577,14 @@ const cancelSaleHandler = async (req, res) => {
     const approval = await authorizeSaleChange(client, { actor: canceller, action: "cancel", approvalId: req.body.approval_id, sale: currentSale, companyId: context?.company_id ?? req.auth.companyId, deviceId: context?.device_id ?? req.auth.deviceId });
     if (!approval.ok) return rejectSaleChange(client, res, approval);
     const oldSnapshot = await getSaleSnapshot(client, saleId);
-    await restoreSaleInventory(client, saleId, canceller.id, "Cancellation reversal for invoice", "IN");
+    // As on an edit: the auto-closed lot is opened again before anything is added back, so the bill
+    // leaves `remaining_qty` exactly where it would have been had the close never happened.
+    const cancelAutoCloseReversal = await restoreSaleInventory(client, saleId, canceller.id, "Cancellation reversal for invoice", "IN", {
+      companyId: context?.company_id ?? currentSale.company_id ?? req.auth.companyId ?? null,
+      syncContext: context ? { branchId: currentSale.branch_id, operationalLocationId: currentSale.operational_location_id || null, assignmentGeneration: context.assignment_generation } : null,
+      autoCloseReason: "Bill cancelled, the lot was opened again",
+    });
+    if (cancelAutoCloseReversal?.error) return rejectLedgerPosting(client, res, cancelAutoCloseReversal);
     // Frooz Pack: the bill's packing back into the counts, once. Never refuses the cancel.
     await froozPack.restoreSalePacking(client, {
       saleId,
@@ -36200,6 +37261,23 @@ module.exports = {
   // Exported so `saleReturns.test.js` can run the reversal against a real Postgres (PGlite) and see
   // that stock a return already put back is not put back again.
   restoreSaleInventory,
+  // Lot auto-close. Exported so `lotAutoClose.test.js` can ring a real bill against PGlite and see
+  // the lot close, the weighing difference recorded at landed cost with its lot trail, and every
+  // way back -- edit, cancel, return -- put `remaining_qty` exactly where it would have been. The
+  // threshold is exported because the frontend keeps the same number and a test can then compare
+  // them rather than two literals drifting apart.
+  LOT_AUTO_CLOSE_MAX_KG,
+  wasteTypeInWords,
+  autoCloseEmptiedLotsForSale,
+  reverseAutoClosedLotsForSale,
+  // The one-time sweep of the leftovers that were already there, exported so `lotAutoClose.test.js`
+  // can drive both halves -- the dry run that promises and the press that writes -- against PGlite.
+  listTinyLeftoverLotsHandler,
+  closeTinyLeftoverLotsHandler,
+  createSaleHandler,
+  updateSaleHandler,
+  cancelSaleHandler,
+  createSaleReturnHandler,
   // Exported so `combos.test.js` can run the cost/profit re-share against PGlite and see that a
   // combo's lines take no share of the bill discount there either.
   recalculateSalesForBatch,
@@ -36266,4 +37344,9 @@ module.exports = {
   cancelProductHandler,
   nextProductCodeForCompany,
   recordSupplierDayPayment,
+  // Exported so `lotQualityGrade.test.js` can add an opening-stock lot against PGlite. A lot's
+  // quality is tapped once by whoever takes the stock in, and opening stock is one of the two ways
+  // stock is taken in, so "the grade is stored, and a value that is not one of the three is
+  // refused" has to be run on that path too and not only on the purchase path.
+  addOpeningStockLotsForProduct,
 };

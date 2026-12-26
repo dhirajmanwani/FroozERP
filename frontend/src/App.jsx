@@ -130,7 +130,7 @@ import { WHATSAPP_OPENED, WHATSAPP_ROUTE, chooseWhatsappRoute, describeChatHando
 import { SALE_EDIT_CATALOG_SOURCE, buildSaleEditCatalog, failedSaleEditCatalog, saleEditLotChoices, saleEditLotLabel } from "./local/saleEditCatalog";
 import { RETURN_INVOICE_DEFAULT_DAYS, buildSaleReturnDraft, filterReturnInvoices, refundPerUnit, returnInvoiceListParams, saleReturnFingerprint, saleReturnPayload } from "./local/saleReturnDraft";
 import { CHECKOUT_GATE, cartEntryFits, cartLineProblem, chargeRefusalProblem, checkoutDateReasonDialog, checkoutGateDialog, checkoutGateRefusal, describeMandiTaxPanel, describeSavedBillRefreshFailure, duplicateLotProblem, editLineAmount, editedBillDateTime, findPlainLotLine, lotLeftAfterCart, lotTapQuantity, resolveDateOverrideReason, resolvePosBillDateTime, saleEditTotals } from "./local/posCheckout";
-import { billDateHint, counterQuantityWithUnit, invoiceCloseLabel, lotArrivalChip, lotShortMessage, orderSavedText, ordersNeedCheckingText, posRateLabel, posTileStockLine, returnInvoiceOptionLabel, returnItemsText, sellFirstMark, shouldShowLotFilters } from "./local/counterScreens";
+import { billDateHint, counterQuantityWithUnit, invoiceCloseLabel, lotArrivalChip, lotShortMessage, orderSavedText, ordersNeedCheckingText, pileShortMessage, posRateLabel, posTileStockLine, returnInvoiceOptionLabel, returnItemsText, sellFirstMark, shouldShowLotFilters } from "./local/counterScreens";
 import { billStockDateFloorMessage, resolveBillStockDateFloor } from "./local/billStockDateFloor";
 import { ASK_FOR_PRINTER_HINT, ASK_FOR_PRINTER_LABEL, ASK_FOR_PRINTER_STORAGE_KEY, AUTO_PRINT_CLOSE_DELAY_MS, PDF_VIEWER_PRINT_NOTE, pdfViewerPrintNote, printRoute } from "./local/silentPrinting";
 import { offlineWorkMessage, summariseOfflineWork } from "./local/offlineBillLedger";
@@ -141,6 +141,9 @@ const PENDING_RATE_NOTICE_KEY = "purchases-awaiting-rate";
 import { NEW_SUPPLIER_CHOICE, NEW_SUPPLIER_HINT, canNameNewSupplier, newSupplierNotice, resolvePurchaseSupplier } from "./local/offlineSupplier";
 import { MANDI_TAX_EXEMPT_HINT, MANDI_TAX_EXEMPT_LABEL, mandiTaxApplies, mandiTaxExemptNote, offerMandiTaxChoice } from "./local/mandiTaxChoice";
 import { sellFirstLotIds, withProductUnits } from "./local/stockInventory";
+import { LOT_QUALITY_CODES, LOT_QUALITY_HINTS, LOT_QUALITY_LABELS, lotQualityChip, lotQualityOf, normalizeLotQuality } from "./local/lotQuality";
+import { SHELF_ENTRY, isSeparateLot, looseLineRate, oldestFirst, pileLineNote, pileLineTag, pileLots, shelfEntriesForProduct } from "./local/loosePileSale";
+import { LOT_PICK, lotPickEnterTarget, lotPickPlan, oldestSellableLot, orderLotsForPicking } from "./local/lotPickPlan";
 import { salesListParams } from "./local/salesListWindow";
 import { POS_LEAVE_PROMPT, shouldConfirmLeavingPos } from "./local/posLeaveGuard";
 import { POS_TAB_LIMIT, canOpenPosTab, closePosTab, emptyPosBillDraft, finishPosTab, openPosTab, parkPosTabs, parkedPosLineCount, posTabCloseQuestion, posTabLabel, posTabsLineCount, resumePosTabs, switchPosTab } from "./local/posTabs";
@@ -274,6 +277,7 @@ import { completedBillOwedNote, paidNowDefault, paidNowShortfall, paidNowShortfa
 import { CLOUD_HEALTH_CLIENT_TIMEOUT_MS } from "./local/cloudProbeTimeouts";
 import { rasterLogoWidth } from "./local/rasterLogoSize";
 import { LOT_HISTORY_STATE, lotHistoryPresentation } from "./local/lotHistoryView";
+import { autoCloseLotNote, tinyLeftoverCleanupResult, tinyLeftoverCleanupView } from "./local/lotAutoClose";
 import { buildReportPdfModel, renderReportPdf, reportPdfHasContent } from "./local/reportPdf";
 import { adminWritePayload } from "./local/adminWritePayload";
 import { checkProductPhoto, imageFromTransfer, indexProductPhotos, photoForProduct, readCachedProductPhotos, shrinkProductPhoto, withProductPhoto, writeCachedProductPhotos } from "./local/productPhotos";
@@ -3218,6 +3222,10 @@ function App() {
   const [purchaseItemRemarks, setPurchaseItemRemarks] = useState("");
   const [purchaseLotName, setPurchaseLotName] = useState("");
   const [purchaseLotSize, setPurchaseLotSize] = useState("");
+  // How the crates coming in are to be sold: their quality in the shop's words, and whether this
+  // lot is kept aside from the mixed pile (25 Dec 2026, local/lotQuality.js).
+  const [purchaseLotQuality, setPurchaseLotQuality] = useState("");
+  const [purchaseLotSeparate, setPurchaseLotSeparate] = useState(false);
   const [purchaseCart, setPurchaseCart] = useState([]);
   const [editingPurchaseItemLineId, setEditingPurchaseItemLineId] = useState(null);
   const [editingPurchaseId, setEditingPurchaseId] = useState(null);
@@ -9657,6 +9665,8 @@ function App() {
       // "0.00" is a string and truthy, so || showed a lot without its own price as ₹0.00.
       sale_rate: String(pickRate(lot.temporary_sale_rate, lot.selling_rate) ?? ""),
       opening_stock_date: toDateKey(lot.purchase_date || new Date()),
+      quality_grade: lotQualityOf(lot),
+      sell_separately: isSeparateLot(lot),
       remarks: lot.remarks || "",
       quantity: "",
       new_quantity: String(lot.balance_qty ?? lot.remaining_qty ?? 0),
@@ -9664,6 +9674,47 @@ function App() {
       adjustment_date: toDateKey(new Date()),
       reason: "",
     });
+  };
+
+  // Tol ka farak: the lots that were already holding a few grams before a bill could close itself.
+  // A bill now closes such a lot as it rings it up (backend `autoCloseEmptiedLotsForSale`), but a
+  // lot nobody will sell from again would hold its grams for ever, so the Owner can sweep them
+  // once. The dry run says what will go and what it is worth before anything is written, because
+  // this writes the grams off at cost and the shop should see the figure first.
+  const cleanUpLeftoverGrams = async () => {
+    clearLotNotice();
+    let view;
+    try {
+      const response = await axios.get(`${SYNC_API_URL}/api/v3/lots/tiny-leftovers`, { ...createOperationalReadConfig(user), timeout: 20000 });
+      view = tinyLeftoverCleanupView(response.data);
+    } catch (error) {
+      showLotNotice(errorNotice(`The leftover grams could not be read: ${getErrorMessage(error, "no answer from the server")}.`));
+      return;
+    }
+    if (!view.ok) {
+      showLotNotice(errorNotice(view.message));
+      return;
+    }
+    if (!view.ready) {
+      showLotNotice(successNotice(view.message));
+      return;
+    }
+    const ok = await confirmDialog({
+      title: `Close ${view.lotCount} ${view.lotCount === 1 ? "lot" : "lots"} holding leftover grams?`,
+      message: `${view.message} The grams are written off as tol ka farak at cost and the lots come out of POS. Nothing else in your stock changes.`,
+      confirmLabel: "Close them",
+      cancelLabel: "Leave them",
+    });
+    if (!ok) return;
+    try {
+      const cleanUpWrite = createOperationalWrite(user, {});
+      const response = await axios.post(`${SYNC_API_URL}/api/v3/lots/close-tiny-leftovers`, cleanUpWrite.body, cleanUpWrite.config);
+      const result = tinyLeftoverCleanupResult(response.data);
+      await loadReports().catch(() => null);
+      showLotNotice(result.ok ? successNotice(result.message) : warningNotice(result.message));
+    } catch (error) {
+      showLotNotice(errorNotice(`The leftover grams could not be closed: ${getErrorMessage(error, "no answer from the server")}.`));
+    }
   };
 
   // A bill's lot is changed on its bill (local/lotBill.js): find the bill's rows, from the list
@@ -9705,6 +9756,8 @@ function App() {
       purchase_rate: "",
       sale_rate: "",
       opening_stock_date: "",
+      quality_grade: "",
+      sell_separately: false,
       remarks: "",
       quantity: "",
       new_quantity: "",
@@ -9878,6 +9931,8 @@ function App() {
     setPurchaseItemRemarks("");
     setPurchaseLotName("");
     setPurchaseLotSize("");
+    setPurchaseLotQuality("");
+    setPurchaseLotSeparate(false);
     setPurchaseCart([]);
     setPurchaseMandiTaxOff(false);
     setEditingPurchaseItemLineId(null);
@@ -9898,6 +9953,8 @@ function App() {
     setPurchaseItemRemarks("");
     setPurchaseLotName("");
     setPurchaseLotSize("");
+    setPurchaseLotQuality("");
+    setPurchaseLotSeparate(false);
     setEditingPurchaseItemLineId(null);
   };
 
@@ -9950,6 +10007,8 @@ function App() {
       expected_purchase_rate: expectedRate,
       lot_name: purchaseLotName,
       lot_size: purchaseLotSize,
+      quality_grade: purchaseLotQuality,
+      sell_separately: purchaseLotSeparate,
       remarks: purchaseItemRemarks,
     };
     // Worked out on the cart as it is now, so the merge question can be asked in the app's own box
@@ -10016,6 +10075,8 @@ function App() {
     setExpectedPurchaseRate(String(item.expected_purchase_rate || ""));
     setPurchaseLotName(item.lot_name || "");
     setPurchaseLotSize(item.lot_size || "");
+    setPurchaseLotQuality(lotQualityOf(item));
+    setPurchaseLotSeparate(isSeparateLot(item));
     setPurchaseItemRemarks(item.remarks || "");
   };
 
@@ -10175,6 +10236,10 @@ function App() {
         bill_date: purchaseBillDate || null,
         lot_name: purchaseLotName,
         lot_size: purchaseLotSize,
+        // The one-fruit form's fallback for a line that carries none of its own; a multi-fruit bill
+        // sends it per item, because each crate has its own answer.
+        quality_grade: purchaseLotQuality,
+        sell_separately: purchaseLotSeparate,
         branch_id: user.branch_id,
         created_by: user.id,
         edited_by: user.id,
@@ -10749,6 +10814,8 @@ function App() {
     setPurchaseItemRemarks(purchase.item_remarks || "");
     setPurchaseLotName(purchase.lot_name || purchase.item_lot_name || "");
     setPurchaseLotSize(purchase.lot_size || purchase.item_lot_size || "");
+    setPurchaseLotQuality(lotQualityOf(purchase));
+    setPurchaseLotSeparate(isSeparateLot(purchase));
     setPurchaseCart([]);
     setEditingPurchaseItemLineId(null);
     clearPurchaseNotice();
@@ -12999,6 +13066,16 @@ function App() {
                   </Field>
                   <Field label={<RequiredLabel>Lot name or number</RequiredLabel>}><input id="purchase-lot-name" value={purchaseLotName} onChange={(event) => setPurchaseLotName(event.target.value)} onKeyDown={addPurchaseLineOnEnter} placeholder="Example: Lot A, or the bill's lot number" /></Field>
                   <Field label="Grade"><input value={purchaseLotSize} onChange={(event) => setPurchaseLotSize(event.target.value)} onKeyDown={addPurchaseLineOnEnter} placeholder="Example: Small, Premium" /></Field>
+                  {/* Asked once, while the crates are in front of whoever is entering them. */}
+                  <LotSaleSetup
+                    idPrefix="purchase-lot"
+                    quality={purchaseLotQuality}
+                    separate={purchaseLotSeparate}
+                    onChange={(patch) => {
+                      if ("quality_grade" in patch) setPurchaseLotQuality(patch.quality_grade);
+                      if ("sell_separately" in patch) setPurchaseLotSeparate(patch.sell_separately);
+                    }}
+                  />
                   <Field label={<RequiredLabel>{purchaseUnitLabel("Quantity")}</RequiredLabel>}><input id="purchase-quantity" type="number" min="0" step="0.001" value={purchaseQuantity} onChange={(event) => setPurchaseQuantity(event.target.value)} onKeyDown={addPurchaseLineOnEnter} /></Field>
                   {purchaseBillStatus === "BILL_PENDING" ? (
                     <>
@@ -13614,6 +13691,7 @@ function App() {
               onPrintSale={printSaleInvoice}
               onCancelSale={cancelSale}
               onOpenLotAction={openLotAction}
+              onCleanUpLeftoverGrams={cleanUpLeftoverGrams}
               onOpenSupplierLedger={openSupplierLedgerFromReport}
               onReload={loadReports}
               loadPackingStock={loadPackingStock}
@@ -13917,6 +13995,13 @@ function App() {
                     <Field label="Notes"><input value={lotDraft.remarks} onChange={(event) => setLotDraft({ ...lotDraft, remarks: event.target.value })} /></Field>
                     <Field label="Reason for the change"><input value={lotDraft.reason} onChange={(event) => setLotDraft({ ...lotDraft, reason: event.target.value })} placeholder="Kept in the change history" /></Field>
                   </div>
+                  {/* On the lot, not on the bill: what the crates turned out to be when opened. */}
+                  <LotSaleSetup
+                    idPrefix="lot-edit"
+                    quality={lotDraft.quality_grade}
+                    separate={lotDraft.sell_separately}
+                    onChange={(patch) => setLotDraft({ ...lotDraft, ...patch })}
+                  />
                 </>
               )}
 
@@ -13937,6 +14022,12 @@ function App() {
                   <Field label="Stock date"><input type="date" value={lotDraft.opening_stock_date} onChange={(event) => setLotDraft({ ...lotDraft, opening_stock_date: event.target.value })} /></Field>
                   <Field label="Notes"><input value={lotDraft.remarks} onChange={(event) => setLotDraft({ ...lotDraft, remarks: event.target.value })} /></Field>
                   <Field label="Reason for the change"><input value={lotDraft.reason} onChange={(event) => setLotDraft({ ...lotDraft, reason: event.target.value })} placeholder="Kept in the change history" /></Field>
+                  <LotSaleSetup
+                    idPrefix="lot-own-edit"
+                    quality={lotDraft.quality_grade}
+                    separate={lotDraft.sell_separately}
+                    onChange={(patch) => setLotDraft({ ...lotDraft, ...patch })}
+                  />
                 </div>
               )}
 
@@ -20704,7 +20795,7 @@ const REPORT_RANGE_LABELS = Object.freeze({
   custom: "custom dates",
 });
 
-function ReportsModule({ accounts = [], loadPackingStock = null, canCancelSales, canEditSales, canManageStock, canWhatsappSend = false, connectivityMode = CONNECTIVITY_MODES.LOCAL_ONLY, customers = [], data = {}, focusSection = null, onFocusSectionHandled, orders: ordersState = {}, onCancelPurchase, onCompletePurchase, onEditPurchase, onOpenBlankPurchaseAmendment, onOpenCustomerLedger, onOpenLedgerScreen, onOpenLotAction, onOpenPurchaseAmendment, onOpenPurchaseBill, onOpenSaleForEdit, onOpenSaleView, onPrintSale, onCancelSale, onOpenSupplierLedger, onReload, appliedParams = null, suppliers = [], user }) {
+function ReportsModule({ accounts = [], loadPackingStock = null, canCancelSales, canEditSales, canManageStock, canWhatsappSend = false, connectivityMode = CONNECTIVITY_MODES.LOCAL_ONLY, customers = [], data = {}, focusSection = null, onFocusSectionHandled, orders: ordersState = {}, onCancelPurchase, onCleanUpLeftoverGrams = null, onCompletePurchase, onEditPurchase, onOpenBlankPurchaseAmendment, onOpenCustomerLedger, onOpenLedgerScreen, onOpenLotAction, onOpenPurchaseAmendment, onOpenPurchaseBill, onOpenSaleForEdit, onOpenSaleView, onPrintSale, onCancelSale, onOpenSupplierLedger, onReload, appliedParams = null, suppliers = [], user }) {
   // Reopening Report Center shows the range it was last loaded with, not "Today" over a year's data.
   const openingRange = appliedParams?.range || "today";
   const openingCustomRange = openingRange === "custom" && appliedParams?.date_from && appliedParams?.date_to
@@ -23647,6 +23738,7 @@ function ReportsModule({ accounts = [], loadPackingStock = null, canCancelSales,
                   loadState={data.inventoryLoadState}
                   lots={data.stockLotReport}
                   onLotAction={onOpenLotAction}
+                  onCleanUpLeftoverGrams={onCleanUpLeftoverGrams}
                   products={data.stockReport}
                   flow={resolveStockFlow(data)}
                   flowDates={`${formatIndianReportDate(data.dateFrom || appliedQuery.date_from)} to ${formatIndianReportDate(data.dateTo || appliedQuery.date_to)}`}
@@ -23734,7 +23826,7 @@ function ReportsModule({ accounts = [], loadPackingStock = null, canCancelSales,
   );
 }
 
-export function StockInventoryReport({ auditEndpoint, auditUnavailableMessage = "", canManageStock, flow = null, flowDates = "", loadError = "", loadState = "idle", lots: rawLots = [], onLotAction, products = [] }) {
+export function StockInventoryReport({ auditEndpoint, auditUnavailableMessage = "", canManageStock, flow = null, flowDates = "", loadError = "", loadState = "idle", lots: rawLots = [], onCleanUpLeftoverGrams = null, onLotAction, products = [] }) {
   // Every reader below says `lot.unit`, and a lot never carried one, so all of them fell into the
   // `|| "UNIT"` bucket and the Stock tile added boxes to kilos to pieces. Resolved once here rather
   // than at each of the eight places that ask: a tile and the table under it reading units from
@@ -24098,6 +24190,7 @@ export function StockInventoryReport({ auditEndpoint, auditUnavailableMessage = 
         <td className="primary-cell">
           {lot.lot_name || lot.batch_no || `Lot #${lot.id}`}
           {sellFirstIds.has(canonicalInventoryId(lot.id)) ? <small className="cell-note lot-sell-first">Sell this first</small> : null}
+          {autoCloseLotNote(lot) ? <small className="cell-note">{autoCloseLotNote(lot)}</small> : null}
         </td>
         <td>{lot.lot_size || MISSING_VALUE}</td>
         <td>
@@ -24130,6 +24223,7 @@ export function StockInventoryReport({ auditEndpoint, auditUnavailableMessage = 
           {stockLotName(lot, formatDisplayDate)}
           <small className="cell-note">{lot.lot_size || ""}</small>
           {sellFirstIds.has(canonicalInventoryId(lot.id)) ? <small className="cell-note lot-sell-first">Sell this first</small> : null}
+          {autoCloseLotNote(lot) ? <small className="cell-note">{autoCloseLotNote(lot)}</small> : null}
         </td>
         <td>{lot.supplier_name || MISSING_VALUE}</td>
         <td><span className={lotBalance(lot) <= 0 ? "origin-rate" : "stock-ok"}>{qty(lotBalance(lot))}</span></td>
@@ -24252,6 +24346,12 @@ export function StockInventoryReport({ auditEndpoint, auditUnavailableMessage = 
           <button className="filter-chip" onClick={() => setFilters({ ...filters, origin: "IMPORTED" })}>Imported</button>
           <button className="filter-chip" onClick={() => setFilters({ ...filters, origin: "LOCAL" })}>Local</button>
           <button className="filter-chip" onClick={() => { setSortBy("UPDATED_NEW"); setFilters({ ...filters, dateType: "MOVEMENT" }); }}>Recently updated</button>
+          {/* Tol ka farak: the old lots still holding a few grams. A bill closes such a lot by
+              itself now, so this is only for the ones nobody will sell from again. It asks first
+              and says what the grams are worth. */}
+          {canManageStock && onCleanUpLeftoverGrams
+            ? <button className="filter-chip" onClick={onCleanUpLeftoverGrams}>Close leftover grams</button>
+            : null}
         </div>
         {/* One panel in four plain groups -- what stock, which dates, which lot, how the list is
             shown -- instead of thirteen equal boxes in one undifferentiated grid, which is what
@@ -25084,7 +25184,7 @@ function WasteManagementModule({ entries, inventory, loadState = { status: "idle
           </Field>
           <Field label="Type of waste">
             <select value={draft.waste_type} onChange={(event) => setDraft({ ...draft, waste_type: event.target.value })}>
-              {["DAAGI", "SAMPLING", "PERSONAL_USE", "OTHER"].map((type) => <option key={type} value={type}>{labelFor("wasteType", type)}</option>)}
+              {["DAAGI", "SAMPLING", "PERSONAL_USE", "WEIGHING_DIFFERENCE", "OTHER"].map((type) => <option key={type} value={type}>{labelFor("wasteType", type)}</option>)}
             </select>
           </Field>
           <Field label="Date"><input type="date" value={draft.waste_date} onChange={(event) => setDraft({ ...draft, waste_date: event.target.value })} /></Field>
@@ -36155,11 +36255,27 @@ function PosBilling({ onOpenOrders = null, productPhotoIndex = null, canManualRa
       // put it, among everything whose name or rate merely contains those digits -- typing 7 offers
       // the ones priced 170 too, and the product actually asked for could be anywhere in the list.
       .sort((left, right) => Number(matchesProductCode(right, query)) - Number(matchesProductCode(left, query)))
-      .map((product) => ({
-        key: `product-${product.id}`,
+      /*
+       * One button per thing the counter can actually sell (local/loosePileSale.js): the fruit's
+       * mixed pile, and then each crate kept aside from it at its own rate.
+       *
+       * 25 Dec 2026. Old and new crates are mixed in one pile on purpose -- "purana wala maal log
+       * lenge hi nhi. Toh usme mix toh krna hi pdhega" -- so nobody at the till can know which lot
+       * a kilo came from, and the picker was asking for a fact that does not exist. The pile's
+       * button names no lot; a kept-aside crate's button names its own.
+       */
+      .flatMap((product) => shelfEntriesForProduct({
         product,
-        lotCount: (lotsByProduct.get(product.id) || []).filter(isSelectableLot).length,
-      }));
+        lots: (lotsByProduct.get(product.id) || []).filter(isSelectableLot),
+        balanceOf: lotBalance,
+        dateOf: lotDateKey,
+        nameOf: lotStableName,
+      }).map((entry) => ({
+        key: `product-${product.id}-${entry.key}`,
+        product,
+        entry,
+        lotCount: entry.lotCount,
+      })));
   }, [counterScope, inventory, lotsByProduct, products, search]);
   // A search looks across every tab, because a cashier typing "mango" on the Bar tab wants the
   // mango, not an empty screen. With no search the chosen tab is shown whole.
@@ -36425,6 +36541,20 @@ function PosBilling({ onOpenOrders = null, productPhotoIndex = null, canManualRa
       .filter((item) => String(item.inventory_batch_id || "") === String(lotId || "") && item.line_id !== excludeLineId)
       .reduce((sum, item) => sum + Number(item.quantity || 0), 0);
 
+  /**
+   * How much of this fruit the bill already takes off the mixed pile.
+   *
+   * Lines that name a crate are left out: their stock is checked against that crate. Keyed
+   * canonically, because a line may carry the cloud's product id while the shelf holds this
+   * computer's (the CLAUDE.md canonical-id pitfall).
+   */
+  const getCartPileQuantity = (productId, excludeLineId = "") =>
+    cart
+      .filter((item) => !item.inventory_batch_id
+        && canonicalInventoryId(item.product_id) === canonicalInventoryId(productId)
+        && item.line_id !== excludeLineId)
+      .reduce((sum, item) => sum + Number(item.quantity || 0), 0);
+
   const openLotSelector = (product) => {
     const productLots = (lotsByProduct.get(product.id) || []).filter((lot) => {
       const status = lotStatus(lot);
@@ -36450,43 +36580,69 @@ function PosBilling({ onOpenOrders = null, productPhotoIndex = null, canManualRa
     setLotSelectorSearch("");
   };
 
+  /**
+   * One tap at the counter.
+   *
+   * `selectedLot` names a crate: a kept-aside one from its own button, or a lot the owner chose in
+   * the picker. With none named the tap is a kilo off the **mixed pile** -- no lot, the stock taken
+   * oldest lot first and spilling into the next lot inside the one line, by the server and by this
+   * computer alike (25 Dec 2026). The picker is opened only where naming a crate is still the right
+   * question: the owner's Manual mode, or a pile holding a lot on discount, which can only be given
+   * to the customer if the line says which lot it came from.
+   */
   const addProduct = (product, selectedLot = null) => {
     const productLots = (lotsByProduct.get(product.id) || []).filter(isSelectableLot);
+    const pile = pileLots(productLots);
     if (!selectedLot) {
-      if (lotSelectionMode === "AUTO_FIFO" && productLots.length === 1) {
-        selectedLot = productLots[0];
-      } else {
+      const plan = lotPickPlan({ lots: pile, mode: lotSelectionMode });
+      if (plan.action === LOT_PICK.NONE) {
+        showAddNotice(warningNotice(productLots.length > 0
+          ? `Every lot of ${product.product_name} is kept aside. Sell it from its own button.`
+          : `${product.product_name} has no lot with stock to sell right now.`));
+        return;
+      }
+      // One lot in the pile: name it, so its own rate, its discount and its "left in this lot"
+      // figures all keep working. There is nothing to mix and nothing to hide.
+      if (plan.action === LOT_PICK.AUTO) selectedLot = plan.lot;
+      else if (pile.some((one) => lotDiscountFor(one.id))) {
         openLotSelector(product);
         return;
       }
     }
     const lot = selectedLot;
-    if (!lot || !isSelectableLot(lot)) {
+    if (lot && !isSelectableLot(lot)) {
       showAddNotice(warningNotice("Choose a lot that is active and has stock."));
       return;
     }
-    const availableStock = lotBalance(lot);
+    // A pile line's stock is the pile's, never one crate's, and never a kept-aside crate's.
+    const pileStock = pile.reduce((sum, one) => sum + Math.max(lotBalance(one), 0), 0);
+    const availableStock = lot ? lotBalance(lot) : pileStock;
+    const inCartFromSource = lot ? getCartQuantityForLot(lot.id) : getCartPileQuantity(product.id);
     // In scale mode a kg item takes the scale's steady weight, once; otherwise one unit as before.
-    const saleUnit = lot.unit || product.unit;
+    const saleUnit = lot?.unit || product.unit;
     const weighed = effectiveQuantityMode === "SCALE" ? scaleQuantityFor(saleUnit, scale, takenScaleReading) : null;
     // A tap adds one unit, or the rest of a lot holding less than one (local/posCheckout.js), so the
     // last 0.75 kg of a lot can be sold. The lot check below then sees the real quantity.
-    const addQuantity = weighed ?? lotTapQuantity({ available: availableStock, inCart: getCartQuantityForLot(lot.id) });
+    const addQuantity = weighed ?? lotTapQuantity({ available: availableStock, inCart: inCartFromSource });
     // The lot's rate, else the product's: one rule, shared with the order form (local/orderStock.js).
-    const defaultRate = posLotRate(lot, product);
+    // The pile's rate is the newest crate's, which is the rate priced against today's market -- the
+    // same rule the server bills by (`backend/looseSaleRate.js`, mirrored in local/loosePileSale.js).
+    const defaultRate = lot
+      ? posLotRate(lot, product)
+      : looseLineRate({ lots: pile, productRate: product.selling_rate ?? product.sale_rate ?? 0, rateOf: (one) => one?.temporary_sale_rate, dateOf: lotDateKey, nameOf: lotStableName });
     // While a customer's-choice combo is open, the product joins it (local/combos.js): priced by the
     // combo, so no lot discount. A combo's line and a loose line of the same lot never merge.
     const comboTag = customBuild ? { ...customComboTag(customBuild.combo, customBuild.key, { roundingRule: saleRateSettings.rounding_rule }), combo_base_rate: defaultRate } : null;
     const lotDiscount = comboTag ? null : lotDiscountFor(lot?.id);
     const discounted = applyLotDiscount(defaultRate, 1, lotDiscount);
     const comboKey = comboTag?.combo_line_key || "";
-    const cartIdentity = `${buildCartIdentity({ product, lot, unit: lot.unit || product.unit, sellingRate: discounted.sellingRate })}${comboKey ? `|combo:${comboKey}` : ""}`;
+    const cartIdentity = `${buildCartIdentity({ product, lot, unit: lot?.unit || product.unit, sellingRate: discounted.sellingRate })}${comboKey ? `|combo:${comboKey}` : ""}`;
     // By identity first (product, lot, name, size, unit AND rate), which is what keeps a line the
     // cashier re-priced from quietly swallowing a tap at the shelf rate. When that misses, the lot
     // may still be on the bill under a different rate: join that line rather than open a second
     // one for the same lot, which the cloud refuses and which strands the bill (local/posCheckout.js).
     const identityItem = cart.find((item) => item.cart_identity === cartIdentity && String(item.combo_line_key || "") === comboKey);
-    const sameLotItem = identityItem || findPlainLotLine(cart, { productId: product.id, lotId: lot.id, comboKey });
+    const sameLotItem = identityItem || findPlainLotLine(cart, { productId: product.id, lotId: lot ? lot.id : null, comboKey });
     const joinedRepricedLine = Boolean(sameLotItem) && !identityItem;
     const currentItem = sameLotItem;
     // A scale weight sets the line (the pan holds all of it); a plain tap adds one. 3 decimals.
@@ -36508,16 +36664,21 @@ function PosBilling({ onOpenOrders = null, productPhotoIndex = null, canManualRa
       // and the quantity handler re-checks with the real number. A scale weight asks for what it
       // changes the line by, since it replaces the line's quantity.
       requested: getCartQuantityForProduct(product.id) + (weighed !== null ? quantityChange : 0),
-      unit: lot.unit || product.unit || "",
+      unit: lot?.unit || product.unit || "",
     });
     if (counterStock.status !== COUNTER_STOCK.FREE) {
       showAddNotice(warningNotice(counterStock.message));
       return;
     }
-    const nextLotQuantity = getCartQuantityForLot(lot.id) + quantityChange;
-    if (availableStock < nextLotQuantity) {
-      const moreAvailable = Math.max(availableStock - getCartQuantityForLot(lot.id), 0);
-      showAddNotice(warningNotice(lotShortMessage({ more: moreAvailable, unit: lot.unit || product.unit, lotName: lotStableName(lot) || lot.id })));
+    // A named crate is checked against that crate; a pile line against the pile. The refusal says
+    // what is free where the stock actually comes from, so a cashier is never sent after fruit that
+    // is on the shelf but kept aside from this button.
+    const nextSourceQuantity = inCartFromSource + quantityChange;
+    if (availableStock < nextSourceQuantity) {
+      const moreAvailable = Math.max(availableStock - inCartFromSource, 0);
+      showAddNotice(warningNotice(lot
+        ? lotShortMessage({ more: moreAvailable, unit: lot.unit || product.unit, lotName: lotStableName(lot) || lot.id })
+        : pileShortMessage({ more: moreAvailable, unit: product.unit, productName: product.product_name })));
       return;
     }
     clearAddNotice();
@@ -36541,11 +36702,15 @@ function PosBilling({ onOpenOrders = null, productPhotoIndex = null, canManualRa
         cart_key: lineId,
         cart_identity: cartIdentity,
         product_id: product.id,
-        inventory_batch_id: lot.id,
+        // A pile line names no lot: `null`, which is what tells the server and this computer to
+        // take the stock oldest lot first (local/loosePileSale.js).
+        inventory_batch_id: lot ? lot.id : null,
+        pile_lot_count: lot ? 0 : pile.length,
         product_name: product.product_name,
-        lot_name: lot.lot_name || lot.batch_no || "",
-        lot_size: lot.lot_size || lot.size_grade || "",
-        unit: lot.unit || product.unit,
+        lot_name: lot ? (lot.lot_name || lot.batch_no || "") : "",
+        lot_size: lot ? (lot.lot_size || lot.size_grade || "") : "",
+        lot_quality: lot ? lotQualityOf(lot) : "",
+        unit: lot?.unit || product.unit,
         available_qty: availableStock,
         default_selling_rate: defaultRate,
         selling_rate: nextDiscounted.sellingRate,
@@ -36587,6 +36752,32 @@ function PosBilling({ onOpenOrders = null, productPhotoIndex = null, canManualRa
     }, 0);
   };
 
+  /**
+   * A tap on one of the shelf's buttons (local/loosePileSale.js).
+   *
+   * The pile's button bills with no lot at all. A kept-aside crate's button bills that crate by
+   * name -- the oldest of its quality when several are kept aside together -- because a line that
+   * names a lot takes stock from that lot alone, here and on the server.
+   */
+  const addShelfEntry = (option) => {
+    const entry = option?.entry;
+    if (!entry) {
+      addProduct(option?.product);
+      return;
+    }
+    if (entry.kind !== SHELF_ENTRY.SEPARATE) {
+      addProduct(option.product);
+      return;
+    }
+    const lot = oldestFirst(entry.lots, { dateOf: lotDateKey, nameOf: lotStableName })
+      .find((one) => isSelectableLot(one) && lotBalance(one) > getCartQuantityForLot(one.id));
+    if (!lot) {
+      showAddNotice(warningNotice(`${entry.label} is already fully on this bill.`));
+      return;
+    }
+    addProduct(option.product, lot);
+  };
+
   // True only when the line took the value. Every refusal returns false, so a caller (F6) never
   // reports a change that did not happen.
   const updateCartItem = (lineId, field, value) => {
@@ -36619,11 +36810,22 @@ function PosBilling({ onOpenOrders = null, productPhotoIndex = null, canManualRa
         return false;
       }
     }
-    if (field === "quantity" && currentItem && number + getCartQuantityForLot(currentItem.inventory_batch_id, currentItem.line_id) > Number(currentItem.available_qty || 0)) {
-      const moreAvailable = Math.max(Number(currentItem.available_qty || 0) - getCartQuantityForLot(currentItem.inventory_batch_id, currentItem.line_id), 0);
+    /*
+     * A typed quantity against what the line's own stock source holds. A line that names a crate is
+     * measured against that crate; a line off the mixed pile against this fruit's other pile lines,
+     * never against every lotless line on the bill -- `getCartQuantityForLot(null)` matched them
+     * all, so typing a weight for one fruit was refused by the weights of the others.
+     */
+    const alreadyOnBill = currentItem
+      ? (currentItem.inventory_batch_id
+        ? getCartQuantityForLot(currentItem.inventory_batch_id, currentItem.line_id)
+        : getCartPileQuantity(currentItem.product_id, currentItem.line_id))
+      : 0;
+    if (field === "quantity" && currentItem && number + alreadyOnBill > Number(currentItem.available_qty || 0)) {
+      const moreAvailable = Math.max(Number(currentItem.available_qty || 0) - alreadyOnBill, 0);
       showCartNotice(warningNotice(currentItem.inventory_batch_id
         ? lotShortMessage({ more: moreAvailable, unit: currentItem.unit, lotName: currentItem.lot_name || currentItem.inventory_batch_id })
-        : `Only ${counterQuantityWithUnit(currentItem.available_qty || 0, currentItem.unit)} is available.`));
+        : pileShortMessage({ more: moreAvailable, unit: currentItem.unit, productName: currentItem.product_name })));
       return false;
     }
     clearCartNotice();
@@ -37403,8 +37605,14 @@ function PosBilling({ onOpenOrders = null, productPhotoIndex = null, canManualRa
     setSaving(true);
     try {
       if (isTauriRuntime()) {
-        if (cart.some((item) => !item.inventory_batch_id)) {
-          showCheckoutNotice(errorNotice("Every item needs its stock lot on this computer. Remove the item without a lot and add it again from its lot."));
+        /*
+         * A line with no lot used to be refused here: this computer could only take stock off one
+         * named crate. It now allocates oldest lot first across the pile, exactly as the cloud does
+         * (`src-tauri/src/local_db.rs`), which is the whole point of the mixed pile -- so the only
+         * thing left to refuse is a line with no fruit on it at all.
+         */
+        if (cart.some((item) => !item.product_id)) {
+          showCheckoutNotice(errorNotice("An item on this bill has no product. Remove it and add it again."));
           return;
         }
         // One computer, one device id, forever: a bill is never stamped with a made-up one.
@@ -37679,7 +37887,8 @@ function PosBilling({ onOpenOrders = null, productPhotoIndex = null, canManualRa
       event.preventDefault();
       const selected = searchResults[highlightedIndex];
       if (selected.combo) chooseCombo(selected);
-      else openLotSelector(selected.product);
+      // Enter does what a tap does: the highlighted button, straight onto the bill.
+      else addShelfEntry(selected);
     }
   };
 
@@ -37688,7 +37897,7 @@ function PosBilling({ onOpenOrders = null, productPhotoIndex = null, canManualRa
     const query = lotSelectorSearch.trim().toLowerCase();
     const minRate = lotRateMin === "" ? null : Number(lotRateMin);
     const maxRate = lotRateMax === "" ? null : Number(lotRateMax);
-    return (lotsByProduct.get(lotSelectorProduct.id) || [])
+    const rows = (lotsByProduct.get(lotSelectorProduct.id) || [])
       .filter((lot) => {
         const status = lotStatus(lot);
         if (!isSelectableLot(lot)) return false;
@@ -37716,14 +37925,29 @@ function PosBilling({ onOpenOrders = null, productPhotoIndex = null, canManualRa
           lot.remarks,
         ].some((value) => String(value ?? "").trim().toLowerCase().includes(query));
       })
-      .sort((left, right) => {
-        const dateCompare = String(lotDateKey(left) || "9999-12-31").localeCompare(String(lotDateKey(right) || "9999-12-31"));
-        if (dateCompare !== 0) return dateCompare;
-        const lotCompare = lotStableName(left).localeCompare(lotStableName(right), undefined, { numeric: true, sensitivity: "base" });
-        if (lotCompare !== 0) return lotCompare;
-        return Number(left.id || 0) - Number(right.id || 0);
-      });
+      // Oldest first, undated last; the "Sell this first" mark is worked out from the product's own
+      // lots below, not from whatever row a search left on top (local/lotPickPlan.js).
+      .map((lot) => lot);
+    return orderLotsForPicking(rows, { dateOf: lotDateKey, nameOf: lotStableName }).map((row) => row.lot);
   }, [billDateKey, lotDiscounts, lotFilter, lotRateMax, lotRateMin, lotSelectorProduct, lotSelectorSearch, lotSizeFilter, lotUnitFilter, lotsByProduct]);
+
+  /**
+   * The lot of this fruit that should leave the shelf first, worked out from **its own lots** and
+   * not from the rows a search happens to have left: the old mark sat on the first row of the
+   * filtered list, so a search could pin "Sell this first" to the newest crate in the shop. An
+   * undated lot is never marked -- a crate of unknown age read as today's is the one answer that
+   * sends the wrong fruit out (local/lotPickPlan.js).
+   */
+  const lotSelectorSellFirstId = useMemo(() => {
+    if (!lotSelectorProduct) return "";
+    const oldest = oldestSellableLot((lotsByProduct.get(lotSelectorProduct.id) || []).filter(isSelectableLot), {
+      balanceOf: lotBalance,
+      dateOf: lotDateKey,
+      nameOf: lotStableName,
+    });
+    return oldest ? canonicalInventoryId(oldest.id) : "";
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [lotSelectorProduct, lotsByProduct]);
 
   const lotSelectorSizeOptions = useMemo(() => {
     if (!lotSelectorProduct) return [];
@@ -37866,7 +38090,9 @@ function PosBilling({ onOpenOrders = null, productPhotoIndex = null, canManualRa
       quantity: item.quantity,
     });
     if (left === null) return "";
-    return `${counterQuantityWithUnit(left, item.unit)} left in this lot`;
+    // A pile line is not taking from one crate, so it must not say "in this lot": what is left is
+    // what this fruit has left to sell (25 Dec 2026).
+    return `${counterQuantityWithUnit(left, item.unit)} left${item.inventory_batch_id ? " in this lot" : " to sell"}`;
   };
 
   /**
@@ -37898,21 +38124,33 @@ function PosBilling({ onOpenOrders = null, productPhotoIndex = null, canManualRa
           )}
         </td>
         <td>
-          <span className="batch-id" title={[item.lot_name, item.lot_size].filter(Boolean).join(" / ") || "Oldest lot first"}>{[item.lot_name, item.lot_size].filter(Boolean).join(" / ") || "Oldest lot first"}</span>
-          {/* Which crate this line is taking from, in the one place the cashier is already
-              looking (21 Dec 2026: "koi sa b lot uth jaa rha he"), with the date highlighted and
-              coloured by age ("pos bill me lot k andr date highlight kro"). */}
-          {(() => {
-            const chip = cartLotArrivalChip(item);
-            if (!chip) return null;
-            return (
-              <span className={`lot-date-chip lot-date-${chip.tone}`} title={chip.title}>
-                <span className="lot-date-chip-label">Came in</span>
-                <strong>{chip.label}</strong>
-                {chip.age ? <em>{chip.age}</em> : null}
-              </span>
-            );
-          })()}
+          {/*
+            * A line off the mixed pile names no crate, because none can be named: it says how the
+            * stock is taken instead, which is the honest answer and one a cashier can repeat to a
+            * customer. A line that does name a crate still shows its arrival date, coloured by age
+            * (21 Dec 2026: "pos bill me lot k andr date highlight kro").
+            */}
+          {item.inventory_batch_id ? (
+            <>
+              <span className="batch-id" title={[item.lot_name, item.lot_size].filter(Boolean).join(" / ") || "This lot"}>{[item.lot_name, item.lot_size].filter(Boolean).join(" / ") || "This lot"}</span>
+              {lotQualityChip(item.lot_quality).shown && (
+                <span className={`lot-quality-chip lot-quality-${lotQualityChip(item.lot_quality).tone}`} title={lotQualityChip(item.lot_quality).title}>{lotQualityChip(item.lot_quality).label}</span>
+              )}
+              {(() => {
+                const chip = cartLotArrivalChip(item);
+                if (!chip) return null;
+                return (
+                  <span className={`lot-date-chip lot-date-${chip.tone}`} title={chip.title}>
+                    <span className="lot-date-chip-label">Came in</span>
+                    <strong>{chip.label}</strong>
+                    {chip.age ? <em>{chip.age}</em> : null}
+                  </span>
+                );
+              })()}
+            </>
+          ) : (
+            <span className="batch-id batch-id-pile" title={`${pileLineNote({ lotCount: item.pile_lot_count })}. Old and new crates are mixed in one pile, so the bill takes the oldest stock first.`}>{pileLineTag()}</span>
+          )}
         </td>
         <td>
           <input
@@ -38195,40 +38433,57 @@ function PosBilling({ onOpenOrders = null, productPhotoIndex = null, canManualRa
                   </button>
                 );
               }
-              const { product } = option;
-              const lots = lotsByProduct.get(product.id) || [];
-              const activeLots = lots.filter(isSelectableLot);
-              const stock = activeLots.reduce((sum, lot) => sum + lotBalance(lot), 0);
-              const rates = activeLots.map((lot) => lotSaleRateValue(lot, product)).filter((rate) => rate > 0);
-              const minRate = rates.length ? Math.min(...rates) : Number(product.selling_rate || 0);
-              const maxRate = rates.length ? Math.max(...rates) : minRate;
-              const discountedCount = activeLots.filter((lot) => lotDiscountFor(lot.id)).length;
-              const rateLabel = posRateLabel({ min: minRate, max: maxRate, unit: product.unit, format: (value) => currency.format(value) });
+              const { product, entry } = option;
+              const kept = entry.kind === SHELF_ENTRY.SEPARATE;
+              const stock = entry.stock;
+              const quality = lotQualityChip(entry.quality);
+              // One rate per button now, because one button is one thing to sell: the pile bills at
+              // the newest crate's rate, a kept-aside crate at its own. The old range ("₹170-₹180")
+              // was the picker's question asked on the tile -- it told the cashier the lots differ
+              // and then gave them no way to act on it (25 Dec 2026).
+              const rateLabel = posRateLabel({ min: entry.rate, max: entry.rate, unit: product.unit, format: (value) => currency.format(value) });
+              const discountedCount = entry.lots.filter((lot) => lotDiscountFor(lot.id)).length;
               // The owner's photo when there is one; otherwise the product's colour and first letter.
               const photo = photoForProduct(productPhotoIndex, product);
               const badge = posTileBadge(product.product_name);
+              const held = kept ? "" : heldForOrdersNote({ onHand: stock, reserved: reservedForProduct(reservedIndex, product.id), unit: product.unit });
               return (
                 <button
-                  className={index === highlightedIndex ? "product-result product-result-active" : "product-result"}
+                  className={[
+                    "product-result",
+                    index === highlightedIndex ? "product-result-active" : "",
+                    kept ? "product-result-kept" : "",
+                  ].filter(Boolean).join(" ")}
                   key={option.key}
-                  onClick={() => openLotSelector(product)}
-                  title={`Select lot for ${product.product_name}`}
+                  onClick={() => addShelfEntry(option)}
+                  title={kept
+                    ? `Add ${entry.label}, kept aside at ${currency.format(entry.rate)}`
+                    : `Add ${product.product_name} at ${currency.format(entry.rate)}`}
                 >
                   {photo
                     ? <img alt="" className="product-result-badge product-result-photo" src={photo} />
                     : <span aria-hidden="true" className="product-result-badge" style={{ background: badge.tint, color: badge.ink }}>{badge.letter}</span>}
                   <span className="product-result-main">
                     <strong>{product.product_name}</strong>
-                    {/* The stock once, with its unit and the lots it sits in: "68 Kg · 4 lots". */}
-                    <span className={stock <= 5 ? "product-result-stock stock-low" : "product-result-stock"}>{posTileStockLine({ stock, unit: product.unit, lotCount: activeLots.length })}</span>
+                    {/* A crate kept aside says so, in the shop's own word for its quality. */}
+                    {kept && (
+                      <span className="product-result-kept-line">
+                        <span className="product-kept-tag">Alag</span>
+                        {quality.shown
+                          ? <span className={`lot-quality-chip lot-quality-${quality.tone}`} title={quality.title}>{quality.label}</span>
+                          : <span className="product-result-kept-name">{entry.label.split(" \u00b7 ").slice(1).join(" \u00b7 ")}</span>}
+                      </span>
+                    )}
+                    {/* The stock once, with its unit and the lots it sits in: "68 Kg \u00b7 4 lots". */}
+                    <span className={stock <= 5 ? "product-result-stock stock-low" : "product-result-stock"}>{posTileStockLine({ stock, unit: product.unit, lotCount: entry.lotCount })}</span>
                     {/* What orders already hold of it, and what that leaves free (local/orderStock.js). */}
-                    {heldForOrdersNote({ onHand: stock, reserved: reservedForProduct(reservedIndex, product.id), unit: product.unit }) && (
-                      <span className="product-result-held" title={heldForOrdersNote({ onHand: stock, reserved: reservedForProduct(reservedIndex, product.id), unit: product.unit })}>{heldForOrdersNote({ onHand: stock, reserved: reservedForProduct(reservedIndex, product.id), unit: product.unit })}</span>
+                    {held && (
+                      <span className="product-result-held" title={held}>{held}</span>
                     )}
                     {posSearching && posTabs.length > 1 && (
                       <span className="product-result-meta"><span className="product-result-section">{posTabFor("retail").label}</span></span>
                     )}
-                    <small>{rateLabel}{discountedCount ? ` · ${discountedCount} discounted lot${discountedCount === 1 ? "" : "s"}` : ""}</small>
+                    <small>{rateLabel}{discountedCount ? ` \u00b7 ${discountedCount} discounted lot${discountedCount === 1 ? "" : "s"}` : ""}</small>
                   </span>
                 </button>
               );
@@ -38608,7 +38863,11 @@ function PosBilling({ onOpenOrders = null, productPhotoIndex = null, canManualRa
                   value={lotSelectorSearch}
                   onChange={(event) => setLotSelectorSearch(event.target.value)}
                   onKeyDown={(event) => {
-                    if (event.key === "Enter" && lotSelectorLots.length > 0 && isSelectableLot(lotSelectorLots[0])) addProduct(lotSelectorProduct, lotSelectorLots[0]);
+                    // The one lot the search left, never "whatever row is first" -- that keystroke
+                    // was the hurried wrong tap with a keyboard (local/lotPickPlan.js).
+                    if (event.key !== "Enter") return;
+                    const only = lotPickEnterTarget(lotSelectorLots, { isSelectable: isSelectableLot });
+                    if (only) addProduct(lotSelectorProduct, only);
                   }}
                 />
                 {lotSelectorSearch && <button aria-label="Clear lot search" className="clear-search-button" type="button" onClick={() => setLotSelectorSearch("")}>×</button>}
@@ -38655,18 +38914,25 @@ function PosBilling({ onOpenOrders = null, productPhotoIndex = null, canManualRa
                   </tr>
                 </thead>
                 <tbody>
-                  {lotSelectorLots.map((lot, lotIndex) => {
+                  {lotSelectorLots.map((lot) => {
                     const rate = lotSaleRateValue(lot, lotSelectorProduct);
                     const activeDiscount = lotDiscountFor(lot.id);
                     const selectable = isSelectableLot(lot);
                     // The list is already oldest first; this says so in words, because a sort
                     // order is not a sentence and every row looked alike (21 Dec 2026).
-                    const sellFirst = sellFirstMark({ index: lotIndex, total: lotSelectorLots.length });
+                    const sellFirst = lotSelectorSellFirstId && inventoryIdsEqual(canonicalInventoryId(lot.id), lotSelectorSellFirstId)
+                      ? sellFirstMark({ index: 0, total: Math.max(lotSelectorLots.length, 2) })
+                      : "";
+                    const lotQuality = lotQualityChip(lotQualityOf(lot));
                     const arrival = lotArrivalChip(lotDateKey(lot), billDateKey, { formatDate: formatDisplayDate });
                     return (
                       <tr key={lot.id} className={selectable ? "lot-selector-row" : "lot-selector-row lot-selector-row-disabled"} onDoubleClick={() => selectable && addProduct(lotSelectorProduct, lot)}>
                         <td>
                           <strong title={lotStableName(lot)}>{getCompactLotName(lot)}</strong>
+                          {lotQuality.shown && (
+                            <span className={`lot-quality-chip lot-quality-${lotQuality.tone}`} title={lotQuality.title}>{lotQuality.label}</span>
+                          )}
+                          {isSeparateLot(lot) && <span className="product-kept-tag" title="Kept aside: sold on its own button, never off the mixed pile.">Alag</span>}
                           {sellFirst ? <small className="cell-note lot-sell-first">{sellFirst}</small> : null}
                         </td>
                         <td>
@@ -41403,6 +41669,63 @@ function CustomerContactList({ contacts = [], onPick, open = false, query = "" }
 
 function Field({ children, className = "", label }) {
   return <label className={className || undefined}><span>{label}</span>{children}</label>;
+}
+
+/**
+ * How a crate is sold: its quality in the shop's own words, and whether it is kept aside.
+ *
+ * 25 Dec 2026. Dhiraj: "har lot ka rate aur quality thdi different hoti he... ye app ko kese pta
+ * chalega?" It cannot -- so whoever takes the stock in says it once, here, and it can be corrected
+ * afterwards for a crate already on the shelf.
+ *
+ * Buttons rather than a dropdown: at a counter, three things visible at once are one tap, and a
+ * dropdown is three. Nothing is preselected, because "not said" is a real answer and the app must
+ * not put a grade on a crate nobody graded.
+ */
+function LotSaleSetup({ disabled = false, idPrefix = "lot", quality = "", separate = false, onChange }) {
+  const chosen = normalizeLotQuality(quality);
+  return (
+    <div className="lot-sale-setup">
+      <div className="lot-quality-choice" role="group" aria-label="Quality of this lot">
+        <span className="lot-sale-setup-label">Quality</span>
+        <div className="lot-quality-buttons">
+          {LOT_QUALITY_CODES.map((code) => (
+            <button
+              aria-pressed={chosen === code}
+              className={chosen === code ? `lot-quality-button lot-quality-${code.toLowerCase()} is-chosen` : "lot-quality-button"}
+              disabled={disabled}
+              id={`${idPrefix}-quality-${code.toLowerCase()}`}
+              key={code}
+              title={LOT_QUALITY_HINTS[code]}
+              type="button"
+              // Tapping the chosen one again clears it: a grade put on by mistake can come off.
+              onClick={() => onChange({ quality_grade: chosen === code ? "" : code })}
+            >
+              <strong>{LOT_QUALITY_LABELS[code]}</strong>
+              <small>{LOT_QUALITY_HINTS[code]}</small>
+            </button>
+          ))}
+        </div>
+        {!chosen && <small className="form-note">Not said. The lot sells without a quality name.</small>}
+      </div>
+      <label className="check-field lot-separate-field">
+        <input
+          checked={separate === true}
+          disabled={disabled}
+          type="checkbox"
+          onChange={(event) => onChange({ sell_separately: event.target.checked })}
+        />
+        <span>
+          <strong>Alag bechna hai</strong>
+          <small className="form-note">
+            {separate
+              ? "This lot has its own button at its own rate. The ordinary button can never take its stock."
+              : "Leave it off for the mixed pile: the counter sells it with the rest, oldest stock first."}
+          </small>
+        </span>
+      </label>
+    </div>
+  );
 }
 
 // A field label with the quiet asterisk Product Master uses for the fields its save refuses without.

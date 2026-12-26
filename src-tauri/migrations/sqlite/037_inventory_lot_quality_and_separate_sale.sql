@@ -1,0 +1,55 @@
+-- A lot's quality grade, and the mark that says this lot is sold apart from the mixed pile.
+--
+-- WHY THIS EXISTS. Fruit is sold loose, and the shop deliberately tips a new lot onto the pile the
+-- old one is still selling from, so the old stock moves. Nobody at the counter can then say which
+-- lot a kilo came from, which is why the POS stopped asking: tapping a fruit bills it and the stock
+-- comes off the oldest lot first. Two facts about a lot survive that change and the device had
+-- nowhere to put either of them.
+--
+-- `quality_grade` is what the owner judged the fruit to be -- GOOD, FAIR or LIGHT, shown on the
+-- counter as Achha, Theek and Halka. It is a fact about the load that arrived, not about the
+-- product, so it belongs on the lot; the same mangoes at the same rate can arrive sound one week
+-- and bruised the next, and the grade is how the owner tells last Tuesday's crate from today's
+-- when deciding what to price down.
+--
+-- `sell_separately` is the "Alag bechna hai" mark. One lot in ten is deliberately NOT tipped onto
+-- the pile: a crate of premium Alphonso kept at its own rate, a bruised lot sold off cheap. Such a
+-- lot gets its own POS button and -- the part this column is load-bearing for -- its stock is never
+-- taken by the ordinary button's oldest-first allocation while the mark is on. Without the column
+-- the device has no way to hold a lot back, so the first loose sale of the day would quietly eat
+-- the Alphonso crate at the mixed rate. That is money, and it is not recoverable by looking at the
+-- bill afterwards, because the bill names a lot nobody chose.
+--
+-- WHY `quality_grade` IS NULLABLE AND IS NOT BACKFILLED. A lot written before this migration
+-- genuinely has no recorded grade: nobody graded it, because there was nothing to grade it into.
+-- "Not graded" is a different fact from "graded FAIR" and has to stay distinguishable all the way
+-- to the screen, so it stays NULL and gets no default -- the rule `branch_id` (013),
+-- `purchase_bill_status` (019) and `unit` (033) already state on this table. Backfilling a grade
+-- would be a guess, and a written guess is indistinguishable from a judgement afterwards: the owner
+-- would be reading our invention as his own grading, and would price fruit down on it.
+--
+-- WHY `sell_separately` IS NOT NULL DEFAULT 0, WHICH IS THE OPPOSITE CHOICE. Unlike a grade, this
+-- column has a true answer for every row already on the device, and it is "no". Every lot now on
+-- the shelf was bought to be sold at the counter rate, because the alternative did not exist until
+-- this migration; there was no mark to set and no screen to set it on. So 0 is not a guess standing
+-- in for a fact we lack, it is the fact. NULL would be worse than useless here: the allocation query
+-- tests `sell_separately = 0`, and a third state would have to be read as one of the two anyway --
+-- read as "held back" it would hide the whole shelf from the counter, and read as "sellable" it
+-- would mean the same as 0 while pretending to mean something else. The default is also what keeps
+-- the mark safe to add: a lot is held back only when somebody deliberately marks it.
+--
+-- WHERE THE VALUES COME FROM. Both are cloud columns on `inventory_batches`, and both device-facing
+-- paths publish the lot row whole -- the incremental feed (`froozerp_publish_inventory_lot_sync`,
+-- cloud migration 011) as `TO_JSONB(lot) || ...` and the reference bootstrap
+-- (`backend/syncReferenceBootstrap.js`) as `TO_JSONB(ib) || ...`, both of which land in the
+-- `inventory_lot` arm of `apply_change_with_tx`. So the fields are already in the payloads arriving
+-- here; the device is what was dropping them. That arm writes both with COALESCE against the stored
+-- value for the same reason 033 gives for `unit`: a server that does not yet publish the field says
+-- nothing about it, and silence must not clear a value this device was told earlier.
+--
+-- Idempotent across restarts by version-gating in apply_migration(), which skips a version already
+-- recorded APPLIED in local_schema_migrations. SQLite has no ADD COLUMN IF NOT EXISTS, so this file
+-- is not safe to run twice on its own -- the gate is what makes it idempotent, as for every other
+-- ALTER-bearing migration here (013, 019, 033, 034 and the rest).
+ALTER TABLE local_inventory_lots ADD COLUMN quality_grade TEXT;
+ALTER TABLE local_inventory_lots ADD COLUMN sell_separately INTEGER NOT NULL DEFAULT 0;
