@@ -32233,6 +32233,67 @@ const pairPurchaseItemsWithLots = (items, lots) => {
 const purchaseLineRemoved = (line) => line?.remove === true || line?.remove === "true";
 
 /**
+ * The supplier a line is being moved to, or null (26 Dec 2026). The owner: "agar galti se koi
+ * product kisi aur k supplier me chala jaye, aur vo product sell b ho chuka he, toh kya kre?
+ * ... jese 4-5 item he usme 1-2 item dusre supplier k he."
+ */
+const purchaseLineMovedToSupplier = (line) => parsePositiveInteger(Number(line?.move_to_supplier_id));
+
+/**
+ * Reads the `move_to_supplier_id` on the lines of one bill and checks every move before a single
+ * row is written (26 Dec 2026). Returns a map of purchase_item_id -> the supplier row to move that
+ * fruit to, so the writer never has to look a supplier up again mid-write.
+ *
+ * Refused here, where nothing has been written yet:
+ * - a supplier that does not exist or is switched off, by name of the fruit;
+ * - a move to the supplier the bill is already under, which would be a no-op that still split the
+ *   bill in two;
+ * - every fruit leaving at once -- that is not a move, it is the whole bill being under the wrong
+ *   supplier, and Edit already changes a bill's supplier in place;
+ * - a bill with money already paid on it. The money sits on the bill being left, and a move takes
+ *   part of its net away, so the payment would end up larger than the bill it is against while the
+ *   new bill shows as unpaid. Payments recorded in Accounts are refused a step earlier by
+ *   `purchaseBillPaymentsRefusal`; this catches "Paid now" typed at entry.
+ */
+const resolvePurchaseLineMoves = async (client, { paired, linesByItem, oldPurchase }) => {
+  const moves = new Map();
+  const cache = new Map();
+  for (const { item } of paired) {
+    const line = linesByItem.get(Number(item.id));
+    const supplierId = purchaseLineMovedToSupplier(line);
+    if (!supplierId) continue;
+    if (purchaseLineRemoved(line)) {
+      return { error: { status: 400, body: { code: "PURCHASE_LINE_MOVE_AND_REMOVE", message: "A fruit is either taken off the bill or moved to another supplier, not both. Pick one and try again." } } };
+    }
+    const productName = (await client.query("SELECT product_name FROM products WHERE id = $1", [item.product_id])).rows[0]?.product_name || "This fruit";
+    if (Number(supplierId) === Number(oldPurchase.supplier_id)) {
+      return { error: { status: 400, body: { code: "PURCHASE_LINE_MOVE_SAME_SUPPLIER", message: `${productName} is already on ${oldPurchase.supplier_name || "this supplier"}'s bill, so there is nothing to move. Pick the supplier it really came from.` } } };
+    }
+    let supplier = cache.get(supplierId);
+    if (!supplier) {
+      supplier = (await client.query(
+        "SELECT id, supplier_name FROM suppliers WHERE id = $1 AND active IS DISTINCT FROM FALSE FOR SHARE",
+        [supplierId]
+      )).rows[0];
+      if (!supplier) {
+        return { error: { status: 404, body: { code: "PURCHASE_LINE_MOVE_SUPPLIER_MISSING", message: `The supplier picked for ${productName} was not found, so nothing was changed. Reload and try again.` } } };
+      }
+      cache.set(supplierId, supplier);
+    }
+    moves.set(Number(item.id), supplier);
+  }
+  if (moves.size === 0) return { moves };
+  if (moves.size === paired.length) {
+    return { error: { status: 409, body: { code: "PURCHASE_LINES_ALL_MOVED", message: "Every fruit on this bill would move, so the whole bill is under the wrong supplier. Open the bill and change its supplier instead." } } };
+  }
+  const paid = roundCurrency(Number(oldPurchase.paid_amount || 0));
+  if (paid > 0) {
+    return { error: { status: 409, body: { code: "PURCHASE_MOVE_NEEDS_UNPAID_BILL", message: `This bill already has \u20b9${paid.toFixed(2)} paid on it, so a fruit cannot be moved off it. Cancel the payment first, move the fruit, then pay both bills.` } } };
+  }
+  return { moves };
+};
+
+/**
  * Takes one fruit off a bill with several (1 Dec 2026, owner: a bill of 4-5 fruits could not have
  * one of them corrected or cancelled). Nothing is deleted: the fruit and its lot move to a purchase
  * of their own, marked cancelled with the reason and the bill they came from, and the lot leaves
@@ -32240,16 +32301,23 @@ const purchaseLineRemoved = (line) => line?.remove === true || line?.remove === 
  * reports, cancel, complete, the supplier's ledger) sees two ordinary purchases, one of them
  * cancelled, with no new column or status to learn. Refused when any of the fruit has been sold.
  *
+ * With `moveToSupplier` it is the same split, to a different end (26 Dec 2026): the fruit was
+ * entered on the wrong supplier's bill, so it moves to a bill of its own under the right supplier
+ * instead of being cancelled. The lot goes with it untouched -- same id, same quantity, same
+ * remaining -- so the stock never moves and bills already cut from it stay exactly as they are.
+ * That is why a sold fruit can be moved although it cannot be taken off: taking off ends the lot,
+ * moving only changes whose bill it sits on.
+ *
  * @returns {Promise<{error: {status: number, body: object}} | {cancelledPurchase: object, item: object, lot: object}>}
  */
-const splitOutCancelledPurchaseItem = async (client, { purchase, item, lot, manager, reason, productName }) => {
+const splitOutCancelledPurchaseItem = async (client, { purchase, item, lot, manager, reason, productName, moveToSupplier = null }) => {
   const name = productName || "This fruit";
   const purchaseQty = Number(lot?.purchase_qty || item.quantity || 0);
   const sold = lot ? roundUnitCost(purchaseQty - Number(lot.remaining_qty || 0)) : 0;
   if (!lot) {
-    return { error: { status: 404, body: { message: `${name} has no stock lot on this bill, so it could not be taken off. Reload and try again.` } } };
+    return { error: { status: 404, body: { message: `${name} has no stock lot on this bill, so it could not be ${moveToSupplier ? "moved" : "taken off"}. Reload and try again.` } } };
   }
-  if (sold > 0) {
+  if (sold > 0 && !moveToSupplier) {
     return {
       error: {
         status: 409,
@@ -32260,7 +32328,9 @@ const splitOutCancelledPurchaseItem = async (client, { purchase, item, lot, mana
       },
     };
   }
-  const cancellationReason = `Taken off bill #${purchase.id}: ${reason}`;
+  const cancellationReason = moveToSupplier
+    ? `Moved from bill #${purchase.id} (${purchase.supplier_name || "another supplier"}): ${reason}`
+    : `Taken off bill #${purchase.id}: ${reason}`;
   const pending = purchase.purchase_bill_status === "BILL_PENDING";
   const itemNet = Number(item.net_payable || 0);
   const cancelledResult = await client.query(
@@ -32274,11 +32344,13 @@ const splitOutCancelledPurchaseItem = async (client, { purchase, item, lot, mana
        company_id, operational_location_id,
        cancelled_by, cancelled_at, cancellation_reason
      ) VALUES (
-       $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,0,0,$14,$15,'CANCELLED',$16,
-       $17,$18,'CANCELLED',$19,$20,$21,$22,$23,$24,$25,$26,$27,$28,CURRENT_TIMESTAMP,$29
+       $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,0,$30,$14,$15,$31,$16,
+       $17,$18,$32,$19,$20,$21,$22,$23,$24,$25,$26,$27,$28,CASE WHEN $33::BOOLEAN THEN CURRENT_TIMESTAMP ELSE NULL END,$29
      ) RETURNING *`,
     [
-      purchase.supplier_id, purchase.supplier_name, itemNet, purchase.branch_id, purchase.created_by,
+      moveToSupplier ? moveToSupplier.id : purchase.supplier_id,
+      moveToSupplier ? moveToSupplier.supplier_name : purchase.supplier_name,
+      itemNet, purchase.branch_id, purchase.created_by,
       Number(item.basic_amount || 0), Number(item.mandi_tax_amount || 0), Number(item.other_charges || 0),
       Number(item.freight_charges || 0), Number(item.labour_charges || 0),
       roundCurrency(Number(item.basic_amount || 0) + Number(item.mandi_tax_amount || 0) + Number(item.other_charges || 0) + Number(item.freight_charges || 0) + Number(item.labour_charges || 0)),
@@ -32287,9 +32359,18 @@ const splitOutCancelledPurchaseItem = async (client, { purchase, item, lot, mana
       pending ? "PENDING_BILL" : purchase.purchase_type || "CREDIT",
       purchase.purchase_date, purchase.remarks, purchase.purchase_bill_status,
       Number(lot.temporary_sale_rate || 0), pending ? Number(item.purchase_rate || 0) : 0,
-      purchase.bill_number, purchase.bill_date, item.lot_name, item.lot_size, purchase.stock_source || "PURCHASE",
+      // A moved fruit starts its own bill under the right supplier, so it carries none of the old
+      // supplier's bill number or date; those are theirs.
+      moveToSupplier ? null : purchase.bill_number, moveToSupplier ? null : purchase.bill_date,
+      item.lot_name, item.lot_size, purchase.stock_source || "PURCHASE",
       purchase.company_id, purchase.operational_location_id,
-      manager.id, cancellationReason,
+      moveToSupplier ? null : manager.id, cancellationReason,
+      // Cancelled: nothing is owed and nothing stands. Moved: the money is the new supplier's, and
+      // the bill is live, in the shape the one it left was in.
+      moveToSupplier ? itemNet : 0,
+      moveToSupplier ? (purchase.payment_status || "PENDING") : "CANCELLED",
+      moveToSupplier ? "ACTIVE" : "CANCELLED",
+      !moveToSupplier,
     ]
   );
   const cancelledPurchase = cancelledResult.rows[0];
@@ -32297,11 +32378,16 @@ const splitOutCancelledPurchaseItem = async (client, { purchase, item, lot, mana
     "UPDATE purchase_items SET purchase_id = $1 WHERE id = $2 RETURNING *",
     [cancelledPurchase.id, item.id]
   )).rows[0];
+  // Taken off: the lot ends, so its remaining stock leaves the shelf. Moved: the lot is the same
+  // lot on the same shelf, only its bill and its supplier change -- every sale already cut from it
+  // keeps pointing at it, which is the whole reason a sold fruit can be moved at all.
   const movedLot = (await client.query(
-    "UPDATE inventory_batches SET purchase_id = $1, remaining_qty = 0, batch_status = 'CANCELLED' WHERE id = $2 RETURNING *",
-    [cancelledPurchase.id, lot.id]
+    moveToSupplier
+      ? "UPDATE inventory_batches SET purchase_id = $1, supplier_id = $3 WHERE id = $2 RETURNING *"
+      : "UPDATE inventory_batches SET purchase_id = $1, remaining_qty = 0, batch_status = 'CANCELLED' WHERE id = $2 RETURNING *",
+    moveToSupplier ? [cancelledPurchase.id, lot.id, moveToSupplier.id] : [cancelledPurchase.id, lot.id]
   )).rows[0];
-  const remainingQty = Number(lot.remaining_qty || 0);
+  const remainingQty = moveToSupplier ? 0 : Number(lot.remaining_qty || 0);
   if (remainingQty > 0) {
     await client.query(
       `INSERT INTO stock_transactions (
@@ -32316,16 +32402,17 @@ const splitOutCancelledPurchaseItem = async (client, { purchase, item, lot, mana
     );
   }
   await client.query(
-    "INSERT INTO purchase_audit_trail (purchase_id, action, old_value, new_value, reason, edited_by) VALUES ($1, 'CANCEL', $2::jsonb, $3::jsonb, $4, $5)",
+    "INSERT INTO purchase_audit_trail (purchase_id, action, old_value, new_value, reason, edited_by) VALUES ($1, $6, $2::jsonb, $3::jsonb, $4, $5)",
     [
       cancelledPurchase.id,
-      JSON.stringify({ from_purchase_id: purchase.id, item, batch: lot }),
+      JSON.stringify({ from_purchase_id: purchase.id, from_supplier_id: purchase.supplier_id, item, batch: lot }),
       JSON.stringify({ purchase: cancelledPurchase, item: movedItem, batch: movedLot }),
       cancellationReason,
       manager.id,
+      moveToSupplier ? "MOVED_TO_SUPPLIER" : "CANCEL",
     ]
   );
-  return { cancelledPurchase, item: movedItem, lot: movedLot };
+  return { cancelledPurchase, item: movedItem, lot: movedLot, movedToSupplier: moveToSupplier || null };
 };
 
 /**
@@ -32398,7 +32485,13 @@ const rewritePendingArrivalLines = async (client, { req, purchaseId, oldPurchase
   }
 
   const paired = pairPurchaseItemsWithLots(items, lots);
-  const removals = paired.filter(({ item }) => purchaseLineRemoved(linesByItem.get(Number(item.id))));
+  // A moved fruit leaves this bill exactly as a taken-off one does -- it simply lands on a live
+  // bill under the right supplier instead of a cancelled one. Resolved before anything is written.
+  const resolvedMoves = await resolvePurchaseLineMoves(client, { paired, linesByItem, oldPurchase });
+  if (resolvedMoves.error) return resolvedMoves;
+  const { moves } = resolvedMoves;
+  const leaving = ({ item }) => purchaseLineRemoved(linesByItem.get(Number(item.id))) || moves.has(Number(item.id));
+  const removals = paired.filter(leaving);
   if (removals.length === paired.length) {
     return refuse(409, "Every fruit on this arrival would be taken off, so nothing was changed. Cancel the whole bill instead.", "PURCHASE_LINES_ALL_REMOVED");
   }
@@ -32409,7 +32502,7 @@ const rewritePendingArrivalLines = async (client, { req, purchaseId, oldPurchase
   for (const { item, lot } of paired) {
     if (!lot) return refuse(404, "Linked pending inventory batch not found");
     const line = linesByItem.get(Number(item.id));
-    if (purchaseLineRemoved(line)) continue;
+    if (leaving({ item })) continue;
     const oldQuantity = Number(lot.purchase_qty || item.quantity || 0);
     const hasQuantity = line.quantity !== undefined && line.quantity !== null && line.quantity !== "";
     // Explicitly, never `||` and never `??`: `parseNonNegativeNumber("")` is 0, so a cleared rate
@@ -32460,13 +32553,22 @@ const rewritePendingArrivalLines = async (client, { req, purchaseId, oldPurchase
 
   // Taken off only once every fruit that stays has passed, so a refusal changes nothing.
   const removed = [];
+  const movedOff = [];
   for (const { item, lot } of removals) {
     const productName = (await client.query("SELECT product_name FROM products WHERE id = $1", [item.product_id])).rows[0]?.product_name || "A fruit";
+    const moveToSupplier = moves.get(Number(item.id)) || null;
     const split = await splitOutCancelledPurchaseItem(client, {
-      purchase: oldPurchase, item, lot, manager, reason: `${productName} taken off: ${reason}`, productName,
+      purchase: oldPurchase,
+      item,
+      lot,
+      manager,
+      reason: moveToSupplier ? `${productName} moved to ${moveToSupplier.supplier_name}: ${reason}` : `${productName} taken off: ${reason}`,
+      productName,
+      moveToSupplier,
     });
     if (split.error) return { error: split.error };
-    removed.push(split.cancelledPurchase);
+    if (moveToSupplier) movedOff.push({ purchase: split.cancelledPurchase, supplier: moveToSupplier, item: split.item, lot: split.lot });
+    else removed.push(split.cancelledPurchase);
   }
 
   // The header is re-weighted from the fruits that stay, by the same helper the create path and the
@@ -32549,7 +32651,7 @@ const rewritePendingArrivalLines = async (client, { req, purchaseId, oldPurchase
       manager.id,
     ]
   );
-  return { purchase: purchaseResult.rows[0], items: savedItems, lots: savedLots, removed };
+  return { purchase: purchaseResult.rows[0], items: savedItems, lots: savedLots, removed, moved: movedOff };
 };
 
 /**
@@ -32603,7 +32705,13 @@ const rewritePurchaseBillLines = async (client, { req, purchaseId, oldPurchase, 
   }
 
   const paired = pairPurchaseItemsWithLots(items, lots);
-  const removals = paired.filter(({ item }) => purchaseLineRemoved(linesByItem.get(Number(item.id))));
+  // A moved fruit leaves this bill exactly as a taken-off one does -- it simply lands on a live
+  // bill under the right supplier instead of a cancelled one. Resolved before anything is written.
+  const resolvedMoves = await resolvePurchaseLineMoves(client, { paired, linesByItem, oldPurchase });
+  if (resolvedMoves.error) return resolvedMoves;
+  const { moves } = resolvedMoves;
+  const leaving = ({ item }) => purchaseLineRemoved(linesByItem.get(Number(item.id))) || moves.has(Number(item.id));
+  const removals = paired.filter(leaving);
   if (removals.length === paired.length) {
     return refuse(409, `Every fruit on this ${billWord} would be taken off, so nothing was changed. Cancel the whole bill instead.`, "PURCHASE_LINES_ALL_REMOVED");
   }
@@ -32611,7 +32719,7 @@ const rewritePurchaseBillLines = async (client, { req, purchaseId, oldPurchase, 
   for (const { item, lot } of paired) {
     if (!lot) return refuse(404, "Linked pending inventory batch not found");
     const line = linesByItem.get(Number(item.id));
-    if (purchaseLineRemoved(line)) continue;
+    if (leaving({ item })) continue;
     const oldQuantity = Number(lot.purchase_qty || item.quantity || 0);
     const hasQuantity = line.quantity !== undefined && line.quantity !== null && line.quantity !== "";
     const entry = readPurchaseEntryPayload({
@@ -32682,7 +32790,10 @@ const rewritePurchaseBillLines = async (client, { req, purchaseId, oldPurchase, 
     // A fruit taken off while completing a bill, with no reason typed, says so instead of
     // carrying the completion's default wording ("Pending purchase bill completed").
     const removalReason = cleanText(req.body.reason) || "not on the supplier's bill when it was completed";
-    const removed = await splitOutCancelledPurchaseItem(client, { purchase: oldPurchase, item, lot, manager, reason: removalReason, productName });
+    const moveToSupplier = moves.get(Number(item.id)) || null;
+    const removed = await splitOutCancelledPurchaseItem(client, {
+      purchase: oldPurchase, item, lot, manager, reason: removalReason, productName, moveToSupplier,
+    });
     if (removed.error) return removed;
     removedPurchases.push(removed);
   }
@@ -32827,7 +32938,7 @@ const rewritePurchaseBillLines = async (client, { req, purchaseId, oldPurchase, 
       JSON.stringify({ purchase: oldPurchase, items, batches: lots }),
       JSON.stringify({
         purchase: purchaseResult.rows[0], items: updatedItems, batches: updatedLots, charges,
-        removed: removedPurchases.map((entry) => ({ purchase_id: entry.cancelledPurchase.id, item: entry.item, batch: entry.lot })),
+        removed: removedPurchases.map((entry) => ({ purchase_id: entry.cancelledPurchase.id, item: entry.item, batch: entry.lot, moved_to_supplier_id: entry.movedToSupplier?.id ?? null })),
       }),
       reason,
       manager.id,
@@ -32836,7 +32947,12 @@ const rewritePurchaseBillLines = async (client, { req, purchaseId, oldPurchase, 
   );
   return {
     purchase: purchaseResult.rows[0], items: updatedItems, lots: updatedLots, charges,
-    removed: removedPurchases.map((entry) => entry.cancelledPurchase),
+    // A taken-off fruit's bill is cancelled; a moved one's is live under its new supplier and has
+    // to be posted to the books by the caller, which is why the two are reported apart.
+    removed: removedPurchases.filter((entry) => !entry.movedToSupplier).map((entry) => entry.cancelledPurchase),
+    moved: removedPurchases
+      .filter((entry) => entry.movedToSupplier)
+      .map((entry) => ({ purchase: entry.cancelledPurchase, supplier: entry.movedToSupplier, item: entry.item, lot: entry.lot })),
   };
 };
 
@@ -33299,7 +33415,28 @@ const editPurchaseBillLinesHandler = async (req, res) => {
       if (linesEditPosting.error) return rejectLedgerPosting(client, res, linesEditPosting);
     }
 
-    const responsePayload = { success: true, purchase: edit.purchase, items: edit.items, lots: edit.lots, charges: edit.charges, removed: edit.removed };
+    // A fruit moved to another supplier starts a live bill of its own, so that bill owes its new
+    // supplier money and has to stand in the books under them (26 Dec 2026). The bill it left has
+    // just been restated above without it, so the two together come to what the one bill came to.
+    // A moved fruit off a PENDING arrival carries no money at all, so there is nothing to post.
+    for (const move of edit.moved || []) {
+      if (move.purchase?.purchase_bill_status === "BILL_PENDING") continue;
+      const movePosting = await postPurchaseEntry(client, {
+        purchase: move.purchase,
+        context: {
+          companyId: req.v3OperationalContext?.company_id ?? move.purchase.company_id ?? req.auth.companyId ?? null,
+          branchId: move.purchase.branch_id ?? null,
+          operationalLocationId: move.purchase.operational_location_id ?? null,
+          transactionDate: toDateKey(move.purchase.purchase_date) || toDateKey(loaded.purchase.purchase_date),
+          createdBy: manager.id,
+          idempotencyKey: v3OperationKey(req) ? `${v3OperationKey(req)}:move:${move.purchase.id}` : null,
+          narration: `Purchase ${move.purchase.id} moved to ${move.supplier?.supplier_name || "another supplier"} from bill ${loaded.purchase.bill_number || purchaseId}`,
+        },
+      });
+      if (movePosting.error) return rejectLedgerPosting(client, res, movePosting);
+    }
+
+    const responsePayload = { success: true, purchase: edit.purchase, items: edit.items, lots: edit.lots, charges: edit.charges, removed: edit.removed, moved: edit.moved || [] };
     await completeV3BusinessOperation(client, req, "purchase", purchaseId, responsePayload);
     await client.query("COMMIT");
     return res.json(responsePayload);

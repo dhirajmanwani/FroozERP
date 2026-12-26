@@ -346,7 +346,7 @@ import {
 import { PURCHASE_FINDER_STATUSES, findPurchaseBills, mergePurchaseRows, purchaseFinderNote, purchaseFinderStatus, wantsPurchaseSearch } from "./local/purchaseFinder";
 import { PACK_KIND, computePackPurchase, describeBoxRounding, describePackPurchase, packWord } from "./local/boxPurchase";
 import { PURCHASE_ENTRY_KINDS, PURCHASE_PAYMENT_CHOICES, purchaseEntryDestination, unsentLocalPurchases, unsentPurchaseKind } from "./local/purchaseEntryChoices";
-import { PURCHASE_FORM_AFTER_SAVE, completionLinesPayload, completionLinesProblem, groupPurchaseBills, keptLines, lineRemoved, pendingCompletionLines, pendingItemRate, purchaseHistoryAmounts, purchaseFormAfterSave, purchaseEditRefusal, purchaseItemCounts, purchaseRowNet, supplierDayBillToJoin, toggleLineRemoved } from "./local/purchaseRows";
+import { PURCHASE_FORM_AFTER_SAVE, completionLinesPayload, completionLinesProblem, groupPurchaseBills, keptLines, lineLeavingNote, lineMovedToSupplier, lineRemoved, pendingCompletionLines, pendingItemRate, purchaseHistoryAmounts, purchaseFormAfterSave, purchaseEditRefusal, purchaseItemCounts, purchaseRowNet, supplierDayBillToJoin, toggleLineMoved, toggleLineRemoved } from "./local/purchaseRows";
 import {
   describeFrostTransportFailure,
   hasCloudSession,
@@ -3249,6 +3249,9 @@ function App() {
   // Completing a pending arrival with several fruits: one line per fruit with its final rate
   // (local/purchaseRows.js). null for every other purchase form.
   const [completionLines, setCompletionLines] = useState(null);
+  // The one fruit whose "Move to another supplier" picker is open, if any (26 Dec 2026). One at a
+  // time, so a bill of five fruits does not show five supplier boxes.
+  const [movingLineItemId, setMovingLineItemId] = useState(null);
   const [amendmentDate, setAmendmentDate] = useState("");
   const [amendmentSupplierId, setAmendmentSupplierId] = useState("");
   const [selectedInvoice, setSelectedInvoice] = useState(null);
@@ -9952,10 +9955,12 @@ function App() {
     setAmendmentDate("");
     setAmendmentSupplierId("");
     setCompletionLines(null);
+    setMovingLineItemId(null);
   };
 
   const resetPurchaseItemFields = () => {
     setCompletionLines(null);
+    setMovingLineItemId(null);
     setPurchaseProductId("");
     setPurchaseQuantity("");
     setPurchaseRateInput("");
@@ -10836,6 +10841,7 @@ function App() {
     // A bill the search found beyond the screen's list joins it, so the correction reads it whole.
     if (givenBillRows?.length) setPurchases((current) => mergePurchaseRows(current, givenBillRows));
     setCompletionLines(null);
+    setMovingLineItemId(null);
     setEditingPurchaseId(purchase.id);
     // The tick the bill was saved with. `savePurchase` sends this box on an edit too, so leaving it
     // unticked here would quietly put the mandi tax back on a bill the supplier was never charged.
@@ -13102,17 +13108,76 @@ function App() {
                   <DataTable headers={["Product", "Lot / grade", "Quantity", { label: purchaseCompleting ? "Arrival rate" : "Saved rate", numeric: true }, purchaseCompleting ? "Final rate (₹)" : "Rate (₹)", ""]}>
                     {completionLines.map((line, index) => {
                       const removed = lineRemoved(line);
+                      // Moving this fruit to the supplier it really came from (26 Dec 2026). The
+                      // lot is not touched, so a fruit already sold can be moved although it cannot
+                      // be taken off -- which is the owner's own case.
+                      const movedTo = lineMovedToSupplier(line);
+                      const movedSupplier = movedTo ? activeSuppliers.find((supplier) => canonicalInventoryId(supplier.id) === movedTo) : null;
+                      const leaving = removed || movedTo !== null;
+                      const picking = canonicalInventoryId(movingLineItemId) === canonicalInventoryId(line.purchase_item_id);
+                      const leavingNote = lineLeavingNote(line, movedSupplier?.supplier_name);
+                      // A moved fruit is not a cancelled one: it keeps its name unstruck and says
+                      // in plain ink where it is going, so the row cannot be read as "this is gone".
                       return (
-                      <tr className={removed ? "line-removed" : undefined} key={canonicalInventoryId(line.purchase_item_id)}>
-                        <td className="primary-cell">{line.product_name}<small className="cell-note">{removed ? "Comes off this bill when you save" : labelFor("origin", line.origin_type)}</small></td>
+                      <tr className={removed ? "line-removed" : movedTo !== null ? "line-moved" : undefined} key={canonicalInventoryId(line.purchase_item_id)}>
+                        <td className="primary-cell">{line.product_name}<small className="cell-note">{leavingNote || labelFor("origin", line.origin_type)}</small></td>
                         <td>{line.lot_name || MISSING_VALUE}{line.lot_size ? ` / ${line.lot_size}` : ""}</td>
-                        <td><input disabled={removed} type="number" min="0" step="0.001" aria-label={`Quantity of ${line.product_name}`} value={line.quantity} onChange={(event) => setCompletionLines((current) => current.map((entry, entryIndex) => entryIndex === index ? { ...entry, quantity: event.target.value } : entry))} />{line.unit && <small className="cell-note">{labelFor("unit", line.unit)}</small>}</td>
+                        <td><input disabled={leaving} type="number" min="0" step="0.001" aria-label={`Quantity of ${line.product_name}`} value={line.quantity} onChange={(event) => setCompletionLines((current) => current.map((entry, entryIndex) => entryIndex === index ? { ...entry, quantity: event.target.value } : entry))} />{line.unit && <small className="cell-note">{labelFor("unit", line.unit)}</small>}</td>
                         <td>{line.expected_rate > 0 ? currency.format(line.expected_rate) : MISSING_VALUE}</td>
-                        <td><input autoFocus={index === 0 && !removed} disabled={removed} type="number" min="0" step="0.01" aria-label={`${purchaseCompleting ? "Final purchase rate" : "Purchase rate"} of ${line.product_name}`} value={line.purchase_rate} onChange={(event) => setCompletionLines((current) => current.map((entry, entryIndex) => entryIndex === index ? { ...entry, purchase_rate: event.target.value } : entry))} /></td>
+                        <td><input autoFocus={index === 0 && !leaving} disabled={leaving} type="number" min="0" step="0.01" aria-label={`${purchaseCompleting ? "Final purchase rate" : "Purchase rate"} of ${line.product_name}`} value={line.purchase_rate} onChange={(event) => setCompletionLines((current) => current.map((entry, entryIndex) => entryIndex === index ? { ...entry, purchase_rate: event.target.value } : entry))} /></td>
                         <td>
-                          {removed
-                            ? <button className="table-action" onClick={() => setCompletionLines((current) => toggleLineRemoved(current, line.purchase_item_id, false))} type="button">Keep</button>
-                            : <button aria-label={`Take ${line.product_name} off this bill`} className="danger-text-button" onClick={() => setCompletionLines((current) => toggleLineRemoved(current, line.purchase_item_id, true))} type="button">Take off</button>}
+                          {/*
+                            * Three states, one cell. A fruit that is staying offers both ways off
+                            * the bill; a fruit already marked offers only the way back. The picker
+                            * replaces the buttons while it is open, so the cell never holds a
+                            * supplier box and two buttons at once.
+                            */}
+                          {leaving ? (
+                            <button
+                              className="table-action"
+                              onClick={() => {
+                                setMovingLineItemId(null);
+                                setCompletionLines((current) => toggleLineMoved(toggleLineRemoved(current, line.purchase_item_id, false), line.purchase_item_id, ""));
+                              }}
+                              type="button"
+                            >
+                              Keep
+                            </button>
+                          ) : picking ? (
+                            <div className="line-move-picker">
+                              <select
+                                aria-label={`Supplier ${line.product_name} really came from`}
+                                autoFocus
+                                onChange={(event) => {
+                                  const chosen = event.target.value;
+                                  if (!chosen) return;
+                                  setCompletionLines((current) => toggleLineMoved(current, line.purchase_item_id, chosen));
+                                  setMovingLineItemId(null);
+                                }}
+                                value=""
+                              >
+                                <option value="">Which supplier?</option>
+                                {activeSuppliers
+                                  .filter((supplier) => canonicalInventoryId(supplier.id) !== canonicalInventoryId(purchaseSupplierId))
+                                  .map((supplier) => (
+                                    <option key={supplier.id} value={supplier.id}>{supplier.supplier_name}</option>
+                                  ))}
+                              </select>
+                              <button className="table-action" onClick={() => setMovingLineItemId(null)} type="button">Cancel</button>
+                            </div>
+                          ) : (
+                            <div className="line-actions">
+                              <button
+                                aria-label={`Move ${line.product_name} to another supplier`}
+                                className="table-action"
+                                onClick={() => setMovingLineItemId(line.purchase_item_id)}
+                                type="button"
+                              >
+                                Move to…
+                              </button>
+                              <button aria-label={`Take ${line.product_name} off this bill`} className="danger-text-button" onClick={() => setCompletionLines((current) => toggleLineRemoved(current, line.purchase_item_id, true))} type="button">Take off</button>
+                            </div>
+                          )}
                         </td>
                       </tr>
                       );

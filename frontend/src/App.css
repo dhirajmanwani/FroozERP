@@ -9691,6 +9691,70 @@ tr.line-removed input:disabled {
   opacity: 0.55;
 }
 
+/* The two ways a fruit leaves a bill, side by side in the last cell: moved to the supplier it
+   really came from, or taken off. Wraps rather than widening the table on a narrow window. */
+.line-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+  justify-content: flex-end;
+}
+
+/* The supplier picker takes the cell while it is open, so the row never shows a select and two
+   buttons at once. */
+.line-move-picker {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+  justify-content: flex-end;
+}
+
+.line-move-picker select {
+  flex: 1 1 150px;
+  min-width: 150px;
+  max-width: 220px;
+}
+
+/* A fruit marked to move: its figures fade, because they belong to the bill it is leaving, but its
+   name is not struck through and its note is not a warning -- nothing is being cancelled here, the
+   fruit simply lands on the right supplier's bill with its stock untouched. */
+tr.line-moved > td {
+  color: var(--ink-faint);
+}
+
+tr.line-moved > td.primary-cell {
+  color: var(--ink);
+}
+
+tr.line-moved > td.primary-cell .cell-note {
+  display: inline-block;
+  width: 100%;
+  color: var(--ink-muted);
+}
+
+tr.line-moved input:disabled {
+  opacity: 0.55;
+}
+
+/* On a narrow or zoomed window the two buttons would widen the last column and push the table into
+   a sideways scroll, so they stack instead. */
+@media (max-width: 900px) {
+  .line-actions,
+  .line-move-picker {
+    flex-direction: column;
+    align-items: stretch;
+  }
+
+  /* `flex: 1 1 150px` is a width in a row and a height in a column, so the basis is dropped here
+     or the select grows into a tall box. */
+  .line-move-picker select {
+    flex: 0 0 auto;
+    max-width: none;
+  }
+}
+
 .pm-summary {
   max-width: 520px;
   margin: 0 0 16px;
