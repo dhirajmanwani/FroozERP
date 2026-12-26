@@ -21,8 +21,11 @@ const payload = slice("const buildLocalSalePayload = ", "const openDiscountAppro
 const saleEdit = slice("function SaleEditModal(", "\nfunction ");
 
 test("POS-1: a desktop credit bill carries its due date and remarks", () => {
-  assert.match(payload, /credit_due_date: paymentMode === "CREDIT" \? creditInfo\.due_date \|\| null : null,/);
-  assert.match(payload, /credit_remarks: paymentMode === "CREDIT" \? creditInfo\.remarks \|\| customer\.notes \|\| "" : "",/);
+  // `billCreditPart` since 25 Dec 2026: a plain Credit bill, and the credit part of a Mixed one.
+  // Both leave money on the customer's account, so both carry the due date and the note.
+  assert.match(payload, /credit_due_date: billCreditPart > 0 \? creditInfo\.due_date \|\| null : null,/);
+  assert.match(payload, /credit_remarks: billCreditPart > 0 \? creditInfo\.remarks \|\| customer\.notes \|\| "" : "",/);
+  assert.match(pos, /const billCreditPart = paymentMode === "CREDIT"/);
 });
 
 test("POS-2: the bill is stamped with the time it is saved unless the Owner re-dated it", () => {

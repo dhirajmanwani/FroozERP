@@ -22,6 +22,8 @@
  * Parked bills live in the app's memory only: signing out or closing the app still clears them.
  */
 
+import { emptyMixedPayments } from "./posPaymentConfirmation.js";
+
 export const POS_TAB_LIMIT = 6;
 
 /** The parts of POS state that make one bill. Anything else (search, scale, dialogs) is the counter's. */
@@ -30,7 +32,8 @@ export const emptyPosBillDraft = () => ({
   customer: { account_id: "", name: "", mobile: "", notes: "", system_account: false },
   creditInfo: { due_date: "", remarks: "" },
   paymentMode: "CASH",
-  mixedPayments: { CASH: "", UPI: "", CARD: "", BANK_TRANSFER: "" },
+  // One blank box per split mode, the credit box included (posPaymentConfirmation.js).
+  mixedPayments: emptyMixedPayments(),
   chargeSelections: [],
   seedChargeNote: null,
   billDiscountInput: null,

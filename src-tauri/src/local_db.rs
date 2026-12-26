@@ -1806,6 +1806,54 @@ fn list_local_pos_sales_between_at(
         .collect()
 }
 
+/// The walk-in customers this computer has billed before: one row per name and number typed.
+///
+/// Owner, 25 Dec 2026: "jo b naam aur number walk in customer ka pos me bill banate wakt daalu -
+/// vo save hojaye. Taaki poora number baar baar nhi daalna pdhe." A counter is offline for whole
+/// days at a time, so the numbers typed on its own bills are the only ones it can offer; the saved
+/// customer accounts come down with the reference snapshot and are added to these by the screen
+/// (`frontend/src/local/posCustomerContacts.js`).
+///
+/// Read straight out of the bills rather than kept in a table of its own: the bills already hold
+/// every name and number that was typed, and a second copy is one more thing to fall out of step.
+/// Cancelled bills are left out -- a bill that was rung up by mistake is not a customer.
+pub fn list_local_customer_contacts(app: &AppHandle) -> Result<Vec<serde_json::Value>, String> {
+    let path = database_path(app)?;
+    list_local_customer_contacts_at(&path)
+}
+
+fn list_local_customer_contacts_at(path: &Path) -> Result<Vec<serde_json::Value>, String> {
+    initialize_at(path)?;
+    let conn = Connection::open(path).map_err(to_error)?;
+    let mut stmt = conn
+        .prepare(
+            "SELECT TRIM(COALESCE(customer_name, '')) AS customer_name,
+                    TRIM(COALESCE(customer_mobile, '')) AS customer_mobile,
+                    MAX(COALESCE(NULLIF(bill_datetime, ''), bill_date)) AS bill_datetime,
+                    COUNT(*) AS bill_count
+             FROM local_pos_invoices
+             WHERE TRIM(COALESCE(customer_mobile, '')) <> ''
+               AND COALESCE(status, '') <> 'CANCELLED'
+             GROUP BY TRIM(COALESCE(customer_mobile, '')), TRIM(COALESCE(customer_name, ''))
+             ORDER BY bill_datetime DESC
+             LIMIT 500",
+        )
+        .map_err(to_error)?;
+    let rows = stmt
+        .query_map([], |row| {
+            Ok(serde_json::json!({
+                "customer_name": row.get::<_, String>(0)?,
+                "customer_mobile": row.get::<_, String>(1)?,
+                "bill_datetime": row.get::<_, Option<String>>(2)?,
+                "bill_count": row.get::<_, i64>(3)?,
+            }))
+        })
+        .map_err(to_error)?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(to_error)?;
+    Ok(rows)
+}
+
 /// The `supplier_id` an offline purchase holds when the supplier did not exist on this device
 /// (migration 034).
 ///
