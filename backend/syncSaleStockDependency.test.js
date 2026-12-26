@@ -213,6 +213,42 @@ test("the whole 8 Dec sequence: held while the purchase is queued, accepted once
 });
 
 // ---------------------------------------------------------------------------------------------
+// 3. Every line shape the counter can actually send
+// ---------------------------------------------------------------------------------------------
+
+/*
+ * The 26 Dec 2026 lesson, written as a gate rather than a promise.
+ *
+ * A POS line's shape is decided on the device and judged in the cloud, and the two are edited in
+ * different files. On 25 Dec the device stopped naming a lot for the mixed pile; the cloud's gate
+ * still demanded one; the suite stayed green because a test here asserted the old answer. Three
+ * real bills were refused for good.
+ *
+ * So every shape the counter can send gets a case here, and a new shape means a new case in the
+ * same change. If a device change is ever made without the cloud half, this fails instead of the
+ * shop finding out at the till. The shapes come from `frontend/src/App.jsx` (the cart line) and
+ * `src-tauri/src/local_db.rs` (`sale_snapshot_for_cloud`, which strips the lot off a line that
+ * allocated itself).
+ */
+const COUNTER_LINE_SHAPES = [
+  ["a lot the cashier picked", { product_id: `product-${PRODUCT_ID}`, inventory_batch_id: OFFLINE_LOT_REF, quantity: 2, selling_rate: 100 }],
+  ["the mixed pile, no lot named", { product_id: `product-${PRODUCT_ID}`, quantity: 2, selling_rate: 100 }],
+  ["a pile line that allocated itself, lot stripped by the device", {
+    product_id: `product-${PRODUCT_ID}`, quantity: 2, selling_rate: 100,
+    lot_allocations: [{ inventory_batch_id: LOT_ID, quantity: 2 }],
+  }],
+];
+
+for (const [shape, item] of COUNTER_LINE_SHAPES) {
+  test(`the cloud takes a bill whose line is ${shape}`, async () => {
+    await withSyncRig({ lotOnCloud: true }, async ({ client }) => {
+      const ack = await push(client, offlineBill({ operationId: `op-shape-${shape.replace(/\W+/g, "-")}`, items: [item] }));
+      assert.equal(ack.status, "accepted", `${shape}: ${JSON.stringify(ack)}`);
+    });
+  });
+}
+
+// ---------------------------------------------------------------------------------------------
 // 2. A malformed line is still final
 // ---------------------------------------------------------------------------------------------
 
@@ -229,10 +265,40 @@ test("a line whose quantity is not a number is still a stored VALIDATION_ERROR",
   });
 });
 
-test("a line that names no lot at all is still a stored VALIDATION_ERROR", async () => {
+/*
+ * 26 Dec 2026. Since the mixed pile (25 Dec, `local/loosePileSale.js`) a POS line names no lot on
+ * purpose: old and new crates are one pile, so the till cannot say which crate the kilos came
+ * from, and the stock comes off the oldest lot first. This gate predated the pile and refused such
+ * a bill outright -- three of the shop's real bills sat on the counter that evening, refused for
+ * good, with no retry that could mend them.
+ */
+test("a line that names no lot at all is billed from the pile, not refused", async () => {
   await withSyncRig({ lotOnCloud: true }, async ({ client, stored }) => {
     const ack = await push(client, offlineBill({
       items: [{ product_id: `product-${PRODUCT_ID}`, quantity: 2, selling_rate: 100 }],
+    }));
+    assert.equal(ack.status, "accepted", JSON.stringify(ack));
+    assert.equal(ack.result_payload.sale_id, 900);
+    assert.equal((await stored())[0].result_status, "accepted");
+  });
+});
+
+test("a pile line still cannot take more than the shop has", async () => {
+  await withSyncRig({ lotOnCloud: true }, async ({ client }) => {
+    // 40 on the shelf across the pile's lots; the bill asks for 50. Letting a lotless line through
+    // the gate must not let it through the stock check that follows it.
+    const ack = await push(client, offlineBill({
+      items: [{ product_id: `product-${PRODUCT_ID}`, quantity: 50, selling_rate: 100 }],
+    }));
+    assert.notEqual(ack.status, "accepted", JSON.stringify(ack));
+    assert.match(String(ack.message || ""), /stock/i);
+  });
+});
+
+test("a line with no product and no reference is still a stored VALIDATION_ERROR", async () => {
+  await withSyncRig({ lotOnCloud: true }, async ({ client, stored }) => {
+    const ack = await push(client, offlineBill({
+      items: [{ quantity: 2, selling_rate: 100 }],
     }));
     assert.equal(ack.error_code, "VALIDATION_ERROR", ack.message);
     assert.equal(ack.message, "POS sale items require product, lot and quantity");

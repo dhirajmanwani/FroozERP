@@ -82,6 +82,18 @@ explicitly, in the current conversation, by the maintainer:
 
 ## Pitfalls that have already bitten
 
+- **A POS line's shape is two edits, not one.** What the device puts on a sale line is decided
+  in `frontend/src/App.jsx` and `src-tauri/src/local_db.rs`, and judged again by the cloud's
+  sync gate in `backend/server.js` (`processSyncOperation`, the "POS sale items require product,
+  lot and quantity" check). Change one without the other and the counter bills happily while
+  every such bill is refused by the cloud **for good** — the refusal is stored, so no retry
+  mends it. That is what the mixed pile did on 26 Dec 2026: the device stopped naming a lot
+  (25 Dec, `local/loosePileSale.js`), the gate still demanded one, three real bills were stuck,
+  and the suite stayed green because a test asserted the old answer. Every shape the counter can
+  send now has a case in `COUNTER_LINE_SHAPES` (`backend/syncSaleStockDependency.test.js`);
+  a new shape means a new case **in the same change**, and never edit an existing case to match
+  a gate you just changed.
+
 - **Canonical IDs.** Entity IDs are opaque strings. Always compare and group with
   `canonicalInventoryId` / `inventoryIdsEqual` from `local/stockInventory.js`. Never
   `String(id)` on one side of a join and `canonicalInventoryId(id)` on the other, and

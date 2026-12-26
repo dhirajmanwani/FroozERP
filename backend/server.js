@@ -14292,6 +14292,26 @@ const processPosSaleFoundationOperation = async (client, operation, context) => 
      */
     if (!lotId && item.requested_lot_ref) return rejectOperation(operation, "DEPENDENCY_MISSING", SYNC_SALE_AWAITING_STOCK);
     if (!productId && item.requested_product_ref) return rejectOperation(operation, "DEPENDENCY_MISSING", SYNC_SALE_AWAITING_STOCK);
+    /*
+     * A line billed from the mixed pile names no lot at all, on purpose (25 Dec 2026,
+     * `local/loosePileSale.js`): old and new crates go into one pile, so nobody at the till can say
+     * which crate the kilos came from, and the stock comes off the oldest lot first, spilling into
+     * the next. `buildSalePayload` has always allocated a lotless line that way -- this gate was
+     * written before the pile existed and refused the bill before the allocation was ever reached,
+     * so on 26 Dec 2026 three real POS bills sat on the counter marked "POS sale items require
+     * product, lot and quantity" and no retry could ever mend them.
+     *
+     * It is not the same as a lot the cloud cannot resolve: that line arrives with
+     * `requested_lot_ref` set and is answered DEPENDENCY_MISSING just above, so a dropped lot is
+     * still never allocated away silently. Here the device named nothing, which is the pile.
+     *
+     * Nothing is held for it here -- there is no lot to hold -- and nothing is waved through
+     * either: `buildSalePayload` refuses the line if the pile cannot cover it.
+     */
+    if (!lotId && !item.requested_lot_ref) {
+      if (!productId) return malformed();
+      continue;
+    }
     // The device named no lot or no product at all: malformed, and waiting cannot mend it.
     if (!lotId || !productId) return malformed();
     const key = String(lotId);
