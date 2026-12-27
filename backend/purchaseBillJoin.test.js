@@ -504,7 +504,7 @@ test("a day's bill that cannot be priced again is left as it is, and the entry i
     const second = await save(credit({ items: [{ product_id: 11, quantity: 1, purchase_rate: 250 }] }));
     assert.equal(second.status, 201, JSON.stringify(second.body));
     assert.equal(second.body.joined_existing_bill, false);
-    assert.equal(second.body.separate_bill_reason, `Bill #${before.id} from this supplier could not be added to (Product not found), so this is a new bill.`);
+    assert.equal(second.body.separate_bill_reason, `Bill #${before.id} from this supplier could not be added to (This fruit is not in the product list any more, so this purchase cannot be saved. Put it back in Products, or take its line off.), so this is a new bill.`);
     const after = await one(db, "SELECT * FROM purchases WHERE id = $1", [before.id]);
     assert.deepEqual(headerOf(after), headerOf(before), "the day's bill is untouched");
     assert.equal(Number((await one(db, "SELECT COUNT(*) AS n FROM purchase_items WHERE purchase_id = $1", [before.id])).n), 1);

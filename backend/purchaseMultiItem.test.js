@@ -82,7 +82,10 @@ test("completing several fruits names every fruit once, prices each, and keeps e
   assert.match(helper, /if \(priced\.error\) return refuse\(/);
   const pricing = between("const priceCompletedPurchaseBill = async", "\n};\n");
   assert.match(pricing, /const isLast = index === lines\.length - 1/);
-  assert.match(pricing, /Paid amount cannot exceed net payable amount/);
+  // Paying more than the bill is still refused here, now with the figures, the box and a code the
+  // app can match on, and with the half-paisa tolerance the rebate maths uses (27 Dec 2026).
+  assert.match(pricing, /paidAmount > netTotal \+ purchaseRebate\.MONEY_TOLERANCE/);
+  assert.match(pricing, /paidMoreThanBillRefusal\(paidAmount, netTotal\)/);
   assert.doesNotMatch(pricing, /client\.query\(/, "pricing writes nothing");
   assert.ok(
     helper.indexOf("splitOutCancelledPurchaseItem(client") > helper.indexOf("await priceCompletedPurchaseBill(client"),

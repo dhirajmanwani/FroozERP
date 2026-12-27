@@ -2415,6 +2415,14 @@ const initializeDatabase = async () => {
     -- evening rate entry that reprices the bill, keep the choice instead of silently adding the
     -- tax back. A deliberate zero, told apart from a zero the rules happened to produce.
     ALTER TABLE purchases ADD COLUMN IF NOT EXISTS mandi_tax_exempt BOOLEAN DEFAULT FALSE;
+    -- How the maal was bought (the owner, 27 Dec 2026): CREDIT, the mandi's own bill, which may
+    -- carry mandi tax or not; or CASH, bought and paid on the spot, which carries none and so earns
+    -- no rebate either. A different question from purchase_type beside it, which is about the
+    -- money (has the supplier been paid yet). NOT NULL DEFAULT 'CREDIT' because that is what every
+    -- bill already saved is: a mandi purchase. No CHECK, as with purchase_type and quality_grade:
+    -- the server reads anything it does not recognise as CREDIT rather than storing a word nobody
+    -- can act on. migrations/cloud/053_purchase_mode.sql carries it to the hosted database.
+    ALTER TABLE purchases ADD COLUMN IF NOT EXISTS purchase_mode VARCHAR(20) NOT NULL DEFAULT 'CREDIT';
     ALTER TABLE purchases ADD COLUMN IF NOT EXISTS other_charges NUMERIC(14, 2) DEFAULT 0;
     ALTER TABLE purchases ADD COLUMN IF NOT EXISTS gross_amount NUMERIC(14, 2) DEFAULT 0;
     ALTER TABLE purchases ADD COLUMN IF NOT EXISTS rebate_percent NUMERIC(6, 3) DEFAULT 0;
@@ -29653,6 +29661,65 @@ app.get("/supplier-ledger", async (req, res) => {
 });
 
 /**
+ * How the maal was bought (the owner, 27 Dec 2026): on the mandi's credit, or with cash on the spot.
+ *
+ * The same rule as `frontend/src/local/purchaseMode.js`, which is the contract both sides agree to;
+ * read its header for the reasoning. Restated here rather than imported because the backend is
+ * CommonJS and the local layer is ESM, and because the server is the authority: it applies these
+ * rules again on every path that prices a bill, so a cash purchase cannot be made to carry mandi tax
+ * by any route -- an older app, a replayed offline queue, or a request built by hand.
+ *
+ * **Not the same question as `purchases.purchase_type`**, which is CASH or CREDIT about the *money*:
+ * has the supplier been paid yet. This is about the *purchase*. A mandi credit bill paid the moment
+ * it arrives is still a credit purchase and still carries its mandi tax.
+ */
+const DEFAULT_PURCHASE_MODE = "CREDIT";
+const PURCHASE_MODE_VALUES = new Set(["CREDIT", "CASH"]);
+
+/**
+ * The mode as a value this server knows, or CREDIT.
+ *
+ * A stored NULL, an old row from before the column existed, or anything unrecognised reads as
+ * CREDIT: every bill saved before 27 Dec 2026 was a mandi purchase, and CREDIT is the mode that
+ * changes nothing -- it leaves the bill's mandi tax tick exactly where the bill already had it.
+ */
+const readPurchaseMode = (value) => {
+  const text = String(value ?? "").trim().toUpperCase();
+  return PURCHASE_MODE_VALUES.has(text) ? text : DEFAULT_PURCHASE_MODE;
+};
+
+/** Bought with cash on the spot. */
+const isCashPurchaseMode = (mode) => readPurchaseMode(mode) === "CASH";
+
+/**
+ * The tick a bill must be priced and saved with, whatever the app sent.
+ *
+ * A cash purchase is always exempt: there is no mandi bill, so there is nothing for the shop's rules
+ * to charge on. A credit purchase keeps the person's own answer. With the tax gone, rule 6 of
+ * `purchaseRebate.js` already takes the rebate with it, so nothing else has to be said about money.
+ */
+const mandiTaxExemptForMode = (mode, ticked = false) => (isCashPurchaseMode(mode) ? true : ticked === true);
+
+/** The tick an entry is actually priced with: its own, unless its mode settles the question. */
+const effectiveMandiTaxExempt = (entry) => mandiTaxExemptForMode(entry?.purchaseMode, entry?.mandiTaxExempt === true);
+
+/**
+ * Is what is being saved self-consistent? A cash purchase cannot be left to pay later.
+ *
+ * The screen never lets the pair happen, so this is the server's backstop, and a plain refusal
+ * rather than a silent correction: quietly rewriting either half would save a bill nobody entered.
+ * The message is the contract's, word for word.
+ */
+const purchaseModeRefusal = (entry) => {
+  if (!isCashPurchaseMode(entry?.purchaseMode)) return null;
+  if (String(entry?.purchaseType || "").trim().toUpperCase() !== "CREDIT") return null;
+  return {
+    code: "CASH_PURCHASE_CANNOT_BE_CREDIT",
+    message: "This is a cash purchase, bought and paid on the spot, so it cannot be left to pay later. Choose \"On credit (mandi)\" if the supplier is to be paid later.",
+  };
+};
+
+/**
  * `actorUserId` is a separate argument, and not read out of `body`, because `actorId` is used two
  * ways: as the actor for `requireRateManager` on the pending-bill paths, and as the `created_by`
  * written on the purchase, its stock movements and its audit trail. It was
@@ -29709,6 +29776,13 @@ const readPurchaseEntryPayload = (body, actorUserId) => {
     // stored tick rather than quietly re-charging the tax.
     mandiTaxExempt: body.mandi_tax_exempt === true || body.mandi_tax_exempt === "true",
     hasMandiTaxExempt: body.mandi_tax_exempt !== undefined && body.mandi_tax_exempt !== null,
+    // How the maal was bought (27 Dec 2026): CREDIT, the mandi's bill, or CASH, bought on the spot.
+    // Read exactly as the tick above, and for the same reason: `hasPurchaseMode` tells an app that
+    // sent no opinion -- an older build, or an edit that only touched the rate -- from one that
+    // chose CREDIT, so a repricing keeps a bill's stored mode instead of guessing at it.
+    purchaseMode: readPurchaseMode(body.purchase_mode),
+    hasPurchaseMode: body.purchase_mode !== undefined && body.purchase_mode !== null
+      && String(body.purchase_mode).trim() !== "",
     purchaseType,
     purchaseBillStatus,
     paymentMode: normalizePaymentMode(body.payment_mode),
@@ -29882,7 +29956,193 @@ const resolveSupplierForPurchase = async (client, { companyId, name }) => {
   return { id: created.rows[0].id, supplier_name: created.rows[0].supplier_name, created: true };
 };
 
-const validatePurchaseEntry = (entry) => {
+/**
+ * Every refusal a purchase save can give, worded for the person typing the bill (27 Dec 2026).
+ *
+ * The owner is a fruit shop owner, not a programmer, and a refusal he cannot act on costs him the
+ * ten minutes he spent typing. So each sentence here says three things and no more: what is wrong,
+ * which control on *his* screen it is about -- named exactly as the screen labels it -- and what to
+ * do next. The screen's own words are `frontend/src/local/purchaseEntryChoices.js`
+ * (`PURCHASE_ENTRY_KINDS`, `PURCHASE_PAYMENT_CHOICES`) and `frontend/src/local/purchaseMode.js`
+ * (`PURCHASE_MODES`); if a label changes there, these change with it.
+ *
+ * Rules, so a new refusal does not drift back into code words:
+ *   - no internal name ever reaches him: not `BILL_COMPLETED`, not `LOCAL`, not a table or a column;
+ *   - where money is refused, both figures are in the sentence (`purchaseRebate.formatRupees`),
+ *     because "too much" without the two numbers is not something he can correct;
+ *   - where one fruit is at fault, the fruit is named;
+ *   - a refusal about something that is not on his screen says so, and says who can fix it --
+ *     telling him to "select branch" when there is no branch box is worse than saying nothing.
+ */
+
+/** ₹1,234.50, the way every purchase refusal says money. One formatter for the whole module. */
+const purchaseRupees = (value) => purchaseRebate.formatRupees(value);
+
+/** The cards labelled "What are you entering?", said in their own words. */
+const PURCHASE_ENTRY_KIND_REFUSAL =
+  "Choose what you are entering: \"Bill received\" or \"Goods arrived, bill later\".";
+
+/** The pills labelled "Pay later" / "Paid now". Never "Cash or Credit", which is the code's word. */
+const PURCHASE_PAYMENT_CHOICE_REFUSAL =
+  "Choose how this bill is paid: \"Pay later\" if the supplier is paid afterwards, or \"Paid now\".";
+
+/**
+ * There is no branch box on Purchase Entry: the shop comes from the sign-in. So this refusal is one
+ * the person at the counter cannot act on at all, and saying "select branch" sends him looking for a
+ * box that does not exist. It says what is actually wrong and who can put it right.
+ */
+const PURCHASE_NO_SHOP_REFUSAL =
+  "This sign-in is not attached to a shop, so a purchase cannot be saved under it. "
+  + "Ask the Owner to set your shop for this user in Settings, and then sign in again.";
+
+/**
+ * No supplier chosen at all. "Add New Supplier" was the answer here too -- the name of a button,
+ * read by the app as the whole explanation -- so it never said that the Supplier box at the top of
+ * the screen is empty.
+ */
+const PURCHASE_NO_SUPPLIER_CHOSEN_REFUSAL =
+  "Choose the supplier this maal came from in \"Supplier\" at the top, before saving.";
+
+/**
+ * The supplier chosen on this bill is not in the supplier list any more (removed, or belonging to
+ * another shop). "Add New Supplier" was the old answer, which named a button and not the problem.
+ */
+const PURCHASE_SUPPLIER_GONE_REFUSAL =
+  "This supplier is not in the supplier list any more, so this purchase cannot be saved. "
+  + "Choose another supplier, or ask the Owner to put the supplier's account back.";
+
+/** The fruit on this line is not in the product list any more. Was "Product not found". */
+const PURCHASE_PRODUCT_GONE_REFUSAL =
+  "This fruit is not in the product list any more, so this purchase cannot be saved. "
+  + "Put it back in Products, or take its line off.";
+
+/**
+ * The shop has no mandi tax rule for where this fruit comes from, so the bill cannot be priced.
+ * Said in the words the screens use -- "local" / "imported" fruit, and the Settings screen called
+ * Mandi Tax -- instead of printing the stored `LOCAL`.
+ */
+const missingMandiTaxRuleRefusal = (originType) => {
+  const origin = String(originType || "").trim().toUpperCase();
+  const words = { LOCAL: "local fruit", IMPORTED: "imported fruit" };
+  const named = words[origin] || `${String(originType || "").trim().toLowerCase() || "this"} fruit`;
+  return `This shop has no mandi tax rate set for ${named}, so the bill cannot be priced. `
+    + "Add it in Settings, Mandi Tax.";
+};
+
+/**
+ * A purchase whose stock lot has gone missing. "Linked pending inventory batch not found" is table
+ * talk, and worse, it reads like something he did wrong. It is not: the bill and its lot have come
+ * apart inside the data, there is nothing on his screen that mends it, and entering the bill again
+ * would only add a second one. So it says what is true (nothing changed) and what to do (tell the
+ * Owner, do not re-enter).
+ */
+const PURCHASE_LOT_MISSING_REFUSAL =
+  "The stock this purchase put on the shelf cannot be found, so nothing has been changed. "
+  + "Do not enter it again -- tell the Owner, so this purchase can be checked first.";
+
+/** The same, on the cancel path, where the thing not being done is the cancellation. */
+const PURCHASE_CANCEL_LOT_MISSING_REFUSAL =
+  "The stock this bill put on the shelf cannot be found, so the bill has not been cancelled and "
+  + "nothing has been changed. Tell the Owner, so this bill can be checked.";
+
+/**
+ * What a purchase write says when it fails for a reason nobody foresaw (the `catch` at the bottom of
+ * each handler).
+ *
+ * After ten minutes of typing there is exactly one question -- did it save or not? -- and
+ * "Purchase Bill Error" answered neither half of it. Every handler here opens a transaction before
+ * its first write and rolls it back in that `catch`, and every write it makes goes through that one
+ * transaction (the v3 operation row included), so "nothing has changed" is the truth and can be
+ * said plainly.
+ *
+ * The one case where it would not be true is a failure *after* `COMMIT` -- only the sending of the
+ * reply can fail there, but then the work is saved and telling him it was not would have him enter
+ * the bill twice. So each handler carries a `committed` flag and that case gets its own sentence.
+ *
+ * @param {"save"|"complete"|"update"|"cancel"|"cancel-item"} action
+ * @param {boolean} committed  true only when the transaction committed before the failure
+ */
+const purchaseWriteFailureMessage = (action, committed = false) => {
+  const check = "Open All purchases and check";
+  const sentences = {
+    save: [
+      "The bill was not saved. Nothing in the shop has changed -- no bill, no stock and no payment. Press Save again.",
+      `The bill was saved, but this computer could not be told. ${check} for it before saving it again.`,
+    ],
+    complete: [
+      "The bill was not completed. Nothing has changed: the goods are still entered as an arrival waiting for its bill, and no rate has been saved. Press Save again.",
+      `The bill was completed, but this computer could not be told. ${check} it before completing it again.`,
+    ],
+    update: [
+      "The change was not saved. Nothing has changed: the bill, its stock and its payment are exactly as they were before this edit. Try again.",
+      `The change was saved, but this computer could not be told. ${check} the bill before changing it again.`,
+    ],
+    cancel: [
+      "The bill was not cancelled. Nothing has changed: the bill, its stock and its payment are all still as they were. Try again.",
+      `The bill was cancelled, but this computer could not be told. ${check} it before cancelling it again.`,
+    ],
+    "cancel-item": [
+      "The fruit was not taken off this arrival. Nothing has changed -- every fruit is still on it. Try again.",
+      `The fruit was taken off, but this computer could not be told. ${check} the arrival before trying again.`,
+    ],
+  };
+  const pair = sentences[action] || sentences.save;
+  return committed === true ? pair[1] : pair[0];
+};
+
+/** Paid more than the bill comes to: both figures, and the box to change. */
+const paidMoreThanBillRefusal = (paidAmount, netPayable) => ({
+  code: "PAID_MORE_THAN_BILL",
+  message: `Amount paid is ${purchaseRupees(paidAmount)} but this bill comes to ${purchaseRupees(netPayable)}. `
+    + `Change "Amount paid" to ${purchaseRupees(netPayable)} or less.`,
+});
+
+/**
+ * No rate on the bill yet, naming the fruits when the caller could name them.
+ *
+ * `names` empty is not a failure to be hidden: the sentence then says what to do without naming a
+ * fruit, which is still something he can act on, rather than "require valid purchase rates".
+ */
+const missingPurchaseRateRefusal = (names = []) => {
+  const list = (Array.isArray(names) ? names : []).map((name) => String(name || "").trim()).filter(Boolean);
+  if (list.length === 0) {
+    return "No purchase rate has been entered on this bill. Open each fruit's line and type the rate from the supplier's bill.";
+  }
+  if (list.length === 1) {
+    return `${list[0]} has no purchase rate on this bill. Open its line and type the rate from the supplier's bill.`;
+  }
+  return `${list.slice(0, -1).join(", ")} and ${list[list.length - 1]} have no purchase rate on this bill. `
+    + "Open each of those lines and type the rate from the supplier's bill.";
+};
+
+/**
+ * The fruits' names for a refusal that must name them. Reads only, and only on the refusal path, so
+ * a bill that saves cleanly costs no extra query. A name it cannot find is left out rather than
+ * guessed at, and a failed lookup gives no names at all -- `missingPurchaseRateRefusal` still has a
+ * sentence he can act on.
+ */
+const namePurchaseFruits = async (client, productIds) => {
+  const ids = [...new Set((Array.isArray(productIds) ? productIds : []).map((id) => parsePositiveInteger(id)).filter(Boolean))];
+  if (ids.length === 0) return [];
+  try {
+    const result = await client.query("SELECT id, product_name FROM products WHERE id = ANY($1::int[])", [ids]);
+    const byId = new Map(result.rows.map((row) => [Number(row.id), row.product_name]));
+    return ids.map((id) => byId.get(Number(id))).filter(Boolean);
+  } catch (error) {
+    return [];
+  }
+};
+
+/**
+ * What is missing or unreadable about one line, as one sentence for the person typing, or "" when
+ * nothing is.
+ *
+ * `productName` is the fruit on this line, when the caller knows it: a refusal about the rate names
+ * the fruit when it can ("Apple has no purchase rate..."), because a bill of six fruits with one
+ * rate missing is otherwise a hunt. Callers that do not know the name pass nothing and the sentence
+ * says what to do without it. The name never changes *which* lines are refused.
+ */
+const validatePurchaseEntry = (entry, productName = "") => {
   if (!entry.supplierId) return "Please select supplier";
   // Before anything else about the goods: a quality grade this server does not recognise is
   // refused outright, never stored as blank and never nudged to the nearest of the three. An
@@ -29893,26 +30153,31 @@ const validatePurchaseEntry = (entry) => {
   // refused by name rather than stored as "in the pile", because that is the reading that loses a
   // crate the owner had set aside.
   if (entry.sellSeparatelyError) return entry.sellSeparatelyError.message;
-  if (!PURCHASE_BILL_STATUSES.has(entry.purchaseBillStatus)) return "Select a valid purchase bill status";
+  if (!PURCHASE_BILL_STATUSES.has(entry.purchaseBillStatus)) return PURCHASE_ENTRY_KIND_REFUSAL;
   if (entry.purchaseBillStatus === "BILL_PENDING") {
     if (!entry.productId) return "Please select product";
     if (!entry.quantity) return "Please enter quantity";
-    if (!entry.branchId) return "Please select branch";
+    if (!entry.branchId) return PURCHASE_NO_SHOP_REFUSAL;
     if (!entry.temporarySaleRate) return "Please enter temporary sale rate";
     if (entry.expectedPurchaseRate === null) return "Please enter expected purchase rate";
     return "";
   }
   if (!entry.productId) return "Please select product";
   if (!entry.quantity) return "Please enter quantity";
-  if (!entry.purchaseRate) return "Please enter purchase rate";
-  if (entry.freightCharges === null) return "Please enter freight charges";
-  if (entry.labourCharges === null) return "Please enter labour charges";
-  if (entry.otherCharges === null) return "Please enter other charges";
-  if (entry.paidAmountInput === null) return "Please enter paid amount";
-  if (!entry.branchId) return "Please select branch";
-  if (!["CASH", "CREDIT"].includes(entry.purchaseType)) return "Please select Cash or Credit purchase";
-  if (entry.purchaseType === "CASH" && (!SUPPLIER_PAYMENT_MODES.has(entry.paymentMode) || entry.paidAmountInput <= 0)) {
-    return "Cash purchase requires payment mode and paid amount";
+  if (!entry.purchaseRate) return missingPurchaseRateRefusal(productName ? [productName] : []);
+  if (entry.freightCharges === null) return "Enter the freight charges, or 0 if there were none.";
+  if (entry.labourCharges === null) return "Enter the labour charges, or 0 if there were none.";
+  if (entry.otherCharges === null) return "Enter the other charges, or 0 if there were none.";
+  if (entry.paidAmountInput === null) return "Enter \"Amount paid\", or 0 if nothing has been paid yet.";
+  if (!entry.branchId) return PURCHASE_NO_SHOP_REFUSAL;
+  if (!["CASH", "CREDIT"].includes(entry.purchaseType)) return PURCHASE_PAYMENT_CHOICE_REFUSAL;
+  // One box per refusal: "payment mode and paid amount" named two at once and left him guessing
+  // which of the two was empty.
+  if (entry.purchaseType === "CASH" && !SUPPLIER_PAYMENT_MODES.has(entry.paymentMode)) {
+    return "Choose how the supplier was paid in \"Mode\": cash, UPI, bank transfer or cheque.";
+  }
+  if (entry.purchaseType === "CASH" && !(entry.paidAmountInput > 0)) {
+    return "Enter what you paid in \"Amount paid\". If nothing has been paid yet, choose \"Pay later\" instead.";
   }
   // The payment date decides the rebate, so a date that cannot be read is refused rather than
   // quietly treated as the arrival day.
@@ -29939,7 +30204,9 @@ const decidePurchaseBillRebate = async (client, { entry, arrivalDate, grossAmoun
   // credit line first (`priceCompletedPurchaseBill` clears it there).
   // "No mandi tax no rebate" (the owner, 27 Dec 2026): the tick travels into both decisions, so a
   // bill billed without mandi tax earns nothing and a rebate typed on one is refused outright.
-  const mandiTaxExempt = entry.mandiTaxExempt === true;
+  // A cash purchase is exempt whatever the app sent, so it earns nothing here either -- "isme koi
+  // tax nhi", and with no tax there is no rebate (`effectiveMandiTaxExempt`, rule 6).
+  const mandiTaxExempt = effectiveMandiTaxExempt(entry);
   if (entry.manualRebateAmount !== null && entry.manualRebateAmount !== undefined) {
     return purchaseRebate.decideManualBillRebate({ grossAmount, manualAmount: entry.manualRebateAmount, mandiTaxExempt });
   }
@@ -30108,26 +30375,36 @@ const buildPurchaseFinancials = async (client, entry, { arrivalDate = null } = {
     "SELECT id, supplier_name FROM suppliers WHERE id = $1 AND active IS DISTINCT FROM FALSE FOR SHARE",
     [entry.supplierId]
   );
-  if (supplierResult.rows.length === 0) return { error: "Add New Supplier" };
+  if (supplierResult.rows.length === 0) return { error: PURCHASE_SUPPLIER_GONE_REFUSAL };
 
   const productResult = await client.query(
     "SELECT id, product_name, origin_type, unit FROM products WHERE id = $1 AND active = TRUE FOR SHARE",
     [entry.productId]
   );
-  if (productResult.rows.length === 0) return { error: "Product not found", status: 404 };
+  if (productResult.rows.length === 0) return { error: PURCHASE_PRODUCT_GONE_REFUSAL, status: 404 };
 
   const supplier = supplierResult.rows[0];
   const product = productResult.rows[0];
   const originType = entry.originType || product.origin_type || "LOCAL";
   const unit = entry.unit || product.unit || "";
-  const mandiResult = await client.query("SELECT * FROM mandi_tax_rules WHERE origin_type = $1 AND active = TRUE", [originType]);
-  if (mandiResult.rows.length === 0) {
-    return { error: `Set up an active mandi tax rule for ${originType} purchases` };
-  }
-
   // The tick wins over the rule, and only ever downwards: it can take the tax off a bill, never put
-  // tax on one the rules would not have charged.
-  const mandiTaxExempt = entry.mandiTaxExempt === true;
+  // tax on one the rules would not have charged. A cash purchase settles the question before the
+  // tick is even read: it has no mandi bill, so it is exempt whatever the app sent. The server
+  // decides that here, where the money is, and not on the screen that asked.
+  const purchaseMode = readPurchaseMode(entry.purchaseMode);
+  const mandiTaxExempt = effectiveMandiTaxExempt(entry);
+  // Asked only of a bill that could carry the tax. A shop with no rule for this origin used to be
+  // refused even on a bill charging no mandi tax at all -- a cash purchase, or one with the tick on
+  // -- which is a refusal with no money behind it: the rate would have been multiplied by nothing.
+  // 27 Dec 2026, part of making this module refuse only what it must.
+  const mandiResult = mandiTaxExempt
+    ? { rows: [{ tax_percent: 0 }] }
+    : await client.query("SELECT * FROM mandi_tax_rules WHERE origin_type = $1 AND active = TRUE", [originType]);
+  if (mandiResult.rows.length === 0) {
+    // `originType` is LOCAL or IMPORTED in the column and "Local" / "Imported" on the screen; the
+    // raw enum never reaches him, and the Settings screen that fixes it is named.
+    return { error: missingMandiTaxRuleRefusal(originType) };
+  }
   const mandiTaxPercent = mandiTaxExempt ? 0 : Number(mandiResult.rows[0].tax_percent);
   const basicAmount = roundCurrency(entry.quantity * entry.purchaseRate);
   const mandiTaxAmount = roundCurrency(basicAmount * mandiTaxPercent / 100);
@@ -30147,8 +30424,16 @@ const buildPurchaseFinancials = async (client, entry, { arrivalDate = null } = {
   );
   const rebateAmount = priced.rebateAmount;
   const netPayable = priced.netPayable;
-  if (paidAmount > netPayable) return { error: "Paid amount cannot exceed net payable amount" };
-  const balanceAmount = roundCurrency(netPayable - paidAmount);
+  // Half a paisa of tolerance, from the one constant the rebate maths already uses: this server adds
+  // up per-line rounded amounts while the screen totals unrounded ones, so a bill the screen shows
+  // as ₹400.06 can arrive as ₹400.055 and must not be refused over the drift.
+  if (paidAmount > netPayable + purchaseRebate.MONEY_TOLERANCE) {
+    const refusal = paidMoreThanBillRefusal(paidAmount, netPayable);
+    return { error: refusal.message, code: refusal.code };
+  }
+  // Never below zero: paying inside the tolerance above settles the bill, it does not make the
+  // supplier owe the shop half a paisa.
+  const balanceAmount = roundCurrency(Math.max(0, netPayable - paidAmount));
   const effectiveCostPerUnit = roundUnitCost(netPayable / entry.quantity);
   const paymentStatus = balanceAmount === 0 ? "PAID" : paidAmount > 0 ? "PARTIAL" : "PENDING";
 
@@ -30162,6 +30447,7 @@ const buildPurchaseFinancials = async (client, entry, { arrivalDate = null } = {
     financials: {
       mandiTaxPercent,
       mandiTaxExempt,
+      purchaseMode,
       rebatePercent,
       rebateFormula: rebateFormulaText,
       rebateManual: Boolean(rebateDecision.applies && rebateDecision.manual),
@@ -30203,9 +30489,43 @@ const buildPurchaseFinancials = async (client, entry, { arrivalDate = null } = {
 const inheritedMandiTaxExempt = (entry, storedRow) =>
   (entry && entry.hasMandiTaxExempt ? entry.mandiTaxExempt === true : storedRow?.mandi_tax_exempt === true);
 
+/**
+ * The purchase mode a repricing should work with: the app's, when it sent one, and otherwise the
+ * one the bill is already saved with.
+ *
+ * Exactly the reasoning of `inheritedMandiTaxExempt` above, for exactly the same reason. The money
+ * of a bill is worked out again every time anything about it is saved -- an edit, the evening rate
+ * entry on a credit purchase, joining it to the day's bill, completing it line by line -- and those
+ * screens do not all carry this question. Without this, a cash purchase would quietly become a
+ * credit one (and have mandi tax charged on it) the next time its rate was typed in. A stored NULL,
+ * or an old row from before the column existed, reads as CREDIT.
+ */
+const inheritedPurchaseMode = (entry, storedRow) =>
+  (entry && entry.hasPurchaseMode ? readPurchaseMode(entry.purchaseMode) : readPurchaseMode(storedRow?.purchase_mode));
+
+/**
+ * The "no mandi tax on this one" tick a repricing should work with, once the bill's mode is known.
+ *
+ * `inheritedMandiTaxExempt` on its own, except for one case it cannot see: a cash purchase is stored
+ * exempt because its *mode* says so, not because anybody ticked anything -- there is no tick on that
+ * screen to make. So when a bill entered as cash is corrected to the mandi's credit and the request
+ * sends no tick, inheriting that stored TRUE would leave a mandi bill with no mandi tax and no
+ * rebate, which is money off a supplier's account that nobody asked for. The derived TRUE is dropped
+ * with the mode that derived it; a tick the request does send still wins, as always.
+ */
+const inheritedMandiTaxExemptForMode = (entry, storedRow, nextMode) => {
+  if (entry && entry.hasMandiTaxExempt) return entry.mandiTaxExempt === true;
+  if (isCashPurchaseMode(storedRow?.purchase_mode) && !isCashPurchaseMode(nextMode)) return false;
+  return inheritedMandiTaxExempt(entry, storedRow);
+};
+
 const priceCompletedPurchaseBill = async (client, { billEntry, lines, arrivalDate }) => {
   const itemBasicTotal = lines.reduce((sum, { entry }) => sum + Number(entry.quantity || 0) * Number(entry.purchaseRate || 0), 0);
-  if (itemBasicTotal <= 0) return { error: { status: 400, message: "Completed purchase items require valid purchase rates" } };
+  // Pure on purpose (no query from here), so the fruits are named only where the caller already
+  // knows their names; the sentence without them still says what to do.
+  if (itemBasicTotal <= 0) {
+    return { error: { status: 400, message: missingPurchaseRateRefusal(lines.map(({ productName }) => productName)) } };
+  }
   const completed = [];
   let usedFreight = 0;
   let usedLabour = 0;
@@ -30225,11 +30545,17 @@ const priceCompletedPurchaseBill = async (client, { billEntry, lines, arrivalDat
       ...entry, freightCharges: freight, labourCharges: labour, otherCharges: other, purchaseType: "CREDIT", paidAmountInput: 0,
       manualRebateAmount: null,
       // One tick for the whole bill, so it is read from the bill and not from whatever the cart line
-      // happened to carry.
+      // happened to carry. The mode likewise: a bill is bought one way, not one way per fruit, and
+      // on a cash bill it is the mode that takes the tax off each line.
       mandiTaxExempt: billEntry.mandiTaxExempt === true,
+      purchaseMode: readPurchaseMode(billEntry.purchaseMode),
     };
     const calculation = await buildPurchaseFinancials(client, itemEntry);
-    if (calculation.error) return { error: { status: calculation.status || 400, message: calculation.error } };
+    // The code travels with the message: the app matches on it (a refusal with no code shows the
+    // sentence as it is, which is the whole point of the sentences).
+    if (calculation.error) {
+      return { error: { status: calculation.status || 400, message: calculation.error, code: calculation.code } };
+    }
     completed.push({ ...rest, ...calculation, entry: itemEntry });
   }
 
@@ -30246,8 +30572,14 @@ const priceCompletedPurchaseBill = async (client, { billEntry, lines, arrivalDat
   const rebateTotal = roundCurrency(completed.reduce((sum, line) => sum + Number(line.financials.rebateAmount || 0), 0));
   const netTotal = roundCurrency(completed.reduce((sum, line) => sum + Number(line.financials.netPayable || 0), 0));
   const totalQuantity = completed.reduce((sum, line) => sum + Number(line.entry.quantity || 0), 0);
-  if (paidAmount > netTotal) return { error: { status: 400, message: "Paid amount cannot exceed net payable amount" } };
-  const balanceAmount = roundCurrency(netTotal - paidAmount);
+  // The same half-paisa tolerance, from the same constant, as the one-line bill above: these totals
+  // are a sum of per-line rounded amounts, so they drift from the screen's unrounded total by a
+  // paisa at most, and that paisa must not refuse a bill.
+  if (paidAmount > netTotal + purchaseRebate.MONEY_TOLERANCE) {
+    const refusal = paidMoreThanBillRefusal(paidAmount, netTotal);
+    return { error: { status: 400, message: refusal.message, code: refusal.code } };
+  }
+  const balanceAmount = roundCurrency(Math.max(0, netTotal - paidAmount));
   return {
     completed,
     totals: {
@@ -30260,7 +30592,8 @@ const priceCompletedPurchaseBill = async (client, { billEntry, lines, arrivalDat
       balanceAmount,
       paymentStatus: balanceAmount === 0 ? "PAID" : paidAmount > 0 ? "PARTIAL" : "PENDING",
       mandiTaxPercent: basicTotal > 0 ? roundUnitCost(mandiTaxTotal * 100 / basicTotal) : 0,
-      mandiTaxExempt: billEntry.mandiTaxExempt === true,
+      mandiTaxExempt: effectiveMandiTaxExempt(billEntry),
+      purchaseMode: readPurchaseMode(billEntry.purchaseMode),
       rebatePercent: billRebate.percent,
       // The slab formula that decided the rebate (migration 029); null when a percent did.
       rebateFormula: billRebate.applies ? billRebate.formula || null : null,
@@ -30470,8 +30803,8 @@ const getPurchasePartiesForArrival = async (client, entry) => {
     client.query("SELECT id, supplier_name FROM suppliers WHERE id = $1 AND active IS DISTINCT FROM FALSE FOR SHARE", [entry.supplierId]),
     client.query("SELECT id, product_name, origin_type, unit, selling_rate FROM products WHERE id = $1 AND active = TRUE FOR SHARE", [entry.productId]),
   ]);
-  if (supplierResult.rows.length === 0) return { error: "Add New Supplier" };
-  if (productResult.rows.length === 0) return { error: "Product not found", status: 404 };
+  if (supplierResult.rows.length === 0) return { error: PURCHASE_SUPPLIER_GONE_REFUSAL };
+  if (productResult.rows.length === 0) return { error: PURCHASE_PRODUCT_GONE_REFUSAL, status: 404 };
   return { supplier: supplierResult.rows[0], product: productResult.rows[0] };
 };
 
@@ -30735,6 +31068,10 @@ app.post("/purchase", async (req, res) => {
     }
     const validationMessage = validatePurchaseEntry(entry);
     if (validationMessage) return res.status(400).json({ message: validationMessage });
+    // A cash purchase is bought and paid on the spot, so it cannot be left to pay later: the pair is
+    // refused by name rather than one half of it silently rewritten (27 Dec 2026).
+    const modeRefusal = purchaseModeRefusal(entry);
+    if (modeRefusal) return res.status(400).json(modeRefusal);
 
     await client.query("BEGIN");
     if (entry.purchaseBillStatus === "BILL_PENDING") {
@@ -30836,9 +31173,9 @@ app.post("/purchase", async (req, res) => {
         payment_timing, effective_cost_per_unit, freight_charges, labour_charges,
         rebate_rule_id, payment_due_days, payment_status, payment_date,
         purchase_type, payment_mode, payment_reference_number, remarks, purchase_bill_status, bill_number, bill_date,
-        purchase_date, rebate_formula, mandi_tax_exempt
+        purchase_date, rebate_formula, mandi_tax_exempt, purchase_mode
       )
-      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, 'BILL_COMPLETED', $28, $29, $30, $31, $32)
+      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, 'BILL_COMPLETED', $28, $29, $30, $31, $32, $33)
       RETURNING *
       `,
       [
@@ -30856,6 +31193,9 @@ app.post("/purchase", async (req, res) => {
         entry.purchaseDate,
         financials.rebateFormula,
         financials.mandiTaxExempt,
+        // How the maal was bought (27 Dec 2026). CASH forced the tick above to TRUE, so the two
+        // columns can never disagree on a saved row.
+        financials.purchaseMode,
       ]
     );
     const purchase = purchaseResult.rows[0];
@@ -30963,6 +31303,9 @@ app.post("/purchase", async (req, res) => {
 
 const createPurchaseBillHandler = async (req, res) => {
   const client = await pool.connect();
+  // Set the moment this request's transaction commits, so the catch-all below can tell
+  // "nothing was saved" from "it was saved and the answer never arrived" (27 Dec 2026).
+  let committed = false;
 
   try {
     // Recording a purchase is the `purchases` permission. Owner and Admin always hold it; anyone
@@ -30987,7 +31330,7 @@ const createPurchaseBillHandler = async (req, res) => {
     // supplier is matched -- or created -- below, once this request's transaction is open. Neither
     // an id nor a name, and a name that is only spaces, is the refusal it has always been.
     if (!baseEntry.supplierId && !baseEntry.supplierName) {
-      return res.status(400).json({ message: "Add New Supplier" });
+      return res.status(400).json({ message: PURCHASE_NO_SUPPLIER_CHOSEN_REFUSAL });
     }
     if (!baseEntry.supplierId && !isUsableSupplierName(baseEntry.supplierName)) {
       return res.status(400).json({
@@ -30995,20 +31338,32 @@ const createPurchaseBillHandler = async (req, res) => {
         message: `A supplier name is 1 to ${SUPPLIER_NAME_MAX_LENGTH} characters, so this purchase's supplier cannot be created.`,
       });
     }
-    if (!baseEntry.branchId) return res.status(400).json({ message: "Select branch before saving purchase" });
+    // There is no branch box on Purchase Entry: the shop comes from the sign-in, so this is never
+    // something the person typing can choose (`PURCHASE_NO_SHOP_REFUSAL`).
+    if (!baseEntry.branchId) return res.status(400).json({ message: PURCHASE_NO_SHOP_REFUSAL });
     if (!PURCHASE_BILL_STATUSES.has(baseEntry.purchaseBillStatus)) {
-      return res.status(400).json({ message: "Select a valid purchase bill status" });
+      return res.status(400).json({ message: PURCHASE_ENTRY_KIND_REFUSAL });
     }
-    if (rawItems.length === 0) return res.status(400).json({ message: "Add at least one purchase item" });
+    if (rawItems.length === 0) {
+      return res.status(400).json({ message: "Add at least one fruit to this bill: fill in the line above and press \"Add item\"." });
+    }
     if (baseEntry.purchaseBillStatus === "BILL_COMPLETED" && !["CASH", "CREDIT"].includes(baseEntry.purchaseType)) {
-      return res.status(400).json({ message: "Select Cash or Credit purchase" });
+      return res.status(400).json({ message: PURCHASE_PAYMENT_CHOICE_REFUSAL });
+    }
+    // One box per refusal, as in `validatePurchaseEntry`: which of the two is empty.
+    if (
+      baseEntry.purchaseType === "CASH" &&
+      baseEntry.purchaseBillStatus === "BILL_COMPLETED" &&
+      !SUPPLIER_PAYMENT_MODES.has(baseEntry.paymentMode)
+    ) {
+      return res.status(400).json({ message: "Choose how the supplier was paid in \"Mode\": cash, UPI, bank transfer or cheque." });
     }
     if (
       baseEntry.purchaseType === "CASH" &&
       baseEntry.purchaseBillStatus === "BILL_COMPLETED" &&
-      (!SUPPLIER_PAYMENT_MODES.has(baseEntry.paymentMode) || !baseEntry.paidAmountInput)
+      !baseEntry.paidAmountInput
     ) {
-      return res.status(400).json({ message: "Cash purchase requires payment mode and paid amount" });
+      return res.status(400).json({ message: "Enter what you paid in \"Amount paid\". If nothing has been paid yet, choose \"Pay later\" instead." });
     }
     if (baseEntry.purchaseType === "CASH" && baseEntry.purchaseBillStatus === "BILL_COMPLETED" && baseEntry.paymentDateInvalid) {
       return res.status(400).json({ message: "Enter the payment date" });
@@ -31164,10 +31519,24 @@ const createPurchaseBillHandler = async (req, res) => {
         }
       }
     }
-    const validationMessages = entries.map(validatePurchaseEntry).filter(Boolean);
-    if (validationMessages.length) {
+    // The first line with something wrong, and the line it is, so the refusal can name the fruit
+    // where the sentence is about one fruit ("Apple has no purchase rate..."). The name is looked up
+    // only here, on the refusal path, and only for that one line.
+    const failedEntry = entries
+      .map((entry) => ({ entry, message: validatePurchaseEntry(entry) }))
+      .find(({ message }) => Boolean(message));
+    if (failedEntry) {
+      const [fruit] = await namePurchaseFruits(client, [failedEntry.entry.productId]);
+      const message = validatePurchaseEntry(failedEntry.entry, fruit || "");
       await client.query("ROLLBACK");
-      return res.status(400).json({ message: validationMessages[0] });
+      return res.status(400).json({ message });
+    }
+    // A cash purchase is bought and paid on the spot, so it cannot be left to pay later: the pair is
+    // refused by name rather than one half of it silently rewritten (27 Dec 2026).
+    const modeRefusal = purchaseModeRefusal(baseEntry);
+    if (modeRefusal) {
+      await client.query("ROLLBACK");
+      return res.status(400).json(modeRefusal);
     }
     if (context) {
       const productIds = [...new Set(entries.map((entry) => entry.productId))];
@@ -31415,8 +31784,10 @@ const createPurchaseBillHandler = async (req, res) => {
         0
       );
       if (itemBasicTotal <= 0) {
+        // Named before the rollback, while this transaction can still read the products.
+        const fruits = await namePurchaseFruits(client, entries.map((entry) => entry.productId));
         await client.query("ROLLBACK");
-        return res.status(400).json({ message: "Completed purchase items require valid purchase rates" });
+        return res.status(400).json({ message: missingPurchaseRateRefusal(fruits) });
       }
       // Crate and other typed charges: priced from the charge types and folded into the bill's
       // other charges before they are shared across the fruits by value, so the gross, the rebate
@@ -31450,7 +31821,10 @@ const createPurchaseBillHandler = async (req, res) => {
           manualRebateAmount: baseEntry.manualRebateAmount !== null
             ? baseEntry.manualRebateAmount
             : bill.rebate_manual === true ? roundCurrency(Number(bill.rebate_amount || 0)) : null,
-          mandiTaxExempt: inheritedMandiTaxExempt(baseEntry, bill),
+          mandiTaxExempt: inheritedMandiTaxExemptForMode(baseEntry, bill, inheritedPurchaseMode(baseEntry, bill)),
+          // The bill's own mode unless this entry sent one: the day's bill decides how the maal was
+          // bought, and an entry joining it cannot turn a mandi bill into a cash one.
+          purchaseMode: inheritedPurchaseMode(baseEntry, bill),
         }
         : baseEntry);
       const priceBill = (bill, pairs) => priceCompletedPurchaseBill(client, {
@@ -31512,7 +31886,8 @@ const createPurchaseBillHandler = async (req, res) => {
                rebate_rule_id = $15, payment_due_days = $16, payment_status = $17,
                bill_number = COALESCE(NULLIF(bill_number, ''), $18), bill_date = COALESCE(bill_date, $19),
                remarks = COALESCE(NULLIF(remarks, ''), $20), lot_name = NULL, lot_size = NULL,
-               rebate_formula = $22, rebate_manual = $23, mandi_tax_exempt = $24
+               rebate_formula = $22, rebate_manual = $23, mandi_tax_exempt = $24,
+               purchase_mode = $25
            WHERE id = $21
            RETURNING *`,
           [
@@ -31523,6 +31898,7 @@ const createPurchaseBillHandler = async (req, res) => {
             billRule.id, billRule.pay_within_days, totals.paymentStatus,
             baseEntry.billNumber, baseEntry.billDate, baseEntry.remarks, joinBill.id,
             totals.rebateFormula, totals.rebateManual, totals.mandiTaxExempt,
+            totals.purchaseMode,
           ]
         )).rows[0];
         // The bill's own fruits take their new share of the charges. Quantity, rate and what is
@@ -31566,10 +31942,10 @@ const createPurchaseBillHandler = async (req, res) => {
              rebate_rule_id, payment_due_days, payment_status, payment_date,
              purchase_type, payment_mode, payment_reference_number, remarks, purchase_bill_status,
              bill_number, bill_date, lot_name, lot_size, stock_source, company_id, operational_location_id,
-             purchase_date, rebate_formula, rebate_manual, mandi_tax_exempt
+             purchase_date, rebate_formula, rebate_manual, mandi_tax_exempt, purchase_mode
            ) VALUES (
              $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,
-             $24,$25,$26,$27,'BILL_COMPLETED',$28,$29,$30,$31,'PURCHASE',$32,$33,$34,$35,$36,$37
+             $24,$25,$26,$27,'BILL_COMPLETED',$28,$29,$30,$31,'PURCHASE',$32,$33,$34,$35,$36,$37,$38
            ) RETURNING *`,
           [
             first.supplier.id, first.supplier.supplier_name, totals.netTotal, baseEntry.branchId, baseEntry.actorId,
@@ -31594,6 +31970,8 @@ const createPurchaseBillHandler = async (req, res) => {
             totals.rebateManual,
             // TRUE when the owner ticked "no mandi tax on this one" (migration 034).
             totals.mandiTaxExempt,
+            // CREDIT (the mandi's bill) or CASH (bought on the spot) -- migration 053.
+            totals.purchaseMode,
           ]
         );
         purchase = purchaseResult.rows[0];
@@ -31754,13 +32132,14 @@ const createPurchaseBillHandler = async (req, res) => {
 
     await completeV3BusinessOperation(client, req, "purchase", purchase.id, responsePayload, 201);
     await client.query("COMMIT");
+    committed = true;
     return res.status(201).json(responsePayload);
   } catch (error) {
     await client.query("ROLLBACK");
     console.error(error);
     return res.status(error.status || 500).json({
       code: error.code || undefined,
-      message: error.status ? error.message : "Purchase Bill Error",
+      message: error.status ? error.message : purchaseWriteFailureMessage("save", committed),
     });
   } finally {
     client.release();
@@ -31771,6 +32150,9 @@ app.post("/api/v3/purchase-bills", rateLimitSyncRequest, v3WriteAdapter(createPu
 
 const updatePurchaseHandler = async (req, res) => {
   const client = await pool.connect();
+  // Set the moment this request's transaction commits, so the catch-all below can tell
+  // "nothing was saved" from "it was saved and the answer never arrived" (27 Dec 2026).
+  let committed = false;
   try {
     const purchaseId = parsePositiveInteger(Number(req.params.id));
     const reason = cleanText(req.body.reason);
@@ -31779,6 +32161,10 @@ const updatePurchaseHandler = async (req, res) => {
     if (!purchaseId) return res.status(400).json({ message: "Invalid purchase" });
     if (!reason) return res.status(400).json({ message: "Edit reason is required" });
     if (validationMessage) return res.status(400).json({ message: validationMessage });
+    // A cash purchase is bought and paid on the spot, so it cannot be left to pay later: the pair is
+    // refused by name rather than one half of it silently rewritten (27 Dec 2026).
+    const modeRefusal = purchaseModeRefusal(entry);
+    if (modeRefusal) return res.status(400).json(modeRefusal);
     if (entry.manualRebateError) return res.status(400).json(entry.manualRebateError);
     if (entry.purchaseBillStatus === "BILL_PENDING" && entry.manualRebateAmount !== null) {
       return res.status(400).json({
@@ -31966,6 +32352,7 @@ const updatePurchaseHandler = async (req, res) => {
       const responsePayload = { success: true, purchase: purchaseResult.rows[0] };
       await completeV3BusinessOperation(client, req, "purchase", purchaseId, responsePayload);
       await client.query("COMMIT");
+      committed = true;
       return res.json(responsePayload);
     }
     if (productChanged && soldQuantity > 0) {
@@ -32025,7 +32412,10 @@ const updatePurchaseHandler = async (req, res) => {
     // The rebate counts from the stored arrival date, which an edit does not change. The mandi tax
     // tick is the bill's own unless this screen sent one, so repricing never re-charges a tax the
     // supplier was never billed.
-    entry.mandiTaxExempt = inheritedMandiTaxExempt(entry, oldPurchase);
+    // The bill's own mode unless this screen sent one, so an edit cannot turn a cash purchase into
+    // a mandi one (which would put the tax, and a rebate, on a bill that never had either).
+    entry.purchaseMode = inheritedPurchaseMode(entry, oldPurchase);
+    entry.mandiTaxExempt = inheritedMandiTaxExemptForMode(entry, oldPurchase, entry.purchaseMode);
     const calculation = await buildPurchaseFinancials(client, entry, { arrivalDate: toDateKey(oldPurchase.purchase_date) });
     if (calculation.error) {
       await client.query("ROLLBACK");
@@ -32049,7 +32439,7 @@ const updatePurchaseHandler = async (req, res) => {
           edited_at = CURRENT_TIMESTAMP, edit_reason = $28,
           purchase_bill_status = 'BILL_COMPLETED', bill_number = $29, bill_date = $30,
           lot_name = $32, lot_size = $33, stock_source = 'PURCHASE', rebate_formula = $34,
-          rebate_manual = $35, mandi_tax_exempt = $36
+          rebate_manual = $35, mandi_tax_exempt = $36, purchase_mode = $37
       WHERE id = $31
       RETURNING *
       `,
@@ -32066,7 +32456,7 @@ const updatePurchaseHandler = async (req, res) => {
         entry.purchaseType === "CASH" ? entry.paymentReferenceNumber : null,
         entry.remarks, manager.id, reason, entry.billNumber, entry.billDate, purchaseId,
         entry.lotName, entry.lotSize, financials.rebateFormula, financials.rebateManual,
-        financials.mandiTaxExempt,
+        financials.mandiTaxExempt, financials.purchaseMode,
       ]
     );
 
@@ -32169,11 +32559,12 @@ const updatePurchaseHandler = async (req, res) => {
     const responsePayload = { success: true, purchase: newSnapshot.purchase };
     await completeV3BusinessOperation(client, req, "purchase", purchaseId, responsePayload);
     await client.query("COMMIT");
+    committed = true;
     return res.json(responsePayload);
   } catch (error) {
     await client.query("ROLLBACK");
     console.error(error);
-    return res.status(500).json({ message: "Error Updating Purchase" });
+    return res.status(500).json({ message: purchaseWriteFailureMessage("update", committed) });
   } finally {
     client.release();
   }
@@ -32491,7 +32882,7 @@ const rewritePendingArrivalLines = async (client, { req, purchaseId, oldPurchase
 
   const items = (await client.query("SELECT * FROM purchase_items WHERE purchase_id = $1 ORDER BY id FOR UPDATE", [purchaseId])).rows;
   const lots = (await client.query("SELECT * FROM inventory_batches WHERE purchase_id = $1 ORDER BY id FOR UPDATE", [purchaseId])).rows;
-  if (items.length === 0) return refuse(404, "Linked pending inventory batch not found");
+  if (items.length === 0) return refuse(404, PURCHASE_LOT_MISSING_REFUSAL);
 
   const linesByItem = new Map();
   for (const line of lines) {
@@ -32521,7 +32912,7 @@ const rewritePendingArrivalLines = async (client, { req, purchaseId, oldPurchase
   // last fruit leaves the arrival exactly as it was.
   const staying = [];
   for (const { item, lot } of paired) {
-    if (!lot) return refuse(404, "Linked pending inventory batch not found");
+    if (!lot) return refuse(404, PURCHASE_LOT_MISSING_REFUSAL);
     const line = linesByItem.get(Number(item.id));
     if (leaving({ item })) continue;
     const oldQuantity = Number(lot.purchase_qty || item.quantity || 0);
@@ -32702,6 +33093,9 @@ const rewritePurchaseBillLines = async (client, { req, purchaseId, oldPurchase, 
   // older app) keeps a rebate the owner typed on this bill; an empty box goes back to automatic.
   // `manager` is already the Owner or an Admin; the helper is asked anyway so the rule is one place.
   if (baseEntry.manualRebateError) return refuse(400, baseEntry.manualRebateError.message, baseEntry.manualRebateError.code);
+  // As on every other purchase write path: a cash purchase cannot be left to pay later.
+  const modeRefusal = purchaseModeRefusal(baseEntry);
+  if (modeRefusal) return refuse(400, modeRefusal.message, modeRefusal.code);
   if (editing && !baseEntry.manualRebateSent && oldPurchase.rebate_manual === true) {
     baseEntry.manualRebateAmount = roundCurrency(Number(oldPurchase.rebate_amount || 0));
   }
@@ -32711,7 +33105,7 @@ const rewritePurchaseBillLines = async (client, { req, purchaseId, oldPurchase, 
   }
   const items = (await client.query("SELECT * FROM purchase_items WHERE purchase_id = $1 ORDER BY id FOR UPDATE", [purchaseId])).rows;
   const lots = (await client.query("SELECT * FROM inventory_batches WHERE purchase_id = $1 ORDER BY id FOR UPDATE", [purchaseId])).rows;
-  if (items.length === 0) return refuse(404, "Linked pending inventory batch not found");
+  if (items.length === 0) return refuse(404, PURCHASE_LOT_MISSING_REFUSAL);
 
   const linesByItem = new Map();
   for (const line of lines) {
@@ -32738,7 +33132,7 @@ const rewritePurchaseBillLines = async (client, { req, purchaseId, oldPurchase, 
   }
   const entries = [];
   for (const { item, lot } of paired) {
-    if (!lot) return refuse(404, "Linked pending inventory batch not found");
+    if (!lot) return refuse(404, PURCHASE_LOT_MISSING_REFUSAL);
     const line = linesByItem.get(Number(item.id));
     if (leaving({ item })) continue;
     const oldQuantity = Number(lot.purchase_qty || item.quantity || 0);
@@ -32760,12 +33154,19 @@ const rewritePurchaseBillLines = async (client, { req, purchaseId, oldPurchase, 
       remarks: lot.remarks || baseEntry.remarks,
     }, req.auth.userId);
     const validationMessage = validatePurchaseEntry(entry);
-    if (validationMessage) return refuse(400, validationMessage);
+    // Completing a bill is where the rates are typed, so a line with no rate is the refusal he sees
+    // most: it names the fruit. The lookup is on the refusal path only.
+    if (validationMessage) {
+      const [fruit] = await namePurchaseFruits(client, [entry.productId]);
+      return refuse(400, validatePurchaseEntry(entry, fruit || ""));
+    }
     entries.push({ entry, item, lot, oldQuantity });
   }
 
   const itemBasicTotal = entries.reduce((sum, { entry }) => sum + entry.quantity * entry.purchaseRate, 0);
-  if (itemBasicTotal <= 0) return refuse(400, "Completed purchase items require valid purchase rates");
+  if (itemBasicTotal <= 0) {
+    return refuse(400, missingPurchaseRateRefusal(await namePurchaseFruits(client, entries.map(({ entry }) => entry.productId))));
+  }
   if (baseEntry.purchaseType === "CASH" && baseEntry.paymentDateInvalid) return refuse(400, "Enter the payment date");
   // Crates are billed when the bill is completed: priced, and folded into the other charges before
   // those are shared across the fruits.
@@ -32786,7 +33187,9 @@ const rewritePurchaseBillLines = async (client, { req, purchaseId, oldPurchase, 
   // charges shared across the fruits that stay by value, and the bill's rebate decided once on the
   // whole gross from the stored arrival date (the day the goods came, not the day the bill was
   // completed). Nothing is written by it.
-  baseEntry.mandiTaxExempt = inheritedMandiTaxExempt(baseEntry, oldPurchase);
+  // The bill's own mode unless this screen sent one, for the same reason.
+  baseEntry.purchaseMode = inheritedPurchaseMode(baseEntry, oldPurchase);
+  baseEntry.mandiTaxExempt = inheritedMandiTaxExemptForMode(baseEntry, oldPurchase, baseEntry.purchaseMode);
   const priced = await priceCompletedPurchaseBill(client, {
     billEntry: baseEntry,
     lines: entries,
@@ -32841,7 +33244,7 @@ const rewritePurchaseBillLines = async (client, { req, purchaseId, oldPurchase, 
         bill_number = $27, bill_date = $28, edited_by = $29,
         edited_at = CURRENT_TIMESTAMP, edit_reason = $30,
         lot_name = $32, lot_size = $33, stock_source = 'PURCHASE', rebate_formula = $35,
-        rebate_manual = $36, mandi_tax_exempt = $37
+        rebate_manual = $36, mandi_tax_exempt = $37, purchase_mode = $38
     WHERE id = $31
     RETURNING *
     `,
@@ -32863,6 +33266,7 @@ const rewritePurchaseBillLines = async (client, { req, purchaseId, oldPurchase, 
       priced.totals.rebateFormula,
       priced.totals.rebateManual,
       priced.totals.mandiTaxExempt,
+      priced.totals.purchaseMode,
     ]
   );
   const charges = await replacePurchaseCharges(client, purchaseId, pricedCharges.lines);
@@ -32979,6 +33383,9 @@ const rewritePurchaseBillLines = async (client, { req, purchaseId, oldPurchase, 
 
 const completePurchaseBillHandler = async (req, res) => {
   const client = await pool.connect();
+  // Set the moment this request's transaction commits, so the catch-all below can tell
+  // "nothing was saved" from "it was saved and the answer never arrived" (27 Dec 2026).
+  let committed = false;
   try {
     const purchaseId = parsePositiveInteger(Number(req.params.id));
     // A final rate per fruit (`items`) completes every fruit of the arrival together; without it
@@ -32988,6 +33395,10 @@ const completePurchaseBillHandler = async (req, res) => {
     const validationMessage = completionLines ? "" : validatePurchaseEntry(entry);
     if (!purchaseId) return res.status(400).json({ message: "Invalid purchase" });
     if (validationMessage) return res.status(400).json({ message: validationMessage });
+    // A cash purchase is bought and paid on the spot, so it cannot be left to pay later: the pair is
+    // refused by name rather than one half of it silently rewritten (27 Dec 2026).
+    const modeRefusal = purchaseModeRefusal(entry);
+    if (modeRefusal) return res.status(400).json(modeRefusal);
     // A typed rebate (3 Dec 2026); only the Owner or an Admin completes a bill, so it is allowed.
     if (entry.manualRebateError) return res.status(400).json(entry.manualRebateError);
 
@@ -33154,6 +33565,7 @@ const completePurchaseBillHandler = async (req, res) => {
       if (linesPosting.error) return rejectLedgerPosting(client, res, linesPosting);
       await completeV3BusinessOperation(client, req, "purchase", purchaseId, linesPayload);
       await client.query("COMMIT");
+      committed = true;
       return res.json(linesPayload);
     }
     const multiItemRefusal = await refuseMultiItemPurchaseChange(client, purchaseId, "complete");
@@ -33167,7 +33579,7 @@ const completePurchaseBillHandler = async (req, res) => {
     const batch = batchResult.rows[0];
     if (!oldItem || !batch) {
       await client.query("ROLLBACK");
-      return res.status(404).json({ message: "Linked pending inventory batch not found" });
+      return res.status(404).json({ message: PURCHASE_LOT_MISSING_REFUSAL });
     }
     const oldQuantity = Number(batch.purchase_qty || oldItem.quantity || 0);
     const oldRemaining = Number(batch.remaining_qty || 0);
@@ -33204,7 +33616,10 @@ const completePurchaseBillHandler = async (req, res) => {
     // From the stored arrival date: the day the goods came, not the day the bill was completed.
     // The mandi tax tick is the bill's own unless this screen sent one: the evening rate entry
     // prices the bill afresh, and must not add a tax the supplier was never billed.
-    entry.mandiTaxExempt = inheritedMandiTaxExempt(entry, oldPurchase);
+    // The mode, which this screen does not ask about either: an arrival is the mandi's, and the
+    // bill it becomes stays the mandi's.
+    entry.purchaseMode = inheritedPurchaseMode(entry, oldPurchase);
+    entry.mandiTaxExempt = inheritedMandiTaxExemptForMode(entry, oldPurchase, entry.purchaseMode);
     const calculation = await buildPurchaseFinancials(client, entry, { arrivalDate: toDateKey(oldPurchase.purchase_date) });
     if (calculation.error) {
       await client.query("ROLLBACK");
@@ -33227,7 +33642,7 @@ const completePurchaseBillHandler = async (req, res) => {
           bill_number = $27, bill_date = $28, edited_by = $29,
           edited_at = CURRENT_TIMESTAMP, edit_reason = $30,
           lot_name = $32, lot_size = $33, stock_source = 'PURCHASE', rebate_formula = $34,
-          rebate_manual = $35, mandi_tax_exempt = $36
+          rebate_manual = $35, mandi_tax_exempt = $36, purchase_mode = $37
       WHERE id = $31
       RETURNING *
       `,
@@ -33245,7 +33660,7 @@ const completePurchaseBillHandler = async (req, res) => {
         entry.remarks, entry.billNumber, entry.billDate, manager.id,
         cleanText(req.body.reason) || "Pending purchase bill completed", purchaseId,
         entry.lotName, entry.lotSize, financials.rebateFormula, financials.rebateManual,
-        financials.mandiTaxExempt,
+        financials.mandiTaxExempt, financials.purchaseMode,
       ]
     );
     await client.query(
@@ -33334,11 +33749,12 @@ const completePurchaseBillHandler = async (req, res) => {
     if (completionPosting.error) return rejectLedgerPosting(client, res, completionPosting);
     await completeV3BusinessOperation(client, req, "purchase", purchaseId, responsePayload);
     await client.query("COMMIT");
+    committed = true;
     return res.json(responsePayload);
   } catch (error) {
     await client.query("ROLLBACK");
     console.error(error);
-    return res.status(500).json({ message: "Error Completing Pending Purchase Bill" });
+    return res.status(500).json({ message: purchaseWriteFailureMessage("complete", committed) });
   } finally {
     client.release();
   }
@@ -33381,6 +33797,9 @@ const loadPurchaseForChange = async (client, req, purchaseId, action) => {
  */
 const editPurchaseBillLinesHandler = async (req, res) => {
   const client = await pool.connect();
+  // Set the moment this request's transaction commits, so the catch-all below can tell
+  // "nothing was saved" from "it was saved and the answer never arrived" (27 Dec 2026).
+  let committed = false;
   try {
     const purchaseId = parsePositiveInteger(Number(req.params.id));
     const lines = Array.isArray(req.body.items) ? req.body.items : [];
@@ -33460,11 +33879,12 @@ const editPurchaseBillLinesHandler = async (req, res) => {
     const responsePayload = { success: true, purchase: edit.purchase, items: edit.items, lots: edit.lots, charges: edit.charges, removed: edit.removed, moved: edit.moved || [] };
     await completeV3BusinessOperation(client, req, "purchase", purchaseId, responsePayload);
     await client.query("COMMIT");
+    committed = true;
     return res.json(responsePayload);
   } catch (error) {
     await client.query("ROLLBACK");
     console.error(error);
-    return res.status(500).json({ message: "Error Updating Purchase" });
+    return res.status(500).json({ message: purchaseWriteFailureMessage("update", committed) });
   } finally {
     client.release();
   }
@@ -33479,6 +33899,9 @@ app.put("/api/v3/purchases/:id/lines", rateLimitSyncRequest, v3WriteAdapter(edit
  */
 const cancelPurchaseItemHandler = async (req, res) => {
   const client = await pool.connect();
+  // Set the moment this request's transaction commits, so the catch-all below can tell
+  // "nothing was saved" from "it was saved and the answer never arrived" (27 Dec 2026).
+  let committed = false;
   try {
     const purchaseId = parsePositiveInteger(Number(req.params.id));
     const itemId = parsePositiveInteger(Number(req.params.itemId));
@@ -33557,11 +33980,12 @@ const cancelPurchaseItemHandler = async (req, res) => {
     const responsePayload = { success: true, purchase: updated.rows[0], removed: removed.cancelledPurchase };
     await completeV3BusinessOperation(client, req, "purchase", purchaseId, responsePayload);
     await client.query("COMMIT");
+    committed = true;
     return res.json(responsePayload);
   } catch (error) {
     await client.query("ROLLBACK");
     console.error(error);
-    return res.status(500).json({ message: "Error Cancelling Purchase" });
+    return res.status(500).json({ message: purchaseWriteFailureMessage("cancel-item", committed) });
   } finally {
     client.release();
   }
@@ -33570,6 +33994,9 @@ app.post("/api/v3/purchases/:id/items/:itemId/cancel", rateLimitSyncRequest, v3W
 
 const cancelPurchaseHandler = async (req, res) => {
   const client = await pool.connect();
+  // Set the moment this request's transaction commits, so the catch-all below can tell
+  // "nothing was saved" from "it was saved and the answer never arrived" (27 Dec 2026).
+  let committed = false;
   try {
     const purchaseId = parsePositiveInteger(Number(req.params.id));
     const reason = cleanText(req.body.reason);
@@ -33636,7 +34063,7 @@ const cancelPurchaseHandler = async (req, res) => {
     const batch = batches[0];
     if (!item || !batch) {
       await client.query("ROLLBACK");
-      return res.status(404).json({ message: "Linked purchase inventory not found" });
+      return res.status(404).json({ message: PURCHASE_CANCEL_LOT_MISSING_REFUSAL });
     }
     const soldLot = batches.find((row) => {
       const purchaseQty = Number(row.purchase_qty || (batches.length === 1 ? item.quantity : 0) || 0);
@@ -33702,11 +34129,12 @@ const cancelPurchaseHandler = async (req, res) => {
     const responsePayload = { success: true, purchase: updatedPurchase.rows[0] };
     await completeV3BusinessOperation(client, req, "purchase", purchaseId, responsePayload);
     await client.query("COMMIT");
+    committed = true;
     return res.json(responsePayload);
   } catch (error) {
     await client.query("ROLLBACK");
     console.error(error);
-    return res.status(500).json({ message: "Error Cancelling Purchase" });
+    return res.status(500).json({ message: purchaseWriteFailureMessage("cancel", committed) });
   } finally {
     client.release();
   }
@@ -33897,6 +34325,9 @@ const joinSupplierDayBills = async (client, {
         }, actorId),
         manualRebateAmount: typed.length > 0 ? roundCurrency(typed.reduce((total, bill) => total + Number(bill.rebate_amount || 0), 0)) : null,
         mandiTaxExempt: targetBill.mandi_tax_exempt === true,
+        // The bill the others are joined into decides how the maal was bought; nothing on this path
+        // asks the question, so it is read from that row and never guessed.
+        purchaseMode: readPurchaseMode(targetBill.purchase_mode),
       };
       const priced = await priceCompletedPurchaseBill(client, {
         billEntry,
@@ -33944,7 +34375,7 @@ const joinSupplierDayBills = async (client, {
              bill_number = COALESCE(NULLIF(bill_number, ''), $18), bill_date = COALESCE(bill_date, $19),
              lot_name = NULL, lot_size = NULL, rebate_formula = $20, rebate_manual = $21,
              edited_by = $22, edited_at = CURRENT_TIMESTAMP, edit_reason = $23,
-             mandi_tax_exempt = $25
+             mandi_tax_exempt = $25, purchase_mode = $26
          WHERE id = $24
          RETURNING *`,
         [
@@ -33954,7 +34385,7 @@ const joinSupplierDayBills = async (client, {
           totals.effectiveCostPerUnit, billEntry.freightCharges, billEntry.labourCharges,
           billRule.id, billRule.pay_within_days, totals.paymentStatus,
           billNumber, billDate, totals.rebateFormula, totals.rebateManual,
-          manager.id, reason, targetBill.id, totals.mandiTaxExempt,
+          manager.id, reason, targetBill.id, totals.mandiTaxExempt, totals.purchaseMode,
         ]
       )).rows[0];
       for (const line of priced.completed) {
@@ -37621,6 +38052,10 @@ module.exports = {
   // Exported so `purchaseBillRebate.test.js` can run the purchase writes and the bill payments
   // against PGlite: the day-based rebate, and crate charges folded into the bill's other charges.
   createPurchaseBillHandler,
+  // Exported so `purchaseRefusalMessages.test.js` can pin the sentence every purchase catch-all
+  // gives: whether the work was saved is the only thing he wants to know, and the answer must be
+  // one the handler can prove (27 Dec 2026).
+  purchaseWriteFailureMessage,
   // Exported so `offlinePurchaseSupplier.test.js` can run the one rule that decides what a supplier
   // may be called -- the rule `POST /suppliers` and a purchase that brings its supplier with it
   // share -- rather than asserting it twice.
@@ -37645,6 +38080,14 @@ module.exports = {
   // route: which tick a repricing works with, how a sale request's tick is read, and that the tick
   // only ever takes tax off a bill.
   inheritedMandiTaxExempt,
+  // Exported so `purchaseMode.test.js` can pin how the maal was bought against the contract in
+  // `frontend/src/local/purchaseMode.js`: the two sides must agree exactly, and the only way to
+  // show that is to run both readers over the same values.
+  readPurchaseMode,
+  inheritedPurchaseMode,
+  inheritedMandiTaxExemptForMode,
+  mandiTaxExemptForMode,
+  purchaseModeRefusal,
   readSaleMandiTaxExempt,
   calculateSalesMandiTax,
   updatePurchaseHandler,

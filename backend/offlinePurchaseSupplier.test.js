@@ -23,7 +23,9 @@
  *   - the same name again reuses that supplier, and reports it as not created;
  *   - the match ignores case and surrounding spaces;
  *   - another company's supplier of the same name is never matched or reused;
- *   - neither a usable id nor a name is the refusal it has always been, word for word;
+ *   - neither a usable id nor a name is refused with the sentence that names the Supplier box
+ *     (27 Dec 2026: "Add New Supplier", the name of a button, said neither what was wrong nor what
+ *     to do about it);
  *   - a blank name, and a name too long for the column, create nothing;
  *   - a purchase that fails after the supplier is resolved leaves no supplier behind.
  */
@@ -158,6 +160,9 @@ const named = (db, name) => all(
   [name],
 );
 
+/** The refusal when no supplier is chosen at all, exactly as `server.js` words it. */
+const NO_SUPPLIER_MESSAGE = "Choose the supplier this maal came from in \"Supplier\" at the top, before saving.";
+
 test("a purchase that names its supplier creates the supplier and the bill, and says it created it", async () => {
   await withDatabase(async ({ db, context }) => {
     const saved = await save(context, purchase({ supplier_name: "Ramesh Traders" }));
@@ -268,7 +273,7 @@ test("neither a usable id nor a name is refused exactly as before", async () => 
     ]) {
       const refused = await save(context, body);
       assert.equal(refused.status, 400, JSON.stringify(refused.body));
-      assert.deepEqual(refused.body, { message: "Add New Supplier" }, "the same message, and nothing added to it");
+      assert.deepEqual(refused.body, { message: NO_SUPPLIER_MESSAGE }, "the same message, and nothing added to it");
     }
     assert.equal(Number((await one(db, "SELECT COUNT(*) AS n FROM purchases")).n), 0);
   });
@@ -279,7 +284,7 @@ test("a blank or whitespace-only name is refused and creates nothing", async () 
     for (const name of ["", "   ", "\t\n "]) {
       const refused = await save(context, purchase({ supplier_name: name }));
       assert.equal(refused.status, 400, JSON.stringify(refused.body));
-      assert.deepEqual(refused.body, { message: "Add New Supplier" });
+      assert.deepEqual(refused.body, { message: NO_SUPPLIER_MESSAGE });
     }
     assert.equal(Number((await one(db, "SELECT COUNT(*) AS n FROM suppliers WHERE company_id = 1")).n), 1, "only the seeded supplier");
     assert.equal(Number((await one(db, "SELECT COUNT(*) AS n FROM purchases")).n), 0);

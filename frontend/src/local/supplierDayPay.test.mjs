@@ -95,7 +95,7 @@ test("App.jsx: Pay Supplier and All purchases use these", () => {
   // The typed rebate that Purchase Entry sends is the box's own value -- except on a bill with no
   // mandi tax, which earns no rebate at all and so sends none (27 Dec 2026, local/purchaseRebate.js
   // rule 6). The box is still the only source of the figure.
-  assert.match(app, /manual_rebate_amount: purchaseMandiTaxOff \? "" : String\(purchaseManualRebate\)\.trim\(\)/);
+  assert.match(app, /manual_rebate_amount: purchaseTaxOff \? "" : String\(purchaseManualRebate\)\.trim\(\)/);
   assert.match(app, /const canTypeRebate = \["Owner", "Admin"\]\.includes\(user\?\.role\);/);
 });
 

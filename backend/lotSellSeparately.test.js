@@ -142,10 +142,12 @@ test("the cloud migration exists, is registered, and says the same thing", () =>
   // the column exists on every counter and on the cloud never. Writing the file is not registering
   // it: 011 was committed and left out of the runner, and nothing errored.
   assert.ok(migrationFiles.includes(MIGRATION_FILE), "050 must be named in run-cloud-migrations.js");
-  assert.equal(
-    migrationFiles.indexOf(MIGRATION_FILE),
-    migrationFiles.length - 1,
-    "and last, after 049 -- the runner applies them in this order",
+  // After the migrations it was written against -- the runner applies them in this order. It was
+  // "and last" until 053 (purchase_mode, 27 Dec 2026) was appended behind it; being last is a fact
+  // about whatever shipped most recently, not about this column, so what is checked is the order.
+  assert.ok(
+    migrationFiles.indexOf(MIGRATION_FILE) > migrationFiles.indexOf("backend/migrations/cloud/051_lot_quality_grade.sql"),
+    "and after 049 and 051",
   );
   assert.ok(MIGRATION.includes(STATEMENT), "the migration runs exactly the startup statement");
   assert.match(MIGRATION, /ADD COLUMN IF NOT EXISTS/, "idempotent: the runner replays the whole list");

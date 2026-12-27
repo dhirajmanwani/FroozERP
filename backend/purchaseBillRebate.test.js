@@ -327,7 +327,12 @@ test("paid now in full within 3 days earns 2%; paid short earns nothing until th
 
     const over = await callHandler(server.createPurchaseBillHandler, { body: { ...base, bill_number: "MT-3", paid_amount: 1000 } });
     assert.equal(over.status, 400, "more than the net after the rebate");
-    assert.equal(over.body.message, "Paid amount cannot exceed net payable amount");
+    // The refusal says both figures and the box to change, and carries a code the app can act on.
+    assert.equal(over.body.code, "PAID_MORE_THAN_BILL");
+    assert.equal(
+      over.body.message,
+      "Amount paid is \u20b91,000.00 but this bill comes to \u20b9999.60. Change \"Amount paid\" to \u20b9999.60 or less.",
+    );
     const badDate = await callHandler(server.createPurchaseBillHandler, { body: { ...base, bill_number: "MT-4", paid_amount: 999.6, payment_date: "03-11-2026" } });
     assert.equal(badDate.status, 400);
     assert.equal(badDate.body.message, "Enter the payment date");

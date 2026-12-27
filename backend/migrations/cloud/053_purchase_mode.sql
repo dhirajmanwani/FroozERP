@@ -1,0 +1,48 @@
+-- 053: `purchases.purchase_mode` -- how the maal was bought: on the mandi's credit, or with cash.
+--
+-- 27 Dec 2026. The owner: "dekh do tarike se maal liya jata he. One on credit and other on cash.
+-- Credit - kabhi kabhi bill receive tabhi ho jata he pr mostly baad me hota he. Is me do mode hote
+-- he mandi tax ya no mandi tax. Aur cash mode mtlb usi time maal kharid liya. Isme koi tax nhi."
+--
+-- CREDIT is the mandi's own bill: it may come with the goods or weeks later, and it may carry mandi
+-- tax or not -- that stays the "no mandi tax on this one" tick of migration 034. CASH is bought and
+-- paid on the spot: there is no mandi bill, so there is no mandi tax to charge, and with no tax
+-- there is no rebate either (rule 6 of `purchaseRebate.js`). The server applies that itself on every
+-- path that prices a bill, so a cash purchase cannot be made to carry mandi tax by any route.
+--
+-- ## Why this is NOT `purchase_type`, which already says CASH or CREDIT
+--
+-- `purchase_type` is about the *money*: has the supplier been paid yet ("Paid now" / "Pay later").
+-- This column is about the *purchase*: was it taken on the mandi's credit or bought outright. A
+-- mandi credit bill that happens to be paid the moment it arrives is still a credit purchase and
+-- still carries its mandi tax, so reading "Paid now" as "cash purchase" would quietly strip the tax
+-- off such a bill, and the rebate with it -- real money on a real supplier's account. The two are
+-- stored separately on purpose. The one pair that cannot both be true -- a cash purchase left to
+-- pay later -- is refused as `CASH_PURCHASE_CANNOT_BE_CREDIT` rather than silently corrected.
+--
+-- ## Why NOT NULL DEFAULT 'CREDIT'
+--
+-- Because CREDIT is what every row already in the cloud actually is, not a guess: there was no cash
+-- mode and no screen to choose one, so every bill saved before today is a mandi purchase. The
+-- default *is* the backfill -- every existing row reads CREDIT the moment the column exists -- and
+-- CREDIT is the mode that changes nothing: it leaves each bill's mandi tax tick exactly where the
+-- bill already had it. There is no UPDATE here, because there is nothing to work out per row.
+--
+-- Postgres 11 and later store a NOT NULL ... DEFAULT on an existing table in the catalogue rather
+-- than rewriting every row, so this does not lock a live shop's `purchases` for a table rewrite.
+-- Hosted Postgres is well past 11.
+--
+-- ## Why no CHECK constraint
+--
+-- The same reasoning as 051: the two codes are CREDIT and CASH, and the reader (`readPurchaseMode`)
+-- reads anything else as CREDIT rather than storing a word nobody can act on. A CHECK would be a
+-- second, duplicate statement of that list on a live shop's table, and a third mode added later
+-- would then need a migration that rewrites a constraint under the shop's feet. VARCHAR(20) matches
+-- `purchase_type`, the column beside it that this one is read with.
+--
+-- Declared in `initializeDatabase()`; this file is what carries it to the hosted database, where
+-- the startup bootstrap is hard-off. Forward-only and safe to re-run: the runner replays this whole
+-- list every time. Never edit once applied.
+
+-- Exactly the statement from the startup path, so the two cannot drift.
+ALTER TABLE purchases ADD COLUMN IF NOT EXISTS purchase_mode VARCHAR(20) NOT NULL DEFAULT 'CREDIT';
