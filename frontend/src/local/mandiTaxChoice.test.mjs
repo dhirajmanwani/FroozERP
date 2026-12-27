@@ -92,3 +92,37 @@ test("the purchase screen's mandi-tax tick has its own line, not a money row", a
   // Ticked, the row says what it did, where the figures are.
   assert.match(app, /\{purchaseMandiTaxOff && <small className="cell-note">\{mandiTaxExemptNote\(true\)\}<\/small>\}/);
 });
+
+test("every summary that reads the tick lists it among its dependencies", async () => {
+  const { readFileSync } = await import("node:fs");
+  const app = readFileSync(new URL("../App.jsx", import.meta.url), "utf8");
+
+  // The defect (owner, 27 Dec 2026: "no mandi tax wala tick krne pr b tax 0 nhi ho rha"). The three
+  // `useMemo`s that price a purchase and a bill each read the tick, and none of them listed it as a
+  // dependency -- and each carries an `eslint-disable-next-line react-hooks/exhaustive-deps`, so
+  // lint said nothing. Ticking the box re-rendered the screen while React handed back the cached
+  // totals, so the tax stayed where it was until some other field was touched. The flag did reach
+  // the server, so the saved bill lost the tax that the screen still showed: the two disagreed, and
+  // what the person is looking at while deciding is the screen.
+  //
+  // Any new memo that reads one of these flags belongs in this list, in the same change.
+  const memos = [
+    { flag: "purchaseMandiTaxOff", from: "const purchaseSummary = useMemo", to: "const purchaseCartSummary = useMemo" },
+    { flag: "purchaseMandiTaxOff", from: "const purchaseCartSummary = useMemo", to: "const activePurchaseSummary =" },
+    { flag: "billMandiTaxOff", from: "const totals = useMemo", to: "const discountApprovalCheck = useMemo" },
+  ];
+
+  for (const { flag, from, to } of memos) {
+    const start = app.indexOf(from);
+    const end = app.indexOf(to, start);
+    assert.ok(start >= 0 && end > start, `could not find the block between "${from}" and "${to}"`);
+    const block = app.slice(start, end);
+    assert.ok(block.includes(flag), `${from} no longer reads ${flag}`);
+    const deps = block.match(/\n {2}\}, \[[^\]]*\]\);/g);
+    assert.ok(deps && deps.length > 0, `${from} has no dependency array`);
+    assert.ok(
+      deps.some((dep) => dep.includes(flag)),
+      `${from} reads ${flag} but does not list it, so ticking the box cannot move a figure on screen`,
+    );
+  }
+});
