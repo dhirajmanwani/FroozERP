@@ -29712,11 +29712,22 @@ const effectiveMandiTaxExempt = (entry) => mandiTaxExemptForMode(entry?.purchase
  */
 const purchaseModeRefusal = (entry) => {
   if (!isCashPurchaseMode(entry?.purchaseMode)) return null;
-  if (String(entry?.purchaseType || "").trim().toUpperCase() !== "CREDIT") return null;
-  return {
-    code: "CASH_PURCHASE_CANNOT_BE_CREDIT",
-    message: "This is a cash purchase, bought and paid on the spot, so it cannot be left to pay later. Choose \"On credit (mandi)\" if the supplier is to be paid later.",
-  };
+  if (String(entry?.purchaseType || "").trim().toUpperCase() === "CREDIT") {
+    return {
+      code: "CASH_PURCHASE_CANNOT_BE_CREDIT",
+      message: "This is a cash purchase, bought and paid on the spot, so it cannot be left to pay later. Choose \"On credit (mandi)\" if the supplier is to be paid later.",
+    };
+  }
+  // "Goods arrived, bill later" is the mandi's bill following the goods. A cash purchase is paid on
+  // the spot, so its bill is in hand: there is no later bill, and a row left BILL_PENDING would sit
+  // in Pending Bills waiting for rates that are already final (owner, 27 Dec 2026).
+  if (String(entry?.purchaseBillStatus || "").trim().toUpperCase() === "BILL_PENDING") {
+    return {
+      code: "CASH_PURCHASE_HAS_NO_LATER_BILL",
+      message: "This is a cash purchase, bought and paid on the spot, so its bill is in hand and there is no later bill to wait for. Choose \"On credit (mandi)\" if the mandi's bill is still to come.",
+    };
+  }
+  return null;
 };
 
 /**

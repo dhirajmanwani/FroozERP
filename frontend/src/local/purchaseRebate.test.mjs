@@ -265,7 +265,10 @@ test("Purchase Entry and Pay Supplier use these rules, and the rebate dropdown i
   assert.equal(app.match(/decidePaidNowRebate\(\{\s*rules: purchaseRules\.rebateRules,/g)?.length, 2);
   // "Paid now" defaults to the bill after the automatic rebate, from the gross.
   // A typed rebate (Owner/Admin, 3 Dec 2026) takes the place of the automatic one there.
-  assert.match(app, /setPurchasePaidAmount\(paidNowDefault\(typed && !typed\.error\s*\? typed\.netPayable\s*: paidNowAmountDue\(\{/);
+  assert.match(app, /const next = paidNowDefault\(typed && !typed\.error\s*\n\s*\? typed\.netPayable\s*\n\s*: paidNowAmountDue\(\{/);
+  // From the gross, as the amount due if paid in full -- never from the summary's own net, which
+  // withholds the rebate until the box is full and would settle through a "Partial" render.
+  assert.match(app, /grossAmount: purchaseGrossForPaidBox,/);
   // A charge that cannot price itself stops the save.
   assert.match(app, /purchaseChargesProblem\(purchaseChargesPriced\)/);
   // Pay Supplier: the bill's rebate is the server's; a failed bill list is an error, not empty.

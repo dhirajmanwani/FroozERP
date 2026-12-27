@@ -193,6 +193,6 @@ test("Purchase Entry asks before a short 'Paid now' save and names what is still
   const { readFileSync } = await import("node:fs");
   const app = readFileSync(new URL("../App.jsx", import.meta.url), "utf8");
   assert.match(app, /await confirmDialog\(paidNowShortfallQuestion\(/);
-  assert.match(app, /setPurchasePaidAmount\(paidNowDefault\(/);
+  assert.match(app, /const next = paidNowDefault\(/);
   assert.match(app, /completedBillOwedNote\(\{ owed: owedAfterSave/);
 });

@@ -12,6 +12,11 @@ import {
   paymentChoicesForMode,
   paymentTypeForMode,
   purchaseModeAllowsMandiTax,
+  UNCHOSEN_PURCHASE_MODE,
+  entryKindForMode,
+  entryKindsForMode,
+  isPurchaseModeChosen,
+  offerEntryKindForMode,
   purchaseModeRefusal,
   readPurchaseMode,
 } from "./purchaseMode.js";
@@ -96,11 +101,14 @@ test("the purchase screen asks it first, and the saved bill carries the answer",
 
   // One derived answer, so the summaries, the rebate, the tick and the payload cannot disagree.
   assert.match(app, /const purchaseTaxOff = mandiTaxExemptForMode\(purchaseMode, purchaseMandiTaxOff\);/);
-  assert.match(app, /purchase_mode: purchaseMode,/, "and it travels to the server, which decides again");
+  assert.match(app, /purchase_mode: readPurchaseMode\(purchaseMode\),/, "and it travels to the server, which decides again");
 
-  // Asked before "What are you entering?", because it decides what the rest of the form may ask.
-  const form = app.slice(app.indexOf('label="How was this bought?"'), app.indexOf('label="What are you entering?"'));
-  assert.ok(form.length > 0 && form.length < 600, "the buying question comes first, and they stay together");
+  // Asked before "What are you entering?", because it decides what the rest of the form may ask --
+  // and since 27 Dec 2026 the rest of the form is not drawn at all until it is answered, so the
+  // two are no longer neighbours in the source.
+  const first = app.indexOf('label="How was this bought?"');
+  const second = app.indexOf('label="What are you entering?"');
+  assert.ok(first > 0 && second > first, "the buying question comes first");
   assert.match(app, /<ChoiceCards choices=\{PURCHASE_MODES\} label="How was this bought\?"/);
 
   // The tick and the payment answers both follow the mode.
@@ -140,22 +148,68 @@ test("a save whose figures could not be refreshed says so", () => {
   assert.match(app, /\+ staleAfterSave\)\);/, "and it is part of the notice he actually reads");
 });
 
-test("App.jsx: switching to Cash works the amount out from the cash bill, not the credit one", () => {
+test("App.jsx: \"Amount paid\" follows the bill until the person types a figure", () => {
   const app = readFileSync(new URL("../App.jsx", import.meta.url), "utf8");
   const start = app.indexOf("const choosePurchaseMode = (value) => {");
   assert.ok(start > 0, "choosePurchaseMode is where the mode is answered");
-  const body = app.slice(start, start + 1600);
+  const body = app.slice(start, start + 1200);
 
-  // It must NOT hand the job to choosePurchaseType. That reads `activePurchaseSummary` as it stands
-  // in the render the click came from -- still the credit bill, mandi tax and rebate and all -- so
-  // entering the fruit and then choosing Cash filled "Amount paid" with a figure larger than the
-  // cash bill, and the summary showed a balance owed and "Partial" on a purchase paid in full on
-  // the spot (27 Dec 2026). Nobody had typed that figure.
-  assert.ok(!/choosePurchaseType\(/.test(body), "the cash amount is worked out here, not by the credit path");
-
-  // Gross less the mandi tax a cash purchase cannot carry, and no rebate: a cash purchase earns none.
-  assert.match(body, /grossAmount \|\| 0\) - Number\(activePurchaseSummary\.mandiTaxAmount \|\| 0\)/);
+  // Neither handler may fill the box from `activePurchaseSummary`. In the render a click comes
+  // from, that summary is still the bill as it was BEFORE the click -- for a switch to Cash, the
+  // credit bill, mandi tax and a 3% rebate and all. Filling from it put a figure larger than the
+  // cash bill into "Amount paid", and the summary showed a balance owed and "Partial" on a
+  // purchase paid in full on the spot (27 Dec 2026). Nobody had typed that figure.
+  assert.ok(!/setPurchasePaidAmount\(/.test(body), "the mode handler does not put a figure in the box");
+  assert.match(body, /setPurchasePaidTyped\(false\)/, "it only says the figure is not the person's");
   assert.match(body, /setPurchaseType\("CASH"\)/);
-  // A figure already in the box is kept unless the cash bill cannot take it.
-  assert.match(body, /standing - cashNet > MONEY_TOLERANCE/);
+
+  const chooseType = app.slice(app.indexOf("const choosePurchaseType = (value) => {"), app.indexOf("const choosePurchaseMode"));
+  assert.ok(!/setPurchasePaidAmount\(/.test(chooseType), "nor does the payment handler");
+
+  // An effect keeps it on the bill instead, because the bill goes on changing after the choice:
+  // another fruit, a crate charge, a rate corrected.
+  assert.match(app, /if \(purchaseType !== "CASH" \|\| purchasePaidTyped\) return;/);
+  // And the moment he types one, it is his.
+  assert.match(app, /onChange=\{\(event\) => \{ setPurchasePaidTyped\(true\); setPurchasePaidAmount\(event\.target\.value\); \}\}/);
+  // A saved bill being corrected keeps the figure that was actually paid.
+  assert.match(app, /setPurchasePaidAmount\(String\(purchase\.paid_amount \|\| ""\)\);\s*\n\s*\/\/[^\n]*\n\s*setPurchasePaidTyped\(true\);/);
+});
+
+test("a cash purchase has no later bill to wait for", () => {
+  // The owner, 27 Dec 2026: "cash me bill later wala chakkar hi nhi he na". Bought and paid on the
+  // spot means the bill is in hand; there is nothing for "Goods arrived, bill later" to describe.
+  const kinds = [{ value: "BILL_COMPLETED" }, { value: "BILL_PENDING" }];
+  assert.deepEqual(entryKindsForMode("CASH", kinds), [{ value: "BILL_COMPLETED" }]);
+  assert.deepEqual(entryKindsForMode("CREDIT", kinds), kinds);
+  assert.equal(entryKindForMode("CASH"), "BILL_COMPLETED");
+  assert.equal(entryKindForMode("CREDIT"), null);
+  assert.equal(offerEntryKindForMode("CASH"), false);
+  assert.equal(offerEntryKindForMode("CREDIT"), true);
+
+  // The server refuses the pair by name rather than quietly rewriting half of it.
+  const refusal = purchaseModeRefusal({ mode: "CASH", billStatus: "BILL_PENDING" });
+  assert.equal(refusal.code, "CASH_PURCHASE_HAS_NO_LATER_BILL");
+  assert.match(refusal.message, /no later bill to wait for/);
+  assert.equal(purchaseModeRefusal({ mode: "CASH", billStatus: "BILL_COMPLETED" }), null);
+  assert.equal(purchaseModeRefusal({ mode: "CREDIT", billStatus: "BILL_PENDING" }), null);
+});
+
+test("a new entry has no mode until it is answered, and CREDIT is not assumed for it", () => {
+  // "purchase module pr jaate hi phle credit aur cash wali screen ka option hona chahiye. Usk baad
+  // drill down krk hoga aage ka process" (27 Dec 2026). Starting on CREDIT would answer it for him.
+  assert.equal(isPurchaseModeChosen(UNCHOSEN_PURCHASE_MODE), false);
+  assert.equal(isPurchaseModeChosen(null), false);
+  assert.equal(isPurchaseModeChosen("CREDIT"), true);
+  assert.equal(isPurchaseModeChosen("cash"), true);
+  // A stored row with no mode still reads as CREDIT: that is a different question from an
+  // unanswered one, and every bill saved before this existed was a mandi purchase.
+  assert.equal(readPurchaseMode(UNCHOSEN_PURCHASE_MODE), "CREDIT");
+
+  const app = readFileSync(new URL("../App.jsx", import.meta.url), "utf8");
+  assert.match(app, /useState\(UNCHOSEN_PURCHASE_MODE\)/, "a new entry starts unanswered");
+  assert.match(app, /purchase_mode: readPurchaseMode\(purchaseMode\)/, "an unanswered mode is never saved as empty");
+  // The rest of Purchase Entry is behind the answer.
+  assert.match(app, /const purchaseModeChosen = isPurchaseModeChosen\(purchaseMode\) \|\| Boolean\(editingPurchaseId\)/);
+  assert.match(app, /\{purchaseModeChosen && \(/);
+  assert.match(app, /offerEntryKindForMode\(purchaseMode\) && \(/);
 });

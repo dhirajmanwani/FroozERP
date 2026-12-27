@@ -62,7 +62,7 @@ export const isPendingBillCompletion = ({ editingPurchaseId = null, billStatus =
  * new purchase, completing a pending bill and correcting one saved item. No internal numbers in a
  * title beyond the bill's own "#", which staff read off the Pending Bills list.
  */
-export const purchaseEntryHeadings = ({ completing = false, editing = false, pending = false, multiFruit = 0, supplierName = "" } = {}) => {
+export const purchaseEntryHeadings = ({ completing = false, editing = false, modeChosen = true, pending = false, multiFruit = 0, supplierName = "" } = {}) => {
   const supplier = text(supplierName);
   if (completing) {
     return {
@@ -99,9 +99,14 @@ export const purchaseEntryHeadings = ({ completing = false, editing = false, pen
   return {
     eyebrow: "New purchase",
     title: "Purchase entry",
-    subtitle: pending
-      ? "Stock that arrived without a bill. Add each fruit; the bill is completed later from All purchases."
-      : "Choose the supplier, add each fruit on the bill, then save.",
+    // The first step has its own line: until the buying mode is answered the supplier box and the
+    // fruit are not on the screen, so telling him to choose a supplier would point at nothing
+    // (owner, 27 Dec 2026).
+    subtitle: !modeChosen
+      ? "Start with how this maal was bought. The supplier, the fruit and the bill come next."
+      : pending
+        ? "Stock that arrived without a bill. Add each fruit; the bill is completed later from All purchases."
+        : "Choose the supplier, add each fruit on the bill, then save.",
     itemsEyebrow: "Items",
     itemsTitle: "Fruit on this bill",
     itemsSubtitle: "Add every fruit from this supplier before saving.",

@@ -48,6 +48,19 @@ export const PURCHASE_MODES = Object.freeze([
 ]);
 
 const MODE_VALUES = new Set(PURCHASE_MODES.map((mode) => mode.value));
+/**
+ * What a new entry holds before the question is answered.
+ *
+ * It is NOT the same as CREDIT. A stored row with no mode reads as CREDIT, because that is what
+ * every bill saved before this question existed was. A new entry has been asked and not answered,
+ * and the screen shows nothing else until it is -- the owner, 27 Dec 2026: "purchase module pr
+ * jaate hi phle credit aur cash wali screen ka option hona chahiye. Usk baad drill down krk hoga
+ * aage ka process." Pre-picking CREDIT would answer it for him silently.
+ */
+export const UNCHOSEN_PURCHASE_MODE = "";
+
+/** Has the person answered "How was this bought?" yet? */
+export const isPurchaseModeChosen = (value) => MODE_VALUES.has(String(value ?? "").trim().toUpperCase());
 
 /**
  * The mode as a value this app knows, or the default.
@@ -100,18 +113,42 @@ export const paymentChoicesForMode = (mode, choices = []) => (
 export const paymentTypeForMode = (mode) => (isCashPurchase(mode) ? "CASH" : null);
 
 /**
+ * What is being entered, for this mode.
+ *
+ * The owner, 27 Dec 2026: "cash me bill later wala chakkar hi nhi he na". He is right. "Goods
+ * arrived, bill later" exists because the mandi's bill mostly follows the goods; money bought and
+ * paid on the spot has its bill in hand by definition, and there is no later bill to wait for. So
+ * a cash purchase has one answer to this question and the screen does not ask it.
+ */
+export const entryKindsForMode = (mode, kinds = []) => (
+  isCashPurchase(mode) ? kinds.filter((kind) => kind.value === "BILL_COMPLETED") : kinds
+);
+
+/** The bill status a mode forces, or null where the person still chooses. */
+export const entryKindForMode = (mode) => (isCashPurchase(mode) ? "BILL_COMPLETED" : null);
+
+/** Is "What are you entering?" worth asking? Only where more than one answer is open. */
+export const offerEntryKindForMode = (mode) => !isCashPurchase(mode);
+
+/**
  * Is what is being saved self-consistent? A cash purchase cannot be on credit.
  *
  * The screen never lets the pair happen, so this is the server's backstop and a plain message
  * rather than a silent correction: quietly rewriting one of the two would save a bill the person
  * did not enter.
  */
-export const purchaseModeRefusal = ({ mode, purchaseType } = {}) => {
+export const purchaseModeRefusal = ({ mode, purchaseType, billStatus } = {}) => {
   if (!isCashPurchase(mode)) return null;
   if (String(purchaseType || "").trim().toUpperCase() === "CREDIT") {
     return {
       code: "CASH_PURCHASE_CANNOT_BE_CREDIT",
       message: "This is a cash purchase, bought and paid on the spot, so it cannot be left to pay later. Choose \"On credit (mandi)\" if the supplier is to be paid later.",
+    };
+  }
+  if (String(billStatus || "").trim().toUpperCase() === "BILL_PENDING") {
+    return {
+      code: "CASH_PURCHASE_HAS_NO_LATER_BILL",
+      message: "This is a cash purchase, bought and paid on the spot, so its bill is in hand and there is no later bill to wait for. Choose \"On credit (mandi)\" if the mandi's bill is still to come.",
     };
   }
   return null;

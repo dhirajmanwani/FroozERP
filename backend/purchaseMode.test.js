@@ -482,7 +482,16 @@ test("the backend's rule is the contract the desktop was written against", () =>
   assert.equal(refusal.code, "CASH_PURCHASE_CANNOT_BE_CREDIT");
   assert.equal(refusal.message, JSON.parse(`"${message[1]}"`), "the two sides word the refusal differently");
 
-  // The pair is the only thing refused: everything else about a cash purchase is allowed.
+  // The second refusal, worded the same way on both sides: a cash purchase has no later bill.
+  const laterBill = contract.match(/code: "CASH_PURCHASE_HAS_NO_LATER_BILL",\s*\n\s*message: "((?:[^"\\]|\\.)*)"/);
+  assert.ok(laterBill, "the contract no longer states the later-bill refusal where this test reads it");
+  const pending = server.purchaseModeRefusal({ purchaseMode: "CASH", purchaseBillStatus: "BILL_PENDING" });
+  assert.equal(pending.code, "CASH_PURCHASE_HAS_NO_LATER_BILL");
+  assert.equal(pending.message, JSON.parse(`"${laterBill[1]}"`), "the two sides word the refusal differently");
+  assert.equal(server.purchaseModeRefusal({ purchaseMode: "CASH", purchaseBillStatus: "BILL_COMPLETED" }), null);
+  assert.equal(server.purchaseModeRefusal({ purchaseMode: "CREDIT", purchaseBillStatus: "BILL_PENDING" }), null);
+
+  // Those two pairs are the only things refused: everything else about a cash purchase is allowed.
   assert.equal(server.purchaseModeRefusal({ purchaseMode: "CASH", purchaseType: "CASH" }), null);
   assert.equal(server.purchaseModeRefusal({ purchaseMode: "CREDIT", purchaseType: "CREDIT" }), null);
   assert.equal(server.purchaseModeRefusal({ purchaseMode: "CREDIT", purchaseType: "CASH" }), null);

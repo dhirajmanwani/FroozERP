@@ -238,7 +238,12 @@ test("Purchase Entry draws the arrival-only plan", () => {
   assert.match(app, /\["stock_arrival", "Stock Arrival \(bill to follow\)"\]/, "the key can be granted in Settings");
   assert.match(app, /purchaseEntryPlan\(\{ role: user\?\.role, permissions: rolePermissionMap\.get\(user\?\.role\) \}\)/);
   assert.match(app, /const purchaseEntryKindLocked = purchasePlan\.arrivalOnly \|\| Boolean\(completionLines\)/, "the entry type is fixed for an arrival-only role");
-  assert.match(app, /\{!purchaseEntryKindLocked && \(\s*<ChoiceCards choices=\{PURCHASE_ENTRY_KINDS\}/, "and not offered to it");
+  // Nor to a cash purchase, which has no later bill to wait for (27 Dec 2026).
+  assert.match(
+    app,
+    /\{!purchaseEntryKindLocked && offerEntryKindForMode\(purchaseMode\) && \(\s*\n\s*<ChoiceCards choices=\{PURCHASE_ENTRY_KINDS\}/,
+    "and not offered to it",
+  );
   assert.match(app, /readOnly=\{purchasePlan\.saleRateFromProduct\}/, "the sale rate is the product's, shown read-only");
 });
 
