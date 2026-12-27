@@ -20,6 +20,10 @@
  * is paid what is open on it less its share. "Open" rather than the automatic amount to settle:
  * the latter already has the automatic rebate taken off, which the typed rebate replaces.
  *
+ * "No mandi tax no rebate" (the owner, 27 Dec 2026): a bill the mandi tax tick exempts earns nothing
+ * from the payment that clears it, and a typed total rebate refuses the whole day payment rather
+ * than being shared onto such a bill.
+ *
  * Pure: the route locks the bills and reads their figures; this decides the money.
  */
 
@@ -65,6 +69,9 @@ const settlementBill = (bill) => ({
   linkedPaid: bill.linked_paid,
   linkedRebate: bill.linked_rebate,
   generalPaid: bill.general_paid,
+  // "No mandi tax no rebate" (the owner, 27 Dec 2026): the tick the bill was saved with, so a bill
+  // billed without mandi tax earns nothing from the payment that clears it.
+  mandiTaxExempt: bill.mandi_tax_exempt === true,
 });
 
 /**
@@ -118,6 +125,23 @@ const planDayBills = ({ rules, bills = [], paymentDate, manualRebate = null } = 
     }
   } else {
     const typed = round2Money(number(manualRebate));
+    // "No mandi tax no rebate" (27 Dec 2026). A typed total is shared over the bills by what is open
+    // on each, and a bill with no mandi tax may take no share of it. The whole day payment is
+    // refused, naming the bill: sharing the rebate over the rest instead would quietly give the
+    // other bills more than the owner typed against them, and leaving the exempt bill a share of
+    // zero would make a rebate he typed disappear without a word.
+    const exempt = list.find((bill) => bill.mandi_tax_exempt === true);
+    if (typed > 0 && exempt) {
+      return {
+        refusal: {
+          status: 400,
+          code: "MANDI_TAX_EXEMPT_NO_REBATE",
+          message: `${billLabel(exempt)}: ${purchaseRebate.MANDI_TAX_EXEMPT_NO_REBATE_MESSAGE}`,
+          purchase_id: exempt.id,
+        },
+      };
+    }
+    // Each bill's open amount, measured with a rebate of 0 (which an exempt bill accepts).
     const opens = list.map((bill) => purchaseRebate.settleBillManualRebate({
       bill: settlementBill(bill), paymentDate, paymentAmount: 0, manualRebate: 0,
     }));

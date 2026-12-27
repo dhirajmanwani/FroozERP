@@ -32,6 +32,7 @@ const {
   clearConnectionResponder,
 } = require("./routeAuthCoverage");
 const { issueDeviceSession } = require("./deviceSession");
+const purchaseRebate = require("./purchaseRebate");
 
 const app = loadServerApp();
 const server = require("./server");
@@ -330,6 +331,83 @@ test("paid now in full within 3 days earns 2%; paid short earns nothing until th
     const badDate = await callHandler(server.createPurchaseBillHandler, { body: { ...base, bill_number: "MT-4", paid_amount: 999.6, payment_date: "03-11-2026" } });
     assert.equal(badDate.status, 400);
     assert.equal(badDate.body.message, "Enter the payment date");
+  });
+});
+
+test("no mandi tax, no rebate: an exempt bill earns nothing at save, and nothing when it is cleared", async () => {
+  await withDatabase(async ({ db }) => {
+    // "No mandi tax no rebate" (the owner, 27 Dec 2026). The same credit bill as above with the tick:
+    // no mandi tax, so gross is 1000 + 30 other + 74 crates = 1104 and there is no rebate to earn.
+    const saved = await callHandler(server.createPurchaseBillHandler, { body: creditBill({ mandi_tax_exempt: true }) });
+    assert.equal(saved.status, 201, JSON.stringify(saved.body));
+    const billId = saved.body.purchase_id;
+    const bill = await one(db, "SELECT * FROM purchases WHERE id = $1", [billId]);
+    assert.equal(bill.mandi_tax_exempt, true);
+    assert.equal(money(bill.mandi_tax_amount), 0);
+    assert.equal(money(bill.gross_amount), 1104);
+    assert.equal(money(bill.rebate_amount), 0);
+    assert.equal(bill.payment_timing, null, "no \"Rebate when paid\": the payment will not earn one either");
+
+    const open = await probe(app, "GET", "/accounts/supplier-open-bills?account_key=SUPPLIER-40", headers);
+    assert.equal(open.status, 200, JSON.stringify(open.body));
+    assert.deepEqual(open.body.bills.map((row) => [row.id, money(row.open_amount), row.mandi_tax_exempt]), [[billId, 1104, true]],
+      "the tick reaches the Accounts screen");
+
+    // A rebate typed against it is refused, with the message intact.
+    const typed = await pay({ purchase_id: billId, amount: 1000, payment_date: "2026-11-02", manual_rebate: 104 });
+    assert.equal(typed.status, 400, JSON.stringify(typed.body));
+    assert.equal(typed.body.code, "MANDI_TAX_EXEMPT_NO_REBATE");
+    assert.equal(typed.body.message, purchaseRebate.MANDI_TAX_EXEMPT_NO_REBATE_MESSAGE);
+
+    // A taxed bill of the same shape would have needed 1124 - 22.48 = 1101.52 on 3 Nov; this one
+    // needs the whole 1104, and the payment is taken.
+    const short = await pay({ purchase_id: billId, amount: 1101.52, payment_date: "2026-11-03" });
+    assert.equal(short.status, 201, JSON.stringify(short.body));
+    assert.equal(money(short.body.rebate_amount), 0);
+    assert.equal(short.body.settles_bill, false, "no rebate makes up the difference");
+
+    const clearing = await pay({ purchase_id: billId, amount: 2.48, payment_date: "2026-11-03" });
+    assert.equal(clearing.status, 201, JSON.stringify(clearing.body));
+    assert.equal(money(clearing.body.rebate_amount), 0);
+    assert.equal(clearing.body.rebate_rule_name, null);
+    assert.equal(clearing.body.settles_bill, true);
+
+    const summary = await probe(app, "GET", "/supplier-summary?supplier_id=40", headers);
+    assert.equal(money(summary.body.suppliers[0].outstanding_balance), 0, "1104 paid in full, no rebate");
+  });
+});
+
+test("no mandi tax, no rebate: Paid now on an exempt bill earns nothing, while a taxed one still earns 3%", async () => {
+  await withDatabase(async ({ db }) => {
+    const base = creditBill({ purchase_type: "CASH", payment_mode: "CASH", other_charges: 0, purchase_charges: [], payment_date: "2026-11-01" });
+    // Pinned first without the tick: gross 1020, same day, 3% = 30.60.
+    const taxed = await callHandler(server.createPurchaseBillHandler, { body: { ...base, paid_amount: 989.4 } });
+    assert.equal(taxed.status, 201, JSON.stringify(taxed.body));
+    const taxedBill = await one(db, "SELECT * FROM purchases WHERE id = $1", [taxed.body.purchase_id]);
+    assert.equal(money(taxedBill.rebate_amount), 30.6);
+    assert.equal(taxedBill.payment_timing, "Same Day");
+
+    // With the tick: gross 1000, no rebate, so the whole 1000 is what pays it.
+    const exempt = await callHandler(server.createPurchaseBillHandler, { body: { ...base, bill_number: "MT-X", mandi_tax_exempt: true, paid_amount: 1000 } });
+    assert.equal(exempt.status, 201, JSON.stringify(exempt.body));
+    const exemptBill = await one(db, "SELECT * FROM purchases WHERE id = $1", [exempt.body.purchase_id]);
+    assert.equal(money(exemptBill.gross_amount), 1000);
+    assert.equal(money(exemptBill.rebate_amount), 0);
+    assert.equal(money(exemptBill.rebate_percent), 0);
+    assert.equal(exemptBill.payment_timing, null);
+    assert.equal(exemptBill.payment_due_days, null);
+    assert.equal(money(exemptBill.balance_amount), 0);
+    assert.equal(exemptBill.payment_status, "PAID");
+    const lot = await one(db, "SELECT * FROM inventory_batches WHERE purchase_id = $1", [exemptBill.id]);
+    assert.equal(money(lot.effective_cost_per_unit), 100, "the lot costs the gross it was billed at");
+
+    // A rebate typed on such a bill is refused outright, not quietly dropped to 0.
+    const typed = await callHandler(server.createPurchaseBillHandler, {
+      body: { ...base, bill_number: "MT-Y", mandi_tax_exempt: true, paid_amount: 900, manual_rebate_amount: 100 },
+    });
+    assert.equal(typed.status, 400, JSON.stringify(typed.body));
+    assert.equal(typed.body.code, "MANDI_TAX_EXEMPT_NO_REBATE");
+    assert.equal(typed.body.message, purchaseRebate.MANDI_TAX_EXEMPT_NO_REBATE_MESSAGE);
   });
 });
 

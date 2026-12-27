@@ -126,3 +126,23 @@ test("every summary that reads the tick lists it among its dependencies", async 
     );
   }
 });
+
+test("no mandi tax means no rebate, on the screen and in what is saved", async () => {
+  const { readFileSync } = await import("node:fs");
+  const app = readFileSync(new URL("../App.jsx", import.meta.url), "utf8");
+
+  // Dhiraj, 27 Dec 2026: "No mandi tax no rebate". The rebate is the mandi's own concession on a
+  // mandi bill, so a bill the tick exempts earns none -- not when it is saved, and not when a credit
+  // bill of it is cleared later in Accounts. The rule itself lives in `local/purchaseRebate.js`
+  // (rule 6) and is mirrored in `backend/purchaseRebate.js`; this pins the screen's end of it.
+  const decides = app.match(/mandiTaxExempt: purchaseMandiTaxOff,/g) || [];
+  assert.ok(decides.length >= 3,
+    "both purchase summaries and the Paid now default must carry the tick into the rebate decision");
+
+  // The typed-rebate box is not offered where every value in it would be refused, and what was
+  // typed before the tick went on is not sent, so a save can never be refused for it.
+  assert.match(app, /canTypePurchaseRebate && purchaseBillStatus === "BILL_COMPLETED" && !purchaseMandiTaxOff &&/);
+  assert.match(app, /manual_rebate_amount: purchaseMandiTaxOff \? "" : String\(purchaseManualRebate\)\.trim\(\)/);
+  assert.match(app, /if \(purchaseMandiTaxOff\) return null;/,
+    "an exempt bill has no typed rebate to judge, so the rebate line says why instead of refusing");
+});
