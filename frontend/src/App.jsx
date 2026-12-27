@@ -5179,7 +5179,7 @@ function App() {
       paymentStatus: purchaseEntryPaymentStatus(netPayable, paidAmount),
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps -- typedPurchaseRebate reads purchaseManualRebate and the role
-  }, [expectedPurchaseRate, purchaseBillStatus, purchaseChargesPriced, purchaseDate, purchaseFreightCharges, purchaseLabourCharges, purchaseManualRebate, purchaseOtherCharges, purchasePaidAmount, purchasePaymentDate, purchaseQuantity, purchaseRateInput, purchaseRules, purchaseType, selectedPurchaseProduct, user?.role]);
+  }, [expectedPurchaseRate, purchaseBillStatus, purchaseChargesPriced, purchaseDate, purchaseFreightCharges, purchaseLabourCharges, purchaseMandiTaxOff, purchaseManualRebate, purchaseOtherCharges, purchasePaidAmount, purchasePaymentDate, purchaseQuantity, purchaseRateInput, purchaseRules, purchaseType, selectedPurchaseProduct, user?.role]);
 
   const purchaseCartSummary = useMemo(() => {
     const items = completionLines ? keptLines(completionLines).map((line) => ({
@@ -5287,7 +5287,7 @@ function App() {
       paymentStatus: purchaseEntryPaymentStatus(netPayable, paidAmount),
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps -- typedPurchaseRebate reads purchaseManualRebate and the role
-  }, [completionLines, editingPurchaseId, expectedPurchaseRate, purchaseBillStatus, purchaseCart, purchaseChargesPriced, purchaseDate, purchaseFreightCharges, purchaseLabourCharges, purchaseManualRebate, purchaseOtherCharges, purchasePaidAmount, purchasePaymentDate, purchaseQuantity, purchaseRateInput, purchaseRules, purchaseType, selectedPurchaseProduct, user?.role]);
+  }, [completionLines, editingPurchaseId, expectedPurchaseRate, purchaseBillStatus, purchaseCart, purchaseChargesPriced, purchaseDate, purchaseFreightCharges, purchaseLabourCharges, purchaseMandiTaxOff, purchaseManualRebate, purchaseOtherCharges, purchasePaidAmount, purchasePaymentDate, purchaseQuantity, purchaseRateInput, purchaseRules, purchaseType, selectedPurchaseProduct, user?.role]);
 
   // The rebate line under the payment fields (local/purchaseRebate.js).
   // The summary actually on screen: a one-fruit edit uses `purchaseSummary`, every ordinary cart
@@ -36686,7 +36686,7 @@ function PosBilling({ onOpenOrders = null, productPhotoIndex = null, canManualRa
       itemCount: cartItemCount(cart),
       discountRule,
     };
-  }, [billDateKey, billDiscountInput.mode, billDiscountInput.value, cart, chargeSelections, chargeTypes, customer.account_id, customer.system_account, discountRules, mixedPayments, paymentMode, paymentSettings.enable_sales_mandi_tax, paymentSettings.sales_mandi_tax_basis, paymentSettings.sales_mandi_tax_effective_date, paymentSettings.sales_mandi_tax_excluded_categories, paymentSettings.sales_mandi_tax_percent, products, saleRateSettings.bill_level_slab_discount_enabled]);
+  }, [billDateKey, billDiscountInput.mode, billDiscountInput.value, billMandiTaxOff, cart, chargeSelections, chargeTypes, customer.account_id, customer.system_account, discountRules, mixedPayments, paymentMode, paymentSettings.enable_sales_mandi_tax, paymentSettings.sales_mandi_tax_basis, paymentSettings.sales_mandi_tax_customer_scope, paymentSettings.sales_mandi_tax_effective_date, paymentSettings.sales_mandi_tax_excluded_categories, paymentSettings.sales_mandi_tax_percent, products, saleRateSettings.bill_level_slab_discount_enabled]);
 
   // More than 5% off an item, or the bill discount taking the whole bill over 5%, needs an Owner or
   // Admin (local/discounts.js). Worked out from the cart and the bill discount as they are now.
