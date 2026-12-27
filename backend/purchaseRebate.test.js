@@ -16,6 +16,9 @@ const {
   settleBillRebate,
   applyRebateToLines,
   formatRupees,
+  decideManualBillRebate,
+  settleBillManualRebate,
+  MANDI_TAX_EXEMPT_NO_REBATE_MESSAGE,
 } = require("./purchaseRebate");
 
 // The seeded rules, as Postgres returns them (NUMERIC as text).
@@ -355,4 +358,107 @@ test("the bill's rebate amount is shared across lines as decided, to the paisa",
   assert.deepEqual(applyRebateToLines(lines, { rebateAmount: 0 }).map((line) => line.rebateAmount), [0, 0, 0]);
   // A number is still a percent, as every existing caller passes.
   assert.equal(applyRebateToLines([{ grossAmount: 1000, quantity: 1 }], 2)[0].rebateAmount, 20);
+});
+
+// ---------------------------------------------------------------------------------------------
+// "No mandi tax no rebate" (the owner, 27 Dec 2026)
+// ---------------------------------------------------------------------------------------------
+
+test("no mandi tax, no rebate: a Paid now bill that would have earned 2% earns nothing", () => {
+  const input = {
+    rules: RULES, purchaseType: "CASH", arrivalDate: "2026-12-20", paymentDate: "2026-12-22",
+    grossAmount: 1000, paidAmount: 1000,
+  };
+  // Pinned first without the tick, so a regression here shows as a changed number, not a missing one.
+  const taxed = decidePaidNowRebate(input);
+  assert.equal(taxed.applies, true);
+  assert.equal(taxed.rebateAmount, 20);
+  assert.equal(taxed.rule.rule_name, "Within 3 Days");
+
+  const exempt = decidePaidNowRebate({ ...input, mandiTaxExempt: true });
+  assert.equal(exempt.applies, false);
+  assert.equal(exempt.reason, "MANDI_TAX_EXEMPT", "its own state, never a rebate of 0%");
+  assert.equal(exempt.rebateAmount, 0);
+  assert.equal(exempt.netPayable, 1000, "the whole gross is due");
+  assert.equal(exempt.rule, null);
+  assert.equal(exempt.percent, 0);
+  assert.equal(exempt.formula, null);
+  assert.equal(exempt.error, null, "the bill itself is fine; only the rebate is gone");
+});
+
+test("no mandi tax, no rebate: the tick is read before the payment type, the dates and the rules", () => {
+  // A credit bill, which would have read "CREDIT" (and promised a rebate when it is paid).
+  const credit = decidePaidNowRebate({
+    rules: RULES, purchaseType: "CREDIT", arrivalDate: "2026-12-20", paymentDate: "2026-12-20",
+    grossAmount: 1000, paidAmount: 0, mandiTaxExempt: true,
+  });
+  assert.equal(credit.reason, "MANDI_TAX_EXEMPT");
+  // A date that cannot be read, and no rules at all: still the tick's own state.
+  const noDate = decidePaidNowRebate({
+    rules: [], purchaseType: "CASH", arrivalDate: "not-a-date", paymentDate: "2026-12-20",
+    grossAmount: 1000, paidAmount: 1000, mandiTaxExempt: true,
+  });
+  assert.equal(noDate.reason, "MANDI_TAX_EXEMPT");
+  assert.equal(noDate.rebateAmount, 0);
+  // Only `true` is the tick: anything else leaves every rule above exactly as it was.
+  const falsy = decidePaidNowRebate({
+    rules: RULES, purchaseType: "CASH", arrivalDate: "2026-12-20", paymentDate: "2026-12-22",
+    grossAmount: 1000, paidAmount: 1000, mandiTaxExempt: false,
+  });
+  assert.equal(falsy.rebateAmount, 20);
+});
+
+test("no mandi tax, no rebate: the payment that clears an exempt credit bill is taken, and earns 0", () => {
+  const taxed = settleBillRebate({ rules: RULES, bill: BILL, paymentDate: "2026-11-03", paymentAmount: 980 });
+  assert.equal(taxed.potential, 20);
+  assert.equal(taxed.rebateAmount, 20);
+
+  // The same bill with the tick, in each spelling the callers use.
+  for (const exemptBill of [{ ...BILL, mandiTaxExempt: true }, { ...BILL, mandi_tax_exempt: true }]) {
+    const measured = settleBillRebate({ rules: RULES, bill: exemptBill, paymentDate: "2026-11-03", paymentAmount: 1000 });
+    assert.equal(measured.refusal, null, "a payment against such a bill is still accepted");
+    assert.equal(measured.rule, null, "no rule is picked, so nothing is earned");
+    assert.equal(measured.potential, 0);
+    assert.equal(measured.percent, 0);
+    assert.equal(measured.formula, null);
+    assert.equal(measured.open, 1000);
+    assert.equal(measured.amountToSettle, 1000, "the whole open amount clears it");
+    assert.equal(measured.settles, true);
+    assert.equal(measured.rebateAmount, 0);
+  }
+  // Paying only what a taxed bill would have needed now leaves the bill short, and earns nothing.
+  const short = settleBillRebate({ rules: RULES, bill: { ...BILL, mandiTaxExempt: true }, paymentDate: "2026-11-03", paymentAmount: 980 });
+  assert.equal(short.refusal, null);
+  assert.equal(short.settles, false);
+  assert.equal(short.rebateAmount, 0);
+});
+
+test("no mandi tax, no rebate: a typed rebate is refused, and a typed 0 is not", () => {
+  const typed = decideManualBillRebate({ grossAmount: 1000, manualAmount: 150, mandiTaxExempt: true });
+  assert.equal(typed.applies, false);
+  assert.equal(typed.rebateAmount, 0);
+  assert.equal(typed.netPayable, 1000);
+  assert.equal(typed.error.code, "MANDI_TAX_EXEMPT_NO_REBATE");
+  assert.equal(typed.error.message, MANDI_TAX_EXEMPT_NO_REBATE_MESSAGE);
+  // Without the tick the typed rebate stands, exactly as it did.
+  const allowed = decideManualBillRebate({ grossAmount: 1000, manualAmount: 150 });
+  assert.equal(allowed.applies, true);
+  assert.equal(allowed.rebateAmount, 150);
+
+  const exemptBill = { ...BILL, mandi_tax_exempt: true };
+  const onPayment = settleBillManualRebate({ bill: exemptBill, paymentDate: "2026-11-03", paymentAmount: 850, manualRebate: 150 });
+  assert.equal(onPayment.refusal.code, "MANDI_TAX_EXEMPT_NO_REBATE");
+  assert.equal(onPayment.refusal.message, MANDI_TAX_EXEMPT_NO_REBATE_MESSAGE);
+  assert.equal(onPayment.rebateAmount, 0);
+
+  // A rebate of exactly 0 is how the day-payment screen measures what is open: never refused.
+  const measured = settleBillManualRebate({ bill: exemptBill, paymentDate: "2026-11-03", paymentAmount: 0, manualRebate: 0 });
+  assert.equal(measured.refusal, null);
+  assert.equal(measured.open, 1000);
+  assert.equal(measured.rebateAmount, 0);
+  // And a plain payment with no rebate still clears such a bill.
+  const paid = settleBillManualRebate({ bill: exemptBill, paymentDate: "2026-11-03", paymentAmount: 1000, manualRebate: 0 });
+  assert.equal(paid.refusal, null);
+  assert.equal(paid.settles, true);
+  assert.equal(paid.rebateAmount, 0);
 });

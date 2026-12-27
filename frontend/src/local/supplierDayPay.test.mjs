@@ -92,7 +92,10 @@ test("App.jsx: Pay Supplier and All purchases use these", () => {
   assert.match(app, /axios\.get\(`\$\{API_URL\}\/accounts\/supplier-day-bills`/);
   assert.match(app, /axios\.post\(`\$\{SYNC_API_URL\}\/api\/v3\/purchases\/join-day`, joinWrite\.body, joinWrite\.config\)/);
   assert.match(app, /onJoinDay=\{\["Owner", "Admin"\]\.includes\(user\.role\) \? joinDayBills : null\}/);
-  assert.match(app, /manual_rebate_amount: String\(purchaseManualRebate\)\.trim\(\)/);
+  // The typed rebate that Purchase Entry sends is the box's own value -- except on a bill with no
+  // mandi tax, which earns no rebate at all and so sends none (27 Dec 2026, local/purchaseRebate.js
+  // rule 6). The box is still the only source of the figure.
+  assert.match(app, /manual_rebate_amount: purchaseMandiTaxOff \? "" : String\(purchaseManualRebate\)\.trim\(\)/);
   assert.match(app, /const canTypeRebate = \["Owner", "Admin"\]\.includes\(user\?\.role\);/);
 });
 

@@ -110,6 +110,51 @@ test("a day's bills paid together: each as if paid alone in full, and only the w
   assert.equal(supplierDayPayment.readPurchaseIds("3,4").error.code, "DAY_PAYMENT_BILLS_INVALID");
 });
 
+test("no mandi tax, no rebate: an exempt bill in the day's payment earns nothing, and a typed rebate is refused", () => {
+  // Pinned without the tick first, so a regression shows as a changed number.
+  const taxed = supplierDayPayment.planDayBills({
+    rules: RULES, bills: [openBill({ id: 1 }), openBill({ id: 2 })], paymentDate: "2026-12-03",
+  });
+  assert.deepEqual(taxed.lines.map((line) => [line.bill.id, line.rebateAmount, line.amountToSettle]), [
+    [1, 20.4, 999.6],
+    [2, 20.4, 999.6],
+  ]);
+
+  // The same day with the second bill billed without mandi tax: it is paid in full and earns nothing.
+  const plan = supplierDayPayment.planDayBills({
+    rules: RULES,
+    bills: [openBill({ id: 1 }), openBill({ id: 2, mandi_tax_exempt: true })],
+    paymentDate: "2026-12-03",
+  });
+  assert.equal(plan.refusal, undefined, "the payment itself is still taken");
+  assert.deepEqual(plan.lines.map((line) => [line.bill.id, line.openAmount, line.rebateAmount, line.amountToSettle, line.ruleName]), [
+    [1, 1020, 20.4, 999.6, "Within 3 Days"],
+    [2, 1020, 0, 1020, null],
+  ]);
+  assert.equal(plan.rebateTotal, 20.4);
+  assert.equal(plan.amountToSettle, 2019.6);
+
+  // A typed total rebate may not be shared onto an exempt bill: the whole day payment is refused,
+  // naming the bill, rather than the exempt bill quietly taking a share or a share of zero.
+  const typed = supplierDayPayment.planDayBills({
+    rules: [],
+    bills: [openBill({ id: 1 }), openBill({ id: 2, bill_number: "B-7", mandi_tax_exempt: true })],
+    paymentDate: "2026-12-03",
+    manualRebate: 100,
+  });
+  assert.equal(typed.refusal.status, 400);
+  assert.equal(typed.refusal.code, "MANDI_TAX_EXEMPT_NO_REBATE");
+  assert.equal(typed.refusal.purchase_id, 2);
+  assert.equal(typed.refusal.message, `Bill #2 (B-7): ${purchaseRebate.MANDI_TAX_EXEMPT_NO_REBATE_MESSAGE}`);
+
+  // A typed rebate of 0 is how the screen measures what is open: it is not refused.
+  const zero = supplierDayPayment.planDayBills({
+    rules: [], bills: [openBill({ id: 2, mandi_tax_exempt: true })], paymentDate: "2026-12-03", manualRebate: 0,
+  });
+  assert.equal(zero.refusal, undefined);
+  assert.deepEqual(zero.lines.map((line) => [line.openAmount, line.rebateAmount, line.amountToSettle]), [[1020, 0, 1020]]);
+});
+
 test("joining a day's bills: the oldest open bill takes the others that a new entry could join", () => {
   const day = (extra) => ({
     company_id: 1, branch_id: 1, supplier_id: 40, purchase_date: "2026-12-02", purchase_status: "ACTIVE",
@@ -332,6 +377,39 @@ test("A: a day's two bills are previewed and paid with one payment, and cancelle
     assert.equal(money(single.body.rebate_amount), 20.4);
     const both2 = await pay({ purchase_id: first, purchase_ids: [first, second], amount: 1 });
     assert.equal(both2.body.code, "DAY_PAYMENT_BILLS_INVALID");
+  });
+});
+
+test("no mandi tax, no rebate: an exempt bill in a day's payment is paid in full and earns nothing", async () => {
+  await withDatabase(async ({ db }) => {
+    // Apple 1000 + 2% mandi = 1020; Mango 1000 with the tick = 1000 and no rebate to earn.
+    const [first, second] = await splitDay(db, credit(), credit({
+      items: [{ product_id: 11, quantity: 4, purchase_rate: 250 }], mandi_tax_exempt: true,
+    }));
+    const preview = await probe(app, "GET", "/accounts/supplier-day-bills?account_key=SUPPLIER-40&date=2026-12-02&payment_date=2026-12-03", headers);
+    assert.equal(preview.status, 200, JSON.stringify(preview.body));
+    assert.deepEqual(preview.body.bills.map((bill) => [bill.id, bill.open_amount, bill.amount_to_settle, bill.rebate_amount, bill.rebate_rule_name]), [
+      [first, 1020, 999.6, 20.4, "Within 3 Days"],
+      [second, 1000, 1000, 0, null],
+    ]);
+    assert.deepEqual([preview.body.amount_to_settle, preview.body.rebate_total], [1999.6, 20.4]);
+
+    // A typed total rebate may not be shared onto the exempt bill: the whole day payment is refused.
+    const typed = await pay({ purchase_ids: [first, second], amount: 1900, payment_date: "2026-12-03", manual_rebate: 100 });
+    assert.equal(typed.status, 400, JSON.stringify(typed.body));
+    assert.equal(typed.body.code, "MANDI_TAX_EXEMPT_NO_REBATE");
+    assert.equal(typed.body.purchase_id, second);
+    assert.equal(typed.body.message, `Bill #${second}: ${purchaseRebate.MANDI_TAX_EXEMPT_NO_REBATE_MESSAGE}`);
+    assert.equal(money((await one(db, "SELECT COUNT(*) AS n FROM supplier_payments WHERE cancelled IS NOT TRUE")).n), 0, "nothing written");
+
+    const both = await pay({ purchase_ids: [first, second], amount: 1999.6, payment_date: "2026-12-03" });
+    assert.equal(both.status, 201, JSON.stringify(both.body));
+    assert.deepEqual([both.body.total_paid, both.body.total_rebate], [1999.6, 20.4]);
+    assert.deepEqual(both.body.payments.map((row) => [row.purchase_id, money(row.payment_amount), money(row.rebate_amount), row.rebate_rule_name]), [
+      [first, 999.6, 20.4, "Within 3 Days"],
+      [second, 1000, 0, null],
+    ]);
+    assert.equal(await outstanding(), 0, "2020 - 1999.60 paid - 20.40 rebate");
   });
 });
 
@@ -611,5 +689,32 @@ test("C: after a typed rebate on a part payment, the payment that clears the bil
     assert.equal(rest.status, 201, JSON.stringify(rest.body));
     assert.equal(money(rest.body.rebate_amount), 0);
     assert.equal(rest.body.settles_bill, true);
+  });
+});
+
+test("C: paying a day together adds no automatic rebate to a bill whose rebate was typed", async () => {
+  // Found 27 Dec 2026 while carrying the mandi tax tick through this route. The preview route reads
+  // `getSupplierOpenBills`, which computes `rebate_manual` over the bill and its payments, so it
+  // honoured the 3 Dec rule; the route that actually takes the money built its own bill array and
+  // never set that flag, so `planDayBills` read it as false and put the automatic rebate on top of
+  // the typed one. The preview and the payment disagreed, and the payment is the one that pays.
+  await withDatabase(async ({ db }) => {
+    await db.query("DELETE FROM rebate_rules");
+    await db.query("INSERT INTO rebate_rules (rule_name, pay_within_days, rebate_percent, active) VALUES ('Same Day', 0, 3, TRUE)");
+    const [first, second] = await splitDay(db, credit({ bill_number: "M-1" }), credit({ bill_number: "M-2", items: [{ product_id: 11, quantity: 4, purchase_rate: 250 }] }));
+    // A rebate typed on a part payment of the first bill. From here the bill earns nothing more.
+    const typed = await pay({ purchase_id: first, amount: 500, manual_rebate: 10, payment_date: "2026-12-02" });
+    assert.equal(typed.status, 201, JSON.stringify(typed.body));
+
+    const preview = await probe(app, "GET", "/accounts/supplier-day-bills?account_key=SUPPLIER-40&date=2026-12-02&payment_date=2026-12-02", headers);
+    assert.equal(preview.status, 200, JSON.stringify(preview.body));
+    const previewed = preview.body.bills.find((bill) => Number(bill.id) === Number(first));
+    assert.equal(previewed.rebate_amount, 0, "the preview already knew: the typed rebate is final");
+
+    const group = await pay({ purchase_ids: [first, second], amount: preview.body.amount_to_settle, payment_date: "2026-12-02" });
+    assert.equal(group.status, 201, JSON.stringify(group.body));
+    const paidFirst = group.body.payments.find((row) => Number(row.purchase_id) === Number(first));
+    assert.equal(money(paidFirst.rebate_amount), 0, "no 3% on top of the rebate the owner typed");
+    assert.equal(await outstanding(), 0, "and the day still clears to nothing");
   });
 });

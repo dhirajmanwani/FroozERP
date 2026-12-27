@@ -33,6 +33,14 @@
  * or payment is then the effective one (rebate / gross, 3 dp), with the formula text kept beside it.
  * A formula that cannot be worked out is a refusal (`REBATE_FORMULA_INVALID`), never a rebate of 0.
  *
+ * "No mandi tax no rebate" (the owner, 27 Dec 2026). A bill the "No mandi tax on this one" tick
+ * exempts earns no rebate at all -- not when it is saved, and not when a credit bill of it is later
+ * cleared by a payment in Accounts. The rebate is the mandi's own concession on a mandi bill (the
+ * slabs are even written as formulas over the tax, `amount x 105 / 107`), so a load that came in
+ * outside that tax has nothing to be rebated. The flag travels with the bill (`purchases.
+ * mandi_tax_exempt`), so a payment recorded weeks later honours the tick the bill was saved with. A
+ * rebate the owner typed is refused on such a bill rather than quietly dropped to 0.
+ *
  * Numbers that can legitimately be 0 (`pay_within_days` 0 is the "Same Day" rule) are picked with
  * explicit `Number.isFinite` checks, never `??` or `||`. Money rounds to 2 dp, half away from zero,
  * and the unit cost to 4 dp, exactly like `roundCurrency` / `roundUnitCost` in server.js.
@@ -186,12 +194,12 @@ const ruleRebate = (rule, grossAmount) => {
  * @returns {{days: number, rule: object|null, percent: number, formula: string|null,
  *            rebateAmount: number, netPayable: number, applies: boolean, reason: string|null,
  *            error: null | {code: string, message: string}}}
- *   `reason` is null when the rebate applies, else one of "CREDIT", "INVALID_DATE", "NO_RULE",
- *   "NOT_PAID_IN_FULL", "BAD_FORMULA". When it does not apply, `rule` is null, `percent` 0 and
+ *   `reason` is null when the rebate applies, else one of "MANDI_TAX_EXEMPT", "CREDIT",
+ *   "INVALID_DATE", "NO_RULE", "NOT_PAID_IN_FULL", "BAD_FORMULA". When it does not apply, `rule` is null, `percent` 0 and
  *   `formula` null. "BAD_FORMULA" carries `error`, and the bill must be refused with it: a rebate
  *   that could not be worked out is not a rebate of nothing.
  */
-const decidePaidNowRebate = ({ rules, purchaseType, arrivalDate, paymentDate, grossAmount, paidAmount } = {}) => {
+const decidePaidNowRebate = ({ rules, purchaseType, arrivalDate, paymentDate, grossAmount, paidAmount, mandiTaxExempt = false } = {}) => {
   const gross = round2(finiteOr(grossAmount, 0));
   const paid = finiteOr(paidAmount, 0);
   const noRebate = (reason, days, error = null) => ({
@@ -208,6 +216,11 @@ const decidePaidNowRebate = ({ rules, purchaseType, arrivalDate, paymentDate, gr
   const type = String(purchaseType || "").trim().toUpperCase();
   const hasPaymentDate = paymentDate !== null && paymentDate !== undefined && String(paymentDate).trim() !== "";
   const days = rebateDays(arrivalDate, hasPaymentDate ? paymentDate : arrivalDate);
+  // "No mandi tax no rebate", before the payment type, the dates and the rules are looked at: a bill
+  // billed without mandi tax earns nothing on "Paid now" and is promised nothing on credit. Its own
+  // reason, never a rebate of 0%, so the screen can say why and the bill's rule columns stay empty
+  // ("Rebate when paid" would promise a rebate the payment in Accounts will never give).
+  if (mandiTaxExempt === true) return noRebate("MANDI_TAX_EXEMPT", Number.isFinite(days) ? days : Number.NaN);
   if (type !== "CASH") return noRebate("CREDIT", Number.isFinite(days) ? days : Number.NaN);
   if (!Number.isFinite(days)) return noRebate("INVALID_DATE", Number.NaN);
   const { rule } = pickRebateRule(rules, days);
@@ -254,6 +267,9 @@ const decidePaidNowRebate = ({ rules, purchaseType, arrivalDate, paymentDate, gr
  *            refusal: null | {code: string, message: string}}}
  */
 const settleBillRebate = ({ rules, bill = {}, paymentDate, paymentAmount } = {}) => {
+  // The tick the bill was saved with (27 Dec 2026). It travels with the bill, so the payment that
+  // clears a credit bill weeks later honours it.
+  const exemptBill = field(bill, "mandiTaxExempt", "mandi_tax_exempt") === true;
   const gross = round2(finiteOr(field(bill, "grossAmount", "gross_amount"), 0));
   const billRebate = round2(finiteOr(field(bill, "rebateAmount", "rebate_amount"), 0));
   const billPaid = round2(finiteOr(field(bill, "paidAmount", "paid_amount"), 0));
@@ -279,7 +295,9 @@ const settleBillRebate = ({ rules, bill = {}, paymentDate, paymentAmount } = {})
   if (!Number.isFinite(days)) {
     return { ...base, refusal: { code: "INVALID_PAYMENT_DATE", message: "Enter the payment date." } };
   }
-  const { rule } = pickRebateRule(rules, days);
+  // No mandi tax on the bill, so no rule is looked at at all: nothing is earned, `amountToSettle`
+  // stays the whole open amount, and the payment itself is still accepted.
+  const { rule } = exemptBill ? { rule: null } : pickRebateRule(rules, days);
   const earned = rule ? ruleRebate(rule, gross) : null;
   if (earned && earned.error) {
     return { ...base, rule, formula: earned.formula, refusal: earned.error };
@@ -422,6 +440,10 @@ const coverBillsWithGeneralPayments = (bills = [], outstanding) => {
  */
 const MANUAL_REBATE_RULE_NAME = "Manual rebate";
 
+/** Said wherever a rebate is refused because the bill carries no mandi tax (27 Dec 2026). */
+const MANDI_TAX_EXEMPT_NO_REBATE_MESSAGE =
+  "Mandi tax is not charged on this bill, so it earns no rebate. Untick \"No mandi tax on this one\" if the rebate should apply.";
+
 /** True for an empty rebate box: missing, null, or only spaces. */
 const isBlankManualRebate = (value) => value === undefined || value === null || String(value).trim() === "";
 
@@ -455,12 +477,23 @@ const readManualRebate = (value) => {
  * the days: the owner typed it on purpose. The percent is the effective one (rebate / gross, 3 dp),
  * there is no formula, and the rule is "Manual rebate" with no rule id.
  *
- * A rebate above the bill's gross is refused (`MANUAL_REBATE_TOO_HIGH`).
+ * A rebate above the bill's gross is refused (`MANUAL_REBATE_TOO_HIGH`), and so is any rebate at all
+ * on a bill the mandi tax tick exempts (`MANDI_TAX_EXEMPT_NO_REBATE`).
  */
-const decideManualBillRebate = ({ grossAmount, manualAmount } = {}) => {
+const decideManualBillRebate = ({ grossAmount, manualAmount, mandiTaxExempt = false } = {}) => {
   const gross = round2(finiteOr(grossAmount, 0));
   const amount = round2(finiteOr(manualAmount, Number.NaN));
   const rule = { id: null, rule_name: MANUAL_REBATE_RULE_NAME, pay_within_days: undefined, manual: true };
+  // "No mandi tax no rebate" (27 Dec 2026). A typed rebate on a bill with no mandi tax is refused,
+  // not silently dropped: the owner typed a figure, and a figure that quietly becomes zero is worse
+  // than being told it cannot stand.
+  if (mandiTaxExempt === true) {
+    return {
+      days: Number.NaN, rule: null, percent: 0, formula: null, rebateAmount: 0, netPayable: gross,
+      applies: false, manual: true, reason: "MANDI_TAX_EXEMPT",
+      error: { code: "MANDI_TAX_EXEMPT_NO_REBATE", message: MANDI_TAX_EXEMPT_NO_REBATE_MESSAGE },
+    };
+  }
   if (!Number.isFinite(amount) || amount < 0) {
     return {
       days: Number.NaN, rule: null, percent: 0, formula: null, rebateAmount: 0, netPayable: gross,
@@ -505,6 +538,7 @@ const decideManualBillRebate = ({ grossAmount, manualAmount } = {}) => {
  *            refusal: null | {code: string, message: string}}}
  */
 const settleBillManualRebate = ({ bill = {}, paymentDate, paymentAmount, manualRebate } = {}) => {
+  const exemptBill = field(bill, "mandiTaxExempt", "mandi_tax_exempt") === true;
   const gross = round2(finiteOr(field(bill, "grossAmount", "gross_amount"), 0));
   const open = round2(
     gross
@@ -538,6 +572,12 @@ const settleBillManualRebate = ({ bill = {}, paymentDate, paymentAmount, manualR
         message: "Enter the rebate in rupees, such as 150, or leave the rebate box empty for the automatic rebate.",
       },
     };
+  }
+  // "No mandi tax no rebate" (27 Dec 2026): a typed rebate against a bill with no mandi tax. Only the
+  // rebate is refused -- the payment itself is fine, and a rebate of exactly 0 must pass, because the
+  // day-payment screen calls this with 0 purely to measure what is open on each bill.
+  if (exemptBill && round2(rebate) > 0) {
+    return { ...base, refusal: { code: "MANDI_TAX_EXEMPT_NO_REBATE", message: MANDI_TAX_EXEMPT_NO_REBATE_MESSAGE } };
   }
   if (!Number.isFinite(payment) || payment < 0) {
     return { ...base, refusal: { code: "INVALID_PAYMENT_AMOUNT", message: "Enter the amount paid." } };
@@ -581,6 +621,7 @@ const splitByAmounts = (total, amounts = []) => {
 module.exports = {
   MONEY_TOLERANCE,
   MANUAL_REBATE_RULE_NAME,
+  MANDI_TAX_EXEMPT_NO_REBATE_MESSAGE,
   rebateDays,
   pickRebateRule,
   ruleRebate,

@@ -5097,9 +5097,17 @@ function App() {
   const canTypePurchaseRebate = ["Owner", "Admin"].includes(user?.role);
   const typedPurchaseRebate = (grossAmount) => {
     if (!canTypePurchaseRebate) return null;
+    // "No mandi tax no rebate" (owner, 27 Dec 2026). The rebate box is not offered on an exempt
+    // bill and its value is not sent, so there is nothing typed to judge: the rebate line says
+    // plainly that there is no rebate rather than refusing a figure the person cannot see.
+    if (purchaseMandiTaxOff) return null;
     const typed = readManualRebate(purchaseManualRebate);
     if (typed.error) return { manual: true, applies: false, rebateAmount: 0, percent: 0, netPayable: grossAmount, error: typed.error };
-    return typed.given ? decideManualBillRebate({ grossAmount, manualAmount: typed.amount, money: (value) => currency.format(value) }) : null;
+    // "No mandi tax no rebate" (owner, 27 Dec 2026): a typed rebate on an exempt bill is refused by
+    // `decideManualBillRebate`, so the owner is told rather than having their figure quietly dropped.
+    return typed.given
+      ? decideManualBillRebate({ grossAmount, manualAmount: typed.amount, mandiTaxExempt: purchaseMandiTaxOff, money: (value) => currency.format(value) })
+      : null;
   };
 
   const purchaseSummary = useMemo(() => {
@@ -5152,6 +5160,8 @@ function App() {
       paymentDate: purchasePaymentDate,
       grossAmount,
       paidAmount: purchasePaidAmount,
+      // No mandi tax on this one means no rebate either (owner, 27 Dec 2026).
+      mandiTaxExempt: purchaseMandiTaxOff,
     });
     const rebatePercent = rebateDecision.percent;
     const rebateAmount = rebateDecision.rebateAmount;
@@ -5257,6 +5267,8 @@ function App() {
       paymentDate: purchasePaymentDate,
       grossAmount,
       paidAmount: purchasePaidAmount,
+      // No mandi tax on this one means no rebate either (owner, 27 Dec 2026).
+      mandiTaxExempt: purchaseMandiTaxOff,
     });
     const rebatePercent = rebateDecision.percent;
     const rebateAmount = rebateDecision.rebateAmount;
@@ -5320,6 +5332,7 @@ function App() {
           arrivalDate: purchaseDate,
           paymentDate: paymentDay,
           grossAmount: billGrossAmount,
+          mandiTaxExempt: purchaseMandiTaxOff,
         })));
     }
   };
@@ -10295,8 +10308,12 @@ function App() {
         payment_date: purchaseType === "CASH" ? purchasePaymentDate : null,
         // A typed rebate replaces the automatic one. On an edit an empty box is sent as "" (back to
         // automatic); a new entry sends the key only when something is typed.
-        ...(canTypePurchaseRebate && purchaseBillStatus === "BILL_COMPLETED" && (String(purchaseManualRebate).trim() !== "" || editingPurchaseId)
-          ? { manual_rebate_amount: String(purchaseManualRebate).trim() }
+        // An exempt bill carries no typed rebate (empty = automatic, which is then none at all), so
+        // a figure typed before the tick went on can never be refused at save; editing one that had
+        // a rebate clears it.
+        ...(canTypePurchaseRebate && purchaseBillStatus === "BILL_COMPLETED"
+          && (purchaseMandiTaxOff ? Boolean(editingPurchaseId) : (String(purchaseManualRebate).trim() !== "" || editingPurchaseId))
+          ? { manual_rebate_amount: purchaseMandiTaxOff ? "" : String(purchaseManualRebate).trim() }
           : {}),
         purchase_type: purchaseType,
         payment_mode: purchaseType === "CASH" ? purchasePaymentMode : null,
@@ -13390,7 +13407,10 @@ function App() {
                               <Field label="Reference"><input placeholder="UPI or cheque no." value={purchasePaymentReference} onChange={(event) => setPurchasePaymentReference(event.target.value)} /></Field>
                             </div>
                           )}
-                          {canTypePurchaseRebate && purchaseBillStatus === "BILL_COMPLETED" && (
+                          {/* Not offered on a bill with no mandi tax: it earns no rebate, and a box whose
+                              every value would be refused teaches that these controls are decoration.
+                              What was typed stays in state, so unticking brings it back. */}
+                          {canTypePurchaseRebate && purchaseBillStatus === "BILL_COMPLETED" && !purchaseMandiTaxOff && (
                             <div className="bill-field-row">
                               <Field label="Rebate ₹ (empty = automatic)">
                                 <input id="purchase-rebate" inputMode="decimal" min="0" placeholder="Automatic" step="0.01" type="number" value={purchaseManualRebate} onChange={(event) => setPurchaseManualRebate(event.target.value)} />

@@ -21782,6 +21782,9 @@ const getSupplierOpenBills = async (db, { supplierId, companyId }) => {
         COALESCE(p.rebate_amount, 0) AS rebate_amount,
         COALESCE(p.paid_amount, 0) AS paid_amount,
         COALESCE(p.net_payable, 0) AS net_payable,
+        -- "No mandi tax no rebate" (27 Dec 2026): the tick reaches the Accounts screen and the day
+        -- payment plan, so a bill billed without mandi tax earns nothing when a payment clears it.
+        COALESCE(p.mandi_tax_exempt, FALSE) AS mandi_tax_exempt,
         COALESCE(linked.linked_paid, 0) AS linked_paid,
         COALESCE(linked.linked_rebate, 0) AS linked_rebate,
         -- A rebate typed on the bill or on a payment against it is final (3 Dec 2026): a later
@@ -21949,6 +21952,7 @@ const recordSupplierPayment = async ({
     const billResult = await client.query(
       `
       SELECT id, supplier_id, bill_number, gross_amount, rebate_amount, paid_amount,
+             COALESCE(mandi_tax_exempt, FALSE) AS mandi_tax_exempt,
              purchase_bill_status, purchase_status, TO_CHAR(purchase_date, 'YYYY-MM-DD') AS purchase_date_key
       FROM purchases
       WHERE id = $1
@@ -22004,6 +22008,8 @@ const recordSupplierPayment = async ({
           linkedPaid: linkedResult.rows[0]?.linked_paid,
           linkedRebate: linkedResult.rows[0]?.linked_rebate,
           generalPaid,
+          // "No mandi tax no rebate" (27 Dec 2026): a typed rebate on such a bill is refused.
+          mandiTaxExempt: bill.mandi_tax_exempt === true,
         },
         paymentDate,
         paymentAmount,
@@ -22063,6 +22069,8 @@ const recordSupplierPayment = async ({
         linkedPaid: linkedResult.rows[0]?.linked_paid,
         linkedRebate: linkedResult.rows[0]?.linked_rebate,
         generalPaid: generalPaid,
+        // The tick the bill was saved with: no mandi tax, so this payment earns no rebate either.
+        mandiTaxExempt: bill.mandi_tax_exempt === true,
       },
       paymentDate,
       paymentAmount,
@@ -22270,6 +22278,7 @@ const recordSupplierDayPayment = async ({
     const billResult = await client.query(
       `
       SELECT id, supplier_id, bill_number, gross_amount, rebate_amount, paid_amount,
+             COALESCE(mandi_tax_exempt, FALSE) AS mandi_tax_exempt,
              purchase_bill_status, purchase_status, TO_CHAR(purchase_date, 'YYYY-MM-DD') AS purchase_date_key
       FROM purchases
       WHERE id = ANY($1::INTEGER[])
@@ -22337,6 +22346,14 @@ const recordSupplierDayPayment = async ({
         linked_paid: linkedById.get(id)?.linked_paid || 0,
         linked_rebate: linkedById.get(id)?.linked_rebate || 0,
         general_paid: Number(listed.general_paid || 0),
+        // A rebate typed on the bill, or on a payment against it, is final (3 Dec 2026): no automatic
+        // rebate goes on top. `getSupplierOpenBills` computes that over the bill and its payments, so
+        // it is read from the list; this array never carried it, which left the rule working on the
+        // preview route (`GET /accounts/supplier-day-bills`) and dead on this one, the route that
+        // actually takes the money. Found 27 Dec 2026 while carrying the mandi tax tick through here.
+        rebate_manual: listed.rebate_manual === true,
+        // From the locked row, not the list: the tick decides whether this bill may earn anything.
+        mandi_tax_exempt: bill.mandi_tax_exempt === true,
       });
     }
     const manual = manualRebate !== null && manualRebate !== undefined;
@@ -29920,8 +29937,11 @@ const decidePurchaseBillRebate = async (client, { entry, arrivalDate, grossAmoun
   // A rebate the owner typed (3 Dec 2026) replaces the automatic one on any bill, "Paid now" or
   // credit, whatever the days. Only the bill-level decision carries it: each fruit is priced as a
   // credit line first (`priceCompletedPurchaseBill` clears it there).
+  // "No mandi tax no rebate" (the owner, 27 Dec 2026): the tick travels into both decisions, so a
+  // bill billed without mandi tax earns nothing and a rebate typed on one is refused outright.
+  const mandiTaxExempt = entry.mandiTaxExempt === true;
   if (entry.manualRebateAmount !== null && entry.manualRebateAmount !== undefined) {
-    return purchaseRebate.decideManualBillRebate({ grossAmount, manualAmount: entry.manualRebateAmount });
+    return purchaseRebate.decideManualBillRebate({ grossAmount, manualAmount: entry.manualRebateAmount, mandiTaxExempt });
   }
   const isCash = entry.purchaseType === "CASH";
   // A credit line never needs the rules: no round trip for the per-fruit lines of a cart.
@@ -29933,6 +29953,7 @@ const decidePurchaseBillRebate = async (client, { entry, arrivalDate, grossAmoun
     paymentDate: entry.paymentDate,
     grossAmount,
     paidAmount,
+    mandiTaxExempt,
   });
 };
 

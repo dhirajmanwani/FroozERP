@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { createRequire } from "node:module";
 import { existsSync } from "node:fs";
 import {
+  MANDI_TAX_EXEMPT_NO_REBATE_MESSAGE,
   MANUAL_REBATE_RULE_NAME,
   decideManualBillRebate,
   decidePaidNowRebate,
@@ -423,4 +424,109 @@ test("typed rebates agree with backend/purchaseRebate.js to the paisa", { skip: 
   for (const [total, amounts] of [[100, [1000, 2000]], [10, [1, 1, 1]], [5, [0, 0]], [99.99, [123.45, 678.9, 0.01]]]) {
     assert.deepEqual(splitByAmounts(total, amounts), backendRebate.splitByAmounts(total, amounts));
   }
+});
+
+// ---------------------------------------------------------------------------
+// "No mandi tax no rebate" (Dhiraj, 27 Dec 2026)
+// ---------------------------------------------------------------------------
+
+test("a bill with no mandi tax earns no rebate, and says so instead of showing 0%", () => {
+  const taxed = decidePaidNowRebate({
+    rules, purchaseType: "CASH", arrivalDate: "2026-12-20", paymentDate: "2026-12-20", grossAmount: 1000, paidAmount: 970,
+  });
+  assert.equal(taxed.status, "APPLIED", "the same bill with mandi tax earns the Same Day slab");
+  assert.equal(taxed.rebateAmount, 30);
+
+  const exempt = decidePaidNowRebate({
+    rules, purchaseType: "CASH", arrivalDate: "2026-12-20", paymentDate: "2026-12-20", grossAmount: 1000, paidAmount: 970,
+    mandiTaxExempt: true,
+  });
+  assert.equal(exempt.status, "MANDI_TAX_EXEMPT");
+  assert.equal(exempt.rebateAmount, 0);
+  assert.equal(exempt.applies, false);
+  assert.equal(exempt.amountDue, 1000, "the whole bill is due; the rebate never came off");
+  assert.equal(exempt.netPayable, 1000);
+  assert.equal(exempt.percent, 0, "no percentage beside a rebate of nothing");
+
+  // The line on screen: a plain reason, not an error and not a bare 0%.
+  const note = rebateExplanation(exempt, { money });
+  assert.equal(note.isError, false);
+  assert.match(note.text, /no rebate/i);
+  assert.match(note.text, /mandi tax/i);
+
+  // A credit bill too: it must not be promised a rebate when the payment clears it.
+  const credit = decidePaidNowRebate({ rules, purchaseType: "CREDIT", arrivalDate: "2026-12-20", paymentDate: "2026-12-20", grossAmount: 1000, mandiTaxExempt: true });
+  assert.equal(credit.status, "MANDI_TAX_EXEMPT");
+  assert.doesNotMatch(rebateExplanation(credit, { money }).text, /worked out when you pay/i);
+
+  // What "Paid now" fills in is the whole bill.
+  assert.equal(paidNowAmountDue({ rules, arrivalDate: "2026-12-20", paymentDate: "2026-12-20", grossAmount: 1000, mandiTaxExempt: true }), 1000);
+  assert.equal(paidNowAmountDue({ rules, arrivalDate: "2026-12-20", paymentDate: "2026-12-20", grossAmount: 1000 }), 970);
+});
+
+test("the payment that clears an exempt credit bill is accepted and earns nothing", () => {
+  const open = { purchase_date: "2026-12-20", gross_amount: "1000.00", rebate_amount: "0", paid_amount: "0", linked_paid: "0", linked_rebate: "0", general_paid: 0 };
+
+  const taxed = settleBillRebate({ rules, bill: open, paymentDate: "2026-12-20", paymentAmount: 970, money });
+  assert.equal(taxed.status, "APPLIED");
+  assert.equal(taxed.rebateAmount, 30);
+
+  for (const key of ["mandi_tax_exempt", "mandiTaxExempt"]) {
+    const bill = { ...open, [key]: true };
+    const settle = settleBillRebate({ rules, bill, paymentDate: "2026-12-20", paymentAmount: 1000, money });
+    assert.equal(settle.status, "MANDI_TAX_EXEMPT", key);
+    assert.equal(settle.settles, true, "the bill still clears; only the rebate is gone");
+    assert.equal(settle.rebateAmount, 0);
+    assert.equal(settle.potential, 0);
+    assert.equal(settle.amountToSettle, 1000, "the whole bill has to be paid");
+    assert.equal(settle.rule, null, "no slab is looked at");
+    assert.equal(settle.refusal, "", "a payment against an exempt bill is not refused");
+    // Paying 970 on it is simply short, not a settled bill.
+    assert.equal(settleBillRebate({ rules, bill, paymentDate: "2026-12-20", paymentAmount: 970, money }).status, "PART_PAYMENT");
+  }
+});
+
+test("a typed rebate on an exempt bill is refused, not silently dropped", () => {
+  const refused = decideManualBillRebate({ grossAmount: 1000, manualAmount: 150, mandiTaxExempt: true, money });
+  assert.equal(refused.applies, false);
+  assert.equal(refused.rebateAmount, 0);
+  assert.equal(refused.error.code, "MANDI_TAX_EXEMPT_NO_REBATE");
+  assert.match(refused.error.message, /no rebate/i);
+  // The owner is told, and told what to do about it.
+  assert.match(refused.error.message, /No mandi tax on this one/);
+
+  // Unticked, the same typed rebate stands.
+  assert.equal(decideManualBillRebate({ grossAmount: 1000, manualAmount: 150, money }).rebateAmount, 150);
+
+  const bill = { purchase_date: "2026-12-20", gross_amount: "1000.00", rebate_amount: "0", paid_amount: "0", linked_paid: "0", linked_rebate: "0", general_paid: 0, mandi_tax_exempt: true };
+  assert.equal(settleBillManualRebate({ bill, paymentDate: "2026-12-20", paymentAmount: 850, manualRebate: 150, money }).refusal.code, "MANDI_TAX_EXEMPT_NO_REBATE");
+  // A typed rebate of nothing is how the day-payment screen measures what is open: not a refusal.
+  const measured = settleBillManualRebate({ bill, paymentDate: "2026-12-20", paymentAmount: 0, manualRebate: 0, money });
+  assert.equal(measured.refusal, null);
+  assert.equal(measured.open, 1000);
+});
+
+test("the mandi-tax exemption decides the rebate the same way on the server", { skip: backendRebate ? false : "backend/purchaseRebate.js not present" }, () => {
+  assert.equal(MANDI_TAX_EXEMPT_NO_REBATE_MESSAGE, backendRebate.MANDI_TAX_EXEMPT_NO_REBATE_MESSAGE, "one sentence, both sides");
+
+  for (const purchaseType of ["CASH", "CREDIT"]) {
+    const ours = decidePaidNowRebate({ rules, purchaseType, arrivalDate: "2026-12-20", paymentDate: "2026-12-20", grossAmount: 1000, paidAmount: 1000, mandiTaxExempt: true });
+    const theirs = backendRebate.decidePaidNowRebate({ rules, purchaseType, arrivalDate: "2026-12-20", paymentDate: "2026-12-20", grossAmount: 1000, paidAmount: 1000, mandiTaxExempt: true });
+    assert.deepEqual([ours.applies, ours.rebateAmount, ours.netPayable], [theirs.applies, theirs.rebateAmount, theirs.netPayable], purchaseType);
+    // The two copies name the state differently (`status` here, `reason` there); the name itself is
+    // the same word, so a reader of either file finds this rule.
+    assert.equal(ours.status, "MANDI_TAX_EXEMPT");
+    assert.equal(theirs.reason, "MANDI_TAX_EXEMPT");
+  }
+
+  const bill = { purchase_date: "2026-12-20", gross_amount: "1000.00", rebate_amount: "0", paid_amount: "0", linked_paid: "0", linked_rebate: "0", general_paid: 0, mandi_tax_exempt: true };
+  for (const [payment, typed] of [[1000, 0], [850, 150], [0, 0]]) {
+    const ours = settleBillManualRebate({ bill, paymentDate: "2026-12-20", paymentAmount: payment, manualRebate: typed });
+    const theirs = backendRebate.settleBillManualRebate({ bill, paymentDate: "2026-12-20", paymentAmount: payment, manualRebate: typed });
+    assert.deepEqual([ours.rebateAmount, ours.settles, ours.refusal?.code || null], [theirs.rebateAmount, theirs.settles, theirs.refusal?.code || null], `${payment} / ${typed}`);
+  }
+  const settle = settleBillRebate({ rules, bill, paymentDate: "2026-12-20", paymentAmount: 1000 });
+  const settleThem = backendRebate.settleBillRebate({ rules, bill, paymentDate: "2026-12-20", paymentAmount: 1000 });
+  assert.deepEqual([settle.potential, settle.amountToSettle, settle.settles], [settleThem.potential, settleThem.amountToSettle, settleThem.settles]);
+  assert.equal(settleThem.rule, null);
 });
