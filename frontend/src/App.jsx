@@ -5330,7 +5330,7 @@ function App() {
       ? { text: purchaseRebateDecision.error.message, isError: true }
       : { text: `Your rebate ${currency.format(purchaseRebateDecision.rebateAmount)} (${purchaseRebateDecision.percent}%) is used instead of the automatic one.`, isError: false })
     : purchaseRebateDecision
-      ? rebateExplanation(purchaseRebateDecision, { money: (value) => currency.format(value) })
+      ? rebateExplanation(purchaseRebateDecision, { cashPurchase: purchaseIsCash, money: (value) => currency.format(value) })
       : null;
 
   // Credit or Paid now. "Paid now" starts at the whole bill, mandi tax and charges included, less the
@@ -5356,12 +5356,23 @@ function App() {
   };
 
   // How it was bought. Cash means bought and paid on the spot, so the payment answer is settled by
-  // the choice itself -- `choosePurchaseType` fills in the date and the amount exactly as pressing
-  // "Paid now" would, so the two routes to the same state cannot drift apart.
+  // the choice itself: Paid now, dated today, for the whole cash bill.
   const choosePurchaseMode = (value) => {
     const mode = readPurchaseMode(value);
     setPurchaseMode(mode);
-    if (isCashPurchase(mode)) choosePurchaseType("CASH");
+    if (!isCashPurchase(mode)) return;
+    setPurchaseType("CASH");
+    if (!purchasePaymentDate) setPurchasePaymentDate(toDateKey(new Date()));
+    // What a cash purchase actually comes to: the bill as it stands, less the mandi tax it cannot
+    // carry, and with no rebate -- a cash purchase earns none. Worked out here rather than by
+    // `choosePurchaseType`, which reads `activePurchaseSummary` as it is in THIS render: still the
+    // credit one. Entering the fruit and then switching to Cash used to fill the box with the
+    // credit bill's net, tax and rebate and all, so the summary showed a balance owed and a
+    // "Partial" badge on a bill paid in full on the spot. Nobody had typed that figure.
+    const cashNet = Number(activePurchaseSummary.grossAmount || 0) - Number(activePurchaseSummary.mandiTaxAmount || 0);
+    const standing = Number(String(purchasePaidAmount || "").trim());
+    const overTheCashBill = Number.isFinite(standing) && standing - cashNet > MONEY_TOLERANCE;
+    if (!String(purchasePaidAmount || "").trim() || overTheCashBill) setPurchasePaidAmount(paidNowDefault(cashNet));
   };
 
   // Purchase Entry opened with "Complete Bill": a pending bill being finished, not amended.
@@ -13474,15 +13485,15 @@ function App() {
                               figures, and the box to change. Adding a crate charge or changing a
                               rate after "Paid now" filled the box is how this happens. */}
                           {purchasePaidOverBill && (
-                            <p className="form-note is-error" role="status">{purchasePaidOverBillMessage}</p>
+                            <p className="form-note is-error" role="alert">{purchasePaidOverBillMessage}</p>
                           )}
                           {/* Not offered on a bill with no mandi tax: it earns no rebate, and a box whose
                               every value would be refused teaches that these controls are decoration.
                               What was typed stays in state, so unticking brings it back. */}
                           {canTypePurchaseRebate && purchaseBillStatus === "BILL_COMPLETED" && !purchaseTaxOff && (
                             <div className="bill-field-row">
-                              <Field label="Rebate the supplier gave (₹)">
-                                <input id="purchase-rebate" inputMode="decimal" min="0" placeholder="Leave empty and the shop works it out" step="0.01" type="number" value={purchaseManualRebate} onChange={(event) => setPurchaseManualRebate(event.target.value)} />
+                              <Field className="bill-rebate-field" hint="Leave it empty and the shop works the rebate out." label="Rebate the supplier gave (₹)">
+                                <input id="purchase-rebate" inputMode="decimal" min="0" placeholder="Automatic" step="0.01" type="number" value={purchaseManualRebate} onChange={(event) => setPurchaseManualRebate(event.target.value)} />
                               </Field>
                             </div>
                           )}
@@ -13504,7 +13515,7 @@ function App() {
                   {/* Totals are the purchase's money; a role recording arrivals only does not see them. */}
                   {!purchasePlan.arrivalOnly && (
                     <aside className="bill-details-aside">
-                      <PurchaseSummary chargeLines={purchaseChargesPriced.lines} purchaseType={purchaseType} summary={activePurchaseSummary} />
+                      <PurchaseSummary chargeLines={purchaseChargesPriced.lines} mandiTaxExempt={purchaseTaxOff} purchaseType={purchaseType} summary={activePurchaseSummary} />
                     </aside>
                   )}
                 </div>
@@ -41098,8 +41109,8 @@ function BillMoneyLine({ amount, className = "", label, negative = false, note =
 }
 
 // Purchase Entry's bill summary, read top to bottom like the bill (local/purchaseBillView.js).
-function PurchaseSummary({ chargeLines = [], purchaseType = "CREDIT", summary }) {
-  const view = purchaseEntrySummary(summary, { chargeLines, purchaseType });
+function PurchaseSummary({ chargeLines = [], mandiTaxExempt = false, purchaseType = "CREDIT", summary }) {
+  const view = purchaseEntrySummary(summary, { chargeLines, mandiTaxExempt, purchaseType });
   const costPerUnit = summary?.costPerUnit || { known: false, label: "Cost per unit" };
   return (
     <section aria-label="Bill summary" className="purchase-summary bill-summary">
@@ -41116,13 +41127,13 @@ function PurchaseSummary({ chargeLines = [], purchaseType = "CREDIT", summary })
             <BillMoneyLine amount={view.rebate.amount} label={view.rebate.label} negative note={view.rebate.note} />
             <BillMoneyLine amount={view.net} className="money-line-total" label="Net payable" />
             {view.paid !== null && <BillMoneyLine amount={view.paid} label="Paid now" />}
-            {view.balance !== null && <BillMoneyLine amount={view.balance} label="Balance" />}
+            {view.balance !== null && <BillMoneyLine amount={view.overpaidBy === null ? view.balance : view.overpaidBy} label={view.balanceLabel} />}
           </>
         )}
       </dl>
       <div className="bill-summary-foot">
         <span>{costPerUnit.label}: <strong>{costPerUnit.known ? currency.format(costPerUnit.value) : MISSING_VALUE}</strong></span>
-        <span className={view.pending ? "origin-rate" : view.status === "Paid" ? "stock-ok" : "origin-rate"}>{view.pending ? "Bill pending" : view.status === "Pending" ? "Not paid" : view.status}</span>
+        <span className={view.pending || view.overpaidBy !== null ? "origin-rate" : view.status === "Paid" ? "stock-ok" : "origin-rate"}>{view.pending ? "Bill pending" : view.status === "Pending" ? "Not paid" : view.status}</span>
       </div>
     </section>
   );

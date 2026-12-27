@@ -530,3 +530,23 @@ test("the mandi-tax exemption decides the rebate the same way on the server", { 
   assert.deepEqual([settle.potential, settle.amountToSettle, settle.settles], [settleThem.potential, settleThem.amountToSettle, settleThem.settles]);
   assert.equal(settleThem.rule, null);
 });
+
+test("a cash purchase says it is cash, not that someone ticked the mandi tax off", () => {
+  // The exempt sentence names the tick. On a cash purchase there is no tick on the screen, so it
+  // sent the reader hunting for a control that is not offered (27 Dec 2026).
+  const exempt = { status: "MANDI_TAX_EXEMPT" };
+  assert.equal(
+    rebateExplanation(exempt, { cashPurchase: true }).text,
+    "Bought with cash on the spot, so there is no mandi tax and no rebate.",
+  );
+  assert.equal(
+    rebateExplanation(exempt).text,
+    "Mandi tax is not charged on this one, so there is no rebate either.",
+  );
+  // Only the words change: neither is an error state, and no other state is touched.
+  assert.equal(rebateExplanation(exempt, { cashPurchase: true }).isError, false);
+  assert.equal(
+    rebateExplanation({ status: "CREDIT" }, { cashPurchase: true }).text,
+    rebateExplanation({ status: "CREDIT" }).text,
+  );
+});

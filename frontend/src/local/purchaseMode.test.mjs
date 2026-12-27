@@ -139,3 +139,23 @@ test("a save whose figures could not be refreshed says so", () => {
   assert.match(app, /could not be refreshed just now/);
   assert.match(app, /\+ staleAfterSave\)\);/, "and it is part of the notice he actually reads");
 });
+
+test("App.jsx: switching to Cash works the amount out from the cash bill, not the credit one", () => {
+  const app = readFileSync(new URL("../App.jsx", import.meta.url), "utf8");
+  const start = app.indexOf("const choosePurchaseMode = (value) => {");
+  assert.ok(start > 0, "choosePurchaseMode is where the mode is answered");
+  const body = app.slice(start, start + 1600);
+
+  // It must NOT hand the job to choosePurchaseType. That reads `activePurchaseSummary` as it stands
+  // in the render the click came from -- still the credit bill, mandi tax and rebate and all -- so
+  // entering the fruit and then choosing Cash filled "Amount paid" with a figure larger than the
+  // cash bill, and the summary showed a balance owed and "Partial" on a purchase paid in full on
+  // the spot (27 Dec 2026). Nobody had typed that figure.
+  assert.ok(!/choosePurchaseType\(/.test(body), "the cash amount is worked out here, not by the credit path");
+
+  // Gross less the mandi tax a cash purchase cannot carry, and no rebate: a cash purchase earns none.
+  assert.match(body, /grossAmount \|\| 0\) - Number\(activePurchaseSummary\.mandiTaxAmount \|\| 0\)/);
+  assert.match(body, /setPurchaseType\("CASH"\)/);
+  // A figure already in the box is kept unless the cash bill cannot take it.
+  assert.match(body, /standing - cashNet > MONEY_TOLERANCE/);
+});

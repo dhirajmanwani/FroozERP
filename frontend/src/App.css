@@ -1719,6 +1719,57 @@ input[type="radio"] {
   accent-color: var(--accent);
 }
 
+/* `accent-color` only paints a tick that is already on; an empty box is still the webview's own,
+   which in the dark theme is a flat grey square that belongs to no part of this app (27 Dec 2026,
+   the "No mandi tax on this one" tick). Drawn here instead, so empty and ticked look the same on
+   both themes and at every text size. Only the ticks that sit beside a label in a `.check-field`:
+   a table's select-all boxes and the report filters are left to the platform. */
+.check-field input[type="checkbox"] {
+  appearance: none;
+  -webkit-appearance: none;
+  flex: none;
+  /* `min-height: 0` is load-bearing: the text-size block at the top of this file gives every
+     input a 38px floor, which stretched the box into a tall rectangle. The box grows with the
+     text instead, like everything else on the screen. */
+  width: calc(17px * var(--font-scale, 1));
+  height: calc(17px * var(--font-scale, 1));
+  min-height: 0;
+  margin: 0;
+  padding: 0;
+  border: 1.5px solid var(--line-strong);
+  border-radius: 5px;
+  background: var(--veil-heavy);
+  cursor: pointer;
+  transition: background 120ms ease, border-color 120ms ease;
+}
+
+.check-field input[type="checkbox"]:checked {
+  border-color: var(--accent);
+  background-color: var(--accent);
+  background-repeat: no-repeat;
+  background-position: center;
+  background-size: calc(12px * var(--font-scale, 1));
+  /* The tick is drawn, not a font glyph: a glyph the font lacks would leave the box looking empty
+     while the value is on. It is inked for the accent it sits on, so it follows theme.css's three
+     blocks -- light, the System state on a dark machine, and an explicit Dark choice. */
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='%23f6f4e5' stroke-width='2.4' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M3.6 8.4 L6.5 11.4 L12.4 4.6'/%3E%3C/svg%3E");
+}
+
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) .check-field input[type="checkbox"]:checked {
+    background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='%230a2017' stroke-width='2.4' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M3.6 8.4 L6.5 11.4 L12.4 4.6'/%3E%3C/svg%3E");
+  }
+}
+
+:root[data-theme="dark"] .check-field input[type="checkbox"]:checked {
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='%230a2017' stroke-width='2.4' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M3.6 8.4 L6.5 11.4 L12.4 4.6'/%3E%3C/svg%3E");
+}
+
+.check-field input[type="checkbox"]:disabled {
+  cursor: not-allowed;
+  opacity: 0.55;
+}
+
 textarea {
   min-height: 68px;
   resize: vertical;
@@ -2649,6 +2700,15 @@ td.origin-rate {
   font-size: 12px;
   font-weight: 500;
   line-height: 1.45;
+}
+
+/* A note that is stopping a save, not describing a field. `.is-error` already reads as the refusal
+   colour on `.field-hint`, `.bill-rebate-note` and `.purchase-finder-note`; on `.form-note` it did
+   not exist at all, so "you have paid more than this bill" rendered in the same muted grey as the
+   help text beside it (27 Dec 2026). */
+.form-note.is-error {
+  color: var(--danger-ink);
+  font-weight: 600;
 }
 
 .form-note.stock-low,
@@ -12330,6 +12390,26 @@ td .field-hint {
   min-width: 0;
 }
 
+/* At a narrow window the purchase cart is wider than its box, and Remove sat off the right edge
+   with nothing on screen to say a sideways scroll existed -- the row looked as though Edit were its
+   only action (27 Dec 2026). The last column now rides the scroll, with a hairline to show the rest
+   of the row passing under it. */
+@media (max-width: 900px) {
+  .purchase-cart-table > table > thead > tr > th:last-child,
+  .purchase-cart-table > table > tbody > tr > td:last-child {
+    position: sticky;
+    right: 0;
+    z-index: 2;
+    background-color: var(--card);
+    box-shadow: -1px 0 0 var(--line);
+  }
+
+  /* Above the body cells where the two sticky edges cross. */
+  .purchase-cart-table > table > thead > tr > th:last-child {
+    z-index: 4;
+  }
+}
+
 /* A bill with several fruits has three actions per row (Edit bill, Cancel this fruit, Cancel whole
    bill); they wrap inside the cell instead of running out of the table. A table cell grows to its
    content's one-line width, so the wrap needs a width to wrap at. */
@@ -14456,6 +14536,13 @@ td.wrap-cell {
 .bill-field-row select {
   width: 100%;
   min-width: 0;
+}
+
+/* The rebate is the only field on its row, and this grid gave it one of three columns: at Extra
+   Large text the box was a third the width of Freight beside it and its placeholder was cut off.
+   Two columns, so the figure and its words both fit at every text size (27 Dec 2026). */
+.bill-field-row > .bill-rebate-field {
+  grid-column: span 2;
 }
 
 /* The mandi-tax tick, on its own line under the three money boxes rather than wedged between two

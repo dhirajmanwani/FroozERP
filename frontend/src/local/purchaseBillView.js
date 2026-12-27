@@ -93,10 +93,15 @@ export const purchaseChargeLines = ({ mandiTaxAmount, mandiTaxLabel = "Mandi tax
  * The summary beside Purchase Entry's charges and payment, from the screen's own summary object
  * (`purchaseSummary` / `purchaseCartSummary` in App.jsx).
  */
-export const purchaseEntrySummary = (summary = {}, { chargeLines = [], purchaseType = "CREDIT" } = {}) => {
+export const purchaseEntrySummary = (summary = {}, { chargeLines = [], purchaseType = "CREDIT", mandiTaxExempt = false } = {}) => {
   const pending = summary?.paymentStatus === "Bill Pending";
   const mixedTax = summary?.mandiTaxPercent === "Mixed";
   const mandiTaxLabel = mixedTax ? "Mandi tax (by origin)" : `Mandi tax (${percentWords(summary?.mandiTaxPercent) || "0%"})`;
+  // "Mandi tax 0%" reads like a rate that was applied and happened to come out at nothing, which is
+  // a different statement from "this kind of purchase carries no mandi tax" (27 Dec 2026).
+  const badge = mandiTaxExempt === true
+    ? "No mandi tax"
+    : mixedTax ? "Mandi tax by origin" : `Mandi tax ${percentWords(summary?.mandiTaxPercent) || "0%"}`;
   if (pending) {
     return {
       pending: true,
@@ -123,6 +128,15 @@ export const purchaseEntrySummary = (summary = {}, { chargeLines = [], purchaseT
         note: "",
       };
   const paidNow = purchaseType === "CASH";
+  // Paid above the bill is clamped to a zero balance everywhere else, because a bill cannot owe a
+  // negative amount. On the screen that zero would read as "settled, nothing left" beside an
+  // "Amount paid" the bill will refuse -- an error rendering as zero, which this app does not do
+  // (CLAUDE.md). The summary names the excess instead (27 Dec 2026).
+  const paidFigure = readMoney(summary?.paidAmount);
+  const netFigure = readMoney(summary?.netPayable);
+  const overpaidBy = paidNow && paidFigure !== null && netFigure !== null && paidFigure - netFigure > 0.005
+    ? paidFigure - netFigure
+    : null;
   return {
     pending: false,
     itemsAmount: readMoney(summary?.basicAmount),
@@ -137,10 +151,12 @@ export const purchaseEntrySummary = (summary = {}, { chargeLines = [], purchaseT
     gross: readMoney(summary?.grossAmount),
     rebate,
     net: readMoney(summary?.netPayable),
-    paid: paidNow ? readMoney(summary?.paidAmount) : null,
+    paid: paidNow ? paidFigure : null,
     balance: paidNow ? readMoney(summary?.balanceAmount) : null,
-    status: summary?.paymentStatus || "",
-    mandiTaxBadge: mixedTax ? "Mandi tax by origin" : `Mandi tax ${percentWords(summary?.mandiTaxPercent) || "0%"}`,
+    overpaidBy,
+    balanceLabel: overpaidBy === null ? "Balance" : "Paid over the bill",
+    status: overpaidBy === null ? (summary?.paymentStatus || "") : "Paid over the bill",
+    mandiTaxBadge: badge,
   };
 };
 
