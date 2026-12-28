@@ -241,6 +241,11 @@ const migrationFiles = [
   // NOT NULL DEFAULT 'CREDIT', because every bill already in the cloud is a mandi purchase. Not the
   // same question as `purchase_type` beside it, which is about whether the supplier has been paid.
   "backend/migrations/cloud/053_purchase_mode.sql",
+  // 054 is the supplier account cash purchases are filed under: one nullable column on the
+  // `payment_settings` singleton, no default, because until the owner names his cash account there
+  // is nothing to fill in and the screen must keep asking. No foreign key to `suppliers`, like the
+  // columns beside it -- an account he deactivates must not make the settings screen refuse to save.
+  "backend/migrations/cloud/054_cash_purchase_supplier.sql",
 ];
 
 module.exports = { migrationFiles, deliberatelyNotRun };

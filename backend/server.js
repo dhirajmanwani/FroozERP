@@ -2937,6 +2937,12 @@ const initializeDatabase = async () => {
     ALTER TABLE payment_settings ADD COLUMN IF NOT EXISTS sales_mandi_tax_disable_reason TEXT;
     -- Categories unticked for sales Mandi Tax (5 Dec 2026); empty = every category is taxed.
     ALTER TABLE payment_settings ADD COLUMN IF NOT EXISTS sales_mandi_tax_excluded_category_ids JSONB NOT NULL DEFAULT '[]'::jsonb;
+    -- The supplier account every cash purchase is filed under (the owner, 28 Dec 2026: "Cash wale
+    -- purchase me hi ye feature"). Nullable with no default, because until he names his cash account
+    -- there is nothing to fill in and the Purchase Entry screen must keep asking him, exactly as it
+    -- does today. No foreign key to suppliers, like the columns above it: an account he later
+    -- deactivates must never stop the settings screen saving.
+    ALTER TABLE payment_settings ADD COLUMN IF NOT EXISTS cash_purchase_supplier_id INTEGER;
 
     CREATE TABLE IF NOT EXISTS whatsapp_settings (
       id INTEGER PRIMARY KEY DEFAULT 1 CHECK (id = 1),
@@ -7121,6 +7127,9 @@ const getSettingsBundle = async (auth, deviceId = "") => {
     deviceControlSettings: presentDeviceControlSettings(deviceControlSettings),
     mandiTaxRules: mandiResult.rows,
     rebateRules: rebateResult.rows,
+    // Beside the purchase rules, so a device filled from the reference snapshot can file a cash
+    // purchase under the owner's cash account while it is offline, with no second fetch.
+    cashPurchaseSupplierId: readCashPurchaseSupplierId(paymentResult.rows[0]),
     /*
      * The charge price list travels with the settings bundle, slabs attached.
      *
@@ -7382,6 +7391,25 @@ const loadMandiTaxExcludedCategories = async (client, rawIds) => {
   );
   return result.rows;
 };
+
+/**
+ * The supplier account cash purchases are filed under, or `null` when nobody has named one.
+ *
+ * The owner keeps one account in Accounts standing for the cash he buys maal with, and today the
+ * app makes him pick it off the supplier list on every such bill (28 Dec 2026: "Cash wale purchase
+ * me hi ye feature. Credit wale ko hath nhi lagana. Aur cash payment isse jodh dena"). Credit bills
+ * are not affected, and the cash paid needs nothing of its own: a purchase's payment already belongs
+ * to the purchase's own supplier.
+ *
+ * `null` is a real answer rather than a missing one. Until he names an account the screen must
+ * behave exactly as it does now and leave the choice to him, so a `0` or an empty string -- neither
+ * of which names a supplier -- is reported as nothing named rather than as account zero.
+ *
+ * The id is served as stored, without checking it is still in the supplier list: an account he
+ * deactivated or deleted must not break the screen's load, and the reader side already falls back
+ * to asking when the id names nobody.
+ */
+const readCashPurchaseSupplierId = (settingsRow) => parsePositiveInteger(settingsRow?.cash_purchase_supplier_id);
 
 /**
  * The counter's "no mandi tax on this one" tick as a request sent it, or `undefined` when it sent no
@@ -9604,11 +9632,18 @@ app.post("/api/integrations/sms/test", async (req, res) => {
 
 app.get("/purchase-rules", async (req, res) => {
   try {
-    const [mandiResult, rebateResult] = await Promise.all([
+    // The cash account rides along with the rules Purchase Entry already fetches, so the screen has
+    // it by the time the person picks "Cash" and does not need a second request to find out.
+    const [mandiResult, rebateResult, paymentResult] = await Promise.all([
       pool.query("SELECT * FROM mandi_tax_rules WHERE active = TRUE ORDER BY origin_type"),
       pool.query("SELECT * FROM rebate_rules WHERE active = TRUE ORDER BY pay_within_days, id"),
+      pool.query("SELECT cash_purchase_supplier_id FROM payment_settings WHERE id = 1"),
     ]);
-    return res.json({ mandiTaxRules: mandiResult.rows, rebateRules: rebateResult.rows });
+    return res.json({
+      mandiTaxRules: mandiResult.rows,
+      rebateRules: rebateResult.rows,
+      cashPurchaseSupplierId: readCashPurchaseSupplierId(paymentResult.rows[0]),
+    });
   } catch (error) {
     console.error(error);
     return res.status(500).json({ message: "Error Loading Purchase Rules" });
@@ -9617,11 +9652,18 @@ app.get("/purchase-rules", async (req, res) => {
 
 app.get("/settings/purchase-rules", async (req, res) => {
   try {
-    const [mandiResult, rebateResult] = await Promise.all([
+    const [mandiResult, rebateResult, paymentResult] = await Promise.all([
       pool.query("SELECT * FROM mandi_tax_rules ORDER BY origin_type"),
       pool.query("SELECT * FROM rebate_rules ORDER BY pay_within_days, id"),
+      pool.query("SELECT cash_purchase_supplier_id FROM payment_settings WHERE id = 1"),
     ]);
-    return res.json({ mandiTaxRules: mandiResult.rows, rebateRules: rebateResult.rows });
+    // Served under the same key as `GET /purchase-rules`, so the Settings screen and Purchase Entry
+    // read the one setting the one way.
+    return res.json({
+      mandiTaxRules: mandiResult.rows,
+      rebateRules: rebateResult.rows,
+      cashPurchaseSupplierId: readCashPurchaseSupplierId(paymentResult.rows[0]),
+    });
   } catch (error) {
     console.error(error);
     return res.status(500).json({ message: "Error Loading Settings" });
@@ -10124,6 +10166,30 @@ app.put("/settings/payment", async (req, res) => {
     const excludedCategoryIds = excludedCategoryIdsSent
       ? [...new Set(req.body.sales_mandi_tax_excluded_category_ids.map(parsePositiveInteger).filter(Boolean))]
       : null;
+    /*
+     * The supplier account cash purchases are filed under (the owner, 28 Dec 2026).
+     *
+     * Same rule as the category ticks above: a request that does not carry the key keeps what is
+     * saved, so an older app -- which sends this whole settings form without knowing the setting
+     * exists -- does not quietly unset his cash account. An explicit `null`, or an empty box on the
+     * screen, clears it, because "no account named" is a state he is allowed to go back to and it
+     * means the Purchase Entry screen asks him again.
+     *
+     * Anything else that is not a positive integer is refused by name rather than dropped. Dropping
+     * it would answer 200 with the setting unchanged, and he would go on wondering why his cash
+     * bills still ask.
+     */
+    const cashSupplierSent = Object.prototype.hasOwnProperty.call(req.body || {}, "cash_purchase_supplier_id");
+    const cashSupplierRaw = cashSupplierSent ? req.body.cash_purchase_supplier_id : undefined;
+    const cashSupplierCleared = cashSupplierRaw === null || (typeof cashSupplierRaw === "string" && cashSupplierRaw.trim() === "");
+    // Only a number or a numeric string can name an account. `parsePositiveInteger` alone is not
+    // enough here: it goes through `Number()`, and `Number(true)` is 1, so a stray boolean would
+    // file every cash bill against supplier 1 -- a real party with a real balance.
+    const cashSupplierIsIdShaped = typeof cashSupplierRaw === "number" || typeof cashSupplierRaw === "string";
+    const cashPurchaseSupplierId = cashSupplierCleared || !cashSupplierIsIdShaped ? null : parsePositiveInteger(cashSupplierRaw);
+    if (cashSupplierSent && !cashSupplierCleared && cashPurchaseSupplierId === null) {
+      return res.status(400).json({ message: "Choose a valid supplier account for cash purchases, or leave it blank" });
+    }
     const result = await pool.query(
       `
       UPDATE payment_settings
@@ -10141,6 +10207,9 @@ app.put("/settings/payment", async (req, res) => {
           sales_mandi_tax_disable_reason = $12,
           updated_by = $13,
           sales_mandi_tax_excluded_category_ids = COALESCE($14::jsonb, sales_mandi_tax_excluded_category_ids),
+          -- Not a COALESCE: clearing the account is a NULL the caller meant, so "was the key sent"
+          -- has to be its own parameter rather than being read off the value.
+          cash_purchase_supplier_id = CASE WHEN $15::boolean THEN $16::integer ELSE cash_purchase_supplier_id END,
           updated_at = CURRENT_TIMESTAMP
       WHERE id = 1
       RETURNING *
@@ -10160,6 +10229,8 @@ app.put("/settings/payment", async (req, res) => {
         nullableText(req.body.sales_mandi_tax_disable_reason),
         manager.id,
         excludedCategoryIds === null ? null : JSON.stringify(excludedCategoryIds),
+        cashSupplierSent,
+        cashPurchaseSupplierId,
       ]
     );
     return res.json(result.rows[0]);
