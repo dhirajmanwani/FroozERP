@@ -8,6 +8,7 @@
  */
 
 import { billGross, lineGross, roundMoney } from "./discounts.js";
+import { formatRupees } from "./posPaymentConfirmation.js";
 import { isComboLine } from "./combos.js";
 
 const text = (value) => (value === null || value === undefined ? "" : String(value).trim());
@@ -219,7 +220,7 @@ export const DEFAULT_DATE_OVERRIDE_REASON = Object.freeze({
  * The confirm box for one gate. `billDate` is the date as people read it; `productName` names the
  * line; `serverMessage` is the server's own sentence when it is the server asking.
  */
-export const checkoutGateDialog = (gate, { billDate = "", productName = "", serverMessage = "" } = {}) => {
+export const checkoutGateDialog = (gate, { billDate = "", creditAmount = 0, productName = "", serverMessage = "" } = {}) => {
   const fromServer = text(serverMessage);
   const date = text(billDate);
   const product = text(productName);
@@ -242,7 +243,11 @@ export const checkoutGateDialog = (gate, { billDate = "", productName = "", serv
       };
     case CHECKOUT_GATE.WALK_IN_CREDIT:
       return {
-        title: "Put this credit sale on Walk-in Customer Credit?",
+        // Part of a bill left on credit asks the same question, so it names the amount: 500 of a
+        // 1500 bill is the shop's money too (owner, 28 Dec 2026).
+        title: Number(creditAmount) > 0
+          ? `Leave ${formatRupees(creditAmount)} on Walk-in Customer Credit?`
+          : "Put this credit sale on Walk-in Customer Credit?",
         message: "No saved customer is selected, so nobody by name will owe for this bill. + New customer opens an account for them in a moment.",
         confirmLabel: "Bill to Walk-in credit",
         cancelLabel: "Go back",
@@ -291,6 +296,26 @@ export const resolveDateOverrideReason = (gate, answer) => text(answer) || DEFAU
  * Said when a gate stops a person who may not answer it. The zero-rate and below-cost gates used to
  * stop a Manager's checkout without a word; they still stop it, now saying why.
  */
+/**
+ * Does this bill need an Owner or an Admin to let the credit through?
+ *
+ * Owner, 28 Dec 2026, asked whether a part-credit bill should be held to the same rule as a bill
+ * given wholly on credit: "Owner /admin zaruri hi he". So the question is not which payment mode
+ * was picked but whether any of this bill is being left unpaid with nobody's account on it --
+ * ₹500 of ₹1500 is as much the shop's money as the whole ₹1500.
+ *
+ * A saved customer account needs no approval: the money is owed by somebody the shop can find,
+ * and the till can open that account itself now.
+ */
+export const walkInCreditNeedsApproval = ({ creditAmount = 0, accountId = "" } = {}) => {
+  const credit = Number(creditAmount);
+  if (!Number.isFinite(credit) || credit <= 0) return false;
+  return text(accountId) === "";
+};
+
+/** Who may answer that question. */
+export const mayApproveWalkInCredit = (role) => ["Owner", "Admin"].includes(text(role));
+
 export const checkoutGateRefusal = (gate) => {
   if (gate === CHECKOUT_GATE.ZERO_RATE) return "Only the Owner or an Admin can bill an item at a zero rate.";
   if (gate === CHECKOUT_GATE.BELOW_COST) return "Only the Owner or an Admin can bill an item below cost.";

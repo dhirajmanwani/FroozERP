@@ -129,7 +129,7 @@ import { SHORTCUT_SHEET_CHORD, SHORTCUT_SHEET_STATUS, buildShortcutSheet, isAddW
 import { WHATSAPP_OPENED, WHATSAPP_ROUTE, chooseWhatsappRoute, describeChatHandoff, initialWhatsappSelection, knownWhatsappApiReady, logRefusalMeansApiOn, rememberWhatsappApi, shouldAutoSendWhatsapp, whatsappApiReadyFromSettings } from "./local/whatsappHandoff";
 import { SALE_EDIT_CATALOG_SOURCE, buildSaleEditCatalog, failedSaleEditCatalog, saleEditLotChoices, saleEditLotLabel } from "./local/saleEditCatalog";
 import { RETURN_INVOICE_DEFAULT_DAYS, buildSaleReturnDraft, filterReturnInvoices, refundPerUnit, returnInvoiceListParams, saleReturnFingerprint, saleReturnPayload } from "./local/saleReturnDraft";
-import { CHECKOUT_GATE, cartEntryFits, cartLineProblem, chargeRefusalProblem, checkoutDateReasonDialog, checkoutGateDialog, checkoutGateRefusal, describeMandiTaxPanel, describeSavedBillRefreshFailure, duplicateLotProblem, editLineAmount, editedBillDateTime, findPlainLotLine, lotLeftAfterCart, lotTapQuantity, resolveDateOverrideReason, resolvePosBillDateTime, saleEditTotals } from "./local/posCheckout";
+import { CHECKOUT_GATE, cartEntryFits, cartLineProblem, chargeRefusalProblem, checkoutDateReasonDialog, checkoutGateDialog, checkoutGateRefusal, describeMandiTaxPanel, describeSavedBillRefreshFailure, duplicateLotProblem, editLineAmount, editedBillDateTime, findPlainLotLine, lotLeftAfterCart, lotTapQuantity, mayApproveWalkInCredit, resolveDateOverrideReason, resolvePosBillDateTime, saleEditTotals, walkInCreditNeedsApproval } from "./local/posCheckout";
 import { billDateHint, counterQuantityWithUnit, invoiceCloseLabel, lotArrivalChip, lotShortMessage, orderSavedText, ordersNeedCheckingText, pileShortMessage, posRateLabel, posTileStockLine, returnInvoiceOptionLabel, returnItemsText, sellFirstMark, shouldShowLotFilters } from "./local/counterScreens";
 import { billStockDateFloorMessage, resolveBillStockDateFloor } from "./local/billStockDateFloor";
 import { ASK_FOR_PRINTER_HINT, ASK_FOR_PRINTER_LABEL, ASK_FOR_PRINTER_STORAGE_KEY, AUTO_PRINT_CLOSE_DELAY_MS, PDF_VIEWER_PRINT_NOTE, pdfViewerPrintNote, printRoute } from "./local/silentPrinting";
@@ -37901,13 +37901,15 @@ function PosBilling({ onOpenOrders = null, productPhotoIndex = null, canManualRa
       showCheckoutNotice(errorNotice("Enter a valid customer mobile number (10 to 15 digits)."));
       return;
     }
-    // Gate 4: credit with no saved customer, Owner/Admin only, and asked.
-    if (paymentMode === "CREDIT" && !customer.account_id) {
-      if (!["Owner", "Admin"].includes(user.role)) {
+    // Gate 4: credit with no saved customer, Owner/Admin only, and asked. Any credit on the bill
+    // counts, not only a wholly credit one -- owner, 28 Dec 2026, on the part-credit split:
+    // "Owner /admin zaruri hi he" (local/posCheckout.js, walkInCreditNeedsApproval).
+    if (walkInCreditNeedsApproval({ creditAmount: billCreditPart, accountId: customer.account_id })) {
+      if (!mayApproveWalkInCredit(user.role)) {
         showCheckoutNotice(errorNotice(checkoutGateRefusal(CHECKOUT_GATE.WALK_IN_CREDIT)));
         return;
       }
-      if (!(await askCheckout(() => confirmGate(checkoutGateDialog(CHECKOUT_GATE.WALK_IN_CREDIT))))) return;
+      if (!(await askCheckout(() => confirmGate(checkoutGateDialog(CHECKOUT_GATE.WALK_IN_CREDIT, { creditAmount: billCreditPart }))))) return;
     }
     // A customer's-choice combo still open would take the next product into it; and every combo must
     // still add up to its price.
