@@ -6288,24 +6288,6 @@ const getWalkInCustomer = async (client = pool) => {
 const PLACEHOLDER_CUSTOMER_NAMES = new Set(["", "1", "customer", "walk-in customer", "walk in customer", "walkin customer", "walkincustomer"]);
 const isPlaceholderCustomerName = (value) => PLACEHOLDER_CUSTOMER_NAMES.has(String(value ?? "").trim().toLowerCase());
 
-/**
- * The customer a walk-in bill's typed name and number stand for -- found by the number, or saved as
- * a new customer the first time that number is seen.
- *
- * Owner, 25 Dec 2026: "jo b naam aur number walk in customer ka pos me bill banate wakt daalu - vo
- * save hojaye", and for the part-credit split "us option k liye naam aur number save krwana zaruri
- * he". Both wants are the same record: a bill that leaves money on credit has to be owed by
- * somebody the shop can find again, and a number worth owing money to is a number worth offering
- * back at the till tomorrow.
- *
- * Matched on the mobile number alone, which is what the cashier types and what is unique about a
- * person; the name is only written when the number is new. An existing customer is never renamed
- * from a till -- "Ravi" typed over "Ravi Traders" would quietly rewrite an account's name on every
- * ledger and statement it appears on.
- *
- * @returns {{ id, customer_name } | null} null when there is nothing to save: no readable number,
- *          or no name beyond the walk-in placeholder.
- */
 /** What a bill's payment rows leave on the customer's account: the CREDIT rows, in rupees. */
 const requestedCreditAmount = (payments) => (Array.isArray(payments) ? payments : [])
   .filter((payment) => String(payment?.mode ?? payment?.payment_mode ?? "").trim().toUpperCase() === "CREDIT")
@@ -6330,6 +6312,24 @@ const partCreditCustomerMissing = ({ payments, selectedCustomerId, name, mobile 
   return isPlaceholderCustomerName(name) || !/^\d{10,15}$/.test(String(mobile ?? "").replace(/\D/g, ""));
 };
 
+/**
+ * The customer a walk-in bill's typed name and number stand for -- found by the number, or saved as
+ * a new customer the first time that number is seen.
+ *
+ * Owner, 25 Dec 2026: "jo b naam aur number walk in customer ka pos me bill banate wakt daalu - vo
+ * save hojaye", and for the part-credit split "us option k liye naam aur number save krwana zaruri
+ * he". Both wants are the same record: a bill that leaves money on credit has to be owed by
+ * somebody the shop can find again, and a number worth owing money to is a number worth offering
+ * back at the till tomorrow.
+ *
+ * Matched on the mobile number alone, which is what the cashier types and what is unique about a
+ * person; the name is only written when the number is new. An existing customer is never renamed
+ * from a till -- "Ravi" typed over "Ravi Traders" would quietly rewrite an account's name on every
+ * ledger and statement it appears on.
+ *
+ * @returns {{ id, customer_name } | null} null when there is nothing to save: no readable number,
+ *          or no name beyond the walk-in placeholder.
+ */
 const findOrCreateCustomerContact = async (client, { name, mobile, companyId = null, notes = null } = {}) => {
   const customerMobile = String(mobile ?? "").replace(/\D/g, "");
   const customerName = String(name ?? "").trim();
@@ -24542,6 +24542,76 @@ app.post("/customers", async (req, res) => {
   } catch (error) {
     console.error(error);
     if (error.code === "23505") return res.status(409).json({ message: "This customer already exists." });
+    return res.status(500).json({ message: "Error Saving Customer" });
+  }
+});
+
+/**
+ * An account opened at the till, so a credit sale need not wait for the back office.
+ *
+ * Owner, 28 Dec 2026: "credit sirf usi ko de sak rhe he jiska account me naam save he. Esa ho ki
+ * apn usi time jaha walk in customer wala vaha pr ... add customer account kr ke sakte he."
+ *
+ * Deliberately narrower than POST /customers, which needs the `customer_accounts` permission
+ * because its `opening_balance` can restate what a customer owes. This one carries no money at
+ * all -- a name, a number, an address -- so anyone who may ring up a bill may open it, and no
+ * cashier gains the power to rewrite a debt.
+ *
+ * A number that is already somebody's returns that somebody, as `existing`, instead of a second
+ * account for one person: two accounts would split their udhaar and only one would ever be chased.
+ */
+app.post("/pos/customers", async (req, res) => {
+  try {
+    const counter = await getPermissionUser(req.auth.userId, "billing", ["Owner", "Admin", "Cashier"]);
+    if (!counter) {
+      return res.status(403).json({
+        code: "POS_CUSTOMER_PERMISSION_REQUIRED",
+        message: "You do not have permission to open a customer account at the till.",
+      });
+    }
+    const customerName = cleanText(req.body?.customer_name) || "";
+    const mobileNumber = String(req.body?.mobile_number ?? "").replace(/\D/g, "");
+    const address = cleanText(req.body?.address) || null;
+    if (!customerName || isPlaceholderCustomerName(customerName)) {
+      return res.status(400).json({
+        code: "POS_CUSTOMER_NAME_REQUIRED",
+        message: "Type the customer's name. An account cannot be opened for \u201cWalk-in Customer\u201d.",
+      });
+    }
+    if (!/^\d{10,15}$/.test(mobileNumber)) {
+      return res.status(400).json({
+        code: "POS_CUSTOMER_MOBILE_REQUIRED",
+        message: "Type the customer's mobile number (10 to 15 digits). It is how the account is found again.",
+      });
+    }
+    const companyId = Number.isInteger(req.auth.companyId) && req.auth.companyId > 0 ? req.auth.companyId : null;
+    const existing = await pool.query(
+      `SELECT * FROM customers
+       WHERE mobile_number = $1
+         AND system_account IS DISTINCT FROM TRUE
+         AND (company_id IS NULL OR $2::INTEGER IS NULL OR company_id = $2)
+       ORDER BY active DESC, id
+       LIMIT 1`,
+      [mobileNumber, companyId]
+    );
+    if (existing.rows.length > 0) {
+      return res.status(200).json({ customer: existing.rows[0], existing: true });
+    }
+    const created = await pool.query(
+      `INSERT INTO customers (customer_name, customer_type, mobile_number, address, notes, opening_balance, active, system_account, company_id)
+       VALUES ($1, 'RETAIL', $2, $3, $4, 0, TRUE, FALSE, $5)
+       RETURNING *`,
+      [
+        customerName.slice(0, 160),
+        mobileNumber,
+        address,
+        `Opened at the till by ${counter.full_name || counter.username || "a counter user"}.`,
+        companyId,
+      ]
+    );
+    return res.status(201).json({ customer: created.rows[0], existing: false });
+  } catch (error) {
+    console.error(error);
     return res.status(500).json({ message: "Error Saving Customer" });
   }
 });

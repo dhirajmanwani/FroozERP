@@ -22,10 +22,12 @@ import {
   localDateTimeText,
   lotLeftAfterCart,
   lotTapQuantity,
+  mayApproveWalkInCredit,
   posLineProblem,
   resolveDateOverrideReason,
   resolvePosBillDateTime,
   saleEditTotals,
+  walkInCreditNeedsApproval,
 } from "./posCheckout.js";
 
 test("a bill nobody re-dated follows the clock: later the same day, and the next morning", () => {
@@ -173,11 +175,34 @@ test("the reason after a re-dated bill is optional, and skipping it keeps the ol
   assert.equal(DEFAULT_DATE_OVERRIDE_REASON[CHECKOUT_GATE.FUTURE_DATE], "Future-dated POS bill created");
 });
 
+test("any credit left on a bill with no saved account needs an Owner or an Admin", () => {
+  // The owner's rule, 28 Dec 2026: "Owner /admin zaruri hi he" -- part credit is held to the same
+  // rule as a bill given wholly on credit, because 500 of 1500 is the shop's money too.
+  assert.equal(walkInCreditNeedsApproval({ creditAmount: 1500, accountId: "" }), true, "the whole bill");
+  assert.equal(walkInCreditNeedsApproval({ creditAmount: 500, accountId: "" }), true, "part of the bill");
+  assert.equal(walkInCreditNeedsApproval({ creditAmount: 500, accountId: "31" }), false, "a saved account owes it");
+  assert.equal(walkInCreditNeedsApproval({ creditAmount: 0, accountId: "" }), false, "nothing is owed");
+  assert.equal(walkInCreditNeedsApproval({ creditAmount: "not a number", accountId: "" }), false);
+  assert.equal(walkInCreditNeedsApproval(), false);
+  assert.equal(mayApproveWalkInCredit("Owner"), true);
+  assert.equal(mayApproveWalkInCredit("Admin"), true);
+  assert.equal(mayApproveWalkInCredit("Cashier"), false);
+  assert.equal(mayApproveWalkInCredit("Manager"), false);
+  assert.equal(mayApproveWalkInCredit(), false);
+});
+
+test("the walk-in credit question names the amount when only part of the bill is on credit", () => {
+  assert.match(checkoutGateDialog(CHECKOUT_GATE.WALK_IN_CREDIT, { creditAmount: 500 }).title, /Leave ₹500\.00 on Walk-in Customer Credit\?/);
+  assert.match(checkoutGateDialog(CHECKOUT_GATE.WALK_IN_CREDIT).title, /Put this credit sale on Walk-in Customer Credit\?/);
+});
+
 test("a gate that stops a person who may not answer it says why", () => {
   assert.match(checkoutGateRefusal(CHECKOUT_GATE.ZERO_RATE), /Owner or an Admin/);
   assert.match(checkoutGateRefusal(CHECKOUT_GATE.BELOW_COST), /below cost/);
   assert.match(checkoutGateRefusal(CHECKOUT_GATE.FUTURE_DATE), /future date/);
-  assert.match(checkoutGateRefusal(CHECKOUT_GATE.WALK_IN_CREDIT), /saved customer/);
+  // It names the way out, because the till can open the account itself now (28 Dec 2026).
+  assert.match(checkoutGateRefusal(CHECKOUT_GATE.WALK_IN_CREDIT), /customer account/);
+  assert.match(checkoutGateRefusal(CHECKOUT_GATE.WALK_IN_CREDIT), /\+ New customer/);
 });
 
 const appText = readFileSync(new URL("../App.jsx", import.meta.url), "utf8");
@@ -196,7 +221,7 @@ test("each checkout gate is still there, in the same order, and Go back stops ch
     ["back-dated bill", "if (!(await askCheckout(() => confirmGate(checkoutGateDialog(CHECKOUT_GATE.BACKDATE, { billDate: formatDisplayDate(selectedBillDate) }))))) return;"],
     ["future-dated bill", "if (!(await askCheckout(() => confirmGate(checkoutGateDialog(CHECKOUT_GATE.FUTURE_DATE, { billDate: formatDisplayDate(selectedBillDate) }))))) return;"],
     ["mobile number", "if (customer.mobile && !/^\\d{10,15}$/.test(customer.mobile)) {"],
-    ["credit with no saved customer", "if (!(await askCheckout(() => confirmGate(checkoutGateDialog(CHECKOUT_GATE.WALK_IN_CREDIT))))) return;"],
+    ["credit with no saved customer", "if (!(await askCheckout(() => confirmGate(checkoutGateDialog(CHECKOUT_GATE.WALK_IN_CREDIT, { creditAmount: billCreditPart }))))) return;"],
     ["zero rate", "if (!(await askCheckout(() => confirmGate(checkoutGateDialog(CHECKOUT_GATE.ZERO_RATE, { productName: item.product_name }))))) return;"],
     ["below cost", "if (!(await askCheckout(() => confirmGate(checkoutGateDialog(CHECKOUT_GATE.BELOW_COST, { productName: item.product_name }))))) return;"],
   ];
@@ -210,7 +235,8 @@ test("each checkout gate is still there, in the same order, and Go back stops ch
   // Each gate keeps its own condition.
   assert.match(checkoutBody, /if \(selectedBillDate < today && !confirmations\.backdate_confirmed\) \{\s*(\/\/[^\n]*\n\s*)*if \(!\(await askCheckout/);
   assert.match(checkoutBody, /if \(selectedBillDate > today && !confirmations\.future_date_confirmed\) \{\s*if \(!\["Owner", "Admin"\]\.includes\(user\.role\)\) \{/);
-  assert.match(checkoutBody, /if \(paymentMode === "CREDIT" && !customer\.account_id\) \{\s*if \(!\["Owner", "Admin"\]\.includes\(user\.role\)\) \{/);
+  // Any credit on the bill, whole or part, with no saved account: Owner/Admin only (28 Dec 2026).
+  assert.match(checkoutBody, /if \(walkInCreditNeedsApproval\(\{ creditAmount: billCreditPart, accountId: customer\.account_id \}\)\) \{\s*if \(!mayApproveWalkInCredit\(user\.role\)\) \{/);
   assert.match(checkoutBody, /if \(rateChanged && !discountControlledRate && rate === 0 && !zeroRateConfirmed\) \{\s*if \(!\["Owner", "Admin"\]\.includes\(user\.role\)\) \{/);
   assert.match(checkoutBody, /if \(rateChanged && !discountControlledRate && estimatedCost > 0 && rate < estimatedCost && !belowCostConfirmed\) \{\s*if \(!\["Owner", "Admin"\]\.includes\(user\.role\)\) \{/);
   // A person who may not answer is stopped, now with a reason, and nothing is asked.

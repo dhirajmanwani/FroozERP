@@ -129,7 +129,7 @@ import { SHORTCUT_SHEET_CHORD, SHORTCUT_SHEET_STATUS, buildShortcutSheet, isAddW
 import { WHATSAPP_OPENED, WHATSAPP_ROUTE, chooseWhatsappRoute, describeChatHandoff, initialWhatsappSelection, knownWhatsappApiReady, logRefusalMeansApiOn, rememberWhatsappApi, shouldAutoSendWhatsapp, whatsappApiReadyFromSettings } from "./local/whatsappHandoff";
 import { SALE_EDIT_CATALOG_SOURCE, buildSaleEditCatalog, failedSaleEditCatalog, saleEditLotChoices, saleEditLotLabel } from "./local/saleEditCatalog";
 import { RETURN_INVOICE_DEFAULT_DAYS, buildSaleReturnDraft, filterReturnInvoices, refundPerUnit, returnInvoiceListParams, saleReturnFingerprint, saleReturnPayload } from "./local/saleReturnDraft";
-import { CHECKOUT_GATE, cartEntryFits, cartLineProblem, chargeRefusalProblem, checkoutDateReasonDialog, checkoutGateDialog, checkoutGateRefusal, describeMandiTaxPanel, describeSavedBillRefreshFailure, duplicateLotProblem, editLineAmount, editedBillDateTime, findPlainLotLine, lotLeftAfterCart, lotTapQuantity, resolveDateOverrideReason, resolvePosBillDateTime, saleEditTotals } from "./local/posCheckout";
+import { CHECKOUT_GATE, cartEntryFits, cartLineProblem, chargeRefusalProblem, checkoutDateReasonDialog, checkoutGateDialog, checkoutGateRefusal, describeMandiTaxPanel, describeSavedBillRefreshFailure, duplicateLotProblem, editLineAmount, editedBillDateTime, findPlainLotLine, lotLeftAfterCart, lotTapQuantity, mayApproveWalkInCredit, resolveDateOverrideReason, resolvePosBillDateTime, saleEditTotals, walkInCreditNeedsApproval } from "./local/posCheckout";
 import { billDateHint, counterQuantityWithUnit, invoiceCloseLabel, lotArrivalChip, lotShortMessage, orderSavedText, ordersNeedCheckingText, pileShortMessage, posRateLabel, posTileStockLine, returnInvoiceOptionLabel, returnItemsText, sellFirstMark, shouldShowLotFilters } from "./local/counterScreens";
 import { billStockDateFloorMessage, resolveBillStockDateFloor } from "./local/billStockDateFloor";
 import { ASK_FOR_PRINTER_HINT, ASK_FOR_PRINTER_LABEL, ASK_FOR_PRINTER_STORAGE_KEY, AUTO_PRINT_CLOSE_DELAY_MS, PDF_VIEWER_PRINT_NOTE, pdfViewerPrintNote, printRoute } from "./local/silentPrinting";
@@ -153,6 +153,7 @@ import { DASHBOARD_BLOCKS, DEFAULT_DASHBOARD_ORDER, dashboardDropIndex, isDefaul
 import { PRICE_LIST_SHARE_ROUTE, PRICE_LIST_SHARE_TIMEOUT_MS, PRICE_LIST_STATUS, buildPriceList, buildPriceListHeader, choosePriceListShareRoute, parseWhatsappGroupInvite, priceListCaption, priceListCopySaveOutcome, priceListFileName, priceListGroupLink, priceListBaseline, priceListGroupOutcome, priceListSinceLabel, readLastPreparedOn, readPriceListRateDays, rememberPriceListRates, withPriceListChanges, localDateString as priceListToday, readPriceListGroup, readPriceListSchedule, shouldPreparePriceList, writeLastPreparedOn, writePriceListGroup, writePriceListSchedule } from "./local/dailyPriceList";
 import { buildPosPayments, buildUpiPayload, creditPartAmount, describePaymentConfirmation, emptyMixedPayments, invoiceUpiNote, paymentModeSwitch, resolveInvoiceUpiQr, seedSplitPayments, splitPaymentRows } from "./local/posPaymentConfirmation";
 import { buildCustomerContacts, isBillableMobile, matchCustomerContacts, partCreditCustomerRequirement } from "./local/posCustomerContacts";
+import { customerFromQuickAccount, quickCustomerDraft, quickCustomerPayload, validateQuickCustomer } from "./local/posQuickCustomer";
 import { buildOrderNotifications } from "./local/orderNotifications";
 import { COUNTER_STOCK, buildReservedIndex, describeCounterStock, reservedForProduct, reservedNote } from "./local/reservedStock";
 import { buildOrderCartSeed, describeOrderBillingProblems, seedLinesToCart } from "./local/orderBilling";
@@ -273,7 +274,7 @@ import { billNoFloorKey, billNumbersOf, displayBillNo, nextBillNo, parseBillNo }
 import { refreshAfterSaveMessage, settingsWriteErrorMessage } from "./local/settingsWriteError";
 import { FeedbackDialogHost, SaveNotice } from "./feedbackDialogs";
 import { appDialogQueue, useAskReason, useConfirm, useSaveInFlight, useSaveNotice } from "./feedbackContext";
-import { errorNotice, successNotice, warningNotice } from "./local/feedback";
+import { errorNotice, noticeFromResult, successNotice, warningNotice } from "./local/feedback";
 import { errorOrDash, formatFileSize, isNegativeFigure, isZeroFigure, reportDraftPending, reportHasContent, reportResultsHeading, scopeChangeDialog, settingsSavedNotice, tidyStoredDecimal } from "./local/backOfficeScreens";
 import { completedBillOwedNote, paidNowDefault, paidNowShortfall, paidNowShortfallQuestion, costPerUnitSummary, distributionLotOptions, distributionStatusClass, formatQuantityWithUnit, isPendingBillCompletion, purchaseEntryHeadings, purchaseSavedMessage, stockLotName, wasteProductOptionLabel } from "./local/stockScreens";
 import { CLOUD_HEALTH_CLIENT_TIMEOUT_MS } from "./local/cloudProbeTimeouts";
@@ -13745,6 +13746,13 @@ function App() {
               packing={isTauriRuntime() ? posPacking : null}
               onPackingShortages={(rows) => rows.forEach((row) => notify(row))}
               customers={customers.filter((customer) => customer.active !== false)}
+              // An account opened at the till joins the list the whole app reads, so Accounts and
+              // the ledgers know the customer the moment the bill does.
+              onCustomerAdded={(account) => setCustomers((rows) => (
+                rows.some((row) => String(row.id) === String(account.id))
+                  ? rows.map((row) => (String(row.id) === String(account.id) ? { ...row, ...account } : row))
+                  : [...rows, account]
+              ))}
               orders={ordersState.orders}
               onOpenOrders={hasModuleAccess("orders") ? () => navigate("orders") : null}
               seedCart={posSeedCart}
@@ -36159,7 +36167,7 @@ const newCartLineId = () => {
   return `pos-line-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
 };
 
-function PosBilling({ onOpenOrders = null, productPhotoIndex = null, canManualRateOverride = false, canPosDateOverride = false, chargeTypes = [], combos = null, comboProblems = null, packing = null, onPackingShortages, connectivityMode, counterScope = null, customers = [], deviceInfo = {}, discountRules = [], lotDiscounts = [], productSlabs = [], inventory, onConfigureMandiTax, onDiscountsStale, onInvoice, onPark, onSaved, onSeedConsumed, onWorkChange, offlineMode = false, orders = [], parkedBills = null, paymentSettings = {}, posSettings = {}, printSettings = {}, products, refreshToken = 0, saleRateSettings = {}, seedCart = null, shortcutsPaused = false, syncInBackground, user }) {
+function PosBilling({ onOpenOrders = null, productPhotoIndex = null, canManualRateOverride = false, canPosDateOverride = false, chargeTypes = [], combos = null, comboProblems = null, packing = null, onPackingShortages, connectivityMode, counterScope = null, customers = [], deviceInfo = {}, discountRules = [], lotDiscounts = [], productSlabs = [], inventory, onConfigureMandiTax, onCustomerAdded = () => {}, onDiscountsStale, onInvoice, onPark, onSaved, onSeedConsumed, onWorkChange, offlineMode = false, orders = [], parkedBills = null, paymentSettings = {}, posSettings = {}, printSettings = {}, products, refreshToken = 0, saleRateSettings = {}, seedCart = null, shortcutsPaused = false, syncInBackground, user }) {
   /**
    * The charges this bill has picked: which charge, how much of it, and how many.
    *
@@ -36274,6 +36282,15 @@ function PosBilling({ onOpenOrders = null, productPhotoIndex = null, canManualRa
    */
   const [billedContacts, setBilledContacts] = useState([]);
   const [contactPickerFor, setContactPickerFor] = useState("");
+  /*
+   * The "+ New customer" form, or null. Owner, 28 Dec 2026: "credit sirf usi ko de sak rhe he
+   * jiska account me naam save he. Esa ho ki apn usi time jaha walk in customer wala vaha pr ...
+   * add customer account kr ke sakte he." The account is opened by the till itself, so a credit
+   * sale to somebody new does not wait for the back office.
+   */
+  const [newCustomer, setNewCustomer] = useState(null);
+  const [newCustomerBusy, setNewCustomerBusy] = useState(false);
+  const [newCustomerError, setNewCustomerError] = useState("");
   useEffect(() => {
     let active = true;
     listLocalCustomerContacts()
@@ -37506,6 +37523,55 @@ function PosBilling({ onOpenOrders = null, productPhotoIndex = null, canManualRa
     }));
   };
 
+  /** The form opens on whatever the cashier already typed, so nothing is typed twice. */
+  const openNewCustomer = () => {
+    setContactPickerFor("");
+    setNewCustomerError("");
+    setNewCustomer({ ...quickCustomerDraft({ name: customer.name, mobile: customer.mobile }), touched: false });
+  };
+
+  /**
+   * Opens the account and puts it on this bill. The server answers with the account that already
+   * holds this number instead of a second one for the same person, and that account is selected
+   * just the same -- a cashier in a queue should not have to work out which of the two it was.
+   */
+  const saveNewCustomer = async () => {
+    const draft = newCustomer;
+    if (!draft) return;
+    const check = validateQuickCustomer({ draft, customers });
+    if (!check.ok) {
+      setNewCustomer({ ...draft, touched: true });
+      setNewCustomerError("");
+      return;
+    }
+    setNewCustomerBusy(true);
+    setNewCustomerError("");
+    try {
+      const response = await axios.post(`${API_URL}/pos/customers`, quickCustomerPayload(draft));
+      const account = response.data?.customer;
+      if (!account?.id) throw new Error("The account was not returned.");
+      onCustomerAdded(account);
+      setCustomer((current) => ({ ...current, notes: current.notes, ...customerFromQuickAccount(account) }));
+      setNewCustomer(null);
+      showCheckoutNotice(successNotice(response.data?.existing
+        ? `${account.customer_name} already had an account. This bill is theirs.`
+        : `${account.customer_name} is saved. This bill is theirs.`));
+    } catch (error) {
+      const refusal = noticeFromResult(error, { failure: "The customer could not be saved." });
+      setNewCustomerError(refusal?.text || "The customer could not be saved.");
+    } finally {
+      setNewCustomerBusy(false);
+    }
+  };
+
+  /** A customer the form found by number: taken as the bill's, with no second account opened. */
+  const useExistingCustomer = (account) => {
+    onCustomerAdded(account);
+    setCustomer((current) => ({ ...current, ...customerFromQuickAccount(account) }));
+    setNewCustomer(null);
+    setNewCustomerError("");
+  };
+
 
   /**
    * PEP Pack on this bill (desktop only): what packing its combos use -- a fixed combo's own, a
@@ -37835,13 +37901,15 @@ function PosBilling({ onOpenOrders = null, productPhotoIndex = null, canManualRa
       showCheckoutNotice(errorNotice("Enter a valid customer mobile number (10 to 15 digits)."));
       return;
     }
-    // Gate 4: credit with no saved customer, Owner/Admin only, and asked.
-    if (paymentMode === "CREDIT" && !customer.account_id) {
-      if (!["Owner", "Admin"].includes(user.role)) {
+    // Gate 4: credit with no saved customer, Owner/Admin only, and asked. Any credit on the bill
+    // counts, not only a wholly credit one -- owner, 28 Dec 2026, on the part-credit split:
+    // "Owner /admin zaruri hi he" (local/posCheckout.js, walkInCreditNeedsApproval).
+    if (walkInCreditNeedsApproval({ creditAmount: billCreditPart, accountId: customer.account_id })) {
+      if (!mayApproveWalkInCredit(user.role)) {
         showCheckoutNotice(errorNotice(checkoutGateRefusal(CHECKOUT_GATE.WALK_IN_CREDIT)));
         return;
       }
-      if (!(await askCheckout(() => confirmGate(checkoutGateDialog(CHECKOUT_GATE.WALK_IN_CREDIT))))) return;
+      if (!(await askCheckout(() => confirmGate(checkoutGateDialog(CHECKOUT_GATE.WALK_IN_CREDIT, { creditAmount: billCreditPart }))))) return;
     }
     // A customer's-choice combo still open would take the next product into it; and every combo must
     // still add up to its price.
@@ -39007,12 +39075,18 @@ function PosBilling({ onOpenOrders = null, productPhotoIndex = null, canManualRa
               )}
             </p>
           )}
-          <Field label="Saved Customer Account">
-            <select value={customer.account_id || ""} onChange={(event) => selectCustomer(event.target.value)}>
-              <option value="">Walk-in Customer</option>
-              {customers.map((item) => <option key={item.id} value={item.id}>{item.customer_name}{item.mobile_number ? ` - ${item.mobile_number}` : ""}</option>)}
-            </select>
-          </Field>
+          <div className="pos-customer-pick">
+            <Field label="Saved Customer Account">
+              <select value={customer.account_id || ""} onChange={(event) => selectCustomer(event.target.value)}>
+                <option value="">Walk-in Customer</option>
+                {customers.map((item) => <option key={item.id} value={item.id}>{item.customer_name}{item.mobile_number ? ` - ${item.mobile_number}` : ""}</option>)}
+              </select>
+            </Field>
+            {/* Credit needs an account, and until now only the back office could open one. */}
+            <button className="secondary-button pos-new-customer-button" type="button" onClick={openNewCustomer}>
+              + New customer
+            </button>
+          </div>
           {/* Name and number, each with the counter's own customers offered underneath as it is
               typed. Picking one fills both boxes; typing on regardless is always allowed. */}
           <div className="pos-contact-field">
@@ -39430,6 +39504,19 @@ function PosBilling({ onOpenOrders = null, productPhotoIndex = null, canManualRa
           </section>
         </div>
       )}
+      {newCustomer && (
+        <PosNewCustomerModal
+          busy={newCustomerBusy}
+          customers={customers}
+          draft={newCustomer}
+          error={newCustomerError}
+          offline={offlineMode}
+          onChange={(draft) => { setNewCustomer(draft); setNewCustomerError(""); }}
+          onClose={() => { setNewCustomer(null); setNewCustomerError(""); }}
+          onPick={useExistingCustomer}
+          onSave={saveNewCustomer}
+        />
+      )}
       {paymentConfirm && (
         <PosPaymentConfirmModal
           draft={paymentConfirm}
@@ -39623,6 +39710,91 @@ function DiscountApprovalModal({ draft, onChange, onClose, onConfirm }) {
  * and renders the QR locally with the bundled `qrcode` package, so it works offline and in Local
  * Only with no request at all. Closing it ("Not yet") leaves the cart exactly as it was.
  */
+/**
+ * Opening a customer account without leaving the till.
+ *
+ * Owner, 28 Dec 2026: credit could only be given to somebody who already had an account, and an
+ * account could only be opened in the back office, so a new customer's udhaar had to wait. The
+ * form carries no money on purpose -- a name, a number, an address -- so a cashier can open an
+ * account without being able to restate what anybody owes.
+ */
+function PosNewCustomerModal({ busy = false, customers = [], draft, error = "", offline = false, onChange, onClose, onPick, onSave }) {
+  const check = validateQuickCustomer({ draft, customers });
+  // A number that is already somebody's is said the moment it is typed, not held back until Save:
+  // the cashier is choosing between two accounts, and that choice should come before the keystroke.
+  const problem = error || (draft.touched || check.existing ? check.message : "");
+  return (
+    <div className="modal-backdrop">
+      <section
+        aria-label="New customer"
+        aria-modal="true"
+        className="invoice-modal pos-new-customer-modal"
+        onKeyDown={(event) => { if (event.key === "Escape") { event.stopPropagation(); onClose(); } }}
+        role="dialog"
+      >
+        <div className="invoice-toolbar">
+          <div>
+            <span className="eyebrow">Customer</span>
+            <strong>Open a customer account</strong>
+          </div>
+          <button aria-label="Close" className="remove-button" type="button" onClick={onClose}><Icon name="close" /></button>
+        </div>
+        <form
+          className="sale-edit-body"
+          onSubmit={(event) => { event.preventDefault(); onSave(); }}
+        >
+          <p className="form-note">
+            The bill is then this customer's, so credit on it is owed by them. The account opens at zero:
+            nothing is owed until a bill says so.
+          </p>
+          {offline && (
+            <div className="warning-note">
+              This counter is offline, so an account cannot be opened right now. Type the name and number on
+              the bill instead -- the account is made when the bill reaches the cloud.
+            </div>
+          )}
+          <div className="form-grid">
+            <Field label="Customer Name">
+              <input
+                autoFocus
+                placeholder="Full name"
+                value={draft.name}
+                onChange={(event) => onChange({ ...draft, name: event.target.value })}
+              />
+            </Field>
+            <Field label="Mobile Number">
+              <input
+                inputMode="numeric"
+                placeholder="10 digits"
+                value={draft.mobile}
+                onChange={(event) => onChange({ ...draft, mobile: event.target.value.replace(/\D/g, "") })}
+              />
+            </Field>
+          </div>
+          <Field label="Address (optional)">
+            <input
+              placeholder="Shop or area"
+              value={draft.address}
+              onChange={(event) => onChange({ ...draft, address: event.target.value })}
+            />
+          </Field>
+          {problem && <div className="error-banner" role="alert">{problem}</div>}
+          {/* A number that is already somebody's is not a dead end: the account it belongs to is one tap away. */}
+          {check.existing && (
+            <button className="secondary-button pos-use-existing-customer" type="button" onClick={() => onPick(check.existing)}>
+              Use this account
+            </button>
+          )}
+          <div className="button-row">
+            <button className="primary-button" disabled={busy || offline} type="submit">{busy ? "Saving..." : "Save customer"}</button>
+            <button className="secondary-button" type="button" onClick={onClose}>Cancel</button>
+          </div>
+        </form>
+      </section>
+    </div>
+  );
+}
+
 function PosPaymentConfirmModal({ draft, mixedPayments = {}, onChangeMode = () => {}, onChangeSplit = () => {}, onClose, onPaid, paymentSettings = {} }) {
   const upiId = String(paymentSettings.business_upi_id || "").trim();
   // How the bill is being paid, asked here because at Checkout it is often still the mode the
