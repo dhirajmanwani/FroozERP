@@ -265,7 +265,10 @@ test("Purchase Entry and Pay Supplier use these rules, and the rebate dropdown i
   assert.equal(app.match(/decidePaidNowRebate\(\{\s*rules: purchaseRules\.rebateRules,/g)?.length, 2);
   // "Paid now" defaults to the bill after the automatic rebate, from the gross.
   // A typed rebate (Owner/Admin, 3 Dec 2026) takes the place of the automatic one there.
-  assert.match(app, /setPurchasePaidAmount\(paidNowDefault\(typed && !typed\.error\s*\? typed\.netPayable\s*: paidNowAmountDue\(\{/);
+  assert.match(app, /const next = paidNowDefault\(typed && !typed\.error\s*\n\s*\? typed\.netPayable\s*\n\s*: paidNowAmountDue\(\{/);
+  // From the gross, as the amount due if paid in full -- never from the summary's own net, which
+  // withholds the rebate until the box is full and would settle through a "Partial" render.
+  assert.match(app, /grossAmount: purchaseGrossForPaidBox,/);
   // A charge that cannot price itself stops the save.
   assert.match(app, /purchaseChargesProblem\(purchaseChargesPriced\)/);
   // Pay Supplier: the bill's rebate is the server's; a failed bill list is an error, not empty.
@@ -529,4 +532,24 @@ test("the mandi-tax exemption decides the rebate the same way on the server", { 
   const settleThem = backendRebate.settleBillRebate({ rules, bill, paymentDate: "2026-12-20", paymentAmount: 1000 });
   assert.deepEqual([settle.potential, settle.amountToSettle, settle.settles], [settleThem.potential, settleThem.amountToSettle, settleThem.settles]);
   assert.equal(settleThem.rule, null);
+});
+
+test("a cash purchase says it is cash, not that someone ticked the mandi tax off", () => {
+  // The exempt sentence names the tick. On a cash purchase there is no tick on the screen, so it
+  // sent the reader hunting for a control that is not offered (27 Dec 2026).
+  const exempt = { status: "MANDI_TAX_EXEMPT" };
+  assert.equal(
+    rebateExplanation(exempt, { cashPurchase: true }).text,
+    "Bought with cash on the spot, so there is no mandi tax and no rebate.",
+  );
+  assert.equal(
+    rebateExplanation(exempt).text,
+    "Mandi tax is not charged on this one, so there is no rebate either.",
+  );
+  // Only the words change: neither is an error state, and no other state is touched.
+  assert.equal(rebateExplanation(exempt, { cashPurchase: true }).isError, false);
+  assert.equal(
+    rebateExplanation({ status: "CREDIT" }, { cashPurchase: true }).text,
+    rebateExplanation({ status: "CREDIT" }).text,
+  );
 });

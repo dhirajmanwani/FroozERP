@@ -140,6 +140,7 @@ import { DEFAULT_REMINDER_TIME, REMINDER_LAST_SHOWN_KEY, pendingRateMessage, rea
 const PENDING_RATE_NOTICE_KEY = "purchases-awaiting-rate";
 import { NEW_SUPPLIER_CHOICE, NEW_SUPPLIER_HINT, canNameNewSupplier, newSupplierNotice, resolvePurchaseSupplier } from "./local/offlineSupplier";
 import { MANDI_TAX_EXEMPT_HINT, MANDI_TAX_EXEMPT_LABEL, mandiTaxApplies, mandiTaxExemptNote, offerMandiTaxChoice } from "./local/mandiTaxChoice";
+import { CASH_PURCHASE_NOTE, PURCHASE_MODES, UNCHOSEN_PURCHASE_MODE, isCashPurchase, isPurchaseModeChosen, mandiTaxExemptForMode, offerEntryKindForMode, offerMandiTaxTickForMode, paymentChoicesForMode, readPurchaseMode } from "./local/purchaseMode";
 import { sellFirstLotIds, withProductUnits } from "./local/stockInventory";
 import { LOT_QUALITY_CODES, LOT_QUALITY_HINTS, LOT_QUALITY_LABELS, lotQualityChip, lotQualityOf, normalizeLotQuality } from "./local/lotQuality";
 import { SHELF_ENTRY, isSeparateLot, looseLineRate, oldestFirst, pileLineNote, pileLineTag, pileLots, shelfEntriesForProduct } from "./local/loosePileSale";
@@ -206,7 +207,7 @@ import { resolveApiMode } from "./local/apiModeResolution";
 import { CLOUD_CALL_REFUSAL_CODES, createCloudCallGuard, createCloudCallRefusalError, evaluateCloudCall } from "./local/cloudCallGuard";
 import { UNKNOWN_COUNTER_SCOPE, counterMaySell, resolveCounterScope } from "./local/locationScope";
 import { applyChargesToTotals, buildChargesForBill } from "./local/otherCharges";
-import { decideManualBillRebate, decidePaidNowRebate, paidNowAmountDue, readManualRebate, rebateExplanation, settleBillManualRebate, settleBillRebate } from "./local/purchaseRebate";
+import { MONEY_TOLERANCE, decideManualBillRebate, decidePaidNowRebate, paidNowAmountDue, readManualRebate, rebateExplanation, settleBillManualRebate, settleBillRebate } from "./local/purchaseRebate";
 import { describeSplitPayment, emptySplitPayment, readSplitPayment, supplierSplitRows } from "./local/paymentSplit";
 import { dayBillChoices, dayOfChoice, dayPaymentFields, dayPaymentReceipt, describeDayPreview, describeJoinResult, isDayChoice, joinableDayGroups, readRebateBox } from "./local/supplierDayPay";
 import { rebateFormulaPreview } from "./local/rebateFormula";
@@ -3192,6 +3193,9 @@ function App() {
   // "mandi tax lagega ya nhi lagega ye optional banao ek tick box laga skte he." The rules decide
   // by the fruit's origin; this is the shopkeeper's say over that one purchase.
   const [purchaseMandiTaxOff, setPurchaseMandiTaxOff] = useState(false);
+  // How the maal was bought: on the mandi's credit, or with cash on the spot (local/purchaseMode.js).
+  // Not the Pay later / Paid now question, which is about the money.
+  const [purchaseMode, setPurchaseMode] = useState(UNCHOSEN_PURCHASE_MODE);
   const [purchaseSupplierId, setPurchaseSupplierId] = useState("");
   // A supplier this device has never seen, named on the purchase itself. Only while the cloud is
   // out of reach -- local/offlineSupplier.js says why it is a way past a closed door, not a second
@@ -3216,6 +3220,11 @@ function App() {
   const [purchaseLabourCharges, setPurchaseLabourCharges] = useState("");
   const [purchaseOtherCharges, setPurchaseOtherCharges] = useState("");
   const [purchasePaidAmount, setPurchasePaidAmount] = useState("");
+  // Has the person typed their own figure into "Amount paid"? Until they have, the box follows the
+  // bill (the effect below). Without this a figure filled in when "Paid now" was pressed stayed
+  // put while the bill went on changing -- add a fruit or a crate charge after it and the bill
+  // said Partial on a purchase meant to be paid in full (27 Dec 2026).
+  const [purchasePaidTyped, setPurchasePaidTyped] = useState(false);
   // The rebate box on a bill (owner, 3 Dec 2026): empty = the automatic rebate; a number = that
   // rebate, whatever the rules say. Owner or Admin only (the server refuses anyone else).
   const [purchaseManualRebate, setPurchaseManualRebate] = useState("");
@@ -5087,6 +5096,15 @@ function App() {
   const amendmentItemCounts = useMemo(() => purchaseItemCounts(amendmentPurchases), [amendmentPurchases]);
 
   // Crate and other charges on the bill, priced once for both summaries and the save.
+  // The "no mandi tax" answer this bill is actually saved with. A cash purchase is exempt because
+  // of what it is, whatever the box last held; a credit purchase keeps the person's own tick. Named
+  // once so the summaries, the rebate, the tick and the saved payload can never disagree
+  // (local/purchaseMode.js). The box's own state stays `purchaseMandiTaxOff`.
+  const purchaseTaxOff = mandiTaxExemptForMode(purchaseMode, purchaseMandiTaxOff);
+  const purchaseIsCash = isCashPurchase(purchaseMode);
+  // A bill being edited or completed already carries a mode, so the question is behind it.
+  const purchaseModeChosen = isPurchaseModeChosen(purchaseMode) || Boolean(editingPurchaseId);
+
   const purchaseChargesPriced = useMemo(
     () => buildChargesForBill(chargeTypes, purchaseChargeRows),
     [chargeTypes, purchaseChargeRows]
@@ -5100,13 +5118,13 @@ function App() {
     // "No mandi tax no rebate" (owner, 27 Dec 2026). The rebate box is not offered on an exempt
     // bill and its value is not sent, so there is nothing typed to judge: the rebate line says
     // plainly that there is no rebate rather than refusing a figure the person cannot see.
-    if (purchaseMandiTaxOff) return null;
+    if (purchaseTaxOff) return null;
     const typed = readManualRebate(purchaseManualRebate);
     if (typed.error) return { manual: true, applies: false, rebateAmount: 0, percent: 0, netPayable: grossAmount, error: typed.error };
     // "No mandi tax no rebate" (owner, 27 Dec 2026): a typed rebate on an exempt bill is refused by
     // `decideManualBillRebate`, so the owner is told rather than having their figure quietly dropped.
     return typed.given
-      ? decideManualBillRebate({ grossAmount, manualAmount: typed.amount, mandiTaxExempt: purchaseMandiTaxOff, money: (value) => currency.format(value) })
+      ? decideManualBillRebate({ grossAmount, manualAmount: typed.amount, mandiTaxExempt: purchaseTaxOff, money: (value) => currency.format(value) })
       : null;
   };
 
@@ -5146,7 +5164,7 @@ function App() {
     // What the origin rules say on their own, before the person has had their say.
     const mandiTaxRulePercent = Number(purchaseRules.mandiTaxRules.find((rule) => rule.origin_type === (selectedPurchaseProduct?.origin_type || "LOCAL"))?.tax_percent || 0);
     // The tick can only take the tax away, never add it (local/mandiTaxChoice.js).
-    const mandiTaxPercent = mandiTaxApplies({ ruleApplies: mandiTaxRulePercent > 0, exempt: purchaseMandiTaxOff })
+    const mandiTaxPercent = mandiTaxApplies({ ruleApplies: mandiTaxRulePercent > 0, exempt: purchaseTaxOff })
       ? mandiTaxRulePercent
       : 0;
     const basicAmount = quantity * rate;
@@ -5161,7 +5179,7 @@ function App() {
       grossAmount,
       paidAmount: purchasePaidAmount,
       // No mandi tax on this one means no rebate either (owner, 27 Dec 2026).
-      mandiTaxExempt: purchaseMandiTaxOff,
+      mandiTaxExempt: purchaseTaxOff,
     });
     const rebatePercent = rebateDecision.percent;
     const rebateAmount = rebateDecision.rebateAmount;
@@ -5189,7 +5207,7 @@ function App() {
       paymentStatus: purchaseEntryPaymentStatus(netPayable, paidAmount),
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps -- typedPurchaseRebate reads purchaseManualRebate and the role
-  }, [expectedPurchaseRate, purchaseBillStatus, purchaseChargesPriced, purchaseDate, purchaseFreightCharges, purchaseLabourCharges, purchaseMandiTaxOff, purchaseManualRebate, purchaseOtherCharges, purchasePaidAmount, purchasePaymentDate, purchaseQuantity, purchaseRateInput, purchaseRules, purchaseType, selectedPurchaseProduct, user?.role]);
+  }, [expectedPurchaseRate, purchaseBillStatus, purchaseChargesPriced, purchaseDate, purchaseFreightCharges, purchaseLabourCharges, purchaseTaxOff, purchaseManualRebate, purchaseOtherCharges, purchasePaidAmount, purchasePaymentDate, purchaseQuantity, purchaseRateInput, purchaseRules, purchaseType, selectedPurchaseProduct, user?.role]);
 
   const purchaseCartSummary = useMemo(() => {
     const items = completionLines ? keptLines(completionLines).map((line) => ({
@@ -5248,7 +5266,7 @@ function App() {
     // The tick, honoured here. It was read only by `purchaseSummary`, which is used for a one-fruit
     // edit; every ordinary purchase is a cart and priced here, so ticking the box moved no figure on
     // screen while the saved bill did lose the tax. The owner: "vo kaam b nhi kr rha."
-    const cartMandiTaxCharged = mandiTaxApplies({ ruleApplies: mandiTaxRuleApplies, exempt: purchaseMandiTaxOff });
+    const cartMandiTaxCharged = mandiTaxApplies({ ruleApplies: mandiTaxRuleApplies, exempt: purchaseTaxOff });
     const mandiTaxAmount = !cartMandiTaxCharged ? 0 : items.reduce((sum, item) => {
       const origin = item.origin_type || "LOCAL";
       const rule = purchaseRules.mandiTaxRules.find((taxRule) => taxRule.origin_type === origin);
@@ -5268,7 +5286,7 @@ function App() {
       grossAmount,
       paidAmount: purchasePaidAmount,
       // No mandi tax on this one means no rebate either (owner, 27 Dec 2026).
-      mandiTaxExempt: purchaseMandiTaxOff,
+      mandiTaxExempt: purchaseTaxOff,
     });
     const rebatePercent = rebateDecision.percent;
     const rebateAmount = rebateDecision.rebateAmount;
@@ -5299,7 +5317,7 @@ function App() {
       paymentStatus: purchaseEntryPaymentStatus(netPayable, paidAmount),
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps -- typedPurchaseRebate reads purchaseManualRebate and the role
-  }, [completionLines, editingPurchaseId, expectedPurchaseRate, purchaseBillStatus, purchaseCart, purchaseChargesPriced, purchaseDate, purchaseFreightCharges, purchaseLabourCharges, purchaseMandiTaxOff, purchaseManualRebate, purchaseOtherCharges, purchasePaidAmount, purchasePaymentDate, purchaseQuantity, purchaseRateInput, purchaseRules, purchaseType, selectedPurchaseProduct, user?.role]);
+  }, [completionLines, editingPurchaseId, expectedPurchaseRate, purchaseBillStatus, purchaseCart, purchaseChargesPriced, purchaseDate, purchaseFreightCharges, purchaseLabourCharges, purchaseTaxOff, purchaseManualRebate, purchaseOtherCharges, purchasePaidAmount, purchasePaymentDate, purchaseQuantity, purchaseRateInput, purchaseRules, purchaseType, selectedPurchaseProduct, user?.role]);
 
   // The rebate line under the payment fields (local/purchaseRebate.js).
   // The summary actually on screen: a one-fruit edit uses `purchaseSummary`, every ordinary cart
@@ -5307,34 +5325,78 @@ function App() {
   // rebate can never be read from different ones.
   const activePurchaseSummary = editingPurchaseId && !completionLines ? purchaseSummary : purchaseCartSummary;
   const purchaseRebateDecision = activePurchaseSummary.rebateDecision;
+
+  // "Amount paid" follows the bill until the person types their own figure.
+  //
+  // "Paid now" means this bill, paid in full, so the box starts at the bill -- and the bill keeps
+  // moving while it is being entered: another fruit, a crate charge, a rate corrected, or the
+  // buying mode switched to Cash, which takes the mandi tax and the rebate off it. Filling the box
+  // once, when the choice was made, left yesterday's figure sitting in it: the summary then showed
+  // a balance owed and a "Partial" badge on a purchase meant to be paid in full, and nobody had
+  // typed that figure (27 Dec 2026). The moment he types one, it is his and this stops.
+  // A saved bill being corrected counts as typed: its figure is what was actually paid.
+  const purchaseGrossForPaidBox = Number(activePurchaseSummary.grossAmount || 0);
+  useEffect(() => {
+    if (purchaseType !== "CASH" || purchasePaidTyped) return;
+    if (!Number.isFinite(purchaseGrossForPaidBox) || purchaseGrossForPaidBox <= 0) return;
+    // Worked out from the gross, as the amount due if the bill is paid in full -- not from the
+    // summary's own net, which is the net for what has been paid SO FAR and so withholds the
+    // rebate until the box is full. Reading it would fill the box, change the net, fill it again:
+    // right in the end, but through a render that says Partial.
+    const typed = typedPurchaseRebate(purchaseGrossForPaidBox);
+    const next = paidNowDefault(typed && !typed.error
+      ? typed.netPayable
+      : paidNowAmountDue({
+        rules: purchaseRules.rebateRules,
+        arrivalDate: purchaseDate,
+        paymentDate: purchasePaymentDate || toDateKey(new Date()),
+        grossAmount: purchaseGrossForPaidBox,
+        mandiTaxExempt: purchaseTaxOff,
+      }));
+    setPurchasePaidAmount((current) => (current === next ? current : next));
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- typedPurchaseRebate reads purchaseManualRebate and the role
+  }, [purchaseType, purchasePaidTyped, purchaseGrossForPaidBox, purchaseDate, purchasePaymentDate, purchaseTaxOff, purchaseManualRebate, purchaseRules.rebateRules]);
+
+  // Paid more than the bill comes to, by more than a rounding paisa. `MONEY_TOLERANCE` is the same
+  // half-paisa the server allows, so the screen and the cloud draw the line in the same place.
+  const purchasePaidOverBill = purchaseType === "CASH"
+    && Number(purchasePaidAmount || 0) > Number(activePurchaseSummary.netPayable || 0) + MONEY_TOLERANCE;
+  const purchasePaidOverBillMessage = `This bill comes to ${currency.format(Number(activePurchaseSummary.netPayable || 0))}, `
+    + `and "Amount paid" says ${currency.format(Number(purchasePaidAmount || 0))}. `
+    + `Change it to ${currency.format(Number(activePurchaseSummary.netPayable || 0))} or less.`;
   const purchaseRebateNote = purchaseRebateDecision?.manual
     ? (purchaseRebateDecision.error
       ? { text: purchaseRebateDecision.error.message, isError: true }
       : { text: `Your rebate ${currency.format(purchaseRebateDecision.rebateAmount)} (${purchaseRebateDecision.percent}%) is used instead of the automatic one.`, isError: false })
     : purchaseRebateDecision
-      ? rebateExplanation(purchaseRebateDecision, { money: (value) => currency.format(value) })
+      ? rebateExplanation(purchaseRebateDecision, { cashPurchase: purchaseIsCash, money: (value) => currency.format(value) })
       : null;
 
-  // Credit or Paid now. "Paid now" starts at the whole bill, mandi tax and charges included, less the
-  // rebate the payment date earns. Worked out from the gross here: the summary's own net is still the
-  // Credit one (no rebate) until this renders.
+  // Credit or Paid now. "Paid now" means the whole bill, mandi tax and charges included, less the
+  // rebate the payment date earns -- but the figure is not put in the box here. The effect above
+  // keeps it on the bill for as long as the person has not typed one, because the bill goes on
+  // changing after this choice is made.
   const choosePurchaseType = (value) => {
     setPurchaseType(value);
-    if (value === "CASH" && !String(purchasePaidAmount || "").trim()) {
-      const paymentDay = purchasePaymentDate || toDateKey(new Date());
-      if (!purchasePaymentDate) setPurchasePaymentDate(paymentDay);
-      const billGrossAmount = activePurchaseSummary.grossAmount;
-      const typed = typedPurchaseRebate(billGrossAmount);
-      setPurchasePaidAmount(paidNowDefault(typed && !typed.error
-        ? typed.netPayable
-        : paidNowAmountDue({
-          rules: purchaseRules.rebateRules,
-          arrivalDate: purchaseDate,
-          paymentDate: paymentDay,
-          grossAmount: billGrossAmount,
-          mandiTaxExempt: purchaseMandiTaxOff,
-        })));
-    }
+    if (value !== "CASH") return;
+    if (!purchasePaymentDate) setPurchasePaymentDate(toDateKey(new Date()));
+  };
+
+  // How it was bought. Cash means bought and paid on the spot, so the payment answer is settled by
+  // the choice itself: Paid now, dated today, for the whole cash bill.
+  const choosePurchaseMode = (value) => {
+    const mode = readPurchaseMode(value);
+    setPurchaseMode(mode);
+    if (!isCashPurchase(mode)) return;
+    // Its bill is in hand, so the rates are final and there is nothing to fill in later.
+    setPurchaseBillStatus("BILL_COMPLETED");
+    setPurchaseType("CASH");
+    if (!purchasePaymentDate) setPurchasePaymentDate(toDateKey(new Date()));
+    // The amount is not worked out here. `activePurchaseSummary` in this render is still the credit
+    // bill -- mandi tax and a rebate and all -- so filling the box from it put a figure larger than
+    // the cash bill into "Amount paid", and the summary showed a balance owed and "Partial" on a
+    // purchase paid in full on the spot. The effect below fills it from the bill as it then is.
+    setPurchasePaidTyped(false);
   };
 
   // Purchase Entry opened with "Complete Bill": a pending bill being finished, not amended.
@@ -5346,6 +5408,7 @@ function App() {
   const purchaseHeadings = purchaseEntryHeadings({
     completing: purchaseCompleting,
     editing: Boolean(editingPurchaseId),
+    modeChosen: purchaseModeChosen,
     pending: purchaseBillStatus === "BILL_PENDING",
     multiFruit: completionLines?.length || 0,
     supplierName: activeSuppliers.find((supplier) => String(supplier.id) === String(purchaseSupplierId))?.supplier_name || "",
@@ -9942,6 +10005,7 @@ function App() {
     setPurchaseLabourCharges("");
     setPurchaseOtherCharges("");
     setPurchasePaidAmount("");
+    setPurchasePaidTyped(false);
     setPurchaseBillStatus("BILL_COMPLETED");
     setPurchaseDate(toDateKey(new Date()));
     setTemporarySaleRate("");
@@ -9962,6 +10026,7 @@ function App() {
     setPurchaseLotSeparate(false);
     setPurchaseCart([]);
     setPurchaseMandiTaxOff(false);
+    setPurchaseMode(UNCHOSEN_PURCHASE_MODE);
     setEditingPurchaseItemLineId(null);
     setEditingPurchaseId(null);
     setPurchaseAmendmentMode(false);
@@ -10181,6 +10246,12 @@ function App() {
       if (purchaseType === "CASH" && !/^\d{4}-\d{2}-\d{2}$/.test(String(purchasePaymentDate || ""))) {
         return problem("Choose the payment date.", "purchase-payment-date");
       }
+      // Paid more than the bill. The server has always refused this; until 27 Dec 2026 the screen
+      // did not, so the first he knew was a sentence from the cloud naming no box and no figure,
+      // after the whole bill was typed. Said here instead, with both amounts and the box to change.
+      if (purchaseType === "CASH" && purchasePaidOverBill) {
+        return problem(purchasePaidOverBillMessage, "purchase-paid");
+      }
       return null;
     };
     const purchaseSupplier = resolvePurchaseSupplier({
@@ -10283,7 +10354,10 @@ function App() {
         offline: cloudOutOfReach,
       });
       const payload = {
-        mandi_tax_exempt: purchaseMandiTaxOff,
+        mandi_tax_exempt: purchaseTaxOff,
+        // How it was bought. The server stores it and applies the same rules again, so a cash
+        // purchase can never be given mandi tax by any route (local/purchaseMode.js).
+        purchase_mode: readPurchaseMode(purchaseMode),
         supplier_id: purchaseSupplier.supplierId,
         // Carried only when the supplier has no id yet; the cloud finds this name among the
         // company's suppliers or creates it when the purchase lands.
@@ -10312,8 +10386,8 @@ function App() {
         // a figure typed before the tick went on can never be refused at save; editing one that had
         // a rebate clears it.
         ...(canTypePurchaseRebate && purchaseBillStatus === "BILL_COMPLETED"
-          && (purchaseMandiTaxOff ? Boolean(editingPurchaseId) : (String(purchaseManualRebate).trim() !== "" || editingPurchaseId))
-          ? { manual_rebate_amount: purchaseMandiTaxOff ? "" : String(purchaseManualRebate).trim() }
+          && (purchaseTaxOff ? Boolean(editingPurchaseId) : (String(purchaseManualRebate).trim() !== "" || editingPurchaseId))
+          ? { manual_rebate_amount: purchaseTaxOff ? "" : String(purchaseManualRebate).trim() }
           : {}),
         purchase_type: purchaseType,
         payment_mode: purchaseType === "CASH" ? purchasePaymentMode : null,
@@ -10451,6 +10525,13 @@ function App() {
           postSaveRefreshFailures.map((result) => getErrorMessage(result.reason, "Refresh failed"))
         );
       }
+      // The save worked; these are the screens that show what it did. Until 27 Dec 2026 their
+      // failure was only a console line, so the Dashboard, All purchases and the supplier's
+      // outstanding could sit on yesterday's figures under a cheerful "Purchase saved" -- a wrong
+      // answer about money that looked like a right one.
+      const staleAfterSave = postSaveRefreshFailures.length
+        ? " The figures on the other screens could not be refreshed just now, so they may still show the old ones until you reload."
+        : "";
       // The new or changed lots are in the cloud; POS on this desktop reads SQLite, which would learn
       // of them only at the next background cycle (up to a minute). Pull them now. Not awaited and
       // never allowed to fail the save; LOCAL_ONLY is refused inside runSyncNow before any request
@@ -10466,7 +10547,7 @@ function App() {
         pending: savedAsPending,
         supplierName: savedSupplierName,
         billJoin: savedBillJoin,
-      }) + (completing ? completedBillOwedNote({ owed: owedAfterSave, supplierName: savedSupplierName, money: (value) => currency.format(value) }) : "")));
+      }) + (completing ? completedBillOwedNote({ owed: owedAfterSave, supplierName: savedSupplierName, money: (value) => currency.format(value) }) : "") + staleAfterSave));
       if (completing) setPurchaseCompletedFor(savedSupplierName || "the supplier");
     } catch (error) {
       showPurchaseNotice(errorNotice(plainRefusalMessage(error) || getErrorMessage(error, "The purchase could not be saved. Nothing was changed; try again.")));
@@ -10863,6 +10944,9 @@ function App() {
     // The tick the bill was saved with. `savePurchase` sends this box on an edit too, so leaving it
     // unticked here would quietly put the mandi tax back on a bill the supplier was never charged.
     setPurchaseMandiTaxOff(purchase.mandi_tax_exempt === true);
+    // The bill's own buying mode. An old bill has none, which reads as the mandi's credit -- the
+    // only reading that leaves such a bill exactly as it was saved.
+    setPurchaseMode(readPurchaseMode(purchase.purchase_mode));
     setPurchaseAmendmentMode(true);
     setAmendmentDate(toDateKey(purchase.purchase_date || new Date()));
     setAmendmentSupplierId(String(purchase.supplier_id || ""));
@@ -10881,6 +10965,8 @@ function App() {
     setPurchaseOtherCharges(String(typedOtherCharges(purchase)));
     setPurchaseChargeRows(purchaseChargeSelections(purchase.purchase_charges));
     setPurchasePaidAmount(String(purchase.paid_amount || ""));
+    // A saved bill's figure is the one that was entered; it is not re-derived under the person.
+    setPurchasePaidTyped(true);
     // A rebate typed on this bill comes back in its box; an automatic one leaves the box empty.
     setPurchaseManualRebate(purchase.rebate_manual === true ? String(Number(purchase.rebate_amount || 0)) : "");
     setPurchaseType(purchase.purchase_type || "CREDIT");
@@ -10947,6 +11033,7 @@ function App() {
     setPurchaseOtherCharges("");
     setPurchaseChargeRows([]);
     setPurchasePaidAmount("");
+    setPurchasePaidTyped(false);
     setPurchasePaymentDate(toDateKey(new Date()));
     setPurchaseManualRebate("");
     setPurchaseRemarks(purchase.remarks || "");
@@ -11012,6 +11099,7 @@ function App() {
     setPurchaseOtherCharges("");
     setPurchaseChargeRows([]);
     setPurchasePaidAmount("");
+    setPurchasePaidTyped(false);
     setPurchasePaymentDate(toDateKey(new Date()));
     setPurchaseManualRebate("");
     setPurchaseRemarks("");
@@ -11063,6 +11151,7 @@ function App() {
     setPurchaseBillStatus("BILL_COMPLETED");
     setPurchaseType("CREDIT");
     setPurchasePaidAmount("");
+    setPurchasePaidTyped(false);
     setPurchasePaymentMode("CASH");
     setPurchasePaymentReference("");
     // Paid today unless changed; the rebate counts days from the arrival (purchase_date), never
@@ -13049,7 +13138,25 @@ function App() {
               <ModuleCard eyebrow={purchaseHeadings.eyebrow} onChange={() => { if (purchaseItemNotice?.field === "purchase-supplier") clearPurchaseItemNotice(); }} title={purchaseHeadings.title} subtitle={purchaseHeadings.subtitle}>
                 {/* Two plain choices, each saying what it means (local/purchaseEntryChoices.js). Not
                     offered where there is nothing to choose: an arrival-only user, or a saved bill. */}
-                {!purchaseEntryKindLocked && (
+                {/* How the maal was bought, asked before anything else, because it decides whether
+                    mandi tax and a rebate are even on the table (local/purchaseMode.js). A saved
+                    bill keeps the mode it was saved with; it is shown, not re-asked. */}
+                {!editingPurchaseId ? (
+                  <ChoiceCards choices={PURCHASE_MODES} label="How was this bought?" onChange={choosePurchaseMode} value={purchaseMode} />
+                ) : (
+                  <p className="form-note">{purchaseIsCash ? CASH_PURCHASE_NOTE : "Bought on the mandi's credit."}</p>
+                )}
+                {/* Nothing below is asked until the first question is answered. The owner, 27 Dec
+                    2026: "purchase module pr jaate hi phle credit aur cash wali screen ka option
+                    hona chahiye. Usk baad drill down krk hoga aage ka process." It is also the
+                    honest order: the mode decides whether mandi tax, a rebate and a later bill are
+                    on the table at all, so asking it after the fruit would mean answers changing
+                    under him. A bill being edited or completed already has a mode. */}
+                {purchaseModeChosen && (
+                  <>
+                {/* Not asked of a cash purchase: it is paid on the spot, so its bill is in hand and
+                    there is no later bill to wait for (owner, 27 Dec 2026). */}
+                {!purchaseEntryKindLocked && offerEntryKindForMode(purchaseMode) && (
                   <ChoiceCards choices={PURCHASE_ENTRY_KINDS} label="What are you entering?" onChange={setPurchaseBillStatus} value={purchaseBillStatus} />
                 )}
                 <div className="form-grid supplier-form-grid">
@@ -13081,7 +13188,12 @@ function App() {
                       />
                     </Field>
                   )}
-                  <Field label={purchaseBillStatus === "BILL_PENDING" ? "Arrival date" : "Purchase date"}>
+                  {/* Required, and marked so: the rebate is counted in days from this date to the
+                      payment date (local/purchaseRebate.js), so getting it wrong moves money. */}
+                  <Field
+                    hint="The rebate is counted in days from this date."
+                    label={<RequiredLabel>{purchaseBillStatus === "BILL_PENDING" ? "Arrival date" : "Purchase date"}</RequiredLabel>}
+                  >
                     <input type="date" value={purchaseDate} onChange={(event) => setPurchaseDate(event.target.value)} />
                   </Field>
                   {/* Where the fruit physically landed, which is not always where it was typed in.
@@ -13118,8 +13230,12 @@ function App() {
                 )}
                 {/* "Choose the supplier first" is said beside the supplier box it points at. */}
                 {purchaseItemNotice?.field === "purchase-supplier" && <SaveNotice notice={purchaseItemNotice} />}
+                  </>
+                )}
               </ModuleCard>
 
+              {purchaseModeChosen && (
+                <>
               <ModuleCard eyebrow={purchaseHeadings.itemsEyebrow} onChange={clearPurchaseItemNotice} title={purchaseHeadings.itemsTitle} subtitle={purchaseHeadings.itemsSubtitle}>
                 {completionLines && (
                   <DataTable headers={["Product", "Lot / grade", "Quantity", { label: purchaseCompleting ? "Arrival rate" : "Saved rate", numeric: true }, purchaseCompleting ? "Final rate (₹)" : "Rate (₹)", ""]}>
@@ -13368,7 +13484,8 @@ function App() {
                               is the one-fruit edit's, so on an ordinary cart purchase the box could
                               be shown or hidden on the strength of whichever product happened to be
                               picked in the add-item form (local/mandiTaxChoice.js). */}
-                          {offerMandiTaxChoice({ ruleApplies: activePurchaseSummary.mandiTaxRuleApplies }) && (
+                          {purchaseIsCash && <p className="form-note">{CASH_PURCHASE_NOTE}</p>}
+                          {offerMandiTaxTickForMode(purchaseMode) && offerMandiTaxChoice({ ruleApplies: activePurchaseSummary.mandiTaxRuleApplies }) && (
                             <div className="bill-field-row bill-mandi-tax-row">
                               <label className="check-field report-check-field" title={MANDI_TAX_EXEMPT_HINT}>
                                 <input checked={purchaseMandiTaxOff} onChange={(event) => setPurchaseMandiTaxOff(event.target.checked)} type="checkbox" />
@@ -13394,7 +13511,9 @@ function App() {
                           <div className="bill-section-head">
                             <h4 id="bill-payment-heading">Payment</h4>
                           </div>
-                          <ChoiceCards choices={PURCHASE_PAYMENT_CHOICES} labelledBy="bill-payment-heading" onChange={choosePurchaseType} value={purchaseType} />
+                          {/* A cash purchase is paid on the spot by definition, so "Pay later" is
+                              not one of its answers and the screen does not offer it. */}
+                          <ChoiceCards choices={paymentChoicesForMode(purchaseMode, PURCHASE_PAYMENT_CHOICES)} labelledBy="bill-payment-heading" onChange={choosePurchaseType} value={purchaseType} />
                           {purchaseType === "CASH" && (
                             <div className="bill-field-row bill-field-row-4">
                               <Field label={<RequiredLabel>Payment date</RequiredLabel>}><input id="purchase-payment-date" type="date" value={purchasePaymentDate} onChange={(event) => setPurchasePaymentDate(event.target.value)} /></Field>
@@ -13403,16 +13522,22 @@ function App() {
                                   {supplierPaymentModes.map(([value, label]) => <option key={value} value={value}>{label}</option>)}
                                 </select>
                               </Field>
-                              <Field label={<RequiredLabel>Amount paid (₹)</RequiredLabel>}><input id="purchase-paid" min="0" step="0.01" type="number" value={purchasePaidAmount} onChange={(event) => setPurchasePaidAmount(event.target.value)} /></Field>
+                              <Field label={<RequiredLabel>Amount paid (₹)</RequiredLabel>}><input id="purchase-paid" min="0" step="0.01" type="number" value={purchasePaidAmount} onChange={(event) => { setPurchasePaidTyped(true); setPurchasePaidAmount(event.target.value); }} /></Field>
                               <Field label="Reference"><input placeholder="UPI or cheque no." value={purchasePaymentReference} onChange={(event) => setPurchasePaymentReference(event.target.value)} /></Field>
                             </div>
+                          )}
+                          {/* Said while he types, not only when he presses Save: the bill's own
+                              figures, and the box to change. Adding a crate charge or changing a
+                              rate after "Paid now" filled the box is how this happens. */}
+                          {purchasePaidOverBill && (
+                            <p className="form-note is-error" role="alert">{purchasePaidOverBillMessage}</p>
                           )}
                           {/* Not offered on a bill with no mandi tax: it earns no rebate, and a box whose
                               every value would be refused teaches that these controls are decoration.
                               What was typed stays in state, so unticking brings it back. */}
-                          {canTypePurchaseRebate && purchaseBillStatus === "BILL_COMPLETED" && !purchaseMandiTaxOff && (
+                          {canTypePurchaseRebate && purchaseBillStatus === "BILL_COMPLETED" && !purchaseTaxOff && (
                             <div className="bill-field-row">
-                              <Field label="Rebate ₹ (empty = automatic)">
+                              <Field className="bill-rebate-field" hint="Leave it empty and the shop works the rebate out." label="Rebate the supplier gave (₹)">
                                 <input id="purchase-rebate" inputMode="decimal" min="0" placeholder="Automatic" step="0.01" type="number" value={purchaseManualRebate} onChange={(event) => setPurchaseManualRebate(event.target.value)} />
                               </Field>
                             </div>
@@ -13435,7 +13560,7 @@ function App() {
                   {/* Totals are the purchase's money; a role recording arrivals only does not see them. */}
                   {!purchasePlan.arrivalOnly && (
                     <aside className="bill-details-aside">
-                      <PurchaseSummary chargeLines={purchaseChargesPriced.lines} purchaseType={purchaseType} summary={activePurchaseSummary} />
+                      <PurchaseSummary chargeLines={purchaseChargesPriced.lines} mandiTaxExempt={purchaseTaxOff} purchaseType={purchaseType} summary={activePurchaseSummary} />
                     </aside>
                   )}
                 </div>
@@ -13465,6 +13590,8 @@ function App() {
                 </div>
                 <div id="purchase-save-notice"><SaveNotice notice={purchaseNotice} /></div>
               </ModuleCard>
+                </>
+              )}
               </>
               )}
             </section>
@@ -41029,8 +41156,8 @@ function BillMoneyLine({ amount, className = "", label, negative = false, note =
 }
 
 // Purchase Entry's bill summary, read top to bottom like the bill (local/purchaseBillView.js).
-function PurchaseSummary({ chargeLines = [], purchaseType = "CREDIT", summary }) {
-  const view = purchaseEntrySummary(summary, { chargeLines, purchaseType });
+function PurchaseSummary({ chargeLines = [], mandiTaxExempt = false, purchaseType = "CREDIT", summary }) {
+  const view = purchaseEntrySummary(summary, { chargeLines, mandiTaxExempt, purchaseType });
   const costPerUnit = summary?.costPerUnit || { known: false, label: "Cost per unit" };
   return (
     <section aria-label="Bill summary" className="purchase-summary bill-summary">
@@ -41047,13 +41174,13 @@ function PurchaseSummary({ chargeLines = [], purchaseType = "CREDIT", summary })
             <BillMoneyLine amount={view.rebate.amount} label={view.rebate.label} negative note={view.rebate.note} />
             <BillMoneyLine amount={view.net} className="money-line-total" label="Net payable" />
             {view.paid !== null && <BillMoneyLine amount={view.paid} label="Paid now" />}
-            {view.balance !== null && <BillMoneyLine amount={view.balance} label="Balance" />}
+            {view.balance !== null && <BillMoneyLine amount={view.overpaidBy === null ? view.balance : view.overpaidBy} label={view.balanceLabel} />}
           </>
         )}
       </dl>
       <div className="bill-summary-foot">
         <span>{costPerUnit.label}: <strong>{costPerUnit.known ? currency.format(costPerUnit.value) : MISSING_VALUE}</strong></span>
-        <span className={view.pending ? "origin-rate" : view.status === "Paid" ? "stock-ok" : "origin-rate"}>{view.pending ? "Bill pending" : view.status === "Pending" ? "Not paid" : view.status}</span>
+        <span className={view.pending || view.overpaidBy !== null ? "origin-rate" : view.status === "Paid" ? "stock-ok" : "origin-rate"}>{view.pending ? "Bill pending" : view.status === "Pending" ? "Not paid" : view.status}</span>
       </div>
     </section>
   );
@@ -42037,8 +42164,19 @@ function CustomerContactList({ contacts = [], onPick, open = false, query = "" }
   );
 }
 
-function Field({ children, className = "", label }) {
-  return <label className={className || undefined}><span>{label}</span>{children}</label>;
+/**
+ * One labelled box. `hint` is the line under it that says what the box is for, or what depends on
+ * it -- a box whose answer moves money deserves one, and a hint nobody needs is noise, so it is
+ * opt-in rather than a slot every field has to fill.
+ */
+function Field({ children, className = "", hint = "", label }) {
+  return (
+    <label className={className || undefined}>
+      <span>{label}</span>
+      {children}
+      {hint ? <small className="field-hint">{hint}</small> : null}
+    </label>
+  );
 }
 
 /**

@@ -237,6 +237,10 @@ const migrationFiles = [
   // at its own rate. NOT NULL DEFAULT FALSE, because every crate already in the cloud has been sold
   // as part of the pile -- the default records what is true rather than guessing.
   "backend/migrations/cloud/052_lot_sell_separately.sql",
+  // 053 is how the maal was bought: the mandi's credit bill, or cash on the spot. One column,
+  // NOT NULL DEFAULT 'CREDIT', because every bill already in the cloud is a mandi purchase. Not the
+  // same question as `purchase_type` beside it, which is about whether the supplier has been paid.
+  "backend/migrations/cloud/053_purchase_mode.sql",
 ];
 
 module.exports = { migrationFiles, deliberatelyNotRun };

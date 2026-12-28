@@ -212,3 +212,66 @@ test("App.jsx: the bill sheet is one A4 page and can be printed", async () => {
   // A failed print says nothing about the bill having changed, because it has not.
   assert.match(app, /Nothing about the bill has changed/);
 });
+
+test("a bill that carries no mandi tax says so, rather than quoting a 0% rate", () => {
+  // "Mandi tax 0%" reads as a rate that was worked out and came to nothing. On a cash purchase, or
+  // one the tick exempts, no rate was applied at all -- a different statement (27 Dec 2026).
+  const exempt = purchaseEntrySummary({ mandiTaxPercent: 0, grossAmount: 1000 }, { mandiTaxExempt: true });
+  assert.equal(exempt.mandiTaxBadge, "No mandi tax");
+
+  const charged = purchaseEntrySummary({ mandiTaxPercent: 2, grossAmount: 1020 }, {});
+  assert.equal(charged.mandiTaxBadge, "Mandi tax 2%");
+
+  // A rate the shop has genuinely set to zero still reads as a rate, because that is what it is.
+  const zeroRate = purchaseEntrySummary({ mandiTaxPercent: 0, grossAmount: 1000 }, {});
+  assert.equal(zeroRate.mandiTaxBadge, "Mandi tax 0%");
+
+  // Several origins at different rates outrank both.
+  const mixed = purchaseEntrySummary({ mandiTaxPercent: "Mixed", grossAmount: 1000 }, { mandiTaxExempt: false });
+  assert.equal(mixed.mandiTaxBadge, "Mandi tax by origin");
+});
+
+test("App.jsx: the summary is told whether the bill is exempt, and the screen styles its refusals", async () => {
+  const { readFileSync } = await import("node:fs");
+  const app = readFileSync(new URL("../App.jsx", import.meta.url), "utf8");
+  const css = readFileSync(new URL("../App.css", import.meta.url), "utf8");
+
+  // Without this the badge cannot tell "no tax was charged" from "the rate came to 0%".
+  assert.match(app, /<PurchaseSummary[^>]*mandiTaxExempt=\{purchaseTaxOff\}/);
+
+  // A line that is stopping a save has to look like one. `.is-error` on a `.form-note` had no rule
+  // at all, so the over-payment warning rendered in the muted help-text grey (27 Dec 2026).
+  assert.match(css, /\.form-note\.is-error \{[^}]*color: var\(--danger-ink\)/);
+  assert.match(app, /className="form-note is-error" role="alert"/, "a refusal is announced, not filed as status");
+});
+
+test("paying more than the bill is named, not shown as a settled zero balance", () => {
+  const over = purchaseEntrySummary(
+    { basicAmount: 14820, grossAmount: 15570, netPayable: 15570, paidAmount: 20000, balanceAmount: 0, paymentStatus: "Paid" },
+    { purchaseType: "CASH" },
+  );
+  // "Balance ₹0.00" with a "Paid" badge would say the bill is settled, beside an amount the save
+  // will refuse. An error must never render as zero (CLAUDE.md).
+  assert.equal(over.balanceLabel, "Paid over the bill");
+  assert.equal(over.overpaidBy, 4430);
+  assert.equal(over.status, "Paid over the bill");
+
+  const settled = purchaseEntrySummary(
+    { basicAmount: 14820, grossAmount: 15570, netPayable: 15570, paidAmount: 15570, balanceAmount: 0, paymentStatus: "Paid" },
+    { purchaseType: "CASH" },
+  );
+  assert.equal(settled.overpaidBy, null);
+  assert.equal(settled.balanceLabel, "Balance");
+  assert.equal(settled.status, "Paid");
+
+  // Half a paisa of rounding is not an over-payment.
+  const drift = purchaseEntrySummary(
+    { grossAmount: 400.06, netPayable: 400.06, paidAmount: 400.063, balanceAmount: 0, paymentStatus: "Paid" },
+    { purchaseType: "CASH" },
+  );
+  assert.equal(drift.overpaidBy, null);
+
+  // A credit bill has no paid figure at all, so nothing to be over.
+  const credit = purchaseEntrySummary({ grossAmount: 15570, netPayable: 15570, paidAmount: 20000 }, { purchaseType: "CREDIT" });
+  assert.equal(credit.overpaidBy, null);
+});

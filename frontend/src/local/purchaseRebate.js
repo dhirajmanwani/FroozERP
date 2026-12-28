@@ -363,13 +363,22 @@ const ruleName = (rule) => text(rule?.rule_name) || "Rebate";
  *
  * @returns {{ text: string, isError: boolean }} `isError` for a state that must not be read as a
  * rebate of nothing: a date that cannot be read, an amount the bill cannot take, a bill already paid.
+ *
+ * `cashPurchase` only changes the words: a cash purchase reaches the exempt state by being cash,
+ * not by anyone ticking anything, and "Mandi tax is not charged on this one" sends the reader
+ * looking for a tick the screen does not offer (27 Dec 2026).
  */
-export const rebateExplanation = (decision, { money = defaultMoney } = {}) => {
+export const rebateExplanation = (decision, { cashPurchase = false, money = defaultMoney } = {}) => {
   const status = decision?.status;
   const days = decision?.days;
   switch (status) {
     case "MANDI_TAX_EXEMPT":
-      return { text: "Mandi tax is not charged on this one, so there is no rebate either.", isError: false };
+      return {
+        text: cashPurchase === true
+          ? "Bought with cash on the spot, so there is no mandi tax and no rebate."
+          : "Mandi tax is not charged on this one, so there is no rebate either.",
+        isError: false,
+      };
     case "CREDIT":
       return {
         text: "No rebate now. It is worked out when you pay this supplier in Accounts, counting days from the arrival date.",

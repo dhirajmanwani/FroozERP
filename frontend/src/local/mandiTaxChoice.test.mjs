@@ -57,7 +57,9 @@ test("the purchase screen's mandi-tax tick is read by the cart that is actually 
   // tick. Only `purchaseSummary`, the one-fruit edit's, honoured it. So ticking the box moved no
   // figure on screen, while the saved bill did lose the tax: the screen and the bill disagreed.
   const cart = app.slice(app.indexOf("const purchaseCartSummary = useMemo"), app.indexOf("const purchaseRebateDecision"));
-  assert.match(cart, /const cartMandiTaxCharged = mandiTaxApplies\(\{ ruleApplies: mandiTaxRuleApplies, exempt: purchaseMandiTaxOff \}\)/);
+  // `purchaseTaxOff` is the answer the bill is saved with: the person's tick on a credit purchase,
+  // and always on for a cash one, which has no mandi bill at all (local/purchaseMode.js).
+  assert.match(cart, /const cartMandiTaxCharged = mandiTaxApplies\(\{ ruleApplies: mandiTaxRuleApplies, exempt: purchaseTaxOff \}\)/);
   assert.match(cart, /const mandiTaxAmount = !cartMandiTaxCharged \? 0 :/);
   assert.match(cart, /mandiTaxPercent: cartMandiTaxCharged \? "Mixed" : 0,/, "the rate shown follows the tick too");
   // And the rule is judged over the fruits on the bill, not over whichever product is picked in the
@@ -107,8 +109,8 @@ test("every summary that reads the tick lists it among its dependencies", async 
   //
   // Any new memo that reads one of these flags belongs in this list, in the same change.
   const memos = [
-    { flag: "purchaseMandiTaxOff", from: "const purchaseSummary = useMemo", to: "const purchaseCartSummary = useMemo" },
-    { flag: "purchaseMandiTaxOff", from: "const purchaseCartSummary = useMemo", to: "const activePurchaseSummary =" },
+    { flag: "purchaseTaxOff", from: "const purchaseSummary = useMemo", to: "const purchaseCartSummary = useMemo" },
+    { flag: "purchaseTaxOff", from: "const purchaseCartSummary = useMemo", to: "const activePurchaseSummary =" },
     { flag: "billMandiTaxOff", from: "const totals = useMemo", to: "const discountApprovalCheck = useMemo" },
   ];
 
@@ -135,14 +137,14 @@ test("no mandi tax means no rebate, on the screen and in what is saved", async (
   // mandi bill, so a bill the tick exempts earns none -- not when it is saved, and not when a credit
   // bill of it is cleared later in Accounts. The rule itself lives in `local/purchaseRebate.js`
   // (rule 6) and is mirrored in `backend/purchaseRebate.js`; this pins the screen's end of it.
-  const decides = app.match(/mandiTaxExempt: purchaseMandiTaxOff,/g) || [];
+  const decides = app.match(/mandiTaxExempt: purchaseTaxOff,/g) || [];
   assert.ok(decides.length >= 3,
     "both purchase summaries and the Paid now default must carry the tick into the rebate decision");
 
   // The typed-rebate box is not offered where every value in it would be refused, and what was
   // typed before the tick went on is not sent, so a save can never be refused for it.
-  assert.match(app, /canTypePurchaseRebate && purchaseBillStatus === "BILL_COMPLETED" && !purchaseMandiTaxOff &&/);
-  assert.match(app, /manual_rebate_amount: purchaseMandiTaxOff \? "" : String\(purchaseManualRebate\)\.trim\(\)/);
-  assert.match(app, /if \(purchaseMandiTaxOff\) return null;/,
+  assert.match(app, /canTypePurchaseRebate && purchaseBillStatus === "BILL_COMPLETED" && !purchaseTaxOff &&/);
+  assert.match(app, /manual_rebate_amount: purchaseTaxOff \? "" : String\(purchaseManualRebate\)\.trim\(\)/);
+  assert.match(app, /if \(purchaseTaxOff\) return null;/,
     "an exempt bill has no typed rebate to judge, so the rebate line says why instead of refusing");
 });
