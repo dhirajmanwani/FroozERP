@@ -177,7 +177,9 @@ test("a gate that stops a person who may not answer it says why", () => {
   assert.match(checkoutGateRefusal(CHECKOUT_GATE.ZERO_RATE), /Owner or an Admin/);
   assert.match(checkoutGateRefusal(CHECKOUT_GATE.BELOW_COST), /below cost/);
   assert.match(checkoutGateRefusal(CHECKOUT_GATE.FUTURE_DATE), /future date/);
-  assert.match(checkoutGateRefusal(CHECKOUT_GATE.WALK_IN_CREDIT), /saved customer/);
+  // It names the way out, because the till can open the account itself now (28 Dec 2026).
+  assert.match(checkoutGateRefusal(CHECKOUT_GATE.WALK_IN_CREDIT), /customer account/);
+  assert.match(checkoutGateRefusal(CHECKOUT_GATE.WALK_IN_CREDIT), /\+ New customer/);
 });
 
 const appText = readFileSync(new URL("../App.jsx", import.meta.url), "utf8");

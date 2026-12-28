@@ -243,7 +243,7 @@ export const checkoutGateDialog = (gate, { billDate = "", productName = "", serv
     case CHECKOUT_GATE.WALK_IN_CREDIT:
       return {
         title: "Put this credit sale on Walk-in Customer Credit?",
-        message: "No saved customer is selected, so nobody by name will owe for this bill.",
+        message: "No saved customer is selected, so nobody by name will owe for this bill. + New customer opens an account for them in a moment.",
         confirmLabel: "Bill to Walk-in credit",
         cancelLabel: "Go back",
         tone: "danger",
@@ -295,7 +295,8 @@ export const checkoutGateRefusal = (gate) => {
   if (gate === CHECKOUT_GATE.ZERO_RATE) return "Only the Owner or an Admin can bill an item at a zero rate.";
   if (gate === CHECKOUT_GATE.BELOW_COST) return "Only the Owner or an Admin can bill an item below cost.";
   if (gate === CHECKOUT_GATE.FUTURE_DATE) return "Only the Owner or an Admin can save a bill with a future date.";
-  if (gate === CHECKOUT_GATE.WALK_IN_CREDIT) return "Choose a saved customer account for a credit sale.";
+  // 28 Dec 2026: the till can open an account itself now, so this is a step to take, not a wall.
+  if (gate === CHECKOUT_GATE.WALK_IN_CREDIT) return "A credit sale needs a customer account. Choose one, or open it here with + New customer.";
   return "";
 };
 

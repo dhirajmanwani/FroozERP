@@ -3771,6 +3771,31 @@ tbody tr:has(> .empty-cell):hover {
   position: relative;
 }
 
+/* The till's own way to open a customer account: next to the picker it replaces a trip to Accounts. */
+.pos-customer-pick {
+  display: grid;
+  gap: 6px;
+}
+
+.pos-new-customer-button {
+  justify-self: start;
+  padding: 4px 10px;
+  font-size: 0.82rem;
+}
+
+.pos-new-customer-modal {
+  max-width: 520px;
+}
+
+.pos-new-customer-modal .sale-edit-body {
+  display: grid;
+  gap: 12px;
+}
+
+.pos-use-existing-customer {
+  justify-self: start;
+}
+
 .pos-contact-suggestions {
   position: absolute;
   z-index: 30;
