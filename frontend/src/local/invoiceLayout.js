@@ -142,36 +142,70 @@ const discountLabelFor = (item, quantity, rate, amount) => {
 const mergeKeyFor = (item) => text(item.sale_item_id);
 
 /**
- * Server sales return one row per lot a line was drawn from. The customer bought one line, so
- * rows sharing a `sale_item_id` are shown as one. Local rows have no `sale_item_id` and are never
- * merged.
+ * What makes two rows the same thing to a customer: the same product, in the same unit, at the
+ * same rate, carrying the same discount rule, inside the same combo (or outside every combo).
+ * A rate that cannot be read is never claimed to match another, so such rows stay apart.
+ * Returns "" when the rows must not be merged.
  */
-const mergeAllocationRows = (items) => {
+const sameThingKeyFor = (item) => {
+  const rate = firstAmount(item.selling_rate, item.rate);
+  if (rate === null) return "";
+  const product = text(item.product_id) || text(item.product_name).trim().toLowerCase();
+  if (!product) return "";
+  return [
+    product,
+    text(item.unit).trim().toUpperCase(),
+    Math.round(rate * 100),
+    text(item.lot_discount_type).toUpperCase(),
+    text(item.lot_discount_value),
+    text(item.product_slab_type).toUpperCase(),
+    text(item.product_slab_value),
+    text(item.combo_line_key),
+  ].join("|");
+};
+
+const mergeRowInto = (target, item) => {
+  const sum = (field) => {
+    const left = readAmount(target[field]);
+    const right = readAmount(item[field]);
+    return left === null || right === null ? null : left + right;
+  };
+  target.quantity = sum("quantity");
+  target.discount_amount = sum("discount_amount");
+  target.net_amount = sum("net_amount");
+  target.amount = sum("amount");
+  for (const size of item.lot_sizes || [text(item.lot_size)]) {
+    if (size && !target.lot_sizes.includes(size)) target.lot_sizes.push(size);
+  }
+};
+
+const mergeBy = (items, keyFor) => {
   const merged = [];
   const byKey = new Map();
   for (const item of items) {
-    const key = mergeKeyFor(item);
+    const key = keyFor(item);
     if (!key || !byKey.has(key)) {
-      const copy = { ...item, lot_sizes: [text(item.lot_size)].filter(Boolean) };
+      const copy = { ...item, lot_sizes: [...(item.lot_sizes || [text(item.lot_size)])].filter(Boolean) };
       merged.push(copy);
       if (key) byKey.set(key, copy);
       continue;
     }
-    const target = byKey.get(key);
-    const sum = (field) => {
-      const left = readAmount(target[field]);
-      const right = readAmount(item[field]);
-      return left === null || right === null ? null : left + right;
-    };
-    target.quantity = sum("quantity");
-    target.discount_amount = sum("discount_amount");
-    target.net_amount = sum("net_amount");
-    target.amount = sum("amount");
-    const size = text(item.lot_size);
-    if (size && !target.lot_sizes.includes(size)) target.lot_sizes.push(size);
+    mergeRowInto(byKey.get(key), item);
   }
   return merged;
 };
+
+/**
+ * Server sales return one row per lot a line was drawn from, and a bill edited at the till can
+ * carry the same fruit twice because the edit screen asks for a lot. The customer bought one
+ * thing, so the bill shows one line (owner, 29 Dec 2026: "vo bill me same product k alag alag lot
+ * bata rha he ... logo ko thdi btana he").
+ *
+ * Two passes: rows sharing a `sale_item_id` first (one line split across lots), then rows that are
+ * the same product at the same rate under the same discount rule. Rows at DIFFERENT rates stay
+ * separate lines -- one line cannot print two rates without stating a rate the customer never paid.
+ */
+const mergeAllocationRows = (items) => mergeBy(mergeBy(items, mergeKeyFor), sameThingKeyFor);
 
 /**
  * How a receipt line was priced, read as one phrase: "1.25 Kg × ₹180.00". A figure that cannot be
@@ -198,7 +232,10 @@ const buildLine = (item, index, { showItemDiscounts }) => {
   const gross = net !== null && discountAmount !== null ? net + discountAmount : null;
   const hasDiscount = discountAmount !== null && discountAmount >= 0.005;
 
-  const notes = [...(item.lot_sizes || [text(item.lot_size)])].filter(Boolean);
+  // The size grade is printed only when the whole line is of one size. Several sizes on one line
+  // would say the fruit came off two lots, which is the shop's business and not the customer's.
+  const sizes = [...new Set([...(item.lot_sizes || [text(item.lot_size)])].filter(Boolean))];
+  const notes = sizes.length === 1 ? [...sizes] : [];
   if (text(item.lot_discount_type).toUpperCase() === "SPECIAL_RATE") notes.push("Special price");
   if (text(item.product_slab_type) !== "") notes.push("Quantity offer");
 
@@ -518,7 +555,11 @@ const buildPayment = (sale) => {
 // The model
 // ---------------------------------------------------------------------------------------------
 
-const STATUS_LABELS = Object.freeze({ CANCELLED: "Cancelled", EDITED: "Edited" });
+// A cancelled bill must say so -- the customer is being told their bill no longer stands. An
+// edited bill says nothing at all (owner, 29 Dec 2026: "bill k edit bill k baad sale history aur
+// receipt pr edit likha hua nhi ho"): the shop's own record of the edit stays in the Edited Bills
+// report and in the bill's audit trail.
+const STATUS_LABELS = Object.freeze({ CANCELLED: "Cancelled" });
 
 /**
  * @param {object} sale      the invoice object the app already holds (server or local shape)
@@ -541,10 +582,8 @@ export const buildInvoiceLayout = (sale = {}, settings = {}, options = {}) => {
 
   const status = text(safeSale.sale_status || safeSale.status).toUpperCase();
   const statusLabel = STATUS_LABELS[status] || "";
-  // The customer's copy says the bill was edited, never WHY (owner, 26 Dec 2026: "bill edit krte
-  // he toh vo edit q hua he vo receipt me dikh rha he, esa nhi hona chahiye"). The reason is the
-  // shop's own record and stays in the Edited Bills report and the bill's history. A cancelled
-  // bill keeps its reason: the customer is being told their bill no longer stands.
+  // Neither the fact of an edit nor its reason reaches the customer's copy (owner, 26 and 29 Dec
+  // 2026). A cancelled bill keeps its reason.
   const statusNote = status === "CANCELLED" ? text(safeSale.cancellation_reason) : "";
 
   const addressLines = text(safeSettings.address).split(/\r?\n/).map((line) => line.trim()).filter(Boolean);

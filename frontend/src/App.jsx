@@ -21810,7 +21810,11 @@ function ReportsModule({ accounts = [], loadPackingStock = null, canCancelSales,
     }
     return [];
   };
-  const saleStatusLabel = (row) => row.sale_status === "CANCELLED" ? "Cancelled" : row.sale_status === "EDITED" ? "Edited" : "Completed";
+  // An edited bill is a completed bill: Sales History no longer marks it (owner, 29 Dec 2026,
+  // "sale history aur receipt pr edit likha hua nhi ho"). The edits themselves are still kept --
+  // the Edited Bills report, the bill's audit trail and the EDITED status filter all still find
+  // them, and every total here keys off "Cancelled" alone, never off this word.
+  const saleStatusLabel = (row) => row.sale_status === "CANCELLED" ? "Cancelled" : "Completed";
   const saleItemGross = (item) => Number(item.gross_amount ?? item.amount ?? 0) || Number(item.quantity || 0) * Number(item.selling_rate || 0);
   const saleItemDiscount = (item) => Number(item.discount_amount || 0);
   const saleItemNetBeforeInvoiceDiscount = (item) => Number(item.net_amount ?? (saleItemGross(item) - saleItemDiscount(item)));

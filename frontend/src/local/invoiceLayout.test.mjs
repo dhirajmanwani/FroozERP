@@ -153,13 +153,14 @@ test("a cancelled bill says so, with its reason", () => {
   assert.equal(buildInvoiceLayout(serverSale(), settings).meta.status, "");
 });
 
-test("an edited bill says it was edited, and never why", () => {
+test("an edited bill says nothing about the edit, neither that nor why", () => {
   const layout = buildInvoiceLayout(
     serverSale({ sale_status: "EDITED", edit_reason: "Payment mode changed from UPI to Cash" }),
     settings,
   );
-  assert.equal(layout.meta.status, "Edited");
+  assert.equal(layout.meta.status, "");
   assert.equal(layout.meta.statusNote, "");
+  assert.ok(!buildInvoiceText(layout).includes("Status"));
 });
 
 // ---------------------------------------------------------------------------------------------
@@ -286,8 +287,58 @@ test("lot allocations of one sale line are shown as one line", () => {
   assert.equal(layout.lines.length, 1);
   assert.equal(layout.lines[0].qtyText, "2.5");
   assert.equal(layout.lines[0].amountText, "300.00");
-  assert.equal(layout.lines[0].note, "Medium · Large");
+  // Two sizes on one line would tell the customer the fruit came off two lots.
+  assert.equal(layout.lines[0].note, "");
   assert.equal(layout.lines[0].discount.text, "Discount 10% · −₹30.00");
+});
+
+test("the same product billed twice at one rate is one line, lots or no lots", () => {
+  const sale = serverSale({
+    gross_amount: "600.00", item_discount_amount: "0.00", total_amount: "600.00",
+    items: [
+      { id: 11, sale_item_id: 11, product_id: 7, product_name: "Banana", unit: "KG", quantity: "2.000", selling_rate: "100.00", amount: "200.00", discount_amount: "0", net_amount: "200.00", lot_name: "BAN-001", lot_size: "Large" },
+      { id: 12, sale_item_id: 12, product_id: 7, product_name: "Banana", unit: "KG", quantity: "4.000", selling_rate: "100.00", amount: "400.00", discount_amount: "0", net_amount: "400.00", lot_name: "BAN-002", lot_size: "Large" },
+    ],
+    payments: [{ mode: "CASH", amount: "600.00" }],
+  });
+  const layout = buildInvoiceLayout(sale, settings);
+  assert.equal(layout.lines.length, 1);
+  assert.equal(layout.lines[0].product, "Banana");
+  assert.equal(layout.lines[0].qtyText, "6");
+  assert.equal(layout.lines[0].amountText, "600.00");
+  assert.equal(layout.lines[0].note, "Large");
+});
+
+test("the same product at two rates stays two lines, so no rate is misstated", () => {
+  const sale = serverSale({
+    gross_amount: "300.00", item_discount_amount: "0.00", total_amount: "300.00",
+    items: [
+      { id: 13, sale_item_id: 13, product_id: 7, product_name: "Banana", unit: "KG", quantity: "1.000", selling_rate: "100.00", amount: "100.00", discount_amount: "0", net_amount: "100.00" },
+      { id: 14, sale_item_id: 14, product_id: 7, product_name: "Banana", unit: "KG", quantity: "2.000", selling_rate: "100.00", amount: "200.00", discount_amount: "0", net_amount: "200.00", selling_rate_override: null },
+    ],
+    payments: [{ mode: "CASH", amount: "300.00" }],
+  });
+  const twoRates = buildInvoiceLayout({
+    ...sale,
+    items: [sale.items[0], { ...sale.items[1], selling_rate: "90.00", amount: "180.00", net_amount: "180.00" }],
+  }, settings);
+  assert.equal(twoRates.lines.length, 2);
+  assert.deepEqual(twoRates.lines.map((line) => line.rateText), ["100.00", "90.00"]);
+});
+
+test("local rows with no sale_item_id merge by product and rate too", () => {
+  const sale = serverSale({
+    gross_amount: "450.00", item_discount_amount: "0.00", total_amount: "450.00",
+    items: [
+      { id: "line-1", product_name: "Papaya", unit: "KG", quantity: 1.5, selling_rate: 150, rate: 150, amount: 225, net_amount: 225, discount_amount: 0 },
+      { id: "line-2", product_name: "Papaya", unit: "KG", quantity: 1.5, selling_rate: 150, rate: 150, amount: 225, net_amount: 225, discount_amount: 0 },
+    ],
+    payments: [{ mode: "CASH", amount: "450.00" }],
+  });
+  const layout = buildInvoiceLayout(sale, settings);
+  assert.equal(layout.lines.length, 1);
+  assert.equal(layout.lines[0].qtyText, "3");
+  assert.equal(layout.lines[0].amountText, "450.00");
 });
 
 // ---------------------------------------------------------------------------------------------
