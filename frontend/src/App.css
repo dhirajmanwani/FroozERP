@@ -14563,6 +14563,17 @@ td.wrap-cell {
   min-width: 0;
 }
 
+/* The supplier box on a cash purchase is fixed to the account Settings names, so it is disabled --
+   but the supplier is the first thing anyone reads on a bill, and the ordinary disabled look (58%
+   ink) makes the one name that matters the faintest thing on the screen. Fixed, not unavailable:
+   full ink on a muted well, with the cursor still saying it cannot be changed. */
+#purchase-supplier:disabled {
+  opacity: 1;
+  color: var(--ink-strong);
+  background: var(--fill-subtle);
+  border-color: var(--line);
+}
+
 /* The line under the supplier box on a cash purchase, saying which account filled itself in. It
    is not a field, so it takes the whole row rather than one of the grid's columns -- in a column it
    pushed the purchase date into the next one and broke the row of boxes (28 Dec 2026). */
