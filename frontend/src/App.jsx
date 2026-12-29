@@ -141,7 +141,7 @@ const PENDING_RATE_NOTICE_KEY = "purchases-awaiting-rate";
 import { NEW_SUPPLIER_CHOICE, NEW_SUPPLIER_HINT, canNameNewSupplier, newSupplierNotice, resolvePurchaseSupplier } from "./local/offlineSupplier";
 import { MANDI_TAX_EXEMPT_HINT, MANDI_TAX_EXEMPT_LABEL, mandiTaxApplies, mandiTaxExemptNote, offerMandiTaxChoice } from "./local/mandiTaxChoice";
 import { CASH_PURCHASE_NOTE, PURCHASE_MODES, UNCHOSEN_PURCHASE_MODE, isCashPurchase, isPurchaseModeChosen, mandiTaxExemptForMode, offerEntryKindForMode, offerMandiTaxTickForMode, paymentChoicesForMode, readPurchaseMode } from "./local/purchaseMode";
-import { CASH_PURCHASE_SUPPLIER_HINT, NO_CASH_PURCHASE_SUPPLIER, cashPurchaseSupplierFor, cashPurchaseSupplierNote, readCashPurchaseSupplierId, shouldFillCashPurchaseSupplier } from "./local/cashPurchaseSupplier";
+import { CASH_PURCHASE_SUPPLIER_HINT, NO_CASH_PURCHASE_SUPPLIER, cashPurchaseSupplierFor, cashPurchaseSupplierLock, cashPurchaseSupplierMissingNote, cashPurchaseSupplierNote, readCashPurchaseSupplierId, shouldClearCashPurchaseSupplier, shouldFillCashPurchaseSupplier } from "./local/cashPurchaseSupplier";
 import { sellFirstLotIds, withProductUnits } from "./local/stockInventory";
 import { LOT_QUALITY_CODES, LOT_QUALITY_HINTS, LOT_QUALITY_LABELS, lotQualityChip, lotQualityOf, normalizeLotQuality } from "./local/lotQuality";
 import { SHELF_ENTRY, isSeparateLot, looseLineRate, oldestFirst, pileLineNote, pileLineTag, pileLots, shelfEntriesForProduct } from "./local/loosePileSale";
@@ -3203,6 +3203,9 @@ function App() {
   // Not the Pay later / Paid now question, which is about the money.
   const [purchaseMode, setPurchaseMode] = useState(UNCHOSEN_PURCHASE_MODE);
   const [purchaseSupplierId, setPurchaseSupplierId] = useState("");
+  // True while the supplier in the box is the cash account this screen filled in, not a choice of
+  // his own: only such an account is taken out again when the entry goes back to credit.
+  const [purchaseCashSupplierAuto, setPurchaseCashSupplierAuto] = useState(false);
   // A supplier this device has never seen, named on the purchase itself. Only while the cloud is
   // out of reach -- local/offlineSupplier.js says why it is a way past a closed door, not a second
   // door into the supplier list.
@@ -5123,17 +5126,29 @@ function App() {
   const purchaseIsCash = isCashPurchase(purchaseMode);
   // A bill being edited or completed already carries a mode, so the question is behind it.
   const purchaseModeChosen = isPurchaseModeChosen(purchaseMode) || Boolean(editingPurchaseId);
-  // The supplier box filled itself from Settings, and still holds that account.
-  const purchaseCashSupplierId = cashPurchaseSupplierFor({
+  // A bill that already exists keeps the supplier it was saved with, box and all. Only a new cash
+  // entry is filed by the rule (local/cashPurchaseSupplier.js).
+  const purchaseExistingBill = Boolean(editingPurchaseId) || Boolean(purchaseAmendmentMode);
+  // Is the supplier box fixed on this entry, and to which account?
+  const purchaseCashSupplierLock = cashPurchaseSupplierLock({
     mode: purchaseMode,
     settingId: purchaseRules.cashPurchaseSupplierId,
     suppliers: activeSuppliers,
+    editing: purchaseExistingBill,
   });
-  const purchaseCashSupplierFilled = purchaseCashSupplierId !== null
-    && String(purchaseCashSupplierId) === String(purchaseSupplierId);
+  const purchaseCashSupplierFilled = purchaseCashSupplierLock.locked
+    && String(purchaseCashSupplierLock.supplierId) === String(purchaseSupplierId);
   const purchaseCashSupplierName = purchaseCashSupplierFilled
     ? activeSuppliers.find((supplier) => String(supplier.id) === String(purchaseSupplierId))?.supplier_name || ""
     : "";
+  // A cash entry with no account to lock to says so, and the box stays open so the shop can still
+  // buy today.
+  const purchaseCashSupplierMissing = cashPurchaseSupplierMissingNote({
+    mode: purchaseMode,
+    settingId: purchaseRules.cashPurchaseSupplierId,
+    suppliers: activeSuppliers,
+    editing: purchaseExistingBill,
+  });
 
   const purchaseChargesPriced = useMemo(
     () => buildChargesForBill(chargeTypes, purchaseChargeRows),
@@ -5417,20 +5432,32 @@ function App() {
   const choosePurchaseMode = (value) => {
     const mode = readPurchaseMode(value);
     setPurchaseMode(mode);
-    if (!isCashPurchase(mode)) return;
+    if (!isCashPurchase(mode)) {
+      // Back to credit: the cash account this screen filled in is the shop's own drawer, not a
+      // mandi firm, so it does not stay on a credit bill. A supplier he chose himself stays.
+      if (shouldClearCashPurchaseSupplier({ mode, filledByScreen: purchaseCashSupplierAuto })) {
+        setPurchaseSupplierId("");
+      }
+      setPurchaseCashSupplierAuto(false);
+      return;
+    }
     // Its bill is in hand, so the rates are final and there is nothing to fill in later.
     setPurchaseBillStatus("BILL_COMPLETED");
     // The account the shop keeps cash purchases under, named once in Settings (owner, 28 Dec 2026:
-    // "cash wale purchase me hi ye feature. Credit wale ko hath nhi lagana."). Filled in only while
-    // the box is empty, and he can change it on this bill like any other. A credit purchase is not
-    // touched: a mandi bill belongs to the firm that issued it.
-    if (shouldFillCashPurchaseSupplier({ mode, currentSupplierId: purchaseSupplierId })) {
+    // "cash wale purchase me hi ye feature. Credit wale ko hath nhi lagana."). From 29 Dec the box
+    // is locked here, so a supplier chosen while the entry still read as credit is replaced rather
+    // than left under a box he can no longer correct. A credit purchase is not touched: a mandi
+    // bill belongs to the firm that issued it. A bill that already exists keeps its own supplier.
+    if (shouldFillCashPurchaseSupplier({ mode, editing: Boolean(editingPurchaseId) || Boolean(purchaseAmendmentMode) })) {
       const cashSupplier = cashPurchaseSupplierFor({
         mode,
         settingId: purchaseRules.cashPurchaseSupplierId,
         suppliers: activeSuppliers,
       });
-      if (cashSupplier !== null) setPurchaseSupplierId(String(cashSupplier));
+      if (cashSupplier !== null) {
+        setPurchaseSupplierId(String(cashSupplier));
+        setPurchaseCashSupplierAuto(true);
+      }
     }
     setPurchaseType("CASH");
     if (!purchasePaymentDate) setPurchasePaymentDate(toDateKey(new Date()));
@@ -10042,6 +10069,7 @@ function App() {
 
   const resetPurchaseForm = () => {
     setPurchaseSupplierId("");
+    setPurchaseCashSupplierAuto(false);
     setPurchaseProductId("");
     setPurchaseQuantity("");
     setPurchaseRateInput("");
@@ -10997,6 +11025,7 @@ function App() {
     setPurchaseBillStatus(purchase.purchase_bill_status || "BILL_COMPLETED");
     setPurchaseDate(toDateKey(purchase.purchase_date || new Date()));
     setPurchaseSupplierId(String(purchase.supplier_id || ""));
+    setPurchaseCashSupplierAuto(false);
     setPurchaseProductId(String(purchase.product_id || ""));
     setPurchaseQuantity(String(purchase.quantity || ""));
     setPurchaseRateInput(String(purchase.purchase_rate || ""));
@@ -11066,6 +11095,7 @@ function App() {
     setAmendmentSupplierId(String(purchase.supplier_id || ""));
     setPurchaseDate(toDateKey(purchase.purchase_date || new Date()));
     setPurchaseSupplierId(String(purchase.supplier_id || ""));
+    setPurchaseCashSupplierAuto(false);
     setPurchaseBillStatus(purchase.purchase_bill_status || "BILL_COMPLETED");
     setPurchaseType(purchase.purchase_type === "PENDING_BILL" ? "CREDIT" : purchase.purchase_type || "CREDIT");
     setPurchasePaymentMode(purchase.payment_mode || "CASH");
@@ -11132,6 +11162,7 @@ function App() {
     setAmendmentSupplierId("");
     setPurchaseDate(toDateKey(new Date()));
     setPurchaseSupplierId("");
+    setPurchaseCashSupplierAuto(false);
     setPurchaseBillStatus("BILL_COMPLETED");
     setPurchaseType("CREDIT");
     setPurchasePaymentMode("CASH");
@@ -11163,6 +11194,7 @@ function App() {
     setEditingPurchaseId(null);
     setPurchaseDate(amendmentDate);
     setPurchaseSupplierId(amendmentSupplierId);
+    setPurchaseCashSupplierAuto(false);
     if (purchaseBillStatus === "BILL_PENDING") setPurchaseType("CREDIT");
     resetPurchaseItemFields();
     focusField("purchase-product");
@@ -13115,6 +13147,7 @@ function App() {
                         setPurchaseDate(event.target.value);
                         setAmendmentSupplierId("");
                         setPurchaseSupplierId("");
+                        setPurchaseCashSupplierAuto(false);
                         setEditingPurchaseId(null);
                         clearPurchaseActionNotice();
                       }} />
@@ -13123,6 +13156,7 @@ function App() {
                       <select id="amendment-supplier" value={amendmentSupplierId} onChange={(event) => {
                         setAmendmentSupplierId(event.target.value);
                         setPurchaseSupplierId(event.target.value);
+                        setPurchaseCashSupplierAuto(false);
                         setEditingPurchaseId(null);
                         clearPurchaseActionNotice();
                       }}>
@@ -13206,7 +13240,17 @@ function App() {
                 <div className="form-grid supplier-form-grid">
                   <Field label={<RequiredLabel>Supplier</RequiredLabel>}>
                     {/* The first box a new purchase needs, so the cursor starts here. */}
-                    <select autoFocus={!editingPurchaseId && !purchaseAmendmentMode} id="purchase-supplier" value={purchaseSupplierId} onChange={(event) => setPurchaseSupplierId(event.target.value)}>
+                    <select
+                      autoFocus={!editingPurchaseId && !purchaseAmendmentMode}
+                      disabled={purchaseCashSupplierFilled}
+                      id="purchase-supplier"
+                      onChange={(event) => {
+                        setPurchaseSupplierId(event.target.value);
+                        // Chosen by hand, so it is his and the screen does not take it out again.
+                        setPurchaseCashSupplierAuto(false);
+                      }}
+                      value={purchaseSupplierId}
+                    >
                       <option value="">Choose a supplier</option>
                       {activeSuppliers.map((supplier) => (
                         <option key={supplier.id} value={supplier.id}>
@@ -13219,10 +13263,11 @@ function App() {
                       {canNameNewSupplier({ offline: cloudOutOfReach }) && <option value={NEW_SUPPLIER_CHOICE}>+ New supplier (type the name)</option>}
                     </select>
                   </Field>
-                  {/* A box that filled itself has to say why, or it reads as the app choosing a
-                      firm on its own. Only on a cash bill, and only while it still holds the
-                      account Settings named. */}
+                  {/* A box that filled itself and cannot be changed has to say why, and where it
+                      can be changed, or it reads as the app choosing a firm on its own. */}
                   {purchaseCashSupplierFilled && <p className="form-note cash-supplier-note">{cashPurchaseSupplierNote(purchaseCashSupplierName)}</p>}
+                  {/* Nothing to lock to: say which of the two reasons it is, never nothing. */}
+                  {purchaseCashSupplierMissing && <p className="form-note is-error cash-supplier-note">{purchaseCashSupplierMissing}</p>}
                   {purchaseSupplierId === NEW_SUPPLIER_CHOICE && (
                     <Field hint={NEW_SUPPLIER_HINT} label={<RequiredLabel>New supplier name</RequiredLabel>}>
                       <input
@@ -13236,10 +13281,12 @@ function App() {
                       />
                     </Field>
                   )}
-                  {/* Required, and marked so: the rebate is counted in days from this date to the
-                      payment date (local/purchaseRebate.js), so getting it wrong moves money. */}
+                  {/* Required, and marked so: on a credit bill the rebate is counted in days from
+                      this date to the payment date (local/purchaseRebate.js), so getting it wrong
+                      moves money. A cash bill earns no rebate at all, so it is not promised one
+                      here -- the sentence named a figure that bill will never see. */}
                   <Field
-                    hint="The rebate is counted in days from this date."
+                    hint={purchaseIsCash ? "" : "The rebate is counted in days from this date."}
                     label={<RequiredLabel>{purchaseBillStatus === "BILL_PENDING" ? "Arrival date" : "Purchase date"}</RequiredLabel>}
                   >
                     <input type="date" value={purchaseDate} onChange={(event) => setPurchaseDate(event.target.value)} />

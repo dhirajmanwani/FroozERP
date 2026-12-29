@@ -18,8 +18,14 @@
 //
 // - The shop names that account once, in Settings. Nothing is guessed from a supplier's name: an
 //   account called "Cash" in one shop is a real firm in another.
-// - It is filled in on a CASH purchase only, and only while the supplier box is still empty, so it
-//   never overwrites an answer already given. He can change it on any bill.
+// - It is filled in on a CASH purchase only, and there the box is **locked**: the owner asked on
+//   29 Dec 2026, seeing a real mandi firm chosen on a cash bill, "cash wale purchase me suppliers
+//   k naam kese select kr paa rhe he". A cash purchase is not from a named firm, so the screen
+//   stops offering the list rather than relying on him to leave it alone. The account itself is
+//   changed in Settings, where it was named.
+// - A bill already saved is never relabelled. Opening an old cash bill to edit or complete it
+//   leaves its supplier as it stands, box and all: that bill's money sits on that ledger, and
+//   moving it from a screen the person opened to fix a quantity would be a silent reassignment.
 // - **A credit purchase is not touched at all**, which is his instruction and also the safer rule:
 //   a mandi bill belongs to the mandi firm that issued it, and filing it elsewhere would move what
 //   he owes that firm.
@@ -40,7 +46,7 @@ export const readCashPurchaseSupplierId = (value) => {
 export const CASH_PURCHASE_SUPPLIER_LABEL = "Supplier account for cash purchases";
 
 export const CASH_PURCHASE_SUPPLIER_HINT =
-  "Chosen by itself when a purchase is bought with cash on the spot. Credit purchases are not affected, and the account can be changed on any bill.";
+  "Every cash purchase is filed under this account, and the supplier box on a cash bill cannot be changed. Credit purchases are not affected. Bills already saved keep the supplier they were saved with.";
 
 /** The empty answer, so the box reads as a choice nobody has made rather than a shop with none. */
 export const NO_CASH_PURCHASE_SUPPLIER = "Not set — choose the supplier on each cash bill";
@@ -64,18 +70,63 @@ export const cashPurchaseSupplierFor = ({ mode, settingId, suppliers = [] } = {}
 /**
  * Should the box be filled in now?
  *
- * Only while it is empty. Switching to Cash after a supplier has been chosen leaves that supplier
- * alone: he answered the question already, and an answer the screen overwrites is worse than one
- * it never offered.
+ * On a new cash entry, yes, even over a supplier already chosen: the box is locked from here on,
+ * so leaving a mandi firm in it would show a name the person can no longer correct. Switching to
+ * Cash is itself the answer to "whose bill is this".
+ *
+ * `editing` is a bill that already exists (being edited or completed). Those are left exactly as
+ * they were saved -- see the note at the top of this file.
  */
-export const shouldFillCashPurchaseSupplier = ({ mode, currentSupplierId } = {}) => (
-  String(mode || "").trim().toUpperCase() === "CASH" && !String(currentSupplierId ?? "").trim()
+export const shouldFillCashPurchaseSupplier = ({ mode, editing = false } = {}) => (
+  String(mode || "").trim().toUpperCase() === "CASH" && editing !== true
 );
 
-/** Said on Purchase Entry under the supplier box, so a filled-in account says why it is there. */
+/**
+ * Is the supplier box fixed on this entry, and to which account?
+ *
+ * `{ locked: true, supplierId }` only when this is a new cash entry and Settings names an account
+ * the supplier list still holds. Everything else -- credit, an older bill being edited, no account
+ * named yet, an account since deactivated -- leaves the box as it has always been, open, because a
+ * box locked to nothing would stop every cash purchase in the shop.
+ */
+export const cashPurchaseSupplierLock = ({ mode, settingId, suppliers = [], editing = false } = {}) => {
+  if (editing === true) return { locked: false, supplierId: null };
+  const supplierId = cashPurchaseSupplierFor({ mode, settingId, suppliers });
+  return supplierId === null ? { locked: false, supplierId: null } : { locked: true, supplierId };
+};
+
+/**
+ * Switching back to credit: should the account the screen filled in be taken out again?
+ *
+ * Yes, and only then. The cash account is the shop's own drawer, not a mandi firm, so leaving it
+ * on a credit bill would file a debt against it; but a supplier the person chose themselves is
+ * never removed, which is why this asks whether the screen is the one that put it there.
+ */
+export const shouldClearCashPurchaseSupplier = ({ mode, filledByScreen = false } = {}) => (
+  filledByScreen === true && String(mode || "").trim().toUpperCase() !== "CASH"
+);
+
+/** Said on Purchase Entry under a locked box, so a name nobody can change says why it is there. */
 export const cashPurchaseSupplierNote = (supplierName) => {
   const name = String(supplierName || "").trim();
   return name
-    ? `${name} is the account you keep cash purchases under. Change it here if this one is different.`
+    ? `Cash purchases are filed under ${name}. To use a different account, change it in Settings, Business Rules.`
     : "";
+};
+
+/**
+ * Said under an open box on a cash entry when Settings names no usable account.
+ *
+ * Never silence: the shop is one setting away from the box filling itself, and a cash bill filed
+ * under a mandi firm is exactly what this exists to stop. `missing` is an account that was named
+ * and is no longer in the list -- a different sentence, because "not set" would send him looking
+ * for a setting that is already there.
+ */
+export const cashPurchaseSupplierMissingNote = ({ mode, settingId, suppliers = [], editing = false } = {}) => {
+  if (editing === true) return "";
+  if (String(mode || "").trim().toUpperCase() !== "CASH") return "";
+  if (cashPurchaseSupplierFor({ mode, settingId, suppliers }) !== null) return "";
+  return readCashPurchaseSupplierId(settingId) === null
+    ? "No account is named for cash purchases yet. Choose one in Settings, Business Rules, and it will fill itself in here."
+    : "The account named for cash purchases is not in the supplier list any more. Choose it again in Settings, Business Rules.";
 };
