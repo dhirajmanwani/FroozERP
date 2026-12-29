@@ -62,6 +62,8 @@ const TRANSPORT_ERROR_CODES = new Set([
   "ERR_BAD_RESPONSE",
 ]);
 
+import { serverRefusalWords } from "./serverMessage.js";
+
 const text = (value) => (typeof value === "string" ? value.trim() : "");
 
 /**
@@ -141,8 +143,10 @@ export const classifyLocalServiceFailure = (failure) => {
     return { outcome: LOCAL_SERVICE_OUTCOMES.UNREACHABLE, answered: false, status: null, serverMessage: "" };
   }
 
+  // A string body is judged by local/serverMessage.js: a page of markup is not an explanation,
+  // and a 404 page means the cloud is older than this app, which is worth saying plainly.
   const data = response && response.data && typeof response.data === "object" ? response.data : {};
-  const serverMessage = text(data.message) || text(data.error);
+  const serverMessage = text(data.message) || text(data.error) || serverRefusalWords({ response });
   return {
     outcome: serverMessage ? LOCAL_SERVICE_OUTCOMES.REFUSED : LOCAL_SERVICE_OUTCOMES.REFUSED_WITHOUT_REASON,
     answered: true,
