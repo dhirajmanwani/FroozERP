@@ -48,6 +48,17 @@ export const bodyHasDataRows = (body) => {
 /** Things pinned to the top of the page (or of a dialog) that a heading must sit under. */
 export const PINNED_BARS = ".topbar, .pos-bill-tabs, .sticky-report-filters, .invoice-toolbar-bill, .lot-selector-toolbar, .lot-selector-controls";
 
+/**
+ * Whether this table is drawn inside another table's row -- Stock Inventory's lots under a product,
+ * a sales drilldown. Such a heading does not travel: the table it sits in has a travelling heading
+ * of its own pinned to the same line, so a second one there would land on top of it, and a sub-table
+ * of a few rows is short enough to read without one. (Before 29 Dec 2026 it travelled by accident:
+ * `--head-shift` is inherited, so the sub-table took the outer table's shift and put its column
+ * names over a lot row, with an empty band where they belong. App.css now resets the property per
+ * table; this keeps the heading still even once the reset is in place.)
+ */
+export const isNestedTable = (wrap) => Boolean(wrap?.parentElement?.closest?.("table"));
+
 const SCROLLS = /(auto|scroll|overlay)/;
 
 /** The nearest ancestor that scrolls up and down, or null for the page itself. */
@@ -87,7 +98,7 @@ const updateWrap = (wrap, doc, view) => {
   if (headRect.height <= 0) return;
   const wrapRect = wrap.getBoundingClientRect();
   const tableRect = head.parentElement.getBoundingClientRect();
-  const follows = bodyHasDataRows(wrap.querySelector(":scope > table > tbody"));
+  const follows = bodyHasDataRows(wrap.querySelector(":scope > table > tbody")) && !isNestedTable(wrap);
   const shift = !follows ? 0 : headShift({
     naturalTop: headRect.top - current,
     headHeight: headRect.height,
