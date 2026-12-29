@@ -152,7 +152,7 @@ test("App.jsx: \"Amount paid\" follows the bill until the person types a figure"
   const app = readFileSync(new URL("../App.jsx", import.meta.url), "utf8");
   const start = app.indexOf("const choosePurchaseMode = (value) => {");
   assert.ok(start > 0, "choosePurchaseMode is where the mode is answered");
-  const body = app.slice(start, start + 1200);
+  const body = app.slice(start, app.indexOf("\n  };", start) + 5);
 
   // Neither handler may fill the box from `activePurchaseSummary`. In the render a click comes
   // from, that summary is still the bill as it was BEFORE the click -- for a switch to Cash, the

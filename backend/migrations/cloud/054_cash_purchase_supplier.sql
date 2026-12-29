@@ -1,0 +1,47 @@
+-- 054: `payment_settings.cash_purchase_supplier_id` -- the supplier account cash purchases are
+-- filed under.
+--
+-- 28 Dec 2026. The owner keeps one account in Accounts, made by himself, standing for the cash he
+-- buys maal with. Every cash purchase goes against that one account, and today the app makes him
+-- pick it off the supplier list by hand on every such bill. He asked for it to be chosen by itself:
+--
+--   "Cash wale purchase me hi ye feature. Credit wale ko hath nhi lagana.
+--    Aur cash payment isse jodh dena."
+--
+-- Only cash purchases (`purchases.purchase_mode = 'CASH'`, migration 053) are affected; the mandi's
+-- credit flow keeps asking which mandi the bill is from, because there the supplier is a different
+-- party on every bill. The cash paid needs nothing stored of its own -- a purchase's payment already
+-- belongs to the purchase's own supplier, so filing the bill against this account files the payment
+-- there with it.
+--
+-- One column on the `payment_settings` singleton rather than a table, because it is one answer for
+-- the whole shop, which is what the rest of that row is.
+--
+-- ## Why nullable with no default
+--
+-- Because there is no account to name until he names one, and guessing would be worse than asking.
+-- A default would have to be some supplier id, and the wrong supplier on a cash bill is a real
+-- balance on a real party's account. NULL is therefore a correct and expected state, and it means
+-- exactly one thing: the screen behaves as it does today and the person picks the account himself.
+-- There is no UPDATE here and no backfill, because "nobody has named an account" is the truth about
+-- every row that exists.
+--
+-- A `0` or an empty string names no supplier either; the reader (`readCashPurchaseSupplierId`)
+-- reports both as nothing named rather than as account zero, and `PUT /settings/payment` refuses
+-- anything that is not a positive integer instead of storing it.
+--
+-- ## Why no foreign key to `suppliers`
+--
+-- Because the columns beside it have none, and because the failure a key would cause is worse than
+-- the one it would prevent. If he deactivates or deletes that account, a key would make saving the
+-- payment settings fail -- the whole screen, UPI and sales Mandi Tax included, refused over a
+-- supplier row nobody is asking the settings screen about. The reader side already tolerates an id
+-- that is no longer in the list: it falls back to asking, which is the same thing as having named
+-- no account at all.
+--
+-- Declared in `initializeDatabase()`; this file is what carries it to the hosted database, where
+-- the startup bootstrap is hard-off. Forward-only and safe to re-run: the runner replays this whole
+-- list every time. Never edit once applied.
+
+-- Exactly the statement from the startup path, so the two cannot drift.
+ALTER TABLE payment_settings ADD COLUMN IF NOT EXISTS cash_purchase_supplier_id INTEGER;

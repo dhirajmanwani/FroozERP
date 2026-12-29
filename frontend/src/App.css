@@ -14563,6 +14563,14 @@ td.wrap-cell {
   min-width: 0;
 }
 
+/* The line under the supplier box on a cash purchase, saying which account filled itself in. It
+   is not a field, so it takes the whole row rather than one of the grid's columns -- in a column it
+   pushed the purchase date into the next one and broke the row of boxes (28 Dec 2026). */
+.supplier-form-grid > .cash-supplier-note {
+  grid-column: 1 / -1;
+  margin: calc(-1 * var(--space-2)) 0 0;
+}
+
 /* The rebate is the only field on its row, and this grid gave it one of three columns: at Extra
    Large text the box was a third the width of Freight beside it and its placeholder was cut off.
    Two columns, so the figure and its words both fit at every text size (27 Dec 2026). */

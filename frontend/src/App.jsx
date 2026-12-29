@@ -141,6 +141,7 @@ const PENDING_RATE_NOTICE_KEY = "purchases-awaiting-rate";
 import { NEW_SUPPLIER_CHOICE, NEW_SUPPLIER_HINT, canNameNewSupplier, newSupplierNotice, resolvePurchaseSupplier } from "./local/offlineSupplier";
 import { MANDI_TAX_EXEMPT_HINT, MANDI_TAX_EXEMPT_LABEL, mandiTaxApplies, mandiTaxExemptNote, offerMandiTaxChoice } from "./local/mandiTaxChoice";
 import { CASH_PURCHASE_NOTE, PURCHASE_MODES, UNCHOSEN_PURCHASE_MODE, isCashPurchase, isPurchaseModeChosen, mandiTaxExemptForMode, offerEntryKindForMode, offerMandiTaxTickForMode, paymentChoicesForMode, readPurchaseMode } from "./local/purchaseMode";
+import { CASH_PURCHASE_SUPPLIER_HINT, NO_CASH_PURCHASE_SUPPLIER, cashPurchaseSupplierFor, cashPurchaseSupplierNote, readCashPurchaseSupplierId, shouldFillCashPurchaseSupplier } from "./local/cashPurchaseSupplier";
 import { sellFirstLotIds, withProductUnits } from "./local/stockInventory";
 import { LOT_QUALITY_CODES, LOT_QUALITY_HINTS, LOT_QUALITY_LABELS, lotQualityChip, lotQualityOf, normalizeLotQuality } from "./local/lotQuality";
 import { SHELF_ENTRY, isSeparateLot, looseLineRate, oldestFirst, pileLineNote, pileLineTag, pileLots, shelfEntriesForProduct } from "./local/loosePileSale";
@@ -1371,6 +1372,10 @@ const readChargeTypes = (source) => {
 const defaultPurchaseRules = {
   mandiTaxRules: [],
   rebateRules: [],
+  // The supplier account the shop files cash purchases under, or null where none is named
+  // (local/cashPurchaseSupplier.js). It rides with the purchase rules because Purchase Entry
+  // already fetches those and an offline device already caches them.
+  cashPurchaseSupplierId: null,
 };
 
 const icons = {
@@ -5105,6 +5110,17 @@ function App() {
   const purchaseIsCash = isCashPurchase(purchaseMode);
   // A bill being edited or completed already carries a mode, so the question is behind it.
   const purchaseModeChosen = isPurchaseModeChosen(purchaseMode) || Boolean(editingPurchaseId);
+  // The supplier box filled itself from Settings, and still holds that account.
+  const purchaseCashSupplierId = cashPurchaseSupplierFor({
+    mode: purchaseMode,
+    settingId: purchaseRules.cashPurchaseSupplierId,
+    suppliers: activeSuppliers,
+  });
+  const purchaseCashSupplierFilled = purchaseCashSupplierId !== null
+    && String(purchaseCashSupplierId) === String(purchaseSupplierId);
+  const purchaseCashSupplierName = purchaseCashSupplierFilled
+    ? activeSuppliers.find((supplier) => String(supplier.id) === String(purchaseSupplierId))?.supplier_name || ""
+    : "";
 
   const purchaseChargesPriced = useMemo(
     () => buildChargesForBill(chargeTypes, purchaseChargeRows),
@@ -5391,6 +5407,18 @@ function App() {
     if (!isCashPurchase(mode)) return;
     // Its bill is in hand, so the rates are final and there is nothing to fill in later.
     setPurchaseBillStatus("BILL_COMPLETED");
+    // The account the shop keeps cash purchases under, named once in Settings (owner, 28 Dec 2026:
+    // "cash wale purchase me hi ye feature. Credit wale ko hath nhi lagana."). Filled in only while
+    // the box is empty, and he can change it on this bill like any other. A credit purchase is not
+    // touched: a mandi bill belongs to the firm that issued it.
+    if (shouldFillCashPurchaseSupplier({ mode, currentSupplierId: purchaseSupplierId })) {
+      const cashSupplier = cashPurchaseSupplierFor({
+        mode,
+        settingId: purchaseRules.cashPurchaseSupplierId,
+        suppliers: activeSuppliers,
+      });
+      if (cashSupplier !== null) setPurchaseSupplierId(String(cashSupplier));
+    }
     setPurchaseType("CASH");
     if (!purchasePaymentDate) setPurchasePaymentDate(toDateKey(new Date()));
     // The amount is not worked out here. `activePurchaseSummary` in this render is still the credit
@@ -5494,6 +5522,7 @@ function App() {
     const nextPurchaseRules = {
       mandiTaxRules: bundle.mandiTaxRules || [],
       rebateRules: bundle.rebateRules || [],
+      cashPurchaseSupplierId: readCashPurchaseSupplierId(bundle.cashPurchaseSupplierId),
     };
     setSettingsData({
       businessSettings: { ...defaultBusinessSettings, ...(bundle.businessSettings || {}) },
@@ -6781,6 +6810,7 @@ function App() {
               ...(snapshot.settings_bundle || {}),
               mandiTaxRules: response.data?.mandiTaxRules || [],
               rebateRules: response.data?.rebateRules || [],
+              cashPurchaseSupplierId: readCashPurchaseSupplierId(response.data?.cashPurchaseSupplierId),
             },
           });
         }
@@ -13176,6 +13206,10 @@ function App() {
                       {canNameNewSupplier({ offline: cloudOutOfReach }) && <option value={NEW_SUPPLIER_CHOICE}>+ New supplier (type the name)</option>}
                     </select>
                   </Field>
+                  {/* A box that filled itself has to say why, or it reads as the app choosing a
+                      firm on its own. Only on a cash bill, and only while it still holds the
+                      account Settings named. */}
+                  {purchaseCashSupplierFilled && <p className="form-note cash-supplier-note">{cashPurchaseSupplierNote(purchaseCashSupplierName)}</p>}
                   {purchaseSupplierId === NEW_SUPPLIER_CHOICE && (
                     <Field hint={NEW_SUPPLIER_HINT} label={<RequiredLabel>New supplier name</RequiredLabel>}>
                       <input
@@ -31118,6 +31152,7 @@ function SettingsModule({
     // Owner or Admin only, as the cloud route is: everybody else's screens read these settings.
     "settings/delivery": <DeliverySettingsSection canEdit={canManage && ["OWNER", "ADMIN"].includes(String(user?.role || user?.role_name || "").toUpperCase())} onReload={onReloadDeliverySettings} onSave={onSaveDeliverySettings} settingsState={deliverySettingsState} />,
     "settings/supplier-rebate": <RebateSettings canManage={canManage} onReload={onReload} rules={rules.rebateRules} user={user} />,
+    "settings/cash-purchase-supplier": <CashPurchaseSupplierSection canManage={canManage} onReload={onReload} paymentSettings={settingsData.paymentSettings} user={user} />,
     // Owner only in the registry, because only the Owner may change it -- and the card checks too,
     // because the registry decides what is shown and the server decides what is allowed.
     "settings/double-entry-books": <AccountingBooksSettings user={user} />,
@@ -32715,6 +32750,89 @@ function RebateSettings({ canManage, onReload, rules, user }) {
         {rules.map((rule) => <RebateRuleRow canManage={canManage} key={rule.id} onNotice={rebateSave.showNotice} onReload={onReload} rule={rule} user={user} />)}
         {rules.length === 0 && <tr><td className="empty-cell" colSpan={6}>No rebate rules yet.</td></tr>}
       </DataTable>
+    </ModuleCard>
+  );
+}
+
+/**
+ * The supplier account cash purchases are filed under.
+ *
+ * The owner, 28 Dec 2026, on what he keeps: his cash purchases all sit on one account he made
+ * himself in Accounts, standing for the cash he buys with. He asked for it to be chosen by itself,
+ * and set the limits himself: "cash wale purchase me hi ye feature. Credit wale ko hath nhi lagana.
+ * Aur cash payment isse jodh dena."
+ *
+ * Named here rather than guessed from a supplier's name: an account called "Cash" in one shop is a
+ * real firm in another, and filing a bill under the wrong firm moves what he owes that firm.
+ *
+ * It is stored on `payment_settings` and saved through `PUT /settings/payment`, so the whole of
+ * that row is sent back with it -- send the one key alone and the sales mandi tax settings beside
+ * it would be rewritten with this screen's defaults.
+ */
+function CashPurchaseSupplierSection({ canManage, onReload, paymentSettings, user }) {
+  const cashSupplierSave = useSettingsSave();
+  const [chosen, setChosen] = useState(() => {
+    const saved = readCashPurchaseSupplierId(paymentSettings?.cash_purchase_supplier_id);
+    return saved === null ? "" : String(saved);
+  });
+  // The accounts this shop can file a purchase against, from the server rather than from a
+  // counter's own list, because the setting stores the server's row ids.
+  const [supplierList, setSupplierList] = useState({ status: "loading", rows: [], message: "" });
+  useEffect(() => {
+    let live = true;
+    setSupplierList((current) => ({ ...current, status: "loading", message: "" }));
+    axios.get(`${API_URL}/suppliers`).then(
+      (response) => { if (live) setSupplierList({ status: "ready", rows: Array.isArray(response.data) ? response.data : [], message: "" }); },
+      (error) => { if (live) setSupplierList({ status: "failed", rows: [], message: getErrorMessage(error, "The supplier accounts could not be loaded.") }); },
+    );
+    return () => { live = false; };
+  }, []);
+  const rows = supplierList.rows.filter((supplier) => supplier.active !== false);
+  // A named account that is no longer in the list. Said plainly: the setting is still stored, and
+  // Purchase Entry fills in nothing, so a silent empty box would be the one thing nobody expects.
+  const savedId = readCashPurchaseSupplierId(paymentSettings?.cash_purchase_supplier_id);
+  const savedMissing = supplierList.status === "ready"
+    && savedId !== null
+    && !rows.some((supplier) => String(supplier.id) === String(savedId));
+
+  const save = () => cashSupplierSave.run(async () => {
+    await axios.put(`${API_URL}/settings/payment`, {
+      ...paymentSettings,
+      cash_purchase_supplier_id: String(chosen).trim() === "" ? null : Number(chosen),
+      updated_by: user.id,
+    });
+    const refreshed = await settleSettingsSave(onReload, () => {});
+    return settingsSavedNotice("Cash purchase account", refreshed);
+  }, "The cash purchase account could not be saved. Nothing was changed; try again.");
+
+  return (
+    <ModuleCard eyebrow="Purchase Settings" title="Supplier account for cash purchases" onChange={cashSupplierSave.clearNotice} subtitle="Bought with cash on the spot, every bill goes on one account. Name it once here and Purchase Entry fills it in.">
+      <div className="form-grid settings-add-grid">
+        <Field hint={CASH_PURCHASE_SUPPLIER_HINT} label="Account">
+          <select
+            disabled={!canManage || supplierList.status !== "ready"}
+            id="cash-purchase-supplier"
+            value={chosen}
+            onChange={(event) => setChosen(event.target.value)}
+          >
+            <option value="">{NO_CASH_PURCHASE_SUPPLIER}</option>
+            {rows.map((supplier) => (
+              <option key={supplier.id} value={supplier.id}>
+                {supplier.supplier_name}{supplier.firm_name ? ` — ${supplier.firm_name}` : ""}
+              </option>
+            ))}
+          </select>
+        </Field>
+      </div>
+      {supplierList.status === "loading" && <p className="form-note">Loading the supplier accounts…</p>}
+      {supplierList.status === "failed" && <p className="form-note is-error" role="alert">{supplierList.message} The setting itself is unchanged.</p>}
+      {savedMissing && <p className="form-note is-error" role="alert">The account this was set to is no longer in the list. Until another one is chosen, a cash purchase asks for the supplier as before.</p>}
+      <div className="button-row">
+        <button className="primary-button" disabled={!canManage || cashSupplierSave.saving || supplierList.status !== "ready"} onClick={save}>
+          {cashSupplierSave.saving ? "Saving…" : "Save cash purchase account"}
+        </button>
+      </div>
+      <SaveNotice notice={cashSupplierSave.notice} />
     </ModuleCard>
   );
 }
