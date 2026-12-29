@@ -14,6 +14,8 @@
  * draws what these functions decide.
  */
 
+import { serverRefusalWords } from "./serverMessage.js";
+
 export const NOTICE_TONE = Object.freeze({
   SUCCESS: "success",
   ERROR: "error",
@@ -51,11 +53,9 @@ export const successNotice = (message) => makeNotice(NOTICE_TONE.SUCCESS, messag
 export const warningNotice = (message, field) => makeNotice(NOTICE_TONE.WARNING, message, field);
 export const errorNotice = (message, field) => makeNotice(NOTICE_TONE.ERROR, message, field);
 
-const serverWords = (error) => {
-  const data = error?.response?.data;
-  if (typeof data === "string") return text(data);
-  return text(data?.message) || text(data?.error);
-};
+// A page of markup is not a message: see local/serverMessage.js (29 Dec 2026, a cloud running an
+// older build answered "Cannot POST /pos/customers" as an HTML page and the till printed it).
+const serverWords = (error) => serverRefusalWords(error);
 
 /**
  * The notice for the outcome of a save.

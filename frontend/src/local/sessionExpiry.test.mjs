@@ -498,10 +498,20 @@ test("App.jsx reacts to an ended session in exactly one place, and only when sig
   assert.match(app, /offlineSession: user\?\.offline_session === true/);
   assert.match(app, /return Promise\.reject\(error\);/);
   assert.match(app, /axios\.interceptors\.response\.eject\(interceptorId\)/);
+  // Two response interceptors, and only two: this one, and the one that replaces a page-shaped
+  // answer with a sentence (29 Dec 2026, local/serverMessage.js). They answer different
+  // questions -- is the session over, and is this body even a message -- and neither signs
+  // anybody out on the other's behalf. A third would mean two answers to one question again.
   assert.equal(
     (app.match(/axios\.interceptors\.response\.use/g) || []).length,
+    2,
+    "a further response interceptor would mean two answers to the same question",
+  );
+  assert.match(app, /const plain = plainServerPayload\(error\);/);
+  assert.equal(
+    (app.match(/resolveSessionAction\(\{/g) || []).length,
     1,
-    "a second response interceptor would mean two answers to the same question",
+    "only one place decides that a session has ended",
   );
 });
 

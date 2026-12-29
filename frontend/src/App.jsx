@@ -276,6 +276,7 @@ import { refreshAfterSaveMessage, settingsWriteErrorMessage } from "./local/sett
 import { FeedbackDialogHost, SaveNotice } from "./feedbackDialogs";
 import { appDialogQueue, useAskReason, useConfirm, useSaveInFlight, useSaveNotice } from "./feedbackContext";
 import { errorNotice, noticeFromResult, successNotice, warningNotice } from "./local/feedback";
+import { plainServerPayload } from "./local/serverMessage";
 import { errorOrDash, formatFileSize, isNegativeFigure, isZeroFigure, reportDraftPending, reportHasContent, reportResultsHeading, scopeChangeDialog, settingsSavedNotice, tidyStoredDecimal } from "./local/backOfficeScreens";
 import { completedBillOwedNote, paidNowDefault, paidNowShortfall, paidNowShortfallQuestion, costPerUnitSummary, distributionLotOptions, distributionStatusClass, formatQuantityWithUnit, isPendingBillCompletion, purchaseEntryHeadings, purchaseSavedMessage, stockLotName, wasteProductOptionLabel } from "./local/stockScreens";
 import { CLOUD_HEALTH_CLIENT_TIMEOUT_MS } from "./local/cloudProbeTimeouts";
@@ -3485,6 +3486,19 @@ function App() {
     const timer = window.setInterval(tick, 1000);
     return () => window.clearInterval(timer);
   }, [offlineLockUntilMs]);
+
+  // A server that answers with a page, not a result, is turned into one plain sentence before any
+  // screen sees it (29 Dec 2026: a cloud running an older build answered "Cannot POST
+  // /pos/customers" as an HTML page, and the till printed the markup at the counter). Mounted for
+  // everyone, signed in or not, because the sign-in screen can meet the same mismatch.
+  useEffect(() => {
+    const interceptorId = axios.interceptors.response.use(undefined, (error) => {
+      const plain = plainServerPayload(error);
+      if (plain && error?.response) error.response.data = plain;
+      return Promise.reject(error);
+    });
+    return () => axios.interceptors.response.eject(interceptorId);
+  }, []);
 
   // A-4 will put `requireAuth` in front of ~219 routes, so an ended sign-in stops being a quiet
   // oddity and starts failing most of the app at once. One interceptor decides what that means, so
