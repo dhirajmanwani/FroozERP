@@ -220,7 +220,7 @@ export const DEFAULT_DATE_OVERRIDE_REASON = Object.freeze({
  * The confirm box for one gate. `billDate` is the date as people read it; `productName` names the
  * line; `serverMessage` is the server's own sentence when it is the server asking.
  */
-export const checkoutGateDialog = (gate, { billDate = "", creditAmount = 0, productName = "", serverMessage = "" } = {}) => {
+export const checkoutGateDialog = (gate, { billDate = "", creditAmount = 0, customerMobile = "", customerName = "", productName = "", serverMessage = "" } = {}) => {
   const fromServer = text(serverMessage);
   const date = text(billDate);
   const product = text(productName);
@@ -241,18 +241,34 @@ export const checkoutGateDialog = (gate, { billDate = "", creditAmount = 0, prod
         cancelLabel: "Go back",
         tone: "danger",
       };
-    case CHECKOUT_GATE.WALK_IN_CREDIT:
+    case CHECKOUT_GATE.WALK_IN_CREDIT: {
+      // Who will owe it. A name and a number typed on the bill are not nothing: the cloud saves
+      // that person as a customer and records the bill against them (29 Dec 2026, which is why
+      // the till no longer has a form of its own for it). With neither, the udhaar is the shop's
+      // own Walk-in Customer's, and nobody can be asked for it.
+      const named = text(customerName);
+      const number = text(customerMobile);
+      const owes = named && number ? `${named} (${number})` : named;
+      // Part of a bill left on credit asks the same question, so it names the amount: 500 of a
+      // 1500 bill is the shop's money too (owner, 28 Dec 2026).
+      const amount = Number(creditAmount) > 0 ? formatRupees(creditAmount) : "";
+      if (owes) {
+        return {
+          title: amount ? `Leave ${amount} on credit for ${named}?` : `Put this credit sale on ${named}'s account?`,
+          message: `${owes} is saved as a customer when this bill is saved, and the bill is recorded against them.`,
+          confirmLabel: "Give the credit",
+          cancelLabel: "Go back",
+          tone: "danger",
+        };
+      }
       return {
-        // Part of a bill left on credit asks the same question, so it names the amount: 500 of a
-        // 1500 bill is the shop's money too (owner, 28 Dec 2026).
-        title: Number(creditAmount) > 0
-          ? `Leave ${formatRupees(creditAmount)} on Walk-in Customer Credit?`
-          : "Put this credit sale on Walk-in Customer Credit?",
-        message: "No saved customer is selected, so nobody by name will owe for this bill. + New customer opens an account for them in a moment.",
+        title: amount ? `Leave ${amount} on Walk-in Customer Credit?` : "Put this credit sale on Walk-in Customer Credit?",
+        message: "Nobody is named on this bill, so this money is owed by the shop's own Walk-in Customer and cannot be asked for. Type the customer's name and mobile number instead.",
         confirmLabel: "Bill to Walk-in credit",
         cancelLabel: "Go back",
         tone: "danger",
       };
+    }
     case CHECKOUT_GATE.ZERO_RATE:
       return {
         title: product ? `Sell ${product} at a zero rate?` : "Sell at a zero rate?",
@@ -320,8 +336,7 @@ export const checkoutGateRefusal = (gate) => {
   if (gate === CHECKOUT_GATE.ZERO_RATE) return "Only the Owner or an Admin can bill an item at a zero rate.";
   if (gate === CHECKOUT_GATE.BELOW_COST) return "Only the Owner or an Admin can bill an item below cost.";
   if (gate === CHECKOUT_GATE.FUTURE_DATE) return "Only the Owner or an Admin can save a bill with a future date.";
-  // 28 Dec 2026: the till can open an account itself now, so this is a step to take, not a wall.
-  if (gate === CHECKOUT_GATE.WALK_IN_CREDIT) return "A credit sale needs a customer account. Choose one, or open it here with + New customer.";
+  if (gate === CHECKOUT_GATE.WALK_IN_CREDIT) return "Only the Owner or an Admin can leave money on credit for a customer with no saved account.";
   return "";
 };
 

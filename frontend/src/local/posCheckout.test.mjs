@@ -196,13 +196,36 @@ test("the walk-in credit question names the amount when only part of the bill is
   assert.match(checkoutGateDialog(CHECKOUT_GATE.WALK_IN_CREDIT).title, /Put this credit sale on Walk-in Customer Credit\?/);
 });
 
+test("a name and a number on the bill are who will owe it, and the question says so", () => {
+  // 29 Dec 2026: the till's own new-customer form is gone, because a name and a number typed on
+  // the bill are already saved as a customer by the cloud. The question has to say that, or an
+  // Owner reads "nobody will owe this" about a bill that names somebody.
+  const asked = checkoutGateDialog(CHECKOUT_GATE.WALK_IN_CREDIT, {
+    creditAmount: 500,
+    customerName: "ANIL BHAI",
+    customerMobile: "9460660837",
+  });
+  assert.match(asked.title, /Leave ₹500\.00 on credit for ANIL BHAI\?/);
+  assert.match(asked.message, /ANIL BHAI \(9460660837\) is saved as a customer when this bill is saved/);
+  assert.equal(asked.confirmLabel, "Give the credit");
+  // A whole bill on credit asks the same way, without an amount in the title.
+  assert.match(
+    checkoutGateDialog(CHECKOUT_GATE.WALK_IN_CREDIT, { customerName: "ANIL BHAI", customerMobile: "9460660837" }).title,
+    /Put this credit sale on ANIL BHAI's account\?/,
+  );
+  // Nobody named: the old warning, and it no longer points at a form that is gone.
+  const nameless = checkoutGateDialog(CHECKOUT_GATE.WALK_IN_CREDIT, { creditAmount: 500 });
+  assert.match(nameless.message, /cannot be asked for/);
+  assert.match(nameless.message, /Type the customer's name and mobile number/);
+  assert.doesNotMatch(nameless.message, /New customer/);
+});
+
 test("a gate that stops a person who may not answer it says why", () => {
   assert.match(checkoutGateRefusal(CHECKOUT_GATE.ZERO_RATE), /Owner or an Admin/);
   assert.match(checkoutGateRefusal(CHECKOUT_GATE.BELOW_COST), /below cost/);
   assert.match(checkoutGateRefusal(CHECKOUT_GATE.FUTURE_DATE), /future date/);
-  // It names the way out, because the till can open the account itself now (28 Dec 2026).
-  assert.match(checkoutGateRefusal(CHECKOUT_GATE.WALK_IN_CREDIT), /customer account/);
-  assert.match(checkoutGateRefusal(CHECKOUT_GATE.WALK_IN_CREDIT), /\+ New customer/);
+  assert.match(checkoutGateRefusal(CHECKOUT_GATE.WALK_IN_CREDIT), /Only the Owner or an Admin/);
+  assert.match(checkoutGateRefusal(CHECKOUT_GATE.WALK_IN_CREDIT), /no saved account/);
 });
 
 const appText = readFileSync(new URL("../App.jsx", import.meta.url), "utf8");
@@ -221,7 +244,7 @@ test("each checkout gate is still there, in the same order, and Go back stops ch
     ["back-dated bill", "if (!(await askCheckout(() => confirmGate(checkoutGateDialog(CHECKOUT_GATE.BACKDATE, { billDate: formatDisplayDate(selectedBillDate) }))))) return;"],
     ["future-dated bill", "if (!(await askCheckout(() => confirmGate(checkoutGateDialog(CHECKOUT_GATE.FUTURE_DATE, { billDate: formatDisplayDate(selectedBillDate) }))))) return;"],
     ["mobile number", "if (customer.mobile && !/^\\d{10,15}$/.test(customer.mobile)) {"],
-    ["credit with no saved customer", "if (!(await askCheckout(() => confirmGate(checkoutGateDialog(CHECKOUT_GATE.WALK_IN_CREDIT, { creditAmount: billCreditPart }))))) return;"],
+    ["credit with no saved customer", "if (!(await askCheckout(() => confirmGate(checkoutGateDialog(CHECKOUT_GATE.WALK_IN_CREDIT, { creditAmount: billCreditPart, customerMobile: customer.mobile, customerName: customer.name }))))) return;"],
     ["zero rate", "if (!(await askCheckout(() => confirmGate(checkoutGateDialog(CHECKOUT_GATE.ZERO_RATE, { productName: item.product_name }))))) return;"],
     ["below cost", "if (!(await askCheckout(() => confirmGate(checkoutGateDialog(CHECKOUT_GATE.BELOW_COST, { productName: item.product_name }))))) return;"],
   ];
