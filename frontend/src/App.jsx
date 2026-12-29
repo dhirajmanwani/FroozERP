@@ -24588,12 +24588,18 @@ export function StockInventoryReport({ auditEndpoint, auditUnavailableMessage = 
       </tr>
     );
   });
-  const compactLotHeaders = markNumericColumns(["Product", "Lot", "Supplier", "In stock", "Unit", "Arrived", ...(canManageStock ? ["Cost price"] : []), "Sale rate", ...(canManageStock ? ["Stock value"] : []), "Status"], { also: ["In stock", "Cost price"] });
-  const renderCompactLotRows = (rows) => rows.map((lot) => {
+  const compactLotColumns = ({ underProduct = false } = {}) => [...(underProduct ? [] : ["Product"]), "Lot", "Supplier", "In stock", "Unit", "Arrived", ...(canManageStock ? ["Cost price"] : []), "Sale rate", ...(canManageStock ? ["Stock value"] : []), "Status"];
+  const compactLotHeaders = markNumericColumns(compactLotColumns(), { also: ["In stock", "Cost price"] });
+  /* Under a product, the product's own name is the row above and every lot in the list repeats it.
+     Leaving the column out is what lets the ten lot columns fit inside the nine-column product table
+     at Large text: with it, the sub-table pushed the whole table sideways and Stock value and Status
+     were off the right edge behind a scrollbar (owner, 29 Dec 2026). */
+  const nestedLotHeaders = markNumericColumns(compactLotColumns({ underProduct: true }), { also: ["In stock", "Cost price"] });
+  const renderCompactLotRows = (rows, { underProduct = false } = {}) => rows.map((lot) => {
     const status = lotStatus(lot);
     return (
       <tr className="report-row-clickable" data-inventory-lot-row={String(lot.id)} key={lot.id} onClick={() => openLotDetail(lot)} tabIndex={0} onKeyDown={activateOnEnter(() => openLotDetail(lot))}>
-        <td className="primary-cell">{lot.product_name}<small className="cell-note">{lot.category || ""}</small></td>
+        {underProduct ? null : <td className="primary-cell">{lot.product_name}<small className="cell-note">{lot.category || ""}</small></td>}
         <td className="primary-cell">
           {stockLotName(lot, formatDisplayDate)}
           <small className="cell-note">{lot.lot_size || ""}</small>
@@ -24851,8 +24857,8 @@ export function StockInventoryReport({ auditEndpoint, auditUnavailableMessage = 
                 {expandedProductId === String(product.product_id) && (
                   <tr className="sales-history-drilldown-row">
                     <td colSpan="9">
-                      <DataTable headers={compactLotHeaders}>
-                        {renderCompactLotRows(product.visible_lots)}
+                      <DataTable className="stock-lot-drilldown-table" headers={nestedLotHeaders}>
+                        {renderCompactLotRows(product.visible_lots, { underProduct: true })}
                       </DataTable>
                     </td>
                   </tr>

@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import { PINNED_BARS, bodyHasDataRows, headShift, installStickyTableHeads } from "./stickyTableHeads.js";
+import { PINNED_BARS, bodyHasDataRows, headShift, installStickyTableHeads, isNestedTable } from "./stickyTableHeads.js";
 
 test("a heading still on screen below the top bar is not moved", () => {
   assert.equal(headShift({ naturalTop: 300, headHeight: 40, stickTop: 77, boxBottom: 900 }), 0);
@@ -56,4 +56,32 @@ test("App installs it once, and print and PDF ignore the move", () => {
   assert.match(css, /\.table-wrap > table > thead th \{\n[^}]*background-color: var\(--card\);\n  transform: translateY\(var\(--head-shift, 0px\)\);/);
   assert.match(css, /@media print \{\n  \.table-wrap > table > thead th \{\n    transform: none !important;/);
   assert.match(css, /\.pdf-export-mode \.table-wrap > table > thead th \{\n  transform: none !important;/);
+});
+
+test("a table drawn inside another table's row keeps its heading still", () => {
+  // Stock Inventory's lots under a product, Sales History's items under a bill.
+  const nested = { parentElement: { closest: (selector) => (selector === "table" ? {} : null) } };
+  const topLevel = { parentElement: { closest: () => null } };
+  assert.equal(isNestedTable(nested), true);
+  assert.equal(isNestedTable(topLevel), false);
+  assert.equal(isNestedTable(null), false);
+  assert.equal(isNestedTable({}), false);
+});
+
+test("a nested table starts from no shift of its own, so it cannot inherit the outer table's", () => {
+  // `--head-shift` is inherited, and before 29 Dec 2026 the lot table took the product table's
+  // shift: its column names landed on a lot row, with an empty band where they belong.
+  const css = readFileSync(new URL("../App.css", import.meta.url), "utf8");
+  assert.match(css, /\.table-wrap \{\n(?:[^}]*\n)?  --head-shift: 0px;/);
+});
+
+test("a table inside a row wraps instead of pushing the table it sits in sideways", () => {
+  const css = readFileSync(new URL("../App.css", import.meta.url), "utf8");
+  assert.match(css, /\.sales-history-drilldown-row \.table-wrap :is\(th, td\) \{\n  white-space: normal;/);
+});
+
+test("the lot table under a product leaves out the product's own name", () => {
+  const app = readFileSync(new URL("../App.jsx", import.meta.url), "utf8");
+  assert.match(app, /compactLotColumns = \(\{ underProduct = false \} = \{\}\) => \[\.\.\.\(underProduct \? \[\] : \["Product"\]\)/);
+  assert.match(app, /renderCompactLotRows\(product\.visible_lots, \{ underProduct: true \}\)/);
 });

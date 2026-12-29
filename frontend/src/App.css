@@ -1780,6 +1780,11 @@ input[readonly] {
 }
 
 .table-wrap {
+  /* Each table answers for its own heading. `--head-shift` is a custom property, so without this
+     reset a table drawn inside another table's row (Stock Inventory's lots, a sales drilldown)
+     inherited the outer table's shift and had its heading flung down the page -- an empty band
+     where the headings belong and the column names painted over a lot row (owner, 29 Dec 2026). */
+  --head-shift: 0px;
   max-height: 560px;
   margin: var(--space-4) 0 var(--space-2);
   overflow: auto;
@@ -2262,6 +2267,20 @@ div.warning-note {
   margin: 0;
   border-color: var(--accent-line);
   background: var(--veil-strong);
+}
+
+/* A table inside another table's row is bounded by the row, not the other way round. Its cells are
+   `nowrap` like every other cell, so its widest lot number decided the width of the whole product
+   table and pushed the last columns off the right edge behind a sideways scrollbar (owner, 29 Dec
+   2026). Here the text wraps instead, so the sub-table fits whatever width the row has. */
+.sales-history-drilldown-row .table-wrap :is(th, td) {
+  white-space: normal;
+}
+
+/* Only the name columns may break mid-word: a long lot number is what makes the sub-table wide, and
+   a figure broken across two lines would be unreadable. */
+.sales-history-drilldown-row .table-wrap :is(th, td).primary-cell {
+  overflow-wrap: anywhere;
 }
 
 /* --- Notices -----------------------------------------------------------------
