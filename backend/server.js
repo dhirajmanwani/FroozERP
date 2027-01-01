@@ -33974,6 +33974,313 @@ const editPurchaseBillLinesHandler = async (req, res) => {
 app.put("/api/v3/purchases/:id/lines", rateLimitSyncRequest, v3WriteAdapter(editPurchaseBillLinesHandler));
 
 /**
+ * A cash purchase corrected to the mandi's credit (the owner, 1 Jan 2027):
+ *
+ *   "Now in the morning i thought i purchased chikku on cash and made an entry of that on cash and
+ *    the product has also gone, what if i want to switch it to credit. The logic should be such
+ *    that the cash that went out comes back again. And cash entry gets switched to credit section."
+ *
+ * ## What the correction has to do
+ *
+ * A CASH-mode bill is bought and paid at the gate: there is no mandi bill, so no mandi tax and no
+ * rebate, and the cash that left the drawer lives in `purchases.paid_amount` / `payment_mode` --
+ * a "Paid now" purchase never writes a `supplier_payments` row. Correcting such a bill to CREDIT
+ * therefore has to do three things at once, in one transaction:
+ *
+ *   1. bring the cash back -- by zeroing the bill's own `paid_amount`, `payment_mode` and
+ *      `payment_date`, which is exactly what the Cash Book's `FROM purchases p` arm is gated on
+ *      (`paid_amount > 0 AND payment_mode <> ''`). **No compensating payment row and no reversing
+ *      cash entry is written**: the money left the books by the same row it entered them by, so a
+ *      second entry would return the cash twice. `purchaseEntryLines` stops emitting the
+ *      CASH_IN_HAND credit on the re-post by itself;
+ *   2. put the bill in the credit section owing the real mandi firm -- the mandi tax comes back on
+ *      (`inheritedMandiTaxExemptForMode` drops the TRUE that the *mode* derived, not a tick anybody
+ *      made), the rebate rule becomes live again, and the balance becomes the net payable;
+ *   3. restate what has already been sold out of the lot. This is the case the owner actually has
+ *      -- "the product has also gone".
+ *
+ * ## Why this route exists at all, instead of the single-fruit edit
+ *
+ * The correction is routed through `rewritePurchaseBillLines` for **every** bill, single-fruit and
+ * multi-fruit alike, because a mode switch moves `effective_cost_per_unit` (mandi tax added, rebate
+ * removed) and that helper is the only writer that restates the sold `sale_batch_allocations` and
+ * re-runs `recalculateSalesForBatch`. `updatePurchaseHandler` does not, so correcting a sold-out
+ * chikku bill through the single-fruit path would leave every kilo already sold costed at the cash
+ * bill's landed cost and reporting inflated profit for ever.
+ *
+ * ## What it deliberately does not do
+ *
+ * - It changes no fruit, no rate and no quantity: the `lines` are built here from the stored
+ *   `purchase_items`, and the client sends no `items` at all. A stale quantity off the screen would
+ *   either trip the sold-quantity guard or silently rewrite the goods, and neither is a mode
+ *   correction. `remove` is not read on this route, so no fruit can leave the bill through it.
+ * - It does not call `joinSupplierDayBills`. Re-pointing the bill at the real mandi firm could make
+ *   a second completed bill for that firm on that day, and joining them here would fold a
+ *   correction into an unrelated bill. One bill per supplier per day is enforced where bills are
+ *   entered; a corrected bill standing on its own is the lesser surprise.
+ * - It sends `manual_rebate_amount: ""` (back to the automatic rebate). A rebate typed onto the
+ *   cash bill plus "now with mandi tax" is refused outright by `decidePurchaseBillRebate` (rule 6
+ *   of `purchaseRebate.js` works the other way: no tax, no rebate), so carrying a typed rebate into
+ *   the correction would 400 a bill the owner is only trying to file correctly.
+ * - The bill's charge lines are put back exactly as they stood. `rewritePurchaseBillLines` replaces
+ *   `purchase_charges` with whatever the body sent, and this body sends none, so the rows are read
+ *   first and written back afterwards. The money is untouched either way -- the stored
+ *   `other_charges` header already carries their total -- but the crate lines themselves are a fact
+ *   about the bill and a mode correction must not delete them.
+ *
+ * Only CASH -> CREDIT. CREDIT -> CASH is not offered: it would strip a real mandi firm's tax off a
+ * bill that firm issued, and pay it out of the drawer on a day the cash never left.
+ */
+const changePurchaseModeHandler = async (req, res) => {
+  const client = await pool.connect();
+  // Set the moment this request's transaction commits, so the catch-all below can tell
+  // "nothing was saved" from "it was saved and the answer never arrived" (27 Dec 2026).
+  let committed = false;
+  try {
+    const purchaseId = parsePositiveInteger(Number(req.params.id));
+    const reason = cleanText(req.body.reason);
+    if (!purchaseId) return res.status(400).json({ message: "Invalid purchase" });
+    if (!reason) return res.status(400).json({ message: "Edit reason is required" });
+    // The only correction this route makes. Checked before anything is locked, because the answer
+    // cannot change: a credit bill is corrected with Edit bill, where its rates and charges live.
+    // The literal value, not `readPurchaseMode`: an absent or unreadable mode reads as CREDIT, and
+    // a request that never said where the bill should end up must not be taken as asking for this.
+    if (String(req.body.purchase_mode ?? "").trim().toUpperCase() !== "CREDIT") {
+      return res.status(400).json({
+        code: "PURCHASE_MODE_SWITCH_UNSUPPORTED",
+        message: "Only a cash purchase can be corrected to \"On credit (mandi)\". A credit bill cannot be turned "
+          + "into a cash purchase here -- correct it with \"Edit bill\" instead.",
+      });
+    }
+    // What is being paid now, if anything. 0 -- the default -- is the whole cash coming back.
+    const paidRaw = req.body.paid_amount;
+    const paidSent = paidRaw !== undefined && paidRaw !== null && String(paidRaw).trim() !== "";
+    const paidNow = paidSent ? parseNonNegativeNumber(paidRaw) : 0;
+    if (paidNow === null) {
+      return res.status(400).json({
+        code: "PURCHASE_MODE_SWITCH_PAID_AMOUNT_UNREADABLE",
+        message: "Enter what is being paid now in \"Amount paid\", or 0 if the whole cash is coming back.",
+      });
+    }
+
+    await client.query("BEGIN");
+    const replay = await beginV3BusinessOperation(client, req, "purchase");
+    if (replay) return sendV3Replay(client, res, replay);
+    const manager = await requireRateManager(req.auth.userId, client);
+    if (!manager) {
+      await client.query("ROLLBACK");
+      return res.status(403).json({ message: "Only Owner or Admin can edit purchases" });
+    }
+    const loaded = await loadPurchaseForChange(client, req, purchaseId, "edit");
+    if (loaded.error) {
+      await client.query("ROLLBACK");
+      return res.status(loaded.error.status).json(loaded.error.body);
+    }
+    const stored = loaded.purchase;
+    // A pending arrival is the mandi's goods with no bill yet: no cash has gone out and there is
+    // nothing to correct. Asked before the mode, because a pending row always reads as CREDIT and
+    // "already credit" would be a true sentence about the wrong thing.
+    if (stored.purchase_bill_status === "BILL_PENDING") {
+      await client.query("ROLLBACK");
+      return res.status(409).json({
+        code: "PURCHASE_MODE_SWITCH_BILL_PENDING",
+        message: "This arrival's bill has not come yet, so no cash has gone out and there is nothing to correct. "
+          + "Enter it with \"Complete bill\" when the mandi's bill arrives.",
+      });
+    }
+    if (!isCashPurchaseMode(stored.purchase_mode)) {
+      await client.query("ROLLBACK");
+      return res.status(409).json({
+        code: "PURCHASE_MODE_ALREADY_CREDIT",
+        message: "This bill is already \"On credit (mandi)\", so there is no cash to bring back. "
+          + "Anything else on it is changed with \"Edit bill\".",
+      });
+    }
+
+    // The supplier the corrected bill stands under: the mandi firm this screen chose, or the one the
+    // bill already carries. A cash bill is usually filed under the shop's own cash account, so
+    // leaving it there would have the shop owing itself money -- refused by name.
+    const supplierId = parsePositiveInteger(req.body.supplier_id) || parsePositiveInteger(stored.supplier_id);
+    const cashAccountId = readCashPurchaseSupplierId(
+      (await client.query("SELECT cash_purchase_supplier_id FROM payment_settings WHERE id = 1")).rows[0]
+    );
+    if (cashAccountId && supplierId === cashAccountId) {
+      await client.query("ROLLBACK");
+      return res.status(409).json({
+        code: "PURCHASE_MODE_SWITCH_SUPPLIER_IS_CASH_ACCOUNT",
+        message: "This would leave the bill owing money to the shop's own cash account -- the one named in "
+          + "Settings, Business Rules as \"Supplier account for cash purchases\". Choose the mandi firm the "
+          + "goods were actually bought from.",
+      });
+    }
+
+    // The fruits, rates and quantities are the bill's own. `quantity` is left out of every line on
+    // purpose, so `rewritePurchaseBillLines` falls back to the lot's stored quantity: a correction
+    // that changes how a bill was bought must not be able to change what was bought.
+    const storedItems = (await client.query(
+      "SELECT id, purchase_rate FROM purchase_items WHERE purchase_id = $1 ORDER BY id",
+      [purchaseId]
+    )).rows;
+    const lines = storedItems.map((item) => ({ purchase_item_id: item.id, purchase_rate: item.purchase_rate }));
+    // Read before the rewrite replaces them, written back after it (see the note above).
+    const storedCharges = (await client.query(
+      "SELECT * FROM purchase_charges WHERE purchase_id = $1 ORDER BY id",
+      [purchaseId]
+    )).rows;
+
+    // The header the repricing works from: this screen's two answers (the mode and the mandi-tax
+    // tick), its payment, and for everything else the bill's own stored figures. Nothing about the
+    // goods is taken from the request.
+    const headerBody = {
+      ...req.body,
+      purchase_mode: "CREDIT",
+      // The owner's own "with mandi tax / without" answer, always sent explicitly so the derived
+      // TRUE a cash bill was stored with cannot be inherited by accident.
+      mandi_tax_exempt: req.body.mandi_tax_exempt === true || req.body.mandi_tax_exempt === "true",
+      supplier_id: supplierId,
+      // The bill stays in the shop that bought it. `loadPurchaseForChange` has already scoped the
+      // row to this device's shop, so the two agree; the stored value is taken first so a
+      // correction can never move a bill to another shop, nor blank the column when the request
+      // carried no branch of its own.
+      branch_id: parsePositiveInteger(stored.branch_id) || parsePositiveInteger(req.body.branch_id),
+      purchase_bill_status: "BILL_COMPLETED",
+      purchase_date: toDateKey(stored.purchase_date),
+      bill_number: req.body.bill_number === undefined ? stored.bill_number : req.body.bill_number,
+      bill_date: req.body.bill_date === undefined ? toDateKey(stored.bill_date) : req.body.bill_date,
+      freight_charges: Number(stored.freight_charges || 0),
+      labour_charges: Number(stored.labour_charges || 0),
+      // Already carries the charge lines' total, which is why none are sent below.
+      other_charges: Number(stored.other_charges || 0),
+      remarks: stored.remarks ?? null,
+      // Back to the automatic rebate, for the reason in this handler's note.
+      manual_rebate_amount: "",
+      // The two axes are never an inconsistent pair from outside: the payment follows the amount.
+      purchase_type: paidNow > 0 ? "CASH" : "CREDIT",
+      paid_amount: paidNow,
+      payment_mode: paidNow > 0 ? req.body.payment_mode : null,
+      payment_reference_number: paidNow > 0 ? (req.body.payment_reference_number ?? null) : null,
+      payment_date: paidNow > 0 ? (req.body.payment_date || toDateKey(stored.purchase_date)) : null,
+      reason,
+    };
+    // Anything about the goods, the lot or the charges that the request may have carried is dropped
+    // rather than obeyed: this route corrects how the bill was bought and nothing else.
+    for (const key of [
+      "items", "remove", "product_id", "quantity", "purchase_rate", "expected_purchase_rate",
+      "temporary_sale_rate", "lot_name", "lot_number", "lot_size", "size_grade", "size",
+      "quality_grade", "sell_separately", "purchase_charges",
+    ]) delete headerBody[key];
+    // `rewritePurchaseBillLines` reads the header out of `req.body`.
+    req.body = headerBody;
+
+    const edit = await rewritePurchaseBillLines(client, {
+      req, purchaseId, oldPurchase: stored, manager, context: req.v3OperationalContext, lines, mode: "edit",
+    });
+    if (edit.error) {
+      await client.query("ROLLBACK");
+      return res.status(edit.error.status).json(edit.error.body);
+    }
+    const charges = storedCharges.length > 0 ? await insertPurchaseCharges(client, purchaseId, storedCharges) : [];
+
+    const modePosting = await postPurchaseBillRestated(client, {
+      purchase: edit.purchase,
+      supplierId: edit.purchase.supplier_id ?? stored.supplier_id ?? null,
+      reason: `Purchase ${edit.purchase.bill_number || purchaseId} corrected to a credit purchase`,
+      context: {
+        companyId: req.v3OperationalContext?.company_id ?? stored.company_id ?? req.auth.companyId ?? null,
+        branchId: edit.purchase.branch_id ?? stored.branch_id ?? null,
+        operationalLocationId: edit.purchase.operational_location_id ?? stored.operational_location_id ?? null,
+        transactionDate: toDateKey(edit.purchase.purchase_date) || toDateKey(stored.purchase_date),
+        createdBy: manager.id,
+        idempotencyKey: v3OperationKey(req) || null,
+        narration: `Purchase ${edit.purchase.bill_number || purchaseId} corrected to a credit purchase`,
+      },
+    });
+    if (modePosting.error) {
+      // The entry is posted at the bill's own date, so a month closed in Accounts refuses the
+      // restatement. That is a refusal with an answer, not a server fault: it says so, and says
+      // where, rather than arriving as a 500 the owner can do nothing with.
+      if (modePosting.code === "LEDGER_PERIOD_NOT_OPEN") {
+        await client.query("ROLLBACK");
+        return res.status(409).json({
+          code: "LEDGER_PERIOD_NOT_OPEN",
+          message: `This bill is dated ${toDateKey(stored.purchase_date) || "an earlier month"}, and that month is `
+            + "closed in Accounts, so the correction cannot be posted into it. Nothing has been changed. "
+            + "Open that month in Accounts first, then correct the bill.",
+          detail: modePosting.error,
+        });
+      }
+      return rejectLedgerPosting(client, res, modePosting);
+    }
+
+    const money = (value) => {
+      const amount = Number(value);
+      // Never 0 where a figure could not be read: "₹0 came back" is a sentence about money and must
+      // not be what a failed read looks like.
+      return Number.isFinite(amount) ? roundCurrency(amount) : null;
+    };
+    const cashBefore = money(stored.paid_amount);
+    const cashAfter = money(edit.purchase.paid_amount);
+    const responsePayload = {
+      success: true,
+      purchase: edit.purchase,
+      items: edit.items,
+      lots: edit.lots,
+      charges,
+      purchase_id: purchaseId,
+      purchase_mode: readPurchaseMode(edit.purchase.purchase_mode),
+      supplier_id: edit.purchase.supplier_id ?? null,
+      supplier_name: edit.purchase.supplier_name ?? null,
+      mandi_tax_amount: money(edit.purchase.mandi_tax_amount),
+      rebate_amount: money(edit.purchase.rebate_amount),
+      net_payable: money(edit.purchase.net_payable),
+      paid_amount: cashAfter,
+      balance_amount: money(edit.purchase.balance_amount),
+      // The two figures the screen states the outcome in: what came back into the drawer, and what
+      // the mandi firm is now owed.
+      cash_returned: cashBefore === null || cashAfter === null ? null : roundCurrency(cashBefore - cashAfter),
+      now_owed: money(edit.purchase.balance_amount),
+    };
+    await client.query(
+      "INSERT INTO purchase_audit_trail (purchase_id, action, old_value, new_value, reason, edited_by) VALUES ($1, 'PURCHASE_MODE_CHANGED', $2::jsonb, $3::jsonb, $4, $5)",
+      [
+        purchaseId,
+        JSON.stringify({
+          purchase_mode: readPurchaseMode(stored.purchase_mode),
+          supplier_id: stored.supplier_id ?? null,
+          paid_amount: cashBefore,
+          payment_mode: stored.payment_mode ?? null,
+          mandi_tax_amount: money(stored.mandi_tax_amount),
+          net_payable: money(stored.net_payable),
+        }),
+        JSON.stringify({
+          purchase_mode: responsePayload.purchase_mode,
+          supplier_id: responsePayload.supplier_id,
+          paid_amount: responsePayload.paid_amount,
+          payment_mode: edit.purchase.payment_mode ?? null,
+          mandi_tax_amount: responsePayload.mandi_tax_amount,
+          net_payable: responsePayload.net_payable,
+          cash_returned: responsePayload.cash_returned,
+          now_owed: responsePayload.now_owed,
+        }),
+        reason,
+        manager.id,
+      ]
+    );
+    await completeV3BusinessOperation(client, req, "purchase", purchaseId, responsePayload);
+    await client.query("COMMIT");
+    committed = true;
+    return res.json(responsePayload);
+  } catch (error) {
+    await client.query("ROLLBACK");
+    console.error(error);
+    return res.status(500).json({ message: purchaseWriteFailureMessage("update", committed) });
+  } finally {
+    client.release();
+  }
+};
+app.put("/api/v3/purchases/:id/purchase-mode", rateLimitSyncRequest, v3WriteAdapter(changePurchaseModeHandler));
+
+/**
  * Takes one fruit off a pending arrival with several fruits (1 Dec 2026): the fruit that did not
  * come, or came back. A pending arrival carries no money yet, so only its provisional figures are
  * worked out again from the fruits that stay. A completed bill is corrected through
@@ -38177,6 +38484,10 @@ module.exports = {
   cancelPurchaseHandler,
   // Exported so `purchaseBillJoin.test.js` can correct a bill made of two joined entries.
   editPurchaseBillLinesHandler,
+  // Exported so `purchaseModeCorrection.test.js` can correct a cash purchase to the mandi's credit
+  // against PGlite: the cash coming back, the mandi tax coming on, and -- the case the owner
+  // actually has -- the stock already sold being recosted.
+  changePurchaseModeHandler,
   pricePurchaseCharges,
   getSupplierOpenBills,
   recordSupplierPayment,

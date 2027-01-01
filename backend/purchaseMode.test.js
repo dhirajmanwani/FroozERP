@@ -529,3 +529,74 @@ test("a bill charging no mandi tax saves even where the shop has set no mandi ta
     assert.match(taxed.body.message, /local fruit/, "the origin in shop words, not the raw enum");
   });
 });
+
+/** Correct a cash purchase to the mandi's credit (`PUT /api/v3/purchases/:id/purchase-mode`). */
+const changeMode = async (context, id, body) => {
+  const { out, res } = collect();
+  operationCounter += 1;
+  await server.changePurchaseModeHandler({
+    auth: { userId: 1, branchId: 1, companyId: 1, role: "Owner" },
+    body: {
+      idempotency_key: `purchase-mode-switch-${operationCounter}`,
+      reason: "Entered as cash by mistake",
+      purchase_mode: "CREDIT",
+      ...body,
+    },
+    params: { id: String(id) },
+    headers: {},
+    v3OperationalContext: context,
+  }, res);
+  return out;
+};
+
+test("a cash purchase corrected to credit lands on the mode the contract calls CREDIT", async () => {
+  await withDatabase(async ({ db, context }) => {
+    // The correction route is the fourth writer that has to honour the stored mode, and the only one
+    // that changes it on purpose. The value it writes is the contract's own, not a word of its own:
+    // the desktop reads `purchase_mode` back through `readPurchaseMode` in
+    // `frontend/src/local/purchaseMode.js`, so a bill corrected to anything that file does not know
+    // would read as CREDIT on the screen and as something else in every report.
+    const saved = await save(context, paidNow(1050, { purchase_mode: "CASH" }));
+    assert.equal(saved.status, 201, JSON.stringify(saved.body));
+    const id = saved.body.purchase_id;
+
+    const fixed = await changeMode(context, id, { mandi_tax_exempt: false });
+    assert.equal(fixed.status, 200, JSON.stringify(fixed.body));
+
+    const row = await bill(db, id);
+    assert.equal(row.purchase_mode, "CREDIT");
+    assert.equal(server.readPurchaseMode(row.purchase_mode), "CREDIT", "and reads as CREDIT on both sides");
+    assert.equal(row.mandi_tax_exempt, false, "the tick the mode derived went with the mode");
+    assert.equal(Number(row.mandi_tax_amount), 60, "so the shop's 6% is charged again");
+    assert.equal(Number(row.paid_amount), 0, "and the cash that went out has come back");
+    assert.equal(row.payment_mode, null);
+    assert.equal(Number(row.balance_amount), 1110, "the mandi firm is owed the net");
+  });
+});
+
+test("the correction names the mode with the words the screen shows, and only corrects one way", async () => {
+  // The same restatement as the refusals above: the contract is the one statement of these words, so
+  // the route's sentences are compared with it rather than trusted. A refusal that names a control
+  // the screen does not have is a refusal the owner cannot act on.
+  const contract = fs.readFileSync(
+    path.join(__dirname, "..", "frontend", "src", "local", "purchaseMode.js"),
+    "utf8",
+  );
+  const credit = contract.match(/value: "CREDIT",\s*\n\s*title: "((?:[^"\\]|\\.)*)"/);
+  assert.ok(credit, "the contract no longer titles the credit mode where this test reads it");
+  const source = fs.readFileSync(path.join(__dirname, "server.js"), "utf8");
+  const start = source.indexOf("const changePurchaseModeHandler = async");
+  assert.ok(start > 0, "the correction handler is gone");
+  const handler = source.slice(start, source.indexOf("\n};\n", start));
+  const title = JSON.parse(`"${credit[1]}"`);
+  for (const code of ["PURCHASE_MODE_SWITCH_UNSUPPORTED", "PURCHASE_MODE_ALREADY_CREDIT"]) {
+    const refusal = handler.slice(handler.indexOf(`code: "${code}"`));
+    assert.ok(
+      refusal.slice(0, 400).includes(title.replace(/"/g, "\\\"")),
+      `${code} must name the mode as the screen labels it ("${title}")`,
+    );
+  }
+  // CREDIT is the only target: the contract's other mode is not a correction this route makes.
+  assert.match(handler, /!== "CREDIT"/);
+  assert.doesNotMatch(handler, /=== "CASH"\s*\)\s*\{\s*\n\s*\/\/ correct/, "no CASH branch was added");
+});

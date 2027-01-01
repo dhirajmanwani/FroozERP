@@ -123,8 +123,11 @@ const INDIRECT_ACTORS = [
  *   twins. One call each, spelled out in the handler rather than shared through a helper, because
  *   `masterDataAuthorization.test.js` reads each write handler's own body for its guard. Owner/Admin,
  *   as the lot adjust and deactivate routes beside them are, and the sweep writes off stock.
+ * 75 -> 76 on 1 Jan 2027: correcting a cash purchase to the mandi's credit
+ *   (`PUT /api/v3/purchases/:id/purchase-mode`). Owner/Admin, as every other purchase correction
+ *   is: it brings the cash back out of the drawer and puts the bill on a supplier's account.
  */
-const SESSION_DERIVED_RATE_MANAGER_CALLS = 75;
+const SESSION_DERIVED_RATE_MANAGER_CALLS = 76;
 
 /** Every `requireRateManager(` occurrence in the file, session-derived or listed above. */
 const TOTAL_RATE_MANAGER_CALLS = SESSION_DERIVED_RATE_MANAGER_CALLS + INDIRECT_ACTORS.length;
