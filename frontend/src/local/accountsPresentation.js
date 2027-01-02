@@ -127,3 +127,21 @@ export const supplierLedgerKey = (suppliers = [], purchase = {}) => {
   const ownId = canonicalInventoryId(purchase?.supplier_id);
   return SERVER_ROW_ID.test(ownId) ? `SUPPLIER-${ownId}` : "";
 };
+
+/**
+ * The ledger key for a row of the Receivable or Payable report, or "" when the row cannot name an
+ * account. The report's `id` is the server row id of the customer (receivable) or supplier
+ * (payable); a global id or a zero-padded one would name a different account, or none, and an empty
+ * ledger would read as "no transactions" (CLAUDE.md: errors must never render as zero).
+ */
+export const outstandingRowLedgerKey = (row = {}, party = "CUSTOMER") => {
+  const prefix = String(party || "").toUpperCase() === "SUPPLIER" ? "SUPPLIER" : "CUSTOMER";
+  const id = canonicalInventoryId(row?.id);
+  return SERVER_ROW_ID.test(id) ? `${prefix}-${id}` : "";
+};
+
+/**
+ * The Report Center reports whose rows are accounts and therefore open a ledger: the Receivable
+ * Report, the Payable Report and Purchase Outstanding (the same supplier rows under another name).
+ */
+export const OUTSTANDING_LEDGER_REPORTS = Object.freeze(["receivableReport", "payableReport", "purchaseOutstanding"]);

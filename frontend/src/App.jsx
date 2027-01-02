@@ -476,7 +476,7 @@ import { plainRefusalMessage } from "./local/refusalMessages";
 import { lotBillRows, lotBillSupplierDiffers, lotEditRequest, lotFromPurchaseBill } from "./local/lotBill";
 import { canOfferPartyLink, combinePartyRows, defaultSetOffAmount, isSetOffPayment, partyBalanceLine, partyBalanceShort, partyBalanceWords, partyLinkCandidates, partyLinkRequest, partyPaymentShortcut, setOffRefusal } from "./local/partyLinks";
 import { PENDING_BILL_MANAGER_NOTE, accountMasterTypeOptions, accountPaymentShortcut, accountTabsFor, allowedPaymentAction, branchesScreenPlan, mayReadReports, canEditAccountRow, canManagePendingPurchaseBills, canSeeCompletedBills, permissionMatrixDraft, defaultAccountMasterType, isRateManagerRole, missingArrivalRateMessage, purchaseEntryPlan, resolveAccountPermissions, resolveModuleAccess } from "./local/rolePermissions";
-import { findPurchaseSupplier, findSaleCustomer, overpaymentWarning, paymentBalancePreview, resolveOutstandingPresentation, supplierLedgerKey } from "./local/accountsPresentation";
+import { OUTSTANDING_LEDGER_REPORTS, findPurchaseSupplier, findSaleCustomer, outstandingRowLedgerKey, overpaymentWarning, paymentBalancePreview, resolveOutstandingPresentation, supplierLedgerKey } from "./local/accountsPresentation";
 import { describeWasteLots, productStockKeyResolver, wasteEntryProductId, wasteLotChoices, wasteQuantityRefusal, wasteStockAvailable } from "./local/wasteStock";
 import { UNDRAWN_TRANSFER_ACTION_NOTE, crateAllocationsForApproval, drawableTransferActions, transferActionId, transferItemsForSend } from "./local/distributionWrites";
 import { buildLocalOnlyReportsData, reportFlagsAfterServerLoad, resolveReportAvailability, shouldReloadReportsOnReconnect } from "./local/reportCenterOffline";
@@ -3369,7 +3369,9 @@ function App() {
   // When offline sign-in is locked, the moment it lifts. Held separately from `startupError` so the
   // countdown can own its own message without clobbering an unrelated startup problem.
   const [offlineLockUntilMs, setOfflineLockUntilMs] = useState(0);
-  const [accountLedgerFocusKey, setAccountLedgerFocusKey] = useState("");
+  // `{ key, at }`, not a bare key: opening the same account's ledger twice in a row must still move
+  // the Accounts screen, and a repeated string is no change at all to an effect.
+  const [accountLedgerFocusKey, setAccountLedgerFocusKey] = useState(null);
 
   // Every request carries the signed session, not just the handful of call sites that were wired by
   // hand. Before this, 129 of App.jsx's 157 axios calls sent no token at all — which was survivable
@@ -11426,7 +11428,7 @@ function App() {
       });
       return;
     }
-    setAccountLedgerFocusKey(accountKey);
+    setAccountLedgerFocusKey({ key: accountKey, at: Date.now() });
     setActiveView("accounts");
     await loadAccountLedger(accountKey);
   };
@@ -11452,9 +11454,38 @@ function App() {
       return;
     }
     const accountKey = `CUSTOMER-${customer.id}`;
-    setAccountLedgerFocusKey(accountKey);
+    setAccountLedgerFocusKey({ key: accountKey, at: Date.now() });
     setActiveView("accounts");
     await loadAccountLedger(accountKey);
+  };
+
+  // A row of the Receivable or Payable report, double-clicked: that party's ledger, straight away.
+  // The row carries the account's own server row id, so nothing has to be matched by name.
+  const openOutstandingLedgerFromReport = async (row, party) => {
+    const accountKey = outstandingRowLedgerKey(row, party);
+    const partyName = String(row?.customer_name || row?.supplier_name || "").trim();
+    if (!accountKey) {
+      notify({
+        severity: NOTIFICATION_SEVERITY.WARNING,
+        title: "This row has no ledger to open",
+        message: `${partyName || "This party"} has no account number on this row, so the ledger cannot be opened from here. Open it from Accounts.`,
+        source: "Reports",
+      });
+      return;
+    }
+    setAccountLedgerFocusKey({ key: accountKey, at: Date.now() });
+    setActiveView("accounts");
+    try {
+      await loadAccountLedger(accountKey);
+    } catch (error) {
+      // An empty ledger would read as "nothing owed"; say the read failed instead.
+      notify({
+        severity: NOTIFICATION_SEVERITY.ERROR,
+        title: "Ledger could not be opened",
+        message: `${partyName ? `${partyName}'s` : "This"} ledger could not be read: ${getErrorMessage(error, "no answer from the server")}`,
+        source: "Reports",
+      });
+    }
   };
 
   const openLedgerScreenFromReport = (mode) => {
@@ -14188,6 +14219,7 @@ function App() {
               onOpenCustomerLedger={openCustomerLedgerFromReport}
               onOpenBlankPurchaseAmendment={openBlankPurchaseAmendment}
               onOpenLedgerScreen={openLedgerScreenFromReport}
+              onOpenOutstandingLedger={openOutstandingLedgerFromReport}
               onOpenPurchaseAmendment={openPurchaseAmendment}
               onOpenPurchaseBill={openPurchaseBillFromLedger}
               onOpenSaleForEdit={openSaleForEditFromReport}
@@ -21329,7 +21361,7 @@ const REPORT_RANGE_LABELS = Object.freeze({
   custom: "custom dates",
 });
 
-function ReportsModule({ accounts = [], loadPackingStock = null, canCancelSales, canEditSales, canManageStock, canWhatsappSend = false, connectivityMode = CONNECTIVITY_MODES.LOCAL_ONLY, customers = [], data = {}, focusSection = null, onFocusSectionHandled, orders: ordersState = {}, onCancelPurchase, onCleanUpLeftoverGrams = null, onCompletePurchase, onEditPurchase, onOpenBlankPurchaseAmendment, onOpenCustomerLedger, onOpenLedgerScreen, onOpenLotAction, onOpenPurchaseAmendment, onOpenPurchaseBill, onOpenSaleForEdit, onOpenSaleView, onPrintSale, onCancelSale, onOpenSupplierLedger, onReload, appliedParams = null, suppliers = [], user }) {
+function ReportsModule({ accounts = [], loadPackingStock = null, canCancelSales, canEditSales, canManageStock, canWhatsappSend = false, connectivityMode = CONNECTIVITY_MODES.LOCAL_ONLY, customers = [], data = {}, focusSection = null, onFocusSectionHandled, orders: ordersState = {}, onCancelPurchase, onCleanUpLeftoverGrams = null, onCompletePurchase, onEditPurchase, onOpenBlankPurchaseAmendment, onOpenCustomerLedger, onOpenLedgerScreen, onOpenLotAction, onOpenOutstandingLedger = null, onOpenPurchaseAmendment, onOpenPurchaseBill, onOpenSaleForEdit, onOpenSaleView, onPrintSale, onCancelSale, onOpenSupplierLedger, onReload, appliedParams = null, suppliers = [], user }) {
   // Reopening Report Center shows the range it was last loaded with, not "Today" over a year's data.
   const openingRange = appliedParams?.range || "today";
   const openingCustomRange = openingRange === "custom" && appliedParams?.date_from && appliedParams?.date_to
@@ -21789,6 +21821,29 @@ function ReportsModule({ accounts = [], loadPackingStock = null, canCancelSales,
         role: "button",
         tabIndex: 0,
         title: link.label,
+      },
+    };
+  };
+  // Receivable / Payable report rows open that party's ledger on a DOUBLE click (Dhiraj, 2 Jan 2027).
+  // A single click selects text and does nothing, so the row is not opened by accident; the keyboard
+  // still opens it with Enter or Space.
+  const outstandingRowOpening = (row, party) => {
+    const accountKey = outstandingRowLedgerKey(row, party);
+    if (!accountKey || !onOpenOutstandingLedger) return { openable: false, props: {} };
+    const open = () => onOpenOutstandingLedger(row, party);
+    return {
+      openable: true,
+      props: {
+        className: "ledger-openable-row",
+        onDoubleClick: open,
+        onKeyDown: (event) => {
+          if (event.key !== "Enter" && event.key !== " ") return;
+          event.preventDefault();
+          open();
+        },
+        role: "button",
+        tabIndex: 0,
+        title: "Double click to open this account's ledger",
       },
     };
   };
@@ -22848,7 +22903,18 @@ function ReportsModule({ accounts = [], loadPackingStock = null, canCancelSales,
       rows: filterRows(data.supplierOutstandingReport),
       summary: (rows) => [["Outstanding", money(totalOf(rows, "outstanding_balance")), true], ["Purchases", money(totalOf(rows, "total_purchases"))], ["Paid", money(totalOf(rows, "total_paid"))]],
       headers: ["Supplier", "Purchases", "Paid", "Rebate", "Outstanding"],
-      render: (row) => <tr key={row.id}><td className="primary-cell">{row.supplier_name}</td><td>{money(row.total_purchases)}</td><td>{money(row.total_paid)}</td><td>{money(row.total_rebate_received)}</td><td className="balance-cell">{money(row.outstanding_balance)}</td></tr>,
+      render: (row) => {
+        const opening = outstandingRowOpening(row, "SUPPLIER");
+        return (
+          <tr key={row.id} {...opening.props}>
+            <td className="primary-cell">{row.supplier_name}</td>
+            <td>{money(row.total_purchases)}</td>
+            <td>{money(row.total_paid)}</td>
+            <td>{money(row.total_rebate_received)}</td>
+            <td className="balance-cell">{money(row.outstanding_balance)}</td>
+          </tr>
+        );
+      },
     },
     purchaseHistory: {
       title: "Purchase History",
@@ -22985,14 +23051,36 @@ function ReportsModule({ accounts = [], loadPackingStock = null, canCancelSales,
       rows: filterRows(data.customerOutstandingReport),
       summary: (rows) => [["Receivable", money(totalOf(rows, "outstanding_balance")), true], ["Sales", money(totalOf(rows, "total_sales"))], ["Paid", money(totalOf(rows, "total_paid"))]],
       headers: ["Customer", "Type", "Sales", "Paid", "Outstanding"],
-      render: (row) => <tr key={row.id}><td className="primary-cell">{row.customer_name}</td><td>{labelFor("customerType", row.customer_type)}</td><td>{money(row.total_sales)}</td><td>{money(row.total_paid)}</td><td className="balance-cell">{money(row.outstanding_balance)}</td></tr>,
+      render: (row) => {
+        const opening = outstandingRowOpening(row, "CUSTOMER");
+        return (
+          <tr key={row.id} {...opening.props}>
+            <td className="primary-cell">{row.customer_name}</td>
+            <td>{labelFor("customerType", row.customer_type)}</td>
+            <td>{money(row.total_sales)}</td>
+            <td>{money(row.total_paid)}</td>
+            <td className="balance-cell">{money(row.outstanding_balance)}</td>
+          </tr>
+        );
+      },
     },
     payableReport: {
       title: "Payable Report",
       rows: filterRows(data.supplierOutstandingReport),
       summary: (rows) => [["Payable", money(totalOf(rows, "outstanding_balance")), true], ["Purchases", money(totalOf(rows, "total_purchases"))], ["Paid", money(totalOf(rows, "total_paid"))]],
       headers: ["Supplier", "Purchases", "Paid", "Rebate", "Outstanding"],
-      render: (row) => <tr key={row.id}><td className="primary-cell">{row.supplier_name}</td><td>{money(row.total_purchases)}</td><td>{money(row.total_paid)}</td><td>{money(row.total_rebate_received)}</td><td className="balance-cell">{money(row.outstanding_balance)}</td></tr>,
+      render: (row) => {
+        const opening = outstandingRowOpening(row, "SUPPLIER");
+        return (
+          <tr key={row.id} {...opening.props}>
+            <td className="primary-cell">{row.supplier_name}</td>
+            <td>{money(row.total_purchases)}</td>
+            <td>{money(row.total_paid)}</td>
+            <td>{money(row.total_rebate_received)}</td>
+            <td className="balance-cell">{money(row.outstanding_balance)}</td>
+          </tr>
+        );
+      },
     },
     returnHistory: {
       title: "Sale Return History",
@@ -24287,6 +24375,11 @@ function ReportsModule({ accounts = [], loadPackingStock = null, canCancelSales,
               <div className="purchase-summary-grid supplier-payment-preview">
                 {(currentReport.summary?.(rows) || []).map(([label, value, featured]) => <SummaryMetric featured={featured} key={label} label={label} value={value} />)}
               </div>
+              {/* Said once above the table, not on every row: the rows themselves open on a double
+                  click (Dhiraj, 2 Jan 2027). */}
+              {OUTSTANDING_LEDGER_REPORTS.includes(selectedReport) && rows.length > 0 && (
+                <p className="form-note no-print" data-report-note="">Double click an account to open its ledger.</p>
+              )}
               {selectedReport === "stockInventory" ? (
                 <StockInventoryReport
                   auditEndpoint={resolveInventoryAuditEndpoint({ apiUrl: API_URL, connectivityMode })}
@@ -29885,7 +29978,7 @@ function ExpensesModule({ canCancel = false, expenses, loadState = { status: "id
   );
 }
 
-function AccountsModule({ accounts, accountLedger, accountOutstanding = null, accountOutstandingError = "", accountPayments, canCancel = false, canWhatsappSend = false, accountPermissions = {}, ledgerFocusKey, ledgerFocusMode = null, onLedgerLoad, onOpenPurchaseBill, onOpenSaleView, onPaymentsLoad, onReload, rebateRules = [], user }) {
+function AccountsModule({ accounts, accountLedger, accountOutstanding = null, accountOutstandingError = "", accountPayments, canCancel = false, canWhatsappSend = false, accountPermissions = {}, ledgerFocusKey = null, ledgerFocusMode = null, onLedgerLoad, onOpenPurchaseBill, onOpenSaleView, onPaymentsLoad, onReload, rebateRules = [], user }) {
   // A role without Customer Accounts starts on a supplier, is offered only the types it may save,
   // and cannot open a customer row for editing (local/rolePermissions.js; the server refuses anyway).
   const masterTypeOptions = accountMasterTypeOptions(accountTypes, accountPermissions);
@@ -30394,12 +30487,28 @@ function AccountsModule({ accounts, accountLedger, accountOutstanding = null, ac
     setLedgerAccountKey(accountKey);
     await onLedgerLoad(accountKey);
   };
+  // Outstanding tab: a double click on an account row goes straight to its ledger (Dhiraj,
+  // 2 Jan 2027). The Pay / Receive button inside the row keeps its own click.
+  const openLedgerFromOutstanding = async (account, event) => {
+    if (event?.target?.closest?.("button")) return;
+    const accountKey = String(account?.account_key || "");
+    if (!accountKey) return;
+    setTab("ledger");
+    setLedgerMode(accountKey.startsWith("SUPPLIER-") ? "SUPPLIER" : "ANY");
+    try {
+      await loadLedger(accountKey);
+    } catch (error) {
+      // An empty ledger would read as "nothing owed"; say the read failed instead.
+      showLedgerNotice(errorNotice(`${account?.account_name ? `${account.account_name}'s` : "This"} ledger could not be read: ${getErrorMessage(error, "no answer from the server")}`));
+    }
+  };
 
   useEffect(() => {
-    if (!ledgerFocusKey) return;
+    const focusedKey = String(ledgerFocusKey?.key || "");
+    if (!focusedKey) return;
     setTab("ledger");
-    setLedgerMode(ledgerFocusKey.startsWith("SUPPLIER-") ? "SUPPLIER" : "ANY");
-    setLedgerAccountKey(ledgerFocusKey);
+    setLedgerMode(focusedKey.startsWith("SUPPLIER-") ? "SUPPLIER" : "ANY");
+    setLedgerAccountKey(focusedKey);
   }, [ledgerFocusKey]);
   // Arrived from Report Center's Customer Ledger or Supplier Ledger: the same screen, with that
   // kind of account already chosen. No account is picked for him -- the list is his to choose from.
@@ -31157,7 +31266,7 @@ function AccountsModule({ accounts, accountLedger, accountOutstanding = null, ac
       )}
 
       {tab === "outstanding" && (
-        <ModuleCard eyebrow="Outstanding" title="Receivable and Payable Summary" subtitle="Customer outstanding and supplier outstanding in one place.">
+        <ModuleCard eyebrow="Outstanding" title="Receivable and Payable Summary" subtitle="Customer outstanding and supplier outstanding in one place. Double click an account to open its ledger.">
           {outstandingView.kind !== "ready" ? (
             <div className={outstandingView.kind === "error" ? "error-banner" : "cart-empty"} role={outstandingView.kind === "error" ? "alert" : "status"}>{outstandingView.message}</div>
           ) : (
@@ -31170,7 +31279,19 @@ function AccountsModule({ accounts, accountLedger, accountOutstanding = null, ac
               </div>
               <DataTable headers={markNumericColumns(["Account", "Type", "Receivable", "Payable", "Status", ""])}>
                 {[...outstandingView.customerOutstanding, ...outstandingView.supplierOutstanding].map((account) => (
-                  <tr key={account.account_key}>
+                  <tr
+                    className="ledger-openable-row"
+                    key={account.account_key}
+                    onDoubleClick={(event) => openLedgerFromOutstanding(account, event)}
+                    onKeyDown={(event) => {
+                      if (event.key !== "Enter" && event.key !== " ") return;
+                      if (event.target?.closest?.("button")) return;
+                      event.preventDefault();
+                      openLedgerFromOutstanding(account, event);
+                    }}
+                    tabIndex={0}
+                    title="Double click to open this account's ledger"
+                  >
                     <td className="primary-cell">
                       {account.account_name}
                       {/* Totals stay gross; a linked firm's combined figure is only a note here. */}
