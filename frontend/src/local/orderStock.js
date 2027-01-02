@@ -217,6 +217,7 @@ export const searchOrderPickList = (items = [], query = "") => filterBySearch(
   rows(items),
   query,
   (item) => ({ primary: [item.name, item.category], secondary: [item.unit] }),
+  { order: "name" },
 );
 
 /**

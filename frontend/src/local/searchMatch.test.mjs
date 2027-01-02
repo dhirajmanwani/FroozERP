@@ -109,6 +109,84 @@ test("the order pick list answers the same way", async () => {
     { productId: 2, name: "Kiwi 45 Pc", unit: "PIECE", available: 9 },
     { productId: 3, name: "45 Dana Desi Kinnow", unit: "KG", available: 4 },
   ];
-  assert.deepEqual(searchOrderPickList(items, "45").map((item) => item.productId), [2, 3]);
+  assert.deepEqual(searchOrderPickList(items, "45").map((item) => item.productId), [3, 2]);
   assert.deepEqual(searchOrderPickList(items, "strawberry").map((item) => item.productId), [1]);
+});
+
+const kiwis = [
+  { name: "Golden Kiwi", rate: 260 },
+  { name: "Kiwi 45 Pc", rate: 145 },
+  { name: "Green Kiwi", rate: 180 },
+  { name: "Kinnow", rate: 60 },
+  { name: "Elaichi Kela", rate: 45 },
+];
+
+test("what is typed leads the list, then the names that answer on a later word", () => {
+  // Owner, 2 Jan 2027: "me agar 'ki' toh phle alphabetically aajaye aur fir dusre word ka."
+  assert.deepEqual(
+    filterBySearch(kiwis, "ki", fieldsOf, { order: "name" }).map((product) => product.name),
+    ["Kinnow", "Kiwi 45 Pc", "Golden Kiwi", "Green Kiwi"],
+  );
+});
+
+test("the same trend from the very first letter", () => {
+  // "ye first letter se ye trend follow kre."
+  assert.deepEqual(
+    filterBySearch(kiwis, "k", fieldsOf, { order: "name" }).map((product) => product.name),
+    ["Kinnow", "Kiwi 45 Pc", "Elaichi Kela", "Golden Kiwi", "Green Kiwi"],
+  );
+});
+
+test("a whole word typed keeps every name that carries it, the leading one first", () => {
+  assert.deepEqual(
+    filterBySearch(kiwis, "kiwi", fieldsOf, { order: "name" }).map((product) => product.name),
+    ["Kiwi 45 Pc", "Golden Kiwi", "Green Kiwi"],
+  );
+});
+
+test("a name exactly as typed is still the only answer", () => {
+  assert.deepEqual(
+    filterBySearch([...kiwis, { name: "Kiwi", rate: 200 }], "kiwi", fieldsOf, { order: "name" }).map((p) => p.name),
+    ["Kiwi"],
+  );
+});
+
+test("the first word typed decides which name leads", () => {
+  assert.deepEqual(
+    filterBySearch(kiwis, "ki 45", fieldsOf, { order: "name" }).map((product) => product.name),
+    ["Kiwi 45 Pc"],
+  );
+});
+
+test("numbers in a name sort as numbers, not as letters", () => {
+  const lots = [
+    { name: "Lot 10", rate: 1 },
+    { name: "Lot 2", rate: 1 },
+    { name: "Lot 1", rate: 1 },
+  ];
+  assert.deepEqual(
+    filterBySearch(lots, "lot", fieldsOf, { order: "name" }).map((lot) => lot.name),
+    ["Lot 1", "Lot 2", "Lot 10"],
+  );
+});
+
+test("without the name order a list keeps its own order", () => {
+  assert.deepEqual(
+    filterBySearch(kiwis, "ki", fieldsOf).map((product) => product.name),
+    ["Golden Kiwi", "Kiwi 45 Pc", "Green Kiwi", "Kinnow"],
+  );
+});
+
+test("the Products list puts the typed letters at the top", async () => {
+  const { filterProductMasterList } = await import("./productMaster.js");
+  const list = [
+    { id: 1, product_name: "Golden Kiwi", active: true },
+    { id: 2, product_name: "Kiwi 45 Pc", active: true },
+    { id: 3, product_name: "Green Kiwi", active: true },
+    { id: 4, product_name: "Kinnow", active: true },
+  ];
+  assert.deepEqual(
+    filterProductMasterList(list, { search: "ki" }).map((product) => product.id),
+    [4, 2, 1, 3],
+  );
 });
