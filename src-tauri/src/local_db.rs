@@ -6790,13 +6790,19 @@ fn insert_local_sale_items_and_stock(
         let named_lot_id = if line_chose_its_lots {
             None
         } else {
-            let raw = optional_text(item, "lot_id")
-                .or_else(|| optional_text(item, "inventory_batch_id"))
-                .ok_or_else(|| "Sale item requires lot_id".to_string())?;
-            // An edited bill re-sends its old lines under the spelling they were sold under; if
-            // that spelling has been retired the stock is taken from the live row instead of being
-            // refused.
-            Some(live_lot_id_for(tx, &raw)?)
+            match optional_text(item, "lot_id").or_else(|| optional_text(item, "inventory_batch_id")) {
+                // An edited bill re-sends its old lines under the spelling they were sold under;
+                // if that spelling has been retired the stock is taken from the live row instead
+                // of being refused.
+                Some(raw) => Some(live_lot_id_for(tx, &raw)?),
+                // A line that names no lot at all is the mixed pile, exactly as at the till
+                // (`complete_local_pos_sale_at`) and in the cloud (`buildSalePayload`): the stock
+                // comes off the oldest lot first and spills into the next. This used to be
+                // refused with "Sale item requires lot_id", which is how "Oldest lot first" on the
+                // edit screen, and an item added for a fruit whose lots are not on the window's
+                // list, both ended as a bill that would not save.
+                None => None,
+            }
         };
         let quantity = required_number(item, "quantity")?;
         let rate = item
@@ -23967,6 +23973,80 @@ mod tests {
         assert_eq!(lot_balance(&path, "lot-second"), 6.0);
         assert_eq!(lot_sold(&path, "lot-first"), 0.0);
         assert_eq!(lot_sold(&path, "lot-second"), 0.0);
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn an_edited_line_that_names_no_lot_comes_off_the_pile_instead_of_being_refused() {
+        // Two ways to get here, both real: "Oldest lot first" picked on the edit screen, and an
+        // item added for a fruit whose lots the window could not list. Both used to be refused
+        // with "Sale item requires lot_id" -- and the screen showed its own catch-all instead of
+        // those words, so the bill simply would not save and nothing said why.
+        let path = sync_fix_path("edit-line-without-a-lot");
+        initialize_at(&path).expect("initialize");
+        {
+            let conn = Connection::open(&path).expect("open");
+            seed_pile_lot(&conn, "lot-n1", "product-test", Some("2026-12-01"), "2026-12-01T06:00:00.000Z", 2.0, false, None);
+            seed_pile_lot(&conn, "lot-n2", "product-test", Some("2026-12-20"), "2026-12-20T06:00:00.000Z", 6.0, false, None);
+        }
+        let mut sale = sale_on_lot("inv-no-lot", "lot-n1", "product-test", 1.0, "2026-12-25");
+        sale["items"][0]["rate"] = serde_json::json!(20.0);
+        complete_local_pos_sale_at(&path, sale).expect("bill one kilo off a named lot");
+
+        let line = serde_json::json!({
+            "item_global_id": "line-inv-no-lot",
+            "product_id": "product-test",
+            "product_name": "Apples",
+            "lot_id": "",
+            "inventory_batch_id": "",
+            "quantity": 3.0,
+            "rate": 20.0,
+            "amount": 60.0,
+            "stock_movement_id": "stock-inv-no-lot-v2",
+        });
+        edit_local_pos_sale_at(
+            &path,
+            serde_json::json!({
+                "invoice_global_id": "inv-no-lot",
+                "reason": "weighed again",
+                "operation_id": "op-edit-no-lot",
+                "branch_id": "1",
+                "device_id": "device-test",
+                "user_id": "1",
+                "bill_datetime": "2026-12-25T11:00",
+                "payment_mode": "CASH",
+                "gross_total": 60.0,
+                "net_total": 60.0,
+                "items": [line],
+                "payments": [{ "posting_id": "posting-edit-no-lot", "mode": "CASH", "amount": 60.0 }],
+            }),
+        )
+        .expect("a line with no lot is the pile, not a refusal");
+
+        // Oldest first against the shelf as it was before the bill: 2 off the old crate, 1 off the
+        // new one. A refusal here, or 3 taken off `lot-n1`, is the bug this test holds shut.
+        assert_eq!(lot_balance(&path, "lot-n1"), 0.0);
+        assert_eq!(lot_balance(&path, "lot-n2"), 5.0);
+        assert_eq!(
+            sale_out_movements(&path, "inv-no-lot"),
+            vec![("lot-n1".to_string(), 2.0), ("lot-n2".to_string(), 1.0)],
+            "one movement per lot, so the next cancel gives each crate its own share back",
+        );
+        let (_, allocations) = stored_item_row(&path, "inv-no-lot");
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&allocations.expect("the edited line records its split")).unwrap(),
+            serde_json::json!([
+                { "lot_id": "lot-n1", "quantity": 2.0 },
+                { "lot_id": "lot-n2", "quantity": 1.0 },
+            ])
+        );
+
+        // And the cloud is told it was a pile: a `lot_id` left on the line would have the sync
+        // gate judge it as a crate the device named.
+        let payload = outbox_payload(&path, "op-edit-no-lot");
+        let cloud_line = &payload["sale"]["items"][0];
+        assert!(cloud_line.get("lot_id").is_none(), "a pile line names no lot to the cloud");
+        assert!(cloud_line.get("inventory_batch_id").is_none());
         let _ = fs::remove_file(&path);
     }
 

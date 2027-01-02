@@ -79,3 +79,38 @@ export const saleEditLotLabel = ({ lot, onBill, available }) => {
   const size = lot?.lot_size ? ` / ${lot.lot_size}` : "";
   return `${name}${size} - Avl ${quantityText(available)}${onBill ? " (on this bill)" : ""}`;
 };
+
+/**
+ * How a line of the reopened bill names its stock: one named lot, or the mixed pile.
+ *
+ * A pile line (25 Dec 2026, `local/loosePileSale.js`) came off several crates oldest first, and
+ * carries `lot_allocations` saying which. The row it is read back from still holds ONE `lot_id` --
+ * `local_pos_invoice_items.lot_id` is NOT NULL, so it keeps the first of the line's lots -- and the
+ * edit window used to show that id as though the cashier had picked that crate. Saving then sent
+ * the line's whole quantity against that one lot: either refused ("Selected lot does not have
+ * enough local stock"), because the first crate never held the whole line, or, when it happened to
+ * hold it, accepted with the kilos taken off the wrong crate.
+ *
+ * So a pile line reopens as the pile it is: no lot chosen ("Oldest lot first"), with the split
+ * carried through untouched. The device recomputes it on save against the shelf as it was before
+ * the bill (`src-tauri/src/local_db.rs`), which is what lets the quantity be changed at all.
+ */
+export const saleEditLineLots = (item) => {
+  const allocations = rows(item?.lot_allocations).filter((entry) => canonicalInventoryId(entry?.lot_id) !== "");
+  if (allocations.length > 0) {
+    return { inventory_batch_id: "", bill_lot_id: "", lot_allocations: allocations };
+  }
+  const billedLot = item?.inventory_batch_id || item?.lot_id || "";
+  return { inventory_batch_id: billedLot, bill_lot_id: billedLot, lot_allocations: null };
+};
+
+/**
+ * What a line carries once the operator has touched its lot or its fruit: the split is dropped,
+ * because it described the lots the line used to come off. Picking a lot pins the line to it;
+ * choosing "Oldest lot first" leaves it with no lot at all, which the device reads as the pile and
+ * allocates afresh -- the same thing the till does for a pile line, and the cloud for a synced one.
+ */
+export const saleEditLineAfterLotChange = (lotId) => ({
+  inventory_batch_id: lotId || "",
+  lot_allocations: null,
+});

@@ -229,6 +229,11 @@ test("the whole 8 Dec sequence: held while the purchase is queued, accepted once
  * shop finding out at the till. The shapes come from `frontend/src/App.jsx` (the cart line) and
  * `src-tauri/src/local_db.rs` (`sale_snapshot_for_cloud`, which strips the lot off a line that
  * allocated itself).
+ *
+ * 2 Jan 2027: an EDITED bill now sends these same shapes. A pile line used to be pinned to the
+ * first of its lots when the bill was reopened (`saleEditLineLots`), so the cloud only ever saw
+ * shape 1 on an edit; it now arrives as shapes 2 and 3 as well. The edit path does not run the
+ * gate below at all -- see the test under this list, which is what holds that true.
  */
 const COUNTER_LINE_SHAPES = [
   ["a lot the cashier picked", { product_id: `product-${PRODUCT_ID}`, inventory_batch_id: OFFLINE_LOT_REF, quantity: 2, selling_rate: 100 }],
@@ -247,6 +252,24 @@ for (const [shape, item] of COUNTER_LINE_SHAPES) {
     });
   });
 }
+
+/*
+ * The edited bill's lines go straight to `normalizeSyncSaleItems` and `buildSalePayload`, which
+ * allocate a lotless line oldest lot first. They must never be put behind the "require product,
+ * lot and quantity" gate above: a bill edited on the counter (an item added, or a pile line left
+ * on "Oldest lot first") names no lot on purpose, and a gate there would refuse it for good --
+ * the stored-refusal trap this whole file exists for.
+ */
+test("an edited bill's lines are not judged by the new-bill lot gate", () => {
+  const source = require("node:fs").readFileSync(require.resolve("./server.js"), "utf8");
+  const editPath = source.slice(source.indexOf("const processPosSaleEditOperation"));
+  const editBody = editPath.slice(0, editPath.indexOf("\nconst ", 1));
+  assert.ok(editBody.includes("normalizeSyncSaleItems"), "the edit resolves its ids the same way a new bill does");
+  assert.ok(
+    !editBody.includes("POS sale items require product, lot and quantity"),
+    "an edited line that names no lot is the pile, not a malformed line",
+  );
+});
 
 // ---------------------------------------------------------------------------------------------
 // 2. A malformed line is still final
