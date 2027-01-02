@@ -1,3 +1,5 @@
+import { asDesktopRefusal } from "./desktopRefusal.js";
+
 const TAURI_GLOBAL_KEYS = ["__TAURI_INTERNALS__", "__TAURI__"];
 
 export const isTauriRuntime = () =>
@@ -24,7 +26,13 @@ const emptyStatus = {
 const invokeLocal = async (command, payload) => {
   if (!isTauriRuntime()) return null;
   const { invoke } = await import("@tauri-apps/api/core");
-  return invoke(command, payload);
+  try {
+    return await invoke(command, payload);
+  } catch (error) {
+    // Tagged here, once, so that every screen can show what this computer actually said instead
+    // of its own catch-all (local/desktopRefusal.js).
+    throw asDesktopRefusal(error, command);
+  }
 };
 
 export const sanitizeLocalSnapshotLoadError = (error) => {

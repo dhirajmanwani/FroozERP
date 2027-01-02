@@ -280,7 +280,7 @@ test("when the server asks (409), the same four questions come in the same order
   for (const flag of ["below_cost_confirmed", "zero_rate_confirmed", "backdate_confirmed", "future_date_confirmed"]) {
     assert.match(conflict, new RegExp(`checkout\\(printAfterSave, \\{ \\.\\.\\.confirmations, ${flag}: true,[^}]*retry: true \\}\\)`), flag);
   }
-  const refusal = conflict.indexOf("showCheckoutNotice(errorNotice(plainRefusalMessage(error) || getErrorMessage(error, ");
+  const refusal = conflict.indexOf("showCheckoutNotice(errorNotice(desktopRefusalMessage(error) || plainRefusalMessage(error) || getErrorMessage(error, ");
   assert.ok(refusal > order[3], "a declined question falls through to the refusal");
 });
 

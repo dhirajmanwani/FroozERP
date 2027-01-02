@@ -127,7 +127,7 @@ import { DEFAULT_THEME_MODE, SYSTEM_DARK_QUERY, THEME_MODES, applyThemeMode, des
 import { buildCommandIndex, highlightSegments, searchCommands } from "./local/commandPalette";
 import { SHORTCUT_SHEET_CHORD, SHORTCUT_SHEET_STATUS, buildShortcutSheet, isAddWeightKey, isProductSearchKey, isShortcutSheetChord } from "./local/keyboardShortcuts";
 import { WHATSAPP_OPENED, WHATSAPP_ROUTE, chooseWhatsappRoute, describeChatHandoff, initialWhatsappSelection, knownWhatsappApiReady, logRefusalMeansApiOn, rememberWhatsappApi, shouldAutoSendWhatsapp, whatsappApiReadyFromSettings } from "./local/whatsappHandoff";
-import { SALE_EDIT_CATALOG_SOURCE, buildSaleEditCatalog, failedSaleEditCatalog, saleEditLotChoices, saleEditLotLabel } from "./local/saleEditCatalog";
+import { SALE_EDIT_CATALOG_SOURCE, buildSaleEditCatalog, failedSaleEditCatalog, saleEditLineAfterLotChange, saleEditLineLots, saleEditLotChoices, saleEditLotLabel } from "./local/saleEditCatalog";
 import { RETURN_INVOICE_DEFAULT_DAYS, buildSaleReturnDraft, filterReturnInvoices, refundPerUnit, returnInvoiceListParams, saleReturnFingerprint, saleReturnPayload } from "./local/saleReturnDraft";
 import { CHECKOUT_GATE, cartEntryFits, cartLineProblem, chargeRefusalProblem, checkoutDateReasonDialog, checkoutGateDialog, checkoutGateRefusal, describeMandiTaxPanel, describeSavedBillRefreshFailure, duplicateLotProblem, editLineAmount, editedBillDateTime, findPlainLotLine, lotLeftAfterCart, lotTapQuantity, mayApproveWalkInCredit, resolveDateOverrideReason, resolvePosBillDateTime, saleEditTotals, walkInCreditNeedsApproval } from "./local/posCheckout";
 import { billDateHint, counterQuantityWithUnit, invoiceCloseLabel, lotArrivalChip, lotShortMessage, orderSavedText, ordersNeedCheckingText, pileShortMessage, posRateLabel, posTileStockLine, returnInvoiceOptionLabel, returnItemsText, sellFirstMark, shouldShowLotFilters } from "./local/counterScreens";
@@ -471,6 +471,7 @@ import {
 } from "./local/serverTime";
 import { describeEnrolmentAttempt, readPastedActivation } from "./local/activationEnrolment";
 import { describeInitialPullFailure } from "./local/freshDeviceOnboarding";
+import { desktopRefusalMessage } from "./local/desktopRefusal";
 import { plainRefusalMessage } from "./local/refusalMessages";
 import { lotBillRows, lotBillSupplierDiffers, lotEditRequest, lotFromPurchaseBill } from "./local/lotBill";
 import { canOfferPartyLink, combinePartyRows, defaultSetOffAmount, isSetOffPayment, partyBalanceLine, partyBalanceShort, partyBalanceWords, partyLinkCandidates, partyLinkRequest, partyPaymentShortcut, setOffRefusal } from "./local/partyLinks";
@@ -10899,7 +10900,9 @@ function App() {
     } catch (error) {
       if (approvalErrorCode(error) === "SALE_CHANGE_APPROVAL_REQUIRED") return stop(describeApprovalError(error));
       // Said in the cancel window itself, which stays open so the reason is not typed again.
-      return stop(plainRefusalMessage(error) || getErrorMessage(error, "The bill was not cancelled. Nothing was changed; try again."));
+      // This computer's own words first: a bill cancelled on the desktop never reaches the
+      // server, so its refusal has no `error.response` to read (local/desktopRefusal.js).
+      return stop(desktopRefusalMessage(error) || plainRefusalMessage(error) || getErrorMessage(error, "The bill was not cancelled. Nothing was changed; try again."));
     } finally {
       setCancelDraft((current) => current ? { ...current, approverPassword: "", saving: false } : current);
     }
@@ -38585,7 +38588,7 @@ function PosBilling({ onOpenOrders = null, productPhotoIndex = null, canManualRa
           return;
         }
       }
-      showCheckoutNotice(errorNotice(plainRefusalMessage(error) || getErrorMessage(error, "The bill was not saved. Nothing was billed; try again.")));
+      showCheckoutNotice(errorNotice(desktopRefusalMessage(error) || plainRefusalMessage(error) || getErrorMessage(error, "The bill was not saved. Nothing was billed; try again.")));
     } finally {
       setSaving(false);
     }
@@ -40225,9 +40228,10 @@ function SaleEditModal({ canSaleDateEdit = false, chargeTypes = [], connectivity
     product_id: item.product_id,
     product_name: item.product_name,
     unit: item.unit,
-    inventory_batch_id: item.inventory_batch_id || "",
-    // The lot this line was billed from, kept apart from the one chosen now, for "(on this bill)".
-    bill_lot_id: item.inventory_batch_id || "",
+    // One named lot, or the mixed pile reopened as the pile it is (local/saleEditCatalog.js).
+    // `bill_lot_id` is the lot this line was billed from, kept apart from the one chosen now, for
+    // "(on this bill)".
+    ...saleEditLineLots(item),
     lot_name: item.lot_name || "",
     lot_size: item.lot_size || "",
     quantity: item.quantity,
@@ -40388,7 +40392,9 @@ function SaleEditModal({ canSaleDateEdit = false, chargeTypes = [], connectivity
       product_id: product.id,
       product_name: product.product_name,
       unit: product.unit,
-      inventory_batch_id: selectedLot.id || "",
+      // A fresh line names one lot, or none at all when this fruit has no open lot on the list --
+      // which the device then takes off the pile, oldest first, exactly as the till does.
+      ...saleEditLineAfterLotChange(selectedLot.id || ""),
       lot_name: selectedLot.lot_name || selectedLot.batch_no || "",
       lot_size: selectedLot.lot_size || "",
       quantity: 1,
@@ -40405,6 +40411,7 @@ function SaleEditModal({ canSaleDateEdit = false, chargeTypes = [], connectivity
     updateItem(index, "product_name", product.product_name);
     updateItem(index, "unit", product.unit);
     updateItem(index, "inventory_batch_id", selectedLot.id || "");
+    updateItem(index, "lot_allocations", null);
     updateItem(index, "lot_name", selectedLot.lot_name || selectedLot.batch_no || "");
     updateItem(index, "lot_size", selectedLot.lot_size || "");
     updateItem(index, "selling_rate", Number(selectedLot.temporary_sale_rate || selectedLot.sale_rate || 0) > 0 ? Number(selectedLot.temporary_sale_rate || selectedLot.sale_rate || 0) : product.selling_rate);
@@ -40412,12 +40419,15 @@ function SaleEditModal({ canSaleDateEdit = false, chargeTypes = [], connectivity
   const changeItemLot = (index, lotId) => {
     const lot = lotId ? inventory.find((entry) => inventoryIdsEqual(entry.id, lotId)) : null;
     if (!lot) {
+      // "Oldest lot first": the line names no lot, and the split it used to carry goes with it.
       updateItem(index, "inventory_batch_id", "");
+      updateItem(index, "lot_allocations", null);
       updateItem(index, "lot_name", "");
       updateItem(index, "lot_size", "");
       return;
     }
     updateItem(index, "inventory_batch_id", lot.id);
+    updateItem(index, "lot_allocations", null);
     updateItem(index, "lot_name", lot.lot_name || lot.batch_no || "");
     updateItem(index, "lot_size", lot.lot_size || "");
     const lotSaleRate = Number(lot.temporary_sale_rate || lot.sale_rate || 0);
@@ -40515,6 +40525,14 @@ function SaleEditModal({ canSaleDateEdit = false, chargeTypes = [], connectivity
           product_name: item.product_name || products.find((product) => String(product.id) === String(item.product_id))?.product_name || "",
           lot_id: String(item.inventory_batch_id || item.lot_id || ""),
           inventory_batch_id: String(item.inventory_batch_id || item.lot_id || ""),
+          /*
+           * The lots a mixed-pile line came off, carried through untouched; null on a line that
+           * names a lot. This is what tells the device the line is a pile and not one crate
+           * (`insert_local_sale_items_and_stock`). Left out, the line's whole quantity was taken
+           * off the first of its lots -- refused when that crate never held it all, and wrong
+           * when it did.
+           */
+          lot_allocations: Array.isArray(item.lot_allocations) && item.lot_allocations.length > 0 ? item.lot_allocations : null,
           lot_name: item.lot_name || "",
           lot_size: item.lot_size || "",
           unit: item.unit || "",
@@ -40631,7 +40649,7 @@ function SaleEditModal({ canSaleDateEdit = false, chargeTypes = [], connectivity
       }
     } catch (error) {
       if (approvalErrorCode(error) === "SALE_CHANGE_APPROVAL_REQUIRED") setChangeError(describeApprovalError(error));
-      else setChangeError(plainRefusalMessage(error) || getErrorMessage(error, "The bill was not updated. Nothing was changed; try again."));
+      else setChangeError(desktopRefusalMessage(error) || plainRefusalMessage(error) || getErrorMessage(error, "The bill was not updated. Nothing was changed; try again."));
     } finally {
       setSaving(false);
     }
@@ -40749,6 +40767,7 @@ function SaleEditModal({ canSaleDateEdit = false, chargeTypes = [], connectivity
                   {(() => {
                     const lotChoices = saleEditLotChoices(inventory, item.product_id, { currentLotId: item.inventory_batch_id, billLotId: item.bill_lot_id });
                     return (
+                      <>
                       <select aria-label={`Lot of ${item.product_name || "this item"}`} className="settings-table-input" value={item.inventory_batch_id || ""} onChange={(event) => changeItemLot(index, event.target.value)}>
                         <option value="">Oldest lot first</option>
                         {lotChoices.choices.map((choice) => (
@@ -40758,6 +40777,12 @@ function SaleEditModal({ canSaleDateEdit = false, chargeTypes = [], connectivity
                           <option value={item.inventory_batch_id}>{[item.lot_name, item.lot_size].filter(Boolean).join(" / ") || `Lot #${item.inventory_batch_id}`}{inventoryIdsEqual(item.inventory_batch_id, item.bill_lot_id) ? " (on this bill)" : ""}</option>
                         )}
                       </select>
+                      {/* Said before Save Edit is pressed, not after: a fruit with nothing open
+                          has no stock for this line to come off, and the save is refused. */}
+                      {lotChoices.choices.length === 0 && !lotChoices.currentMissing && (
+                        <small className="cell-note stock-low">No open lot with stock for this fruit.</small>
+                      )}
+                      </>
                     );
                   })()}
                 </td>
