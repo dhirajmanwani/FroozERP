@@ -141,6 +141,7 @@ const PENDING_RATE_NOTICE_KEY = "purchases-awaiting-rate";
 import { NEW_SUPPLIER_CHOICE, NEW_SUPPLIER_HINT, canNameNewSupplier, newSupplierNotice, resolvePurchaseSupplier } from "./local/offlineSupplier";
 import { MANDI_TAX_EXEMPT_HINT, MANDI_TAX_EXEMPT_LABEL, mandiTaxApplies, mandiTaxExemptNote, offerMandiTaxChoice } from "./local/mandiTaxChoice";
 import { CASH_PURCHASE_NOTE, PURCHASE_MODES, UNCHOSEN_PURCHASE_MODE, isCashPurchase, isPurchaseModeChosen, mandiTaxExemptForMode, offerEntryKindForMode, offerMandiTaxTickForMode, paymentChoicesForMode, readPurchaseMode } from "./local/purchaseMode";
+import { CASH_TO_CREDIT_ACTION_LABEL, CASH_TO_CREDIT_GOODS_NOTE, CASH_TO_CREDIT_MANDI_TAX_CHOICES, CASH_TO_CREDIT_PAID_CHOICES, CASH_TO_CREDIT_PAID_QUESTION, CASH_TO_CREDIT_MANDI_TAX_QUESTION, CASH_TO_CREDIT_SUBTITLE, CASH_TO_CREDIT_TITLE, cashToCreditDraft, cashToCreditOutcome, cashToCreditPayload, cashToCreditProblem, cashToCreditRefusal, cashToCreditSummary, offerCashToCredit } from "./local/purchaseModeCorrection";
 import { CASH_PURCHASE_SUPPLIER_HINT, NO_CASH_PURCHASE_SUPPLIER, cashPurchaseSupplierFor, cashPurchaseSupplierLock, cashPurchaseSupplierMissingNote, cashPurchaseSupplierNote, readCashPurchaseSupplierId, shouldClearCashPurchaseSupplier, shouldFillCashPurchaseSupplier } from "./local/cashPurchaseSupplier";
 import { sellFirstLotIds, withProductUnits } from "./local/stockInventory";
 import { LOT_QUALITY_CODES, LOT_QUALITY_HINTS, LOT_QUALITY_LABELS, lotQualityChip, lotQualityOf, normalizeLotQuality } from "./local/lotQuality";
@@ -11336,6 +11337,70 @@ function App() {
     }
   };
 
+  /*
+   * A bill entered as bought with cash that was really the mandi's credit bill (1 Jan 2027).
+   *
+   * The owner: "i thought i purchased chikku on cash and made an entry of that on cash and the
+   * product has also gone, what if i want to switch it to credit. The logic should be such that the
+   * cash that went out comes back again. And cash entry gets switched to credit section."
+   *
+   * Nothing about the goods moves: the route sends no `items` and the server reprices the bill's own
+   * stored fruits, rates and quantities, which is what makes this work on a lot already sold. The
+   * figures the dialog shows come from `local/purchaseModeCorrection.js`, never from Purchase
+   * Entry's own summaries -- those lag a render behind any set* in the same handler.
+   *
+   * The operation id is kept across retries: a correction that timed out may already have returned
+   * the cash, and a second one with a fresh key would return it twice. The key is the bill and this
+   * exact body, so a changed answer is a new operation rather than a replay of the old one.
+   */
+  const modeCorrectionWriteRef = useRef({ key: "", operationId: "" });
+  const correctPurchaseMode = async (bill, draft) => {
+    clearPurchaseActionNotice();
+    const payload = cashToCreditPayload({ bill, draft });
+    const key = `${bill?.id}:${JSON.stringify(payload)}`;
+    if (modeCorrectionWriteRef.current.key !== key) modeCorrectionWriteRef.current = { key, operationId: "" };
+    const modeWrite = createOperationalWrite(user, payload, modeCorrectionWriteRef.current.operationId);
+    modeCorrectionWriteRef.current.operationId = modeWrite.operationId;
+    let saved;
+    try {
+      const response = await axios.put(
+        `${SYNC_API_URL}/api/v3/purchases/${bill.id}/purchase-mode`,
+        modeWrite.body,
+        modeWrite.config
+      );
+      saved = response?.data || {};
+    } catch (error) {
+      // The server sends its own sentence for every refusal it names, and it is the better one.
+      return { ok: false, message: plainRefusalMessage(error) || getErrorMessage(error, "The bill could not be corrected. Nothing was changed; try again.") };
+    }
+    // The same screens the purchase save refreshes, and the same sentence when one of them fails:
+    // a stale Dashboard under a cheerful success is a wrong answer about money that looks right.
+    const refreshResults = await Promise.allSettled([
+      loadDashboardData(),
+      loadPurchases(),
+      loadSupplierData(),
+      loadAccounts(),
+      loadAccountOutstanding(),
+    ]);
+    const refreshFailures = refreshResults.filter((result) => result.status === "rejected");
+    if (refreshFailures.length) {
+      console.warn(
+        "Purchase corrected to credit, but optional module refreshes failed",
+        refreshFailures.map((result) => getErrorMessage(result.reason, "Refresh failed"))
+      );
+    }
+    const staleAfterSave = refreshFailures.length
+      ? " The figures on the other screens could not be refreshed just now, so they may still show the old ones until you reload."
+      : "";
+    // It went through, so the next correction is a new operation rather than a replay of this one.
+    modeCorrectionWriteRef.current = { key: "", operationId: "" };
+    reportPurchaseAction(successNotice(cashToCreditOutcome(saved, {
+      money: (value) => currency.format(value),
+      supplierName: supplierNameFor(payload.supplier_id),
+    }) + staleAfterSave));
+    return { ok: true, message: "" };
+  };
+
   const openSupplierLedgerFromReport = async (purchase) => {
     // The same id first (canonical, never Number()), then the name; the list on screen may be a
     // search result, so a miss asks for the whole list once (local/accountsPresentation.js).
@@ -13121,10 +13186,12 @@ function App() {
                     businessName={(brandIdentityStore.getSnapshot() || DEFAULT_BRAND_IDENTITY).title || settingsData.businessSettings?.business_name || ""}
                     canManage={canManagePendingPurchaseBills(user.role)}
                     canSeeCompleted={canSeeCompletedBills({ role: user.role, permissions: rolePermissionMap.get(user.role) })}
+                    cashPurchaseSupplierId={purchaseRules.cashPurchaseSupplierId}
                     loadState={purchasesLoad}
                     onAddItem={openPurchaseAmendment}
                     onCancel={cancelPurchase}
                     onComplete={completePendingPurchase}
+                    onCorrectMode={canManagePendingPurchaseBills(user.role) ? correctPurchaseMode : null}
                     onEdit={editPurchase}
                     onJoinDay={["Owner", "Admin"].includes(user.role) ? joinDayBills : null}
                     onQueryChange={setPurchaseFinderQuery}
@@ -13132,6 +13199,7 @@ function App() {
                     onSearchServer={searchPurchasesOnServer}
                     query={purchaseFinderQuery}
                     rows={purchases}
+                    suppliers={activeSuppliers}
                   />
                 </>
               )}
@@ -18129,10 +18197,12 @@ function PurchaseFinder({
   businessName = "",
   canManage = false,
   canSeeCompleted = false,
+  cashPurchaseSupplierId = null,
   loadState = { status: "ready", message: "" },
   onAddItem,
   onCancel,
   onComplete,
+  onCorrectMode = null,
   onEdit,
   onJoinDay = null,
   onQueryChange,
@@ -18140,10 +18210,14 @@ function PurchaseFinder({
   onSearchServer,
   query,
   rows = [],
+  suppliers = [],
 }) {
   const [found, setFound] = useState({ status: "idle", rows: [], message: "", billCount: 0 });
   const [shown, setShown] = useState(PURCHASE_FINDER_PAGE);
   const [viewingBill, setViewingBill] = useState(null);
+  // A cash bill that should have been the mandi's credit bill (1 Jan 2027). Its own dialog, because
+  // Purchase Entry structurally cannot ask for the real mandi supplier on a bill already saved.
+  const [correctingBill, setCorrectingBill] = useState(null);
   const searching = wantsPurchaseSearch(query);
   useEffect(() => {
     setShown(PURCHASE_FINDER_PAGE);
@@ -18267,6 +18341,7 @@ function PurchaseFinder({
           const pending = bill.status === "PENDING";
           const cancelled = bill.status === "CANCELLED";
           const changeBlock = purchaseEditRefusal(bill, { itemCount: bill.itemCount });
+          const modeBlock = cashToCreditRefusal(bill);
           return (
             <tr className={cancelled ? "is-cancelled" : undefined} key={bill.key}>
               <td>
@@ -18295,6 +18370,13 @@ function PurchaseFinder({
                   <button className="table-action" onClick={() => setViewingBill(bill)} type="button">View bill</button>
                   {canManage && pending && <button className="primary-button compact-button" onClick={() => act(onComplete, bill)} type="button">Bill received</button>}
                   {canManage && !cancelled && <button className="table-action" disabled={Boolean(changeBlock)} onClick={() => act(onEdit, bill)} title={changeBlock || undefined} type="button">{bill.itemCount > 1 ? "Edit bill" : "Edit"}</button>}
+                  {/* Bought with cash, and it was really the mandi's credit bill: the cash comes
+                      back into the drawer and the amount moves to what the mandi is owed. Offered on
+                      a cash bill alone, and never silently grey -- a bill with a payment in Accounts
+                      against it says so (local/purchaseModeCorrection.js). */}
+                  {canManage && !cancelled && isCashPurchase(bill.purchase_mode) && onCorrectMode && (
+                    <button className="table-action" disabled={Boolean(modeBlock)} onClick={() => setCorrectingBill(bill)} title={modeBlock || CASH_TO_CREDIT_SUBTITLE} type="button">{CASH_TO_CREDIT_ACTION_LABEL}</button>
+                  )}
                   {canManage && !cancelled && <button className="table-action" onClick={() => act(onAddItem, bill)} type="button">Add item</button>}
                   {canManage && !cancelled && <button className="danger-text-button" onClick={() => onCancel(bill.items[0])} type="button">Cancel</button>}
                 </div>
@@ -18315,7 +18397,29 @@ function PurchaseFinder({
           <span className="pm-required-legend">{`${shown} of ${bills.length} bills shown`}</span>
         </div>
       )}
-      {viewingBill && <PurchaseBillDialog bill={viewingBill} businessName={businessName} onClose={() => setViewingBill(null)} />}
+      {viewingBill && (
+        <PurchaseBillDialog bill={viewingBill}
+          businessName={businessName}
+          /* "View bill" saying "Paid with the bill" is exactly where the mistake is noticed, so the
+             correction is offered there too, the way InvoiceModal takes canEdit / onEdit. */
+          canCorrectMode={canManage && Boolean(onCorrectMode) && offerCashToCredit(viewingBill)}
+          onClose={() => setViewingBill(null)}
+          onCorrectMode={() => {
+            const bill = viewingBill;
+            setViewingBill(null);
+            setCorrectingBill(bill);
+          }}
+        />
+      )}
+      {correctingBill && (
+        <CashToCreditDialog
+          bill={correctingBill}
+          cashPurchaseSupplierId={cashPurchaseSupplierId}
+          onClose={() => setCorrectingBill(null)}
+          onConfirm={onCorrectMode}
+          suppliers={suppliers}
+        />
+      )}
     </ModuleCard>
   );
 }
@@ -41398,7 +41502,7 @@ function PurchaseSummary({ chargeLines = [], mandiTaxExempt = false, purchaseTyp
 }
 
 // A saved purchase bill, shown as a bill (Bills -> Completed -> View bill).
-function PurchaseBillDialog({ bill, businessName = "", onClose }) {
+function PurchaseBillDialog({ bill, businessName = "", canCorrectMode = false, onClose, onCorrectMode = null }) {
   const view = purchaseBillView(bill);
   const sheetRef = useRef(null);
   const [sheetBusy, setSheetBusy] = useState(false);
@@ -41454,7 +41558,15 @@ function PurchaseBillDialog({ bill, businessName = "", onClose }) {
             <span className="eyebrow">Purchase bill</span>
             <strong id="purchase-bill-title">{`Bill #${view.billNo} · ${view.supplier}`}</strong>
           </div>
-          <button aria-label="Close the bill" className="remove-button" onClick={onClose} type="button"><Icon name="close" /></button>
+          <div className="purchase-bill-toolbar-actions">
+            {/* A cash bill read back here says "Paid with the bill", which is where the owner sees
+                that it should have been the mandi's credit bill. The correction starts from the
+                same screen rather than sending him back to the list to find the row again. */}
+            {canCorrectMode && onCorrectMode && (
+              <button className="secondary-button compact-button" onClick={onCorrectMode} title={CASH_TO_CREDIT_SUBTITLE} type="button">{CASH_TO_CREDIT_ACTION_LABEL}</button>
+            )}
+            <button aria-label="Close the bill" className="remove-button" onClick={onClose} type="button"><Icon name="close" /></button>
+          </div>
         </div>
         <article className="purchase-bill-sheet print-profile-a4-portrait" ref={sheetRef}>
           <header className="purchase-bill-top">
@@ -41509,6 +41621,164 @@ function PurchaseBillDialog({ bill, businessName = "", onClose }) {
         <div className="button-row purchase-bill-actions">
           <button className="primary-button" disabled={sheetBusy} onClick={printSheet} type="button"><Icon name="print" /> {sheetBusy ? "Preparing…" : "Print (A4)"}</button>
           <button className="secondary-button" onClick={onClose} type="button">Close</button>
+        </div>
+      </section>
+    </div>
+  );
+}
+
+/**
+ * A cash purchase corrected to the mandi's credit bill (1 Jan 2027).
+ *
+ * The owner: "i thought i purchased chikku on cash and made an entry of that on cash and the product
+ * has also gone, what if i want to switch it to credit. The logic should be such that the cash that
+ * went out comes back again. And cash entry gets switched to credit section."
+ *
+ * Its own dialog, not a question back on Purchase Entry: that form deliberately cannot ask for the
+ * real mandi supplier on a bill already saved (`shouldFillCashPurchaseSupplier` is a no-op while
+ * editing, because a saved bill's money sits on the ledger it was filed under and must not be moved
+ * from a screen opened to fix a quantity). Here the move is the whole point, and it is asked for.
+ *
+ * Four questions, and the money both before and after. Every figure comes from
+ * `cashToCreditSummary({ bill, draft })` on each render -- never from Purchase Entry's
+ * `activePurchaseSummary`, which is a render behind any set* in the same handler.
+ */
+function CashToCreditDialog({ bill, cashPurchaseSupplierId = null, onClose, onConfirm, suppliers = [] }) {
+  const [draft, setDraft] = useState(() => cashToCreditDraft(bill));
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState("");
+  const view = cashToCreditSummary({ bill, draft });
+  const problem = cashToCreditProblem(draft, bill, { cashPurchaseSupplierId });
+  const update = (changes) => {
+    setError("");
+    setDraft((current) => ({ ...current, ...changes }));
+  };
+  useEffect(() => {
+    const onKey = (event) => { if (event.key === "Escape" && !saving) onClose(); };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [onClose, saving]);
+  const money = (amount) => (amount === null || amount === undefined ? MISSING_VALUE : currency.format(amount));
+  const confirm = async () => {
+    if (saving || problem) return;
+    setSaving(true);
+    setError("");
+    // The same draft goes back on a retry, so the handler reuses this correction's operation id and
+    // a save that timed out cannot return the cash a second time.
+    const result = await onConfirm(bill, draft);
+    if (result?.ok) {
+      onClose();
+      return;
+    }
+    setSaving(false);
+    setError(result?.message || "The bill could not be corrected. Nothing was changed; try again.");
+  };
+  return (
+    <div className="modal-backdrop" role="presentation" onClick={(event) => { if (event.target === event.currentTarget && !saving) onClose(); }}>
+      <section aria-labelledby="cash-to-credit-title" aria-modal="true" className="invoice-modal cash-to-credit-modal" role="dialog">
+        <div className="invoice-toolbar">
+          <div>
+            <span className="eyebrow">{`Bill #${bill?.id ?? ""}`}</span>
+            <strong id="cash-to-credit-title">{CASH_TO_CREDIT_TITLE}</strong>
+          </div>
+          <button aria-label="Close without correcting the bill" className="remove-button" disabled={saving} onClick={onClose} type="button"><Icon name="close" /></button>
+        </div>
+        <div className="cash-to-credit-body">
+          <p className="form-note">{CASH_TO_CREDIT_SUBTITLE}</p>
+          <p className="form-note cash-to-credit-goods-note" role="note">{CASH_TO_CREDIT_GOODS_NOTE}</p>
+
+          <Field hint="A cash purchase is filed under the shop's own cash account, which owes nobody money. Name the firm the goods were actually bought from." label={<RequiredLabel>Which mandi firm is this bill from?</RequiredLabel>}>
+            <select disabled={saving} id="cash-to-credit-supplier" onChange={(event) => update({ supplierId: event.target.value })} value={draft.supplierId}>
+              <option value="">Choose the mandi firm</option>
+              {suppliers.map((supplier) => (
+                <option key={supplier.id} value={supplier.id}>{supplier.supplier_name}</option>
+              ))}
+            </select>
+          </Field>
+
+          <div className="cash-to-credit-question">
+            <span className="entry-choice-label" id="cash-to-credit-tax-heading">{CASH_TO_CREDIT_MANDI_TAX_QUESTION}</span>
+            <ChoiceCards
+              choices={CASH_TO_CREDIT_MANDI_TAX_CHOICES}
+              labelledBy="cash-to-credit-tax-heading"
+              onChange={(value) => update({ mandiTaxOff: value === "NO_TAX" })}
+              value={draft.mandiTaxOff ? "NO_TAX" : "WITH_TAX"}
+            />
+          </div>
+
+          <div className="cash-to-credit-question">
+            <span className="entry-choice-label" id="cash-to-credit-paid-heading">{CASH_TO_CREDIT_PAID_QUESTION}</span>
+            <ChoiceCards
+              choices={CASH_TO_CREDIT_PAID_CHOICES}
+              labelledBy="cash-to-credit-paid-heading"
+              onChange={(value) => update({ somethingPaid: value === "SOMETHING" })}
+              value={draft.somethingPaid ? "SOMETHING" : "NOTHING"}
+            />
+            {draft.somethingPaid && (
+              <div className="bill-field-row bill-field-row-4 cash-to-credit-payment-row">
+                <Field label={<RequiredLabel>Amount paid (₹)</RequiredLabel>}>
+                  <input disabled={saving} id="cash-to-credit-paid" inputMode="decimal" min="0" step="0.01" type="number" value={draft.paidAmount} onChange={(event) => update({ paidAmount: event.target.value, paidTyped: true })} />
+                </Field>
+                <Field label="Mode">
+                  <select disabled={saving} onChange={(event) => update({ paymentMode: event.target.value })} value={draft.paymentMode}>
+                    {supplierPaymentModes.map(([value, label]) => <option key={value} value={value}>{label}</option>)}
+                  </select>
+                </Field>
+                <Field label="Payment date">
+                  <input disabled={saving} type="date" value={draft.paymentDate} onChange={(event) => update({ paymentDate: event.target.value })} />
+                </Field>
+                <Field label="Reference"><input disabled={saving} placeholder="UPI or cheque no." value={draft.paymentReference} onChange={(event) => update({ paymentReference: event.target.value })} /></Field>
+              </div>
+            )}
+          </div>
+
+          <section aria-label="What changes on this bill" className="cash-to-credit-figures">
+            <div className="cash-to-credit-column">
+              <span className="eyebrow">What it was</span>
+              <strong>{view.before.mode}</strong>
+              <dl className="money-lines">
+                <BillMoneyLine amount={view.before.mandiTax} label="Mandi tax" />
+                <BillMoneyLine amount={view.before.net} className="money-line-total" label="Net payable" />
+                <BillMoneyLine amount={view.before.paid} label="Paid with the bill" />
+              </dl>
+            </div>
+            <div className="cash-to-credit-column">
+              <span className="eyebrow">What it becomes</span>
+              <strong>{view.after.mode}</strong>
+              <span className="origin-rate">{view.after.mandiTaxWords}</span>
+              <dl className="money-lines">
+                {/* The dash the whole app uses for a figure nobody can read yet, never a ₹0
+                    standing in for one (CLAUDE.md: errors never render as zero). What the dash
+                    means is said in words under it rather than in the figure's own place, where a
+                    sentence would crowd the label off its line. */}
+                <BillMoneyLine amount={view.after.net} className="money-line-total" label="Net payable" />
+                <BillMoneyLine amount={view.after.paid} label="Paid now" />
+              </dl>
+              {view.after.netNote && <small className="cell-note">{`Net payable: ${view.after.netNote}`}</small>}
+            </div>
+          </section>
+
+          <dl className="money-lines cash-to-credit-headlines">
+            <BillMoneyLine amount={view.cashBack} label="Cash coming back into the drawer" />
+            <BillMoneyLine amount={view.nowOwed} label="Now owed to the mandi" />
+            {view.overPaid !== null && <BillMoneyLine amount={view.overPaid} className="cash-to-credit-overpaid" label={view.overPaidLabel} />}
+          </dl>
+          {!view.netKnown && (
+            <p className="form-note" role="note">
+              {`With mandi tax the new amount is worked out from the shop's own rules and its rebate slab when you save, so what is owed reads as ${MISSING_VALUE} here rather than being guessed. The cash coming back is ${money(view.cashBack)} either way.`}
+            </p>
+          )}
+
+          <Field hint="Kept in this bill's history, so the correction can be read back later." label={<RequiredLabel>Why is this being corrected?</RequiredLabel>}>
+            <input disabled={saving} id="cash-to-credit-reason" placeholder="Example: galti se cash likh diya tha" value={draft.reason} onChange={(event) => update({ reason: event.target.value })} />
+          </Field>
+
+          {error && <div className="error-banner" role="alert">{error}</div>}
+          {problem && !error && <p className="form-note is-error" role="status">{problem}</p>}
+          <div className="button-row">
+            <button className="primary-button" disabled={saving || Boolean(problem)} onClick={confirm} title={problem || undefined} type="button">{saving ? "Correcting…" : "Make it a credit purchase"}</button>
+            <button className="secondary-button" disabled={saving} onClick={onClose} type="button">Leave it as cash</button>
+          </div>
         </div>
       </section>
     </div>

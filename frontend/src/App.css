@@ -12405,8 +12405,23 @@ td .field-hint {
 }
 
 /* Two or three small buttons in a row need their own width, not the shared 250px floor. */
-:is(.expense-register, .pending-bills-table, .purchase-cart-table, .purchase-amendment-table) .table-actions-row {
+:is(.expense-register, .pending-bills-table, .purchase-cart-table, .purchase-amendment-table, .purchase-finder-table) .table-actions-row {
   min-width: 0;
+}
+
+/* All purchases carries up to five actions per row since "Make it credit" joined them (1 Jan 2027),
+   and the cell had neither a wrap nor a width to wrap at, so the last button ran off the right edge
+   at a narrow window -- fixed the way `.purchase-amendment-table` was. A table cell grows to its
+   content's one-line width, so the wrap needs a width to wrap at. */
+.purchase-finder-table .table-actions-row {
+  flex-wrap: wrap;
+  max-width: 290px;
+}
+
+.purchase-finder-table .table-actions-row + .cell-note {
+  display: block;
+  max-width: 290px;
+  white-space: normal;
 }
 
 /* At a narrow window the purchase cart is wider than its box, and Remove sat off the right edge
@@ -14904,6 +14919,140 @@ td.wrap-cell {
 
 .bill-summary-foot strong {
   color: var(--ink-strong);
+}
+
+/* The close button and, on a cash bill, "Make it credit" sit together at the right of the toolbar. */
+.purchase-bill-toolbar-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: var(--space-2, 8px);
+}
+
+/* All purchases -> "Make it credit": a cash purchase corrected to the mandi's credit bill
+   (1 Jan 2027). Narrower than the A4 sheet beside it, because it is a form and not a page.
+
+   The two columns are `<dl class="money-lines">`, never a table: a table inside a dialog meets
+   `table:not(.bill-table) { min-width: max(100%, 920px) }` at the top of this file and pushes its
+   figures out of the box at Large and Extra Large text. */
+.cash-to-credit-modal {
+  width: min(760px, 100%);
+}
+
+.cash-to-credit-body {
+  display: grid;
+  gap: var(--space-4, 16px);
+  padding: var(--space-4, 16px);
+  overflow-y: auto;
+}
+
+.cash-to-credit-body > label {
+  display: grid;
+  gap: 6px;
+}
+
+/* The one line that answers "but the chikku is already sold". */
+.cash-to-credit-goods-note {
+  padding: 10px 12px;
+  border-left: 3px solid var(--accent);
+  border-radius: 0 8px 8px 0;
+  background: var(--veil-heavy);
+  color: var(--ink-body);
+}
+
+.cash-to-credit-question {
+  display: grid;
+  gap: var(--space-2, 8px);
+}
+
+.cash-to-credit-figures {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: var(--space-4, 16px);
+}
+
+.cash-to-credit-column {
+  display: grid;
+  align-content: start;
+  gap: 4px;
+  min-width: 0;
+  padding: var(--space-3, 12px);
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--veil);
+}
+
+.cash-to-credit-column strong {
+  color: var(--ink-strong);
+}
+
+/* The two figures he asked for by name: how much cash comes back, and what is now owed. */
+.cash-to-credit-headlines {
+  padding: var(--space-3, 12px);
+  border: 1px solid var(--accent);
+  border-radius: 10px;
+  background: var(--veil-heavy);
+}
+
+/* Not `.money-line-total`: that draws its own 2px rule above every line, which inside a bordered
+   box reads as a stray line across the top. The weight is given here instead. */
+.cash-to-credit-headlines .money-line {
+  padding: 8px 0;
+}
+
+.cash-to-credit-headlines .money-line + .money-line {
+  border-top: 1px solid var(--line);
+}
+
+.cash-to-credit-headlines .money-line dt,
+.cash-to-credit-headlines .money-line dd {
+  color: var(--ink-strong);
+  font-size: var(--font-size-lg, 16px);
+  font-weight: 700;
+}
+
+/* Paid over the bill is a problem, not a headline: said in the same box, in the warning colour. */
+.cash-to-credit-headlines .money-line.cash-to-credit-overpaid dt,
+.cash-to-credit-headlines .money-line.cash-to-credit-overpaid dd {
+  color: var(--danger);
+  font-size: var(--font-size-base, 13px);
+}
+
+.cash-to-credit-column .origin-rate {
+  justify-self: start;
+}
+
+.cash-to-credit-column > .cell-note {
+  margin-top: 6px;
+  white-space: normal;
+}
+
+/* A long figure must wrap inside the box rather than push it wider: at Extra Large text
+   "Cash coming back into the drawer" is two lines and the amount still has to sit beside it. */
+.cash-to-credit-headlines .money-line dd,
+.cash-to-credit-column .money-line dd {
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+/* At a narrow window the before/after columns stack rather than squeeze, and the four payment
+   boxes go two up: `.bill-field-row`'s own stacking is a container query, and this dialog is not
+   a container, so four boxes across a 760px window clipped the reference box's placeholder. */
+@media (max-width: 860px) {
+  .cash-to-credit-figures {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .cash-to-credit-payment-row.bill-field-row-4 {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+@media (max-width: 560px) {
+  .cash-to-credit-payment-row.bill-field-row-4 {
+    grid-template-columns: minmax(0, 1fr);
+  }
 }
 
 /* Bills -> View bill: a purchase bill on paper. */

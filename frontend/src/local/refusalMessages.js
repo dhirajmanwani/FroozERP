@@ -18,6 +18,16 @@ export const REFUSAL_MESSAGES = Object.freeze({
   PURCHASE_PERMISSION_REQUIRED: "You do not have permission to record purchases. Ask the Owner to allow Purchases for your role.",
   REPORTS_PERMISSION_REQUIRED: "You do not have permission to view reports. Ask the Owner to allow Reports for your role.",
   EXIT_CODE_ATTEMPTS_LOCKED: "Too many wrong exit codes. Wait a few minutes, then try again.",
+  // Correcting a cash purchase to the mandi's credit bill (1 Jan 2027). The server sends its own
+  // sentence for each of these, naming the bill's date or the account in Settings, and that one is
+  // preferred; these are what a person reads if a refusal ever arrives without one.
+  PURCHASE_MODE_SWITCH_UNSUPPORTED: "Only a cash purchase can be corrected to \"On credit (mandi)\". A credit bill is changed with \"Edit bill\" instead.",
+  PURCHASE_MODE_ALREADY_CREDIT: "This bill is already \"On credit (mandi)\", so there is no cash to bring back.",
+  PURCHASE_MODE_SWITCH_BILL_PENDING: "This arrival's bill has not come yet, so no cash has gone out and there is nothing to correct. Enter it with \"Bill received\" when the mandi's bill arrives.",
+  PURCHASE_MODE_SWITCH_SUPPLIER_IS_CASH_ACCOUNT: "That is the shop's own cash account, so on credit the bill would owe money to the shop itself. Choose the mandi firm the goods were actually bought from.",
+  PURCHASE_MODE_SWITCH_PAID_AMOUNT_UNREADABLE: "Enter what has actually been paid to the mandi, or say nothing has been paid yet.",
+  PURCHASE_HAS_BILL_PAYMENTS: "A payment in Accounts is against this bill. Cancel that payment first, then correct the bill.",
+  LEDGER_PERIOD_NOT_OPEN: "That month is closed in Accounts, so this cannot be posted into it. Nothing has been changed. Open the month in Accounts first, then try again.",
 });
 
 export const plainRefusalMessage = (error) => {

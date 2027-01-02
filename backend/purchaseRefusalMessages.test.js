@@ -284,6 +284,7 @@ test("every purchase catch-all answers \"did it save or not?\", and only promise
     ["const updatePurchaseHandler = async", "update"],
     ["const completePurchaseBillHandler = async", "complete"],
     ["const editPurchaseBillLinesHandler = async", "update"],
+    ["const changePurchaseModeHandler = async", "update"],
     ["const cancelPurchaseItemHandler = async", "cancel-item"],
     ["const cancelPurchaseHandler = async", "cancel"],
   ];
