@@ -5,6 +5,8 @@ import { readFileSync } from "node:fs";
 import {
   findPurchaseSupplier,
   findSaleCustomer,
+  OUTSTANDING_LEDGER_REPORTS,
+  outstandingRowLedgerKey,
   overpaymentWarning,
   paymentBalancePreview,
   resolveOutstandingPresentation,
@@ -97,4 +99,36 @@ test("a purchase finds its supplier by canonical id first, then by name, never b
   assert.doesNotMatch(opener.replace(/\/\/.*$/gm, ""), /Number\(/);
   assert.match(opener, /supplierLedgerKey\(suppliers, purchase\)/);
   assert.match(opener, /!isLocalOnlyConnectivitySelected\(\)/, "Local Only never asks the server for the list");
+});
+
+test("a Receivable or Payable row opens its own party's ledger, by the row's server id", () => {
+  assert.equal(outstandingRowLedgerKey({ id: 12, customer_name: "Ravi" }, "CUSTOMER"), "CUSTOMER-12");
+  assert.equal(outstandingRowLedgerKey({ id: "12" }, "SUPPLIER"), "SUPPLIER-12");
+  assert.equal(outstandingRowLedgerKey({ id: 12 }), "CUSTOMER-12", "customer is the default");
+  assert.equal(outstandingRowLedgerKey({ id: "supplier-12" }, "SUPPLIER"), "", "a global id is not guessed into a key");
+  assert.equal(outstandingRowLedgerKey({ id: "012" }, "CUSTOMER"), "", "a padded id is not turned into 12");
+  assert.equal(outstandingRowLedgerKey({ id: 0 }, "CUSTOMER"), "");
+  assert.equal(outstandingRowLedgerKey({}, "CUSTOMER"), "");
+  assert.equal(outstandingRowLedgerKey(), "");
+
+  const app = readFileSync(new URL("../App.jsx", import.meta.url), "utf8");
+  const opening = app.slice(app.indexOf("const outstandingRowOpening = (row, party)"), app.indexOf("const customerLedgerRows ="));
+  assert.match(opening, /onDoubleClick: open/, "Dhiraj asked for a double click, not a single one");
+  assert.doesNotMatch(opening, /onClick:/, "a single click must not open the ledger");
+  assert.match(opening, /tabIndex: 0/);
+  // Both outstanding reports use it, and the report rows stay keyed on the row id.
+  assert.equal(app.split('outstandingRowOpening(row, "CUSTOMER")').length - 1, 1);
+  assert.equal(app.split('outstandingRowOpening(row, "SUPPLIER")').length - 1, 2);
+
+  const handler = app.slice(app.indexOf("const openOutstandingLedgerFromReport = async"), app.indexOf("const openLedgerScreenFromReport ="));
+  assert.match(handler, /outstandingRowLedgerKey\(row, party\)/);
+  assert.match(handler, /NOTIFICATION_SEVERITY\.WARNING/, "a row with no account says so instead of opening an empty ledger");
+  assert.match(handler, /NOTIFICATION_SEVERITY\.ERROR/, "a failed read says so instead of showing an empty ledger");
+  assert.doesNotMatch(handler.replace(/\/\/.*$/gm, ""), /Number\(/);
+
+  // The hint is said once above the table, not on every row.
+  assert.deepEqual([...OUTSTANDING_LEDGER_REPORTS], ["receivableReport", "payableReport", "purchaseOutstanding"]);
+  assert.match(app, /OUTSTANDING_LEDGER_REPORTS\.includes\(selectedReport\) && rows\.length > 0/);
+  assert.equal(app.split("Double click an account to open its ledger").length - 1, 2,
+    "once in the Report Center, once on the Accounts Outstanding card");
 });
