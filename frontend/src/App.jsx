@@ -7926,7 +7926,7 @@ function App() {
       }).catch(() => null);
       const localSuppliers = snapshot?.settings_bundle?.offlineSuppliers;
       if (Array.isArray(localSuppliers) && localSuppliers.length > 0) {
-        setSuppliers(filterBySearch(localSuppliers, search, (supplier) => [supplier.supplier_name, supplier.firm_name]));
+        setSuppliers(filterBySearch(localSuppliers, search, (supplier) => [supplier.supplier_name, supplier.firm_name], { order: "name" }));
         return;
       }
     }
@@ -12035,6 +12035,7 @@ function App() {
         lotStatusLabel(lot),
       ],
     }),
+    { order: "name" },
   );
 
   // One set of lot fields for both lot forms on Product Master: the lots staged with a new product,
@@ -17423,7 +17424,7 @@ function WhatsAppSendModal({
     return filterBySearch(allRecipients, search, (recipient) => ({
       primary: [recipient.name, recipient.phoneNumber, recipient.mobileNumber, recipient.whatsappNumber],
       secondary: [recipient.accountType],
-    }));
+    }), { order: "name" });
   }, [allRecipients, search]);
   const selectedRecipients = allRecipients.filter((recipient) => selectedKeys.has(recipient.key));
   const toggleRecipient = (key) => {
@@ -29992,7 +29993,7 @@ function AccountsModule({ accounts, accountLedger, accountOutstanding = null, ac
   const filteredAccounts = filterBySearch(accounts, search, (account) => ({
     primary: [account.account_name, account.mobile_number],
     secondary: [account.account_code, account.account_type],
-  }));
+  }), { order: "name" });
   const ledgerAccounts = accounts.filter((account) =>
     ledgerMode === "ANY" ||
     (ledgerMode === "CUSTOMER" && account.account_type === "CUSTOMER") ||
@@ -36969,6 +36970,7 @@ function PosBilling({ onOpenOrders = null, productPhotoIndex = null, canManualRa
       filterSellableProducts(products, inventory, new Date(), counterScope),
       query,
       posSearchFields,
+      { order: "name" },
     )
       // A typed code is an exact answer, so it leads. Without this it sat wherever the shelf order
       // put it, among everything whose name or rate merely contains those digits -- typing 7 offers
@@ -40368,7 +40370,7 @@ function SaleEditModal({ canSaleDateEdit = false, chargeTypes = [], connectivity
   const filteredCustomers = filterBySearch(activeCustomers, normalizedCustomerSearch, (entry) => ({
     primary: [entry.customer_name, entry.mobile_number, entry.account_code],
     secondary: [entry.gst_number, entry.notes],
-  }));
+  }), { order: "name" });
   const selectEditCustomer = (customerId) => {
     if (!customerId || customerId === "__WALK_IN__") {
       setCustomer(walkInCustomer ? customerFromAccount(walkInCustomer) : customerFromAccount(null));

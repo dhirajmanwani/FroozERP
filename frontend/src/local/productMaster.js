@@ -210,7 +210,7 @@ export const filterProductMasterList = (products, { search = "", category = null
     matchesStatus(product, status)
     && productInCategory(product, category)
   ));
-  return filterBySearch(allowed, search, productSearchFields);
+  return filterBySearch(allowed, search, productSearchFields, { order: "name" });
 };
 
 /**

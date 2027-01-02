@@ -77,5 +77,5 @@ export const resolveStockFlow = (data = {}) => {
 export const filterStockFlowRows = (rows, search) => {
   const term = String(search ?? "").trim().toLowerCase();
   const list = Array.isArray(rows) ? rows : [];
-  return filterBySearch(list, term, (row) => [row.productName]);
+  return filterBySearch(list, term, (row) => [row.productName], { order: "name" });
 };

@@ -117,21 +117,65 @@ export const matchesSearch = (fields, query) => searchRank(
 ) !== SEARCH_RANK_NO_MATCH;
 
 /**
- * The rows that answer the query, keeping only the best rank present and the list's own order.
+ * Does a name begin with what is being typed? Owner, 2 Jan 2027: "me agar 'ki' toh phle
+ * alphabetically aajaye aur fir dusre word ka -- Ki..., fir Golden kiwi, Green kiwi", and "ye first
+ * letter se ye trend follow kre". So a name that starts with the letters leads, from the very first
+ * letter, and names that answer on a later word come after it.
+ *
+ * The first typed word decides it: typing "ki 45" still puts "Kiwi 45 Pc" ahead of
+ * "45 Dana Desi Kinnow".
+ */
+const leadsWithQuery = (fields, tokens) => {
+  const first = tokens[0];
+  if (!first) return false;
+  return fields.some((field) => field.text.startsWith(first));
+};
+
+/** The name a list is ordered by: the first primary value a row actually carries. */
+const leadingName = (fields) => (fields.length > 0 ? fields[0].text : "");
+
+const compareNames = (left, right) => left.localeCompare(right, undefined, { numeric: true, sensitivity: "base" });
+
+/**
+ * The rows that answer the query, keeping only the best rank present.
  *
  * `fieldsOf(row)` returns `{ primary, secondary }` (or a plain array, all of it primary).
+ *
+ * `order` says how the kept rows are arranged:
+ *
+ *   "list"  the list's own order, untouched -- for lists ordered by something the owner can see,
+ *           such as the purchase finder's dates or Sales History.
+ *   "name"  names that start with what was typed first, A to Z, then the rest A to Z -- for the
+ *           suggestion lists where a name is all there is to go by.
  */
-export const filterBySearch = (rows, query, fieldsOf) => {
+export const filterBySearch = (rows, query, fieldsOf, { order = "list" } = {}) => {
   const list = Array.isArray(rows) ? rows : [];
-  if (searchTokens(query).length === 0) return list;
+  const tokens = searchTokens(query);
+  if (tokens.length === 0) return list;
   const ranked = [];
   let best = null;
-  for (const row of list) {
-    const fields = typeof fieldsOf === "function" ? fieldsOf(row) : fieldsOf;
-    const rank = searchRank(Array.isArray(fields) ? { primary: fields } : (fields || {}), query);
-    if (rank === SEARCH_RANK_NO_MATCH) continue;
-    ranked.push({ row, rank });
+  list.forEach((row, index) => {
+    const given = typeof fieldsOf === "function" ? fieldsOf(row) : fieldsOf;
+    const fields = Array.isArray(given) ? { primary: given } : (given || {});
+    const rank = searchRank(fields, query);
+    if (rank === SEARCH_RANK_NO_MATCH) return;
+    const primaryFields = order === "name" ? prepare(fields.primary || []) : [];
+    ranked.push({
+      row,
+      rank,
+      index,
+      leads: order === "name" && leadsWithQuery(primaryFields, tokens) ? 0 : 1,
+      name: order === "name" ? leadingName(primaryFields) : "",
+    });
     if (best === null || rank < best) best = rank;
+  });
+  const kept = ranked.filter((entry) => entry.rank === best);
+  if (order === "name") {
+    kept.sort((left, right) => (
+      left.leads - right.leads
+      || compareNames(left.name, right.name)
+      || left.index - right.index
+    ));
   }
-  return ranked.filter((entry) => entry.rank === best).map((entry) => entry.row);
+  return kept.map((entry) => entry.row);
 };

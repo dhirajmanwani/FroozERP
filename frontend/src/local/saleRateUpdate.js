@@ -164,7 +164,7 @@ export const filterSaleRateRows = (rows, { search = "", category = "", origin = 
   const allowed = (Array.isArray(rows) ? rows : []).filter((row) =>
     (!category || row.category === category)
     && (!origin || String(row.origin).toUpperCase() === String(origin).toUpperCase()));
-  return filterBySearch(allowed, search, (row) => [row.productName, row.lotLabel]);
+  return filterBySearch(allowed, search, (row) => [row.productName, row.lotLabel], { order: "name" });
 };
 
 /**
