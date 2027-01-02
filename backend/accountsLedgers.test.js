@@ -631,3 +631,53 @@ test("dashboard low stock is Products' 'Low': stock at or below the product's ow
   assert.equal(source.match(/\$\{DASHBOARD_LOW_STOCK_SQL\}/g).length, 2, "the tile's count and the list read one statement");
   assert.doesNotMatch(source, /COALESCE\(p\.minimum_stock, 5\)/);
 });
+
+/*
+ * 30 Dec 2026, the owner: *"cash book me expense ki aur discount ki entry kyu nhi he"*. The expense
+ * arm of the cash book had no fixture at all, so nothing pinned that an expense reaches it -- in
+ * either account. A discount has no arm and must not grow one: the bill's cash arrives already
+ * reduced, so a discount row would take the money off the drawer a second time.
+ */
+test("cash book: an expense paid in cash and one paid from the bank each reach their own account", async () => {
+  await withDatabase(async ({ db }) => {
+    await db.query(`INSERT INTO expenses (expense_date, category, amount, payment_mode, paid_to, branch_id) VALUES
+      ('2026-09-07', 'Transport', 120, 'CASH', 'Tempo', 1),
+      ('2026-09-07', 'Rent', 5000, 'BANK_TRANSFER', 'Landlord', 1),
+      ('2026-09-07', 'Tea', 40, 'UPI', 'Chai Wala', 1),
+      ('2026-09-07', 'Repairs', 900, 'CASH', 'Mistri', 2),
+      ('2026-09-07', 'Printing', 700, 'CASH', 'Press', 1)`);
+    await db.query("UPDATE expenses SET status = 'CANCELLED' WHERE category = 'Printing'");
+    const book = await get("/reports/cash-book?date_from=2026-09-01&date_to=2026-09-10");
+    const expenses = book.rows.filter((row) => row.source_type === "Expense");
+    assert.deepEqual(expenses.map((row) => row.account_name).sort(), [
+      "Rent Expense - Landlord", "Tea Expense - Chai Wala", "Transport Expense - Tempo",
+    ], "every expense of this shop is a row; another shop's and a cancelled one are not");
+    const byCategory = (name) => expenses.find((row) => row.account_name.startsWith(name));
+    assert.equal(byCategory("Transport").payment_cash, 120, "cash expense: out of the drawer");
+    assert.equal(byCategory("Transport").payment_bank, 0);
+    assert.equal(byCategory("Rent").payment_bank, 5000, "bank expense: out of the bank");
+    assert.equal(byCategory("Rent").payment_cash, 0);
+    assert.equal(byCategory("Tea").payment_bank, 40, "UPI is the bank side of the book");
+    for (const row of expenses) {
+      assert.equal(row.direction, "PAYMENT");
+      assert.ok(["EXPENSE", "EMPLOYEE"].includes(row.account_type), "the Account / Party filter can find it");
+    }
+    // 300 cash sale + 150 receipt - 50 to bank - 20 refund - 120 expense, and the 300 purchase
+    // payment on the 10th.
+    assert.equal(book.cash_payments, 490);
+    assert.equal(book.bank_payments, 5040);
+    assert.equal(book.closing_cash, -40, "the expense comes off the closing cash");
+  });
+});
+
+test("cash book: a discount is not a cash entry, and the bill's cash is already net of it", async () => {
+  await withDatabase(async ({ db }) => {
+    // Bill 201: 500 gross, 100 discount, 300 taken in cash. Only the 300 is money.
+    await db.query("UPDATE sales SET invoice_discount_amount = 100, total_amount = 400 WHERE id = 201");
+    const book = await get("/reports/cash-book?date_from=2026-09-01&date_to=2026-09-10");
+    const bill = book.rows.find((row) => row.reference_no === "FZ-201");
+    assert.equal(bill.receipt_cash, 300, "the cash the customer handed over, not the bill's gross");
+    assert.ok(!book.rows.some((row) => /discount/i.test(row.source_type) || /discount/i.test(row.account_name || "")),
+      "no discount row: it would take the same 100 off the drawer twice");
+  });
+});

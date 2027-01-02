@@ -483,6 +483,7 @@ import { matchTerminalPayments, readTerminalReport, terminalMatchSummary } from 
 import { metricValueParts } from "./local/summaryMetricValue";
 import { CONTRA_TYPES, contraDraftRefusal, contraRows, contraSavePayload, contraTotals } from "./local/contraEntryView";
 import { UNKNOWN_FIGURE, briefingCardFigure, customerDueCard, formatKnownFigure, insightCardValue, formatChartRupees, pickDashboardMetric, presentSignedFigure, unavailableBriefingNote } from "./local/figurePresentation";
+import { cashInHandBreakdown, cashInHandUnavailableWords } from "./local/salesCashInHand";
 import { UPI_BANK_PAYMENT_MODES, dayBookVoucherLabel, lotWiseSalesGroups, paymentModeInOut, paymentReportTotals, reportExpensesOrUnknown, reportWasteCostOrUnknown, saleGrossAmount, salePaymentAmountIn, salesCashAfterExpenses, salesHistoryMoneyTotals } from "./local/salesReportTotals";
 import { checkoutFingerprint, heldApprovalFor, resolveCheckoutRef } from "./local/checkoutRetry";
 import { shouldRefreshAfterSync, shouldSyncAfterLocalSale, shouldSyncAfterPurchaseSave } from "./local/syncRefreshPolicy";
@@ -22497,7 +22498,26 @@ function ReportsModule({ accounts = [], loadPackingStock = null, canCancelSales,
           ? [["Cash after expenses", "Clear filters to see"]]
           : afterExpenses.unknown
             ? [["Cash after expenses", data.offlineUnavailable ? "Expenses need internet" : "Expenses not loaded"]]
-            : [["Cash expenses", money(afterExpenses.cashExpenses)], ["Cash after expenses", money(afterExpenses.cashAfter), true]];
+            : [["Cash expenses", money(afterExpenses.cashExpenses)], ["Cash after expenses", money(afterExpenses.cashAfter)]];
+        // The owner, 30 Dec 2026: "cash after expense jo apn payment krte he usko less nhi krta?"
+        // -- cash handed to a supplier, a cash refund and cash carried to the bank never came off,
+        // so that tile was the day's cash from sales, not the cash in the drawer. These come from
+        // the Cash Book's own answer for the same dates (local/salesCashInHand.js), so the two
+        // screens can never disagree.
+        const inHand = cashInHandBreakdown({
+          cashBook: data.cashBookReport,
+          loadError: data.cashBookLoadError,
+          offline: Boolean(data.offlineUnavailable),
+          narrowed,
+        });
+        const inHandTiles = inHand.narrowed || inHand.unknown
+          ? [["Cash in hand", cashInHandUnavailableWords(inHand), true]]
+          : [
+            ["Cash paid to suppliers", money(inHand.supplierCash)],
+            ["Other cash paid out", money(inHand.otherCash)],
+            ["Opening cash", money(inHand.opening)],
+            ["Cash in hand", money(inHand.closing), true],
+          ];
         return [
           ["Total Quantity", combineSaleQuantityGroups(activeRows), true],
           ...(salesFilters.viewMode === "LOT" ? [["Lots", number(rows.filter((row) => row.row_type === "LOT_GROUP").length)]] : []),
@@ -22505,6 +22525,7 @@ function ReportsModule({ accounts = [], loadPackingStock = null, canCancelSales,
           ["Item Lines", number(itemLineCount)],
           ["Cash from sales", money(totalCash)],
           ...cashTiles,
+          ...inHandTiles,
           ["Total UPI / Bank", money(totalUpiBank)],
           // The owner, 18 Dec 2026: "actual me sahi jo hota he vo hi rakhna". The shop's sales
           // figure is the net -- the bill's own total, after every discount, and the same figure
